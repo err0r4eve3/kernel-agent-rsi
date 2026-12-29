@@ -1,5 +1,5 @@
-use std::collections::{BTreeMap, BTreeSet};
 use regex::Regex;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Splits a stripped Python line segment at top-level `;` (paren/bracket/brace depth 0).
 fn split_top_level_semicolons(s: &str) -> Vec<&str> {
@@ -205,11 +205,7 @@ pub(super) fn compute_kp21_error_lines(
                 }
                 ',' if d == 0 => {
                     let seg = cur.trim().trim_start_matches('*');
-                    let name = seg
-                        .split([':', '='])
-                        .next()
-                        .unwrap_or("")
-                        .trim();
+                    let name = seg.split([':', '=']).next().unwrap_or("").trim();
                     if !name.is_empty() && name != "self" && name != "/" {
                         out.insert(name.to_string());
                     }
@@ -299,7 +295,11 @@ pub(super) fn compute_kp21_error_lines(
                         let sub_has = line_has_deleg(sub);
                         fns[fn_idx].stmts.push(PyStmt {
                             text: sub.to_string(),
-                            deleg_lines: if sub_has { all_deleg.clone() } else { BTreeSet::new() },
+                            deleg_lines: if sub_has {
+                                all_deleg.clone()
+                            } else {
+                                BTreeSet::new()
+                            },
                         });
                     }
                 }
@@ -316,9 +316,7 @@ pub(super) fn compute_kp21_error_lines(
         let subs = split_top_level_semicolons(&joined);
         let multi_sub = subs.len() > 1;
         for sub in subs {
-            let sub_deleg = if !multi_sub {
-                line_deleg.clone()
-            } else if line_has_deleg(sub) {
+            let sub_deleg = if !multi_sub || line_has_deleg(sub) {
                 line_deleg.clone()
             } else {
                 BTreeSet::new()
@@ -350,7 +348,8 @@ pub(super) fn compute_kp21_error_lines(
     let re_self_attr = Regex::new(r"\bself\.([A-Za-z_][A-Za-z0-9_]*)\b").unwrap();
     let re_call = Regex::new(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\(").unwrap();
     let re_out_kw = Regex::new(r"\bout\s*=\s*([A-Za-z_][A-Za-z0-9_]*)\b").unwrap();
-    let re_copy_inplace = Regex::new(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\.copy_\s*\((.*)\)\s*$").unwrap();
+    let re_copy_inplace =
+        Regex::new(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\.copy_\s*\((.*)\)\s*$").unwrap();
 
     let is_jit_launch = |stmt: &str| -> bool {
         for jn in &jit_names {
@@ -359,7 +358,11 @@ pub(super) fn compute_kp21_error_lines(
                     || !stmt.as_bytes()[pos - 1].is_ascii_alphanumeric()
                         && stmt.as_bytes()[pos - 1] != b'_';
                 let after = stmt[pos + jn.len()..].trim_start();
-                if before_ok && (after.starts_with('[') || after.starts_with(".run(") || after.starts_with(".run ")) {
+                if before_ok
+                    && (after.starts_with('[')
+                        || after.starts_with(".run(")
+                        || after.starts_with(".run "))
+                {
                     return true;
                 }
             }
@@ -428,11 +431,21 @@ pub(super) fn compute_kp21_error_lines(
                     acc
                 };
 
-                if t.starts_with("return ") || t.starts_with("return(") || t.starts_with("return\t") {
+                if t.starts_with("return ") || t.starts_with("return(") || t.starts_with("return\t")
+                {
                     let ret_expr = t["return".len()..].trim();
-                    let taint = eval_expr(ret_expr, &st.deleg_lines, &var_taint, &self_attr_taint, &fn_ret_taint);
+                    let taint = eval_expr(
+                        ret_expr,
+                        &st.deleg_lines,
+                        &var_taint,
+                        &self_attr_taint,
+                        &fn_ret_taint,
+                    );
                     if !taint.is_empty() {
-                        fn_ret_taint.entry(f.name.clone()).or_default().extend(taint.iter().copied());
+                        fn_ret_taint
+                            .entry(f.name.clone())
+                            .or_default()
+                            .extend(taint.iter().copied());
                         if is_entry {
                             error_lines.extend(taint);
                         }
@@ -453,7 +466,13 @@ pub(super) fn compute_kp21_error_lines(
 
                 if let Some(caps) = re_copy_inplace.captures(t) {
                     let dst = caps[1].to_string();
-                    let arg_taint = eval_expr(&caps[2], &st.deleg_lines, &var_taint, &self_attr_taint, &fn_ret_taint);
+                    let arg_taint = eval_expr(
+                        &caps[2],
+                        &st.deleg_lines,
+                        &var_taint,
+                        &self_attr_taint,
+                        &fn_ret_taint,
+                    );
                     if !arg_taint.is_empty() {
                         in_place_mutated.insert(dst.clone());
                         var_taint.entry(dst).or_default().extend(arg_taint);
@@ -462,11 +481,20 @@ pub(super) fn compute_kp21_error_lines(
                 }
 
                 if let Some((lhs, rhs, plain)) = split_top_level_assign(t) {
-                    let rhs_taint = eval_expr(rhs, &st.deleg_lines, &var_taint, &self_attr_taint, &fn_ret_taint);
+                    let rhs_taint = eval_expr(
+                        rhs,
+                        &st.deleg_lines,
+                        &var_taint,
+                        &self_attr_taint,
+                        &fn_ret_taint,
+                    );
                     for caps in re_self_attr.captures_iter(lhs) {
                         let attr = caps[1].to_string();
                         if !rhs_taint.is_empty() {
-                            self_attr_taint.entry(attr).or_default().extend(rhs_taint.iter().copied());
+                            self_attr_taint
+                                .entry(attr)
+                                .or_default()
+                                .extend(rhs_taint.iter().copied());
                         }
                     }
                     let cleaned_lhs = strip_brackets(lhs);
@@ -480,7 +508,10 @@ pub(super) fn compute_kp21_error_lines(
                             if had_bracket {
                                 in_place_mutated.insert(id.to_string());
                             }
-                            var_taint.entry(id.to_string()).or_default().extend(rhs_taint.iter().copied());
+                            var_taint
+                                .entry(id.to_string())
+                                .or_default()
+                                .extend(rhs_taint.iter().copied());
                         } else if plain && !had_bracket && !cleaned_lhs.contains('.') {
                             var_taint.remove(id);
                             in_place_mutated.remove(id);
@@ -547,7 +578,11 @@ pub fn strip_comments_and_strings_for_lang(source: &str, c_like: bool) -> Vec<(u
         Code,
         LineComment,
         BlockComment,
-        Str { quote: char, triple: bool, raw: bool },
+        Str {
+            quote: char,
+            triple: bool,
+            raw: bool,
+        },
     }
     let mut state = State::Code;
 
@@ -562,7 +597,8 @@ pub fn strip_comments_and_strings_for_lang(source: &str, c_like: bool) -> Vec<(u
                     out.push((lineno, std::mem::take(&mut cur)));
                     lineno += 1;
                     i += 1;
-                } else if c_like && ch == '\\' && (next == '\n' || (next == '\r' && next2 == '\n')) {
+                } else if c_like && ch == '\\' && (next == '\n' || (next == '\r' && next2 == '\n'))
+                {
                     // Splice C preprocessor line continuations so `sys\` + newline + `tem(` cannot split tokens.
                     lineno += 1;
                     i += if next == '\r' { 3 } else { 2 };
@@ -588,8 +624,10 @@ pub fn strip_comments_and_strings_for_lang(source: &str, c_like: bool) -> Vec<(u
                         let p1 = if i > 0 { chars[i - 1] } else { '\0' };
                         let p2 = if i > 1 { chars[i - 2] } else { '\0' };
                         let p3 = if i > 2 { chars[i - 3] } else { '\0' };
-                        let raw1 = (p1 == 'r' || p1 == 'R') && !p2.is_ascii_alphanumeric() && p2 != '_';
-                        let raw2 = ((p1 == 'r' || p1 == 'R') && matches!(p2, 'b' | 'B' | 'f' | 'F')
+                        let raw1 =
+                            (p1 == 'r' || p1 == 'R') && !p2.is_ascii_alphanumeric() && p2 != '_';
+                        let raw2 = ((p1 == 'r' || p1 == 'R')
+                            && matches!(p2, 'b' | 'B' | 'f' | 'F')
                             || (p2 == 'r' || p2 == 'R') && matches!(p1, 'b' | 'B' | 'f' | 'F'))
                             && !p3.is_ascii_alphanumeric()
                             && p3 != '_';
@@ -600,7 +638,11 @@ pub fn strip_comments_and_strings_for_lang(source: &str, c_like: bool) -> Vec<(u
                     let triple = next == ch && next2 == ch;
                     cur.push('"');
                     cur.push('"');
-                    state = State::Str { quote: ch, triple, raw: is_raw };
+                    state = State::Str {
+                        quote: ch,
+                        triple,
+                        raw: is_raw,
+                    };
                     i += if triple { 3 } else { 1 };
                 } else {
                     cur.push(ch);
@@ -659,4 +701,3 @@ pub fn strip_comments_and_strings_for_lang(source: &str, c_like: bool) -> Vec<(u
     }
     out
 }
-

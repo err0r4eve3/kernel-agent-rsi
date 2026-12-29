@@ -124,9 +124,6 @@ func TestInScribeResidualRescueAndNoLeak(t *testing.T) {
 	}
 	defer db.Close()
 	ctx := context.Background()
-	if err := EnsureSchema(ctx, db); err != nil {
-		t.Fatal(err)
-	}
 	insertTraj := func(ep, parent, verdict, failClass, trace string, sol float64) {
 		t.Helper()
 		_, err := db.Raw().ExecContext(ctx, `
@@ -252,9 +249,6 @@ func TestHardeningSingletonGainCrossHostLogAndGPUFlip(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	if err := EnsureSchema(ctx, db); err != nil {
-		t.Fatal(err)
-	}
 	insert := func(ep, parent, verdict, failClass, trace string, sol float64) {
 		t.Helper()
 		_, ierr := db.Raw().ExecContext(ctx, `

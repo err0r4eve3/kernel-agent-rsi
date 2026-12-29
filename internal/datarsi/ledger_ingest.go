@@ -89,9 +89,6 @@ func IngestCampaignLedger(ctx context.Context, db *store.DB, campaignDir string,
 		return IngestReport{}, fmt.Errorf("store db is nil")
 	}
 	opts = normalizeOpts(opts)
-	if err := EnsureSchema(ctx, db); err != nil {
-		return IngestReport{}, err
-	}
 
 	contract, contractErr := db.GetCampaignContract(ctx, opts.CampaignID)
 	if contractErr == nil && opts.ArchTag == "" && strings.TrimSpace(contract.ConfigJSON) != "" {

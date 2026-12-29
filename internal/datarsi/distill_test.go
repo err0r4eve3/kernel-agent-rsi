@@ -18,9 +18,6 @@ func TestDistillCampaignDeterministicAndLLMAntiFabrication(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	if err := EnsureSchema(ctx, db); err != nil {
-		t.Fatal(err)
-	}
 
 	// Seed 1 GAIN, 1 hard COMPILE_ERROR, and 1 syntax typo (must be dropped).
 	trajs := []Trajectory{

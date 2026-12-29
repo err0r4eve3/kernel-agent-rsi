@@ -22,14 +22,16 @@ use crate::megakernel::{
     CostTableSpec, ScalarCostTable, TaskGraphSpec,
 };
 use crate::oracle::{
-    attention_roofline, byte_floor_check, roofline_check, run_variant_zoo_audit,
-    selftest_ulp_bias, selftest_variant_zoo, AttentionWorkloadSpec, OracleGateConfig, ZooVariant,
+    attention_roofline, byte_floor_check, roofline_check, run_variant_zoo_audit, selftest_ulp_bias,
+    selftest_variant_zoo, AttentionWorkloadSpec, OracleGateConfig, ZooVariant,
 };
 use crate::profiler::{
     align_stage_trace, analyze_profile, selftest_profiler, ArchSpec, ProfileAnalyzeRequest,
     StageTraceAlignRequest,
 };
-use crate::uq::{fit_router, BettingEProcessMonitor, ConformalRiskCalibrator, ShapeEarlyStopper, ShapeRouter};
+use crate::uq::{
+    fit_router, BettingEProcessMonitor, ConformalRiskCalibrator, ShapeEarlyStopper, ShapeRouter,
+};
 use crate::verdict::{
     evaluate_results, exit_code_for_verdicts, regrade_diff, render_verdict_markdown, PairedRow,
     Verdict, VerdictOptions,
@@ -388,7 +390,10 @@ fn handle_op(op: &str, payload: Value) -> Result<Value, String> {
             if let Some(obj) = out.as_object_mut() {
                 obj.insert("selected_arms".into(), json!(selected_arms));
                 obj.insert("portfolio_latency_us".into(), json!(portfolio_latency_us));
-                obj.insert("best_single_latency_us".into(), json!(best_single_latency_us));
+                obj.insert(
+                    "best_single_latency_us".into(),
+                    json!(best_single_latency_us),
+                );
                 obj.insert("baseline_latency_us".into(), json!(baseline_latency_us));
                 obj.insert(
                     "portfolio_speedup_vs_baseline".into(),
@@ -486,8 +491,11 @@ fn handle_op(op: &str, payload: Value) -> Result<Value, String> {
                 format_hint: Option<String>,
             }
             let inp: In = serde_json::from_value(payload).map_err(|e| e.to_string())?;
-            serde_json::to_value(diagnose_lowered_ir(&inp.ir_text, inp.format_hint.as_deref()))
-                .map_err(|e| e.to_string())
+            serde_json::to_value(diagnose_lowered_ir(
+                &inp.ir_text,
+                inp.format_hint.as_deref(),
+            ))
+            .map_err(|e| e.to_string())
         }
 
         "diag_ir_diff" => {
@@ -714,7 +722,10 @@ pub fn dispatch_ipc(req: IpcRequest) -> IpcResponse {
     if req.schema != IPC_SCHEMA {
         return IpcResponse::err(
             req.id,
-            format!("unsupported IPC schema '{}' (expected '{IPC_SCHEMA}')", req.schema),
+            format!(
+                "unsupported IPC schema '{}' (expected '{IPC_SCHEMA}')",
+                req.schema
+            ),
         );
     }
     match handle_op(&req.op, req.payload) {

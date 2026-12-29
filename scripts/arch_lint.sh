@@ -129,14 +129,27 @@ run_lint() {
     fails=$((fails + 1))
   fi
 
-  # A2: Single outbound HTTP gate inside internal/ (allow internal/gateway only).
+  # Helper: match relative path against a newline-separated allowlist (dir or exact file).
+  in_allowlist() {
+    target="$1"
+    list="$2"
+    [ -n "$list" ] || return 1
+    for entry in $list; do
+      case "$target" in
+        "$entry"|"$entry"/*) return 0 ;;
+      esac
+    done
+    return 1
+  }
+
+  # A2: Single outbound HTTP gate inside internal/ (from docs/arch-contract.json http_allowlist).
+  http_allow=$(json_str_array "$contract" "http_allowlist")
+  [ -n "$http_allow" ] || http_allow="internal/gateway"
   a2_bad=0
   if [ -s "$tmp_files" ]; then
     while IFS= read -r f; do
       rel="${f#$root/}"
-      case "$rel" in
-        internal/gateway/*) continue ;;
-      esac
+      if in_allowlist "$rel" "$http_allow"; then continue; fi
       if grep -qE '(^[[:space:]]*|import[[:space:]]+([A-Za-z_][A-Za-z0-9_]*[[:space:]]+)?|[(;][[:space:]]*([A-Za-z_][A-Za-z0-9_]*[[:space:]]+)?)"net/http"|/chat/completions' "$f"; then
         echo "FAIL [A2 direct-http] $rel must route HTTP/LLM calls through internal/gateway"
         a2_bad=$((a2_bad + 1))
@@ -149,14 +162,14 @@ run_lint() {
     fails=$((fails + a2_bad))
   fi
 
-  # A3: Canonical probe boundary (no SMI exec or /proc meminfo/loadavg/vm_stat outside internal/probe).
+  # A3: Canonical probe boundary (from docs/arch-contract.json probe_exec_allowlist).
+  probe_allow=$(json_str_array "$contract" "probe_exec_allowlist")
+  [ -n "$probe_allow" ] || probe_allow="internal/probe"
   a3_bad=0
   if [ -s "$tmp_files" ]; then
     while IFS= read -r f; do
       rel="${f#$root/}"
-      case "$rel" in
-        internal/probe/*) continue ;;
-      esac
+      if in_allowlist "$rel" "$probe_allow"; then continue; fi
       if grep -nE 'exec\.Command(Context)?\([^)]*"(nvidia-smi|rocm-smi|mx-smi|vm_stat)"|Command:[[:space:]]*\[\]string\{[^}]*"(nvidia-smi|rocm-smi|mx-smi|vm_stat)"|os\.ReadFile\("/proc/(meminfo|loadavg)"\)' "$f" >/dev/null 2>&1; then
         echo "FAIL [A3 direct-probe-exec] $rel executes SMI or reads /proc/vm_stat outside internal/probe"
         a3_bad=$((a3_bad + 1))
@@ -169,14 +182,14 @@ run_lint() {
     fails=$((fails + a3_bad))
   fi
 
-  # A4: Canonical PGID process isolation (no ad-hoc Setpgid / Kill(-pid) outside allowlist).
+  # A4: Canonical PGID process isolation (from docs/arch-contract.json pgid_allowlist).
+  pgid_allow=$(json_str_array "$contract" "pgid_allowlist")
+  [ -n "$pgid_allow" ] || pgid_allow="internal/proc internal/verify internal/adapter/resident.go internal/runner/runner.go"
   a4_bad=0
   if [ -s "$tmp_files" ]; then
     while IFS= read -r f; do
       rel="${f#$root/}"
-      case "$rel" in
-        internal/proc/*|internal/verify/*|internal/adapter/resident.go|internal/runner/runner.go) continue ;;
-      esac
+      if in_allowlist "$rel" "$pgid_allow"; then continue; fi
       if grep -qE 'Setpgid:|syscall\.Kill\(-' "$f"; then
         echo "FAIL [A4 adhoc-pgid] $rel must reuse internal/proc.RunIsolated or KillGroup"
         a4_bad=$((a4_bad + 1))
@@ -242,14 +255,14 @@ run_lint() {
     fails=$((fails + a6_bad))
   fi
 
-  # A7: Single os/exec boundary inside internal/ (route subprocesses through internal/proc.RunIsolated).
+  # A7: Single os/exec boundary inside internal/ (from docs/arch-contract.json exec_allowlist).
+  exec_allow=$(json_str_array "$contract" "exec_allowlist")
+  [ -n "$exec_allow" ] || exec_allow="internal/proc internal/verify internal/adapter/resident.go internal/runner/runner.go"
   a7_bad=0
   if [ -s "$tmp_files" ]; then
     while IFS= read -r f; do
       rel="${f#$root/}"
-      case "$rel" in
-        internal/proc/*|internal/verify/*|internal/adapter/resident.go|internal/runner/runner.go) continue ;;
-      esac
+      if in_allowlist "$rel" "$exec_allow"; then continue; fi
       if grep -qE '(^[[:space:]]*|import[[:space:]]+([A-Za-z_][A-Za-z0-9_]*[[:space:]]+)?|[(;][[:space:]]*([A-Za-z_][A-Za-z0-9_]*[[:space:]]+)?)"os/exec"' "$f"; then
         echo "FAIL [A7 direct-exec] $rel imports os/exec outside allowlist; route subprocesses through internal/proc.RunIsolated"
         a7_bad=$((a7_bad + 1))

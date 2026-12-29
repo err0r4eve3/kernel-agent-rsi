@@ -104,11 +104,11 @@ func backupVerifierRules(stateDir, runID string) error {
 		return err
 	}
 	meta, _ := json.Marshal(map[string]any{"existed": existed})
-	if err := os.WriteFile(filepath.Join(bdir, "manifest.json"), meta, 0o644); err != nil {
+	if err := proc.WriteFileAtomic(filepath.Join(bdir, "manifest.json"), meta, 0o644); err != nil {
 		return err
 	}
 	if existed {
-		return os.WriteFile(filepath.Join(bdir, verifierRulesFile), b, 0o644)
+		return proc.WriteFileAtomic(filepath.Join(bdir, verifierRulesFile), b, 0o644)
 	}
 	return nil
 }
@@ -137,7 +137,7 @@ func RollbackVerifierRules(stateDir, runID string) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(target, b, 0o644)
+	return proc.WriteFileAtomic(target, b, 0o644)
 }
 
 var coreRuleIDRe = regexp.MustCompile(`(?i)^kp(0[1-9]|[1-9][0-9])$`)

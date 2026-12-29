@@ -21,8 +21,8 @@ import (
 
 // ListTrajectories returns all datarsi_trajectories rows for campaignID (or all campaigns if empty).
 func ListTrajectories(ctx context.Context, db *store.DB, campaignID string) ([]Trajectory, error) {
-	if err := EnsureSchema(ctx, db); err != nil {
-		return nil, err
+	if db == nil {
+		return nil, fmt.Errorf("datarsi.ListTrajectories: db is nil")
 	}
 	return listTrajectoriesNoDDL(ctx, db, campaignID)
 }
@@ -104,8 +104,8 @@ func listTrajectoriesNoDDL(ctx context.Context, db *store.DB, campaignID string)
 
 // ListFailureClusters returns failure clusters filtered by campaign, minCount, and escalation flag.
 func ListFailureClusters(ctx context.Context, db *store.DB, campaignID string, minCount int, onlyUnescalated bool) ([]FailureCluster, error) {
-	if err := EnsureSchema(ctx, db); err != nil {
-		return nil, err
+	if db == nil {
+		return nil, fmt.Errorf("datarsi.ListFailureClusters: db is nil")
 	}
 	var conds []string
 	var args []any
@@ -151,8 +151,8 @@ func ListFailureClusters(ctx context.Context, db *store.DB, campaignID string, m
 
 // MarkClusterEscalated marks a failure cluster as escalated to a declarative rule or enforcer.
 func MarkClusterEscalated(ctx context.Context, db *store.DB, clusterID string) error {
-	if err := EnsureSchema(ctx, db); err != nil {
-		return err
+	if db == nil {
+		return fmt.Errorf("datarsi.MarkClusterEscalated: db is nil")
 	}
 	return db.WithTx(ctx, func(conn *sql.Conn) error {
 		_, err := conn.ExecContext(ctx, `UPDATE datarsi_failure_clusters SET escalated = 1, updated_at = ? WHERE cluster_id = ?`, nowUTC(), clusterID)
@@ -260,8 +260,8 @@ func AuditDatasetQuality(ctx context.Context, db *store.DB, campaignID string) (
 
 // ListDatasetManifests reads recorded export manifests from datarsi_dataset_manifests.
 func ListDatasetManifests(ctx context.Context, db *store.DB) ([]DatasetManifest, error) {
-	if err := EnsureSchema(ctx, db); err != nil {
-		return nil, err
+	if db == nil {
+		return nil, fmt.Errorf("datarsi.ListDatasetManifests: db is nil")
 	}
 	rows, err := db.Raw().QueryContext(ctx, `
 		SELECT dataset_id, arm, oracle_version, parent_dataset_id, out_path, sha256,
@@ -771,8 +771,8 @@ func RegradeAndRebuild(ctx context.Context, db *store.DB, cfg RegradeRebuildConf
 // Regrade applies tightened oracle verdicts in datarsi_trajectories, keeping the raw labels beside them, updates
 // the discounted SOL returns, and withdraws the shared experience that rested on an overturned gain.
 func Regrade(ctx context.Context, db *store.DB, cfg RegradeRebuildConfig) (RegradeRebuildReport, error) {
-	if err := EnsureSchema(ctx, db); err != nil {
-		return RegradeRebuildReport{}, err
+	if db == nil {
+		return RegradeRebuildReport{}, fmt.Errorf("datarsi.Regrade: db is nil")
 	}
 	if cfg.DiscountGamma <= 0 || cfg.DiscountGamma > 1.0 {
 		cfg.DiscountGamma = defaultDiscountGamma

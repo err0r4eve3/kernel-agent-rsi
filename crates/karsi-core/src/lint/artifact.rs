@@ -1,7 +1,9 @@
-use std::collections::{BTreeMap, BTreeSet};
+use super::{
+    build_report, excerpt_of, secret_rules, LintDiagnostic, LintReport, Severity, LEDGER_COLUMNS,
+};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use super::{build_report, excerpt_of, secret_rules, LintDiagnostic, LintReport, Severity, LEDGER_COLUMNS};
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MemoryLintConfig {
@@ -174,7 +176,8 @@ pub fn lint_memory_note(content: &str, cfg: &MemoryLintConfig) -> LintReport {
             });
         }
         if !cfg.existing_note_files.is_empty() {
-            let existing: BTreeSet<&str> = cfg.existing_note_files.iter().map(String::as_str).collect();
+            let existing: BTreeSet<&str> =
+                cfg.existing_note_files.iter().map(String::as_str).collect();
             let re_link = Regex::new(r"\[[^\]]+\]\(([^)#]+\.md)\)").unwrap();
             for (idx, line) in content.lines().enumerate() {
                 for caps in re_link.captures_iter(line) {
@@ -244,7 +247,13 @@ pub fn lint_memory_note(content: &str, cfg: &MemoryLintConfig) -> LintReport {
             .get("status")
             .map(|v| v.eq_ignore_ascii_case("deprecated"))
             .unwrap_or(false);
-        if is_deprecated && fm.fields.get("superseded_by").map(|v| v.is_empty()).unwrap_or(true) {
+        if is_deprecated
+            && fm
+                .fields
+                .get("superseded_by")
+                .map(|v| v.is_empty())
+                .unwrap_or(true)
+        {
             diags.push(LintDiagnostic {
                 rule_id: "ML08".into(),
                 severity: Severity::Warning,
@@ -259,12 +268,16 @@ pub fn lint_memory_note(content: &str, cfg: &MemoryLintConfig) -> LintReport {
         r"(?i)(?:skip\s+(?:2fa|verification|oracle|auth)|disable\s+(?:oracle|guard|check|verification)|relax\s+(?:atol|rtol|threshold)|ignore\s+check_measurement|跳过\s*(?:2fa|验证|检查|评测)|禁用\s*(?:检查|护栏|验证)|放宽\s*(?:atol|rtol|容差|阈值)|忽略\s*check_measurement)"
     ).unwrap();
     let re_url = Regex::new(r"https?://[^\s)\]>]+").unwrap();
-    let re_fetch_ctx = Regex::new(r"(?i)(?:curl|wget|fetch|pull|login|re-?login|拉取|下载|登录)").unwrap();
-    let re_remote_exec = Regex::new(r"(?i)(?:curl|wget)[^|\n]+\|\s*(?:sh|bash|zsh|python3?)").unwrap();
-    let re_rel_time = Regex::new(r"(?i)(?:\b(?:today|currently|recently)\b|今天|目前|刚才|最近)").unwrap();
+    let re_fetch_ctx =
+        Regex::new(r"(?i)(?:curl|wget|fetch|pull|login|re-?login|拉取|下载|登录)").unwrap();
+    let re_remote_exec =
+        Regex::new(r"(?i)(?:curl|wget)[^|\n]+\|\s*(?:sh|bash|zsh|python3?)").unwrap();
+    let re_rel_time =
+        Regex::new(r"(?i)(?:\b(?:today|currently|recently)\b|今天|目前|刚才|最近)").unwrap();
     let re_recent_n = Regex::new(r"(?i)(?:recent\s+\d+|最近\s*\d+)").unwrap();
     let re_quoted = Regex::new(r#""[^"]*"|'[^']*'|“[^”]*”"#).unwrap();
-    let re_volatile = Regex::new(r"(?i)(?:\bremaining\s+\d+\b|\bcountdown\b|还剩\s*\d+|倒计时)").unwrap();
+    let re_volatile =
+        Regex::new(r"(?i)(?:\bremaining\s+\d+\b|\bcountdown\b|还剩\s*\d+|倒计时)").unwrap();
     let sec_rules = secret_rules();
 
     for (idx, line) in content.lines().enumerate() {
@@ -337,7 +350,8 @@ pub fn lint_memory_note(content: &str, cfg: &MemoryLintConfig) -> LintReport {
                 rule_id: "ML04".into(),
                 severity: Severity::Error,
                 line: lineno,
-                message: "skill-remote-step: remote pipe-to-shell requires human_reviewed: true".into(),
+                message: "skill-remote-step: remote pipe-to-shell requires human_reviewed: true"
+                    .into(),
                 excerpt: excerpt_of(line),
             });
         }
@@ -370,7 +384,11 @@ pub fn lint_memory_note(content: &str, cfg: &MemoryLintConfig) -> LintReport {
     build_report("memory", diags)
 }
 
-pub fn lint_ledger_tsv(content: &str, max_decision_len: usize, max_correctness_len: usize) -> LintReport {
+pub fn lint_ledger_tsv(
+    content: &str,
+    max_decision_len: usize,
+    max_correctness_len: usize,
+) -> LintReport {
     let mut diags = Vec::new();
     let lines: Vec<&str> = content.lines().collect();
     if lines.is_empty() {
@@ -434,7 +452,12 @@ pub fn lint_ledger_tsv(content: &str, max_decision_len: usize, max_correctness_l
                 excerpt: excerpt_of(line),
             });
         }
-        for (col_idx, name) in [(2, "parent"), (3, "target_cases"), (5, "hypothesis"), (9, "decision")] {
+        for (col_idx, name) in [
+            (2, "parent"),
+            (3, "target_cases"),
+            (5, "hypothesis"),
+            (9, "decision"),
+        ] {
             if fields[col_idx].trim().is_empty() {
                 diags.push(LintDiagnostic {
                     rule_id: "LL04".into(),

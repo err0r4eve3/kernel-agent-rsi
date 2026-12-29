@@ -16,7 +16,9 @@ use karsi_core::lint::{
     KbLintConfig, MemoryLintConfig, PreflightPolicy, RetroLintConfig,
 };
 use karsi_core::megakernel::{validate_task_schedule, TaskGraphSpec};
-use karsi_core::oracle::{attention_roofline, byte_floor_check, roofline_check, AttentionWorkloadSpec};
+use karsi_core::oracle::{
+    attention_roofline, byte_floor_check, roofline_check, AttentionWorkloadSpec,
+};
 use karsi_core::profiler::{
     align_stage_trace, analyze_profile, ArchSpec, ProfileAnalyzeRequest, StageTraceAlignRequest,
 };
@@ -118,21 +120,13 @@ enum Cmd {
         selftest: bool,
     },
     /// Analyze a normalized profiler payload JSON into karsi-profile/v1 diagnosis.
-    AnalyzeProfile {
-        input_json: PathBuf,
-    },
+    AnalyzeProfile { input_json: PathBuf },
     /// Parse `nvcc --ptxas-options=-v` stderr text into structured register/spill info.
-    Ptxas {
-        stderr_file: PathBuf,
-    },
+    Ptxas { stderr_file: PathBuf },
     /// Parse NVIDIA `compute-sanitizer` output into hazard summary JSON.
-    Sanitizer {
-        output_file: PathBuf,
-    },
+    Sanitizer { output_file: PathBuf },
     /// Rank operators by Amdahl end-to-end speedup ceiling.
-    Amdahl {
-        ops_json: PathBuf,
-    },
+    Amdahl { ops_json: PathBuf },
     /// Parse generic compiler stderr (ptxas/LLVM/HIP/MACA) into a compressed <=15-line digest.
     CompilerDiag {
         stderr_file: PathBuf,
@@ -166,9 +160,7 @@ enum Cmd {
         bandwidth_gbps: Option<f64>,
     },
     /// Align software stage/role timestamps with single-pass hardware PM bandwidth samples.
-    AlignTrace {
-        trace_json: PathBuf,
-    },
+    AlignTrace { trace_json: PathBuf },
     /// Run JSON-lines IPC server over stdin/stdout (schema: karsi-ipc/v1).
     Ipc,
 }
@@ -279,7 +271,14 @@ fn run() -> Result<u8, String> {
             bandwidth_gbps,
             launch_us,
         } => {
-            let res = roofline_check(measured_us, flops, bytes, peak_gflops, bandwidth_gbps, launch_us)?;
+            let res = roofline_check(
+                measured_us,
+                flops,
+                bytes,
+                peak_gflops,
+                bandwidth_gbps,
+                launch_us,
+            )?;
             print_json(&res)?;
             Ok(if res.suspicious { 2 } else { 0 })
         }
@@ -342,7 +341,8 @@ fn run() -> Result<u8, String> {
                 max_decision_len,
                 max_correctness_len,
             } => {
-                let rep = lint_ledger_tsv(&read_text(&ledger)?, max_decision_len, max_correctness_len);
+                let rep =
+                    lint_ledger_tsv(&read_text(&ledger)?, max_decision_len, max_correctness_len);
                 print_json(&rep)?;
                 Ok(if rep.passed { 0 } else { 1 })
             }
@@ -413,7 +413,11 @@ fn run() -> Result<u8, String> {
         } => {
             let rep = parse_compiler_diag(&read_text(&stderr_file)?, max_errors);
             print_json(&rep)?;
-            Ok(if rep.total_errors > 0 || rep.has_spills { 1 } else { 0 })
+            Ok(if rep.total_errors > 0 || rep.has_spills {
+                1
+            } else {
+                0
+            })
         }
         Cmd::IrDiag { ir_file, format } => {
             let rep = diagnose_lowered_ir(&read_text(&ir_file)?, format.as_deref());

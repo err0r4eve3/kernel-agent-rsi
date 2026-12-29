@@ -463,7 +463,7 @@ func (l *Ledger) settlingPath(id string) string {
 func (l *Ledger) markSettling(id, jobID string) func() {
 	p := l.settlingPath(id)
 	_ = os.MkdirAll(filepath.Dir(p), 0o755)
-	_ = os.WriteFile(p, []byte(jobID), 0o644)
+	_ = proc.WriteFileAtomic(p, []byte(jobID), 0o644)
 	return func() { _ = os.Remove(p) }
 }
 

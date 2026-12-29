@@ -57,5 +57,8 @@ fn test_ipc_jsonl_roundtrip() {
     assert_eq!(lines[2]["result"]["diagnostics"][0]["rule_id"], "ML01");
 
     assert_eq!(lines[3]["ok"], false);
-    assert!(lines[3]["error"].as_str().unwrap().contains("unknown IPC op"));
+    assert!(lines[3]["error"]
+        .as_str()
+        .unwrap()
+        .contains("unknown IPC op"));
 }

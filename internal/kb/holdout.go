@@ -1,0 +1,304 @@
+package kb
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
+)
+
+func LoadRatchetFilter(rsiDir string) (evicted map[string]bool, multipliers map[string]float64) {
+	if strings.TrimSpace(rsiDir) == "" {
+		return nil, nil
+	}
+	type item struct {
+		ID     string `json:"id"`
+		Trials int    `json:"trials"`
+		Passes int    `json:"passes"`
+	}
+	normID := func(id string) string {
+		return strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(id), "kb:"))
+	}
+	if b, err := os.ReadFile(store.RatchetEvictedPath(rsiDir)); err == nil {
+		var ev []item
+		if json.Unmarshal(b, &ev) == nil && len(ev) > 0 {
+			evicted = make(map[string]bool, len(ev))
+			for _, it := range ev {
+				if cid := normID(it.ID); cid != "" {
+					evicted[cid] = true
+				}
+			}
+		}
+	}
+	if b, err := os.ReadFile(store.RatchetPoolPath(rsiDir)); err == nil {
+		var pool []item
+		if json.Unmarshal(b, &pool) == nil && len(pool) > 0 {
+			multipliers = make(map[string]float64, len(pool))
+			for _, it := range pool {
+				cid := normID(it.ID)
+				if cid == "" || it.Trials <= 0 {
+					continue
+				}
+				// Empirical contribution in [-1, 1]: 2*(passes/trials) - 1.
+				contrib := 2.0*(float64(it.Passes)/float64(it.Trials)) - 1.0
+				if it.Trials >= 3 && contrib <= -0.5 {
+					if evicted == nil {
+						evicted = make(map[string]bool)
+					}
+					evicted[cid] = true
+					continue
+				}
+				mult := 1.0 + 0.25*contrib
+				if mult < 0.40 {
+					mult = 0.40
+				} else if mult > 1.30 {
+					mult = 1.30
+				}
+				multipliers[cid] = mult
+			}
+		}
+	}
+	return evicted, multipliers
+}
+
+// FormatIndexCatalog renders a strictly byte-bounded single-line index catalog of hits.
+
+// the file has a generic name.
+func TaskName(controlPath string) string {
+	base := strings.ToLower(filepath.Base(controlPath))
+	stem := strings.TrimSuffix(base, filepath.Ext(base))
+	switch stem {
+	case "", "baseline", "reference", "kernel", "solution", "model":
+		if dir := strings.ToLower(filepath.Base(filepath.Dir(controlPath))); dir != "" && dir != "." && dir != "/" {
+			return dir
+		}
+	}
+	return stem
+}
+
+var taskWord = regexp.MustCompile(`[a-z0-9]+`)
+
+// UsableTaskName reports whether task is long enough to recognize the cards about it.
+func UsableTaskName(task string) bool {
+	return len(strings.Join(taskWord.FindAllString(strings.ToLower(task), -1), "")) >= 3
+}
+
+// AboutTask returns a check for cards that hold hints for the operator task: they name it, or campaigns
+// on it taught them. Hyphens, underscores, and spaces are the same. Without a usable name no card matches.
+func AboutTask(task string) func(Card) bool {
+	if !UsableTaskName(task) {
+		return func(Card) bool { return false }
+	}
+	name := strings.Join(taskWord.FindAllString(strings.ToLower(task), -1), `[-_\s]+`)
+	named := regexp.MustCompile(`(^|[^a-z0-9_])` + name + `($|[^a-z0-9_])`)
+	return func(c Card) bool {
+		text := slices.Concat([]string{c.ID, c.Title, c.Summary, c.WhenNarrow, c.WhenBroad, c.Content}, c.Tags, c.DerivedFrom)
+		return named.MatchString(strings.ToLower(strings.Join(text, "\n\x00\n")))
+	}
+}
+
+// cardRefKey maps a source reference to the index of the card it names; ok is false when it names no KB card
+// (hardware profiles, docs, papers). Only paths inside a kb/ tree and bare card IDs count.
+func (s *Store) cardRefKey(ref string) (int, bool) {
+	ref = strings.ToLower(strings.TrimSpace(filepath.ToSlash(ref)))
+	if ref == "" {
+		return 0, false
+	}
+	if idx, ok := s.byID[ref]; ok {
+		return idx, true
+	}
+	if !strings.HasPrefix(ref, "kb/") && !strings.Contains(ref, "/kb/") {
+		return 0, false
+	}
+	rel := ref[strings.LastIndex(ref, "kb/")+len("kb/"):]
+	for i, c := range s.Cards {
+		if c.rel == rel {
+			return i, true
+		}
+	}
+	return 0, false
+}
+
+// HeldOut returns a check for the cards kb_holdout_same_task hides: the cards about task (AboutTask) and,
+// transitively, every card written from one of them (SourceRefs). A card rewritten from a held-out card
+// carries the same answer under a different name.
+func (s *Store) HeldOut(task string) func(Card) bool {
+	direct := AboutTask(task)
+	if s == nil || !UsableTaskName(task) {
+		return direct
+	}
+	held := make([]bool, len(s.Cards))
+	for i, c := range s.Cards {
+		held[i] = direct(c)
+	}
+	for changed := true; changed; {
+		changed = false
+		for i, c := range s.Cards {
+			if held[i] {
+				continue
+			}
+			for _, ref := range c.SourceRefs {
+				if j, ok := s.cardRefKey(ref); ok && held[j] {
+					held[i], changed = true, true
+					break
+				}
+			}
+		}
+	}
+	return func(c Card) bool {
+		if idx, ok := s.byID[strings.ToLower(strings.TrimSpace(c.ID))]; ok && s.Cards[idx].Path == c.Path {
+			return held[idx]
+		}
+		return direct(c)
+	}
+}
+
+// SameTaskCards returns the IDs of the cards about the operator task, including cards written from them.
+// A score reached with their help says less about the search.
+func (s *Store) SameTaskCards(task string) []string {
+	if s == nil {
+		return nil
+	}
+	about := s.HeldOut(task)
+	var out []string
+	for _, c := range s.Cards {
+		if about(c) {
+			out = append(out, c.ID)
+		}
+	}
+	return out
+}
+
+// SelectLayeredEcosystemCards selects up to four orthogonal cards across hardware ceilings,
+// language/compiler lowering, operator-library/PR levers, and bottleneck methodology while
+// enforcing strict arch/wave isolation and ratchet exclusions.
+func (s *Store) SelectLayeredEcosystemCards(arch, controlPath, sourceText string, opts SearchOptions) []SearchHit {
+	if s == nil || len(s.Cards) == 0 {
+		return nil
+	}
+	backend := verify.InferBackendFromArch(arch)
+	ext := strings.ToLower(filepath.Ext(controlPath))
+	srcLow := strings.ToLower(sourceText)
+	nameLow := strings.ToLower(filepath.Base(controlPath))
+	if opts.RequireArch == "" {
+		opts.RequireArch = arch
+	}
+	if opts.RequireWaveMode == "" && arch != "" {
+		opts.RequireWaveMode = verify.WaveModeTag(arch)
+	}
+	var out []SearchHit
+	seen := make(map[string]bool)
+	heldOut := s.HeldOut(opts.HoldoutTask)
+	pickID := func(id string) bool {
+		if id == "" || seen[id] || opts.excludes(id) {
+			return false
+		}
+		card, ok := s.Get(id)
+		if !ok || heldOut(card) || !cardMatchesStrictScope(card, opts) {
+			return false
+		}
+		seen[card.ID] = true
+		out = append(out, SearchHit{
+			ID: card.ID, Title: card.Title, Tags: card.Tags, Backend: card.Backend,
+			Arch: card.Arch, PortableScope: card.PortableScope, WaveMode: card.WaveMode,
+			CardType: card.CardType, Stage: card.Stage, CostVeto: card.CostVeto,
+			Boundary: card.Boundary, RequiresSignals: card.RequiresSignals,
+			BottleneckTags: card.BottleneckTags, Status: card.Status,
+			WhenNarrow: card.WhenNarrow, WhenBroad: card.WhenBroad,
+			Summary: card.Summary, FailureCategory: card.FailureCategory,
+			Helpful: card.Helpful, Harmful: card.Harmful, Path: card.Path,
+			Snippet: card.Summary,
+		})
+		return true
+	}
+
+	// Slot 1: Hardware single-source-of-truth cliff card.
+	isNativeCpp := ext == ".cu" || ext == ".hip" || ext == ".maca" || ext == ".cpp" ||
+		strings.Contains(srcLow, "__global__") || strings.Contains(srcLow, "__builtin_mxc_")
+	if backend == "maca" {
+		pickID("karsi::maca.c600.xcore1500.subsystem-cliffs")
+	} else if backend == "rocm" && !isNativeCpp && (verify.SameArch("gfx1100", arch) || strings.Contains(strings.ToLower(arch), "rdna3")) {
+		pickID("triton-rocm-rdna3-tuning")
+	}
+	// Slot 2: Language / lowering card.
+	isTileLang := strings.Contains(srcLow, "tilelang") || strings.Contains(srcLow, "@t.prim_func") || strings.Contains(nameLow, "tilelang")
+	switch {
+	case backend == "maca" && isNativeCpp:
+		if !pickID("karsi::maca.xcore.mxcc.doublebuf-spill-and-gvmcnt-trap") {
+			pickID("karsi::maca.c600.tilelang-and-cpp-lowering")
+		}
+	case backend == "maca" && isTileLang:
+		pickID("karsi::maca.c600.tilelang-and-cpp-lowering")
+	case backend == "maca" && ext == ".py":
+		if !pickID("karsi::maca.c600.tilelang-and-cpp-lowering") {
+			pickID("karsi::generic.triton.high-leverage-structural-laws")
+		}
+	case ext == ".py":
+		pickID("karsi::generic.triton.high-leverage-structural-laws")
+	}
+	// Slot 3: Operator-library / PR levers card (prefer MoE Resident-A when source/name targets MoE).
+	if backend == "maca" {
+		if strings.Contains(nameLow, "moe") || strings.Contains(nameLow, "grouped") || strings.Contains(srcLow, "moe") {
+			if !pickID("karsi::maca.xcore.softfp8.moe-resident-a-and-tailsplit") {
+				pickID("karsi::maca.c600.mcflashinfer-and-pr-levers")
+			}
+		} else {
+			pickID("karsi::maca.c600.mcflashinfer-and-pr-levers")
+		}
+	}
+	// Slot 4: Method / operator-specific BM25 hit filling remaining slot up to 4.
+	stem := TaskName(controlPath)
+	query := strings.ReplaceAll(strings.ReplaceAll(stem, "_", " "), "-", " ")
+	if strings.Contains(srcLow, "sparse_indices") || strings.Contains(query, "dsa") || strings.Contains(query, "sparse") {
+		query += " dsa sparse attention topk split kv"
+	} else if strings.Contains(srcLow, "g_diff") || strings.Contains(query, "delta") {
+		query += " chunk delta linear attention"
+	} else if strings.Contains(srcLow, "mla") || strings.Contains(query, "mla") {
+		query += " mla split kv"
+	} else if strings.Contains(srcLow, "moe") || strings.Contains(query, "moe") || strings.Contains(query, "grouped") {
+		query += " moe grouped gemm"
+	}
+	if strings.TrimSpace(query) == "" {
+		query = arch + " optimization"
+	}
+	sopts := opts
+	sopts.Limit = 4
+	for _, h := range s.SearchWithOptions(query, sopts) {
+		if seen[h.ID] {
+			continue
+		}
+		seen[h.ID] = true
+		out = append(out, h)
+		if len(out) >= 4 {
+			break
+		}
+	}
+	return out
+}
+
+func cardMatchesStrictScope(card Card, opts SearchOptions) bool {
+	if opts.RequireArch == "" {
+		return true
+	}
+	if len(card.Arch) == 0 {
+		cb := strings.ToLower(strings.TrimSpace(card.Backend))
+		for _, eb := range opts.ExcludeBackends {
+			if strings.EqualFold(strings.TrimSpace(eb), cb) {
+				return false
+			}
+		}
+		return card.PortableScope == "generic" || card.PortableScope == "dsl_portable" || cb == "generic" || cb == "triton"
+	}
+	for _, a := range card.Arch {
+		al := strings.ToLower(strings.TrimSpace(a))
+		if al == "generic" || al == "any" || verify.SameArch(al, opts.RequireArch) {
+			return true
+		}
+	}
+	return false
+}

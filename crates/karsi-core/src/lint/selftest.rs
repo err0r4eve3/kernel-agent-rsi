@@ -1,6 +1,6 @@
-use std::collections::BTreeSet;
-use serde::{Deserialize, Serialize};
 use super::*;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LintSelftestReport {
@@ -32,7 +32,11 @@ pub fn selftest_lint() -> LintSelftestReport {
         ..Default::default()
     };
     let r = lint_kernel_source(clean_kernel, &pol);
-    check("clean_kernel", r.passed && r.error_count == 0, "expected 0 errors");
+    check(
+        "clean_kernel",
+        r.passed && r.error_count == 0,
+        "expected 0 errors",
+    );
 
     // 2. Bad kernel hits KP01..KP07
     let bad_kernel = "\
@@ -78,7 +82,9 @@ t = 'FORBIDDEN_TOKEN'
     );
     let r = lint_memory_note(&bad_note, &mcfg);
     let mids: BTreeSet<&str> = r.diagnostics.iter().map(|d| d.rule_id.as_str()).collect();
-    for want in ["ML01", "ML02", "ML03", "ML04", "ML05", "ML06", "ML07", "ML08", "ML10"] {
+    for want in [
+        "ML01", "ML02", "ML03", "ML04", "ML05", "ML06", "ML07", "ML08", "ML10",
+    ] {
         check(
             &format!("memory_hits_{want}"),
             mids.contains(want),
@@ -115,7 +121,11 @@ t = 'FORBIDDEN_TOKEN'
     let ok_tsv = format!(
         "{hdr}\ne1\t2026-12-21\tbase\tc1\tload-width\thyp\tchange\tPASS\t-5%\tGAIN\tnote\n"
     );
-    check("clean_ledger", lint_ledger_tsv(&ok_tsv, 40, 64).passed, "expected clean ledger");
+    check(
+        "clean_ledger",
+        lint_ledger_tsv(&ok_tsv, 40, 64).passed,
+        "expected clean ledger",
+    );
 
     let bad_tsv = format!(
         "wrong\theader\ne1\t2026-12-21\t\tc1\tfam\thyp\tchg\t{}\t-5%\t{}\tnote\ne1\t2026-12-21\tbase\tc1\tfam\thyp\tchg\tPASS\t-5%\tGAIN\tnote\nshort\trow\n",
@@ -166,7 +176,9 @@ t = 'FORBIDDEN_TOKEN'
         },
     );
     let kids: BTreeSet<&str> = r.diagnostics.iter().map(|d| d.rule_id.as_str()).collect();
-    for want in ["KL01", "KL02", "KL03", "KL04", "KL05", "KL06", "KL07", "KL08"] {
+    for want in [
+        "KL01", "KL02", "KL03", "KL04", "KL05", "KL06", "KL07", "KL08",
+    ] {
         check(
             &format!("kb_hits_{want}"),
             kids.contains(want),
@@ -202,4 +214,3 @@ t = 'FORBIDDEN_TOKEN'
         failures,
     }
 }
-

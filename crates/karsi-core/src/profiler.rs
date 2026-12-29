@@ -207,7 +207,10 @@ fn analyze_occupancy(
         _ => None,
     };
 
-    let shared_limit = match (arch.max_shared_mem_per_cu_bytes.filter(|&v| v > 0), k.shared_mem_bytes) {
+    let shared_limit = match (
+        arch.max_shared_mem_per_cu_bytes.filter(|&v| v > 0),
+        k.shared_mem_bytes,
+    ) {
         (Some(_), Some(s))
             if arch
                 .max_shared_mem_per_workgroup_bytes
@@ -276,7 +279,11 @@ fn analyze_occupancy(
         _ => None,
     };
 
-    let waves = match (k.grid_ctas.filter(|&v| v > 0), resident_ctas, arch.num_cus.filter(|&v| v > 0)) {
+    let waves = match (
+        k.grid_ctas.filter(|&v| v > 0),
+        resident_ctas,
+        arch.num_cus.filter(|&v| v > 0),
+    ) {
         (Some(g), Some(rc), Some(cus)) if rc > 0 => Some((g as f64) / ((rc * cus) as f64)),
         _ => {
             if k.grid_ctas.filter(|&v| v > 0).is_none() {
@@ -331,34 +338,57 @@ fn classify_bottleneck(
 
     let bound = if occ.single_wave == Some(true) {
         levers.push("Shorten per-CTA critical dependency chain (prefetch, instruction scheduling, reduce serial steps)".into());
-        levers.push("Consider grid shape experiments separately (direction is kernel-specific)".into());
-        anti.push("Avoid adding CTAs or split-K/stream-K (grid already fits in a single wave)".into());
-        anti.push("Avoid reducing registers solely to boost residency while single_wave is true".into());
+        levers.push(
+            "Consider grid shape experiments separately (direction is kernel-specific)".into(),
+        );
+        anti.push(
+            "Avoid adding CTAs or split-K/stream-K (grid already fits in a single wave)".into(),
+        );
+        anti.push(
+            "Avoid reducing registers solely to boost residency while single_wave is true".into(),
+        );
         "single_wave_chain_bound"
     } else if let Some(dur) = k.device_time_us {
         if dur <= 10.0 && has_util && comp < 50.0 && mem < 50.0 {
-            levers.push("Reduce kernel launches / fuse adjacent tiny kernels or test launch grid shape".into());
+            levers.push(
+                "Reduce kernel launches / fuse adjacent tiny kernels or test launch grid shape"
+                    .into(),
+            );
             anti.push("Avoid micro vector-op rewrites (recip/select removal is typically neutral on launch-bound kernels)".into());
             "launch_latency_bound"
         } else if k.memory_pct.is_some() && mem >= 60.0 && mem >= comp + 10.0 {
             levers.push("Increase vectorized/coalesced load width, tile reuse across adjacent tokens, or reduce redundant global reads".into());
-            anti.push("Avoid aggressive compute micro-optimizations before reducing DRAM traffic".into());
+            anti.push(
+                "Avoid aggressive compute micro-optimizations before reducing DRAM traffic".into(),
+            );
             "memory_bandwidth_bound"
         } else if k.compute_pct.is_some() && comp >= 60.0 && comp >= mem + 10.0 {
             levers.push("Reduce vector/special-function instructions (e.g., per-group reciprocal instead of per-element divide, drop redundant selects)".into());
-            anti.push("Avoid adding serial dependency chains or extra fragments that stall pipelines".into());
+            anti.push(
+                "Avoid adding serial dependency chains or extra fragments that stall pipelines"
+                    .into(),
+            );
             "compute_mte_bound"
-        } else if occ.limiting_factor.contains("shared_mem") && occ.occupancy_pct.map(|p| p < 35.0).unwrap_or(false) {
+        } else if occ.limiting_factor.contains("shared_mem")
+            && occ.occupancy_pct.map(|p| p < 35.0).unwrap_or(false)
+        {
             levers.push("Raise threads_per_block (keeping shared_mem fixed doubles resident threads per CU; always verify register delta and compile-screen first)".into());
-            anti.push("Do not evaluate residency by CTA count alone; track resident_threads_per_cu".into());
+            anti.push(
+                "Do not evaluate residency by CTA count alone; track resident_threads_per_cu"
+                    .into(),
+            );
             "shared_mem_occupancy_bound"
-        } else if occ.limiting_factor.contains("registers") && occ.occupancy_pct.map(|p| p < 35.0).unwrap_or(false) {
+        } else if occ.limiting_factor.contains("registers")
+            && occ.occupancy_pct.map(|p| p < 35.0).unwrap_or(false)
+        {
             levers.push("Trim live register lifetimes in source or test higher threads_per_block (compile-screen both sides and re-measure regs)".into());
             anti.push("Avoid hard register caps that spill into private/local memory unless measured end-to-end".into());
             "register_occupancy_bound"
         } else if let Some(r) = roof {
             if r.bound == "memory" {
-                levers.push("Reduce global memory traffic / improve L2 hit rate and coalescing".into());
+                levers.push(
+                    "Reduce global memory traffic / improve L2 hit rate and coalescing".into(),
+                );
                 "memory_bandwidth_bound"
             } else if r.bound == "compute" {
                 levers.push("Reduce compute/vector instructions on the critical path".into());
@@ -518,7 +548,11 @@ fn classify_bottleneck(
         }
     }
     if let Some(duty_raw) = raw_get("l2c_duty_ratio") {
-        let duty_pct = if duty_raw <= 1.0 { duty_raw * 100.0 } else { duty_raw };
+        let duty_pct = if duty_raw <= 1.0 {
+            duty_raw * 100.0
+        } else {
+            duty_raw
+        };
         let high_l2_hit = k.l2_hit_pct.map(|h| h > 70.0).unwrap_or(false);
         let bsm_active = raw_get("bsm_workgroup_memory_instructions")
             .map(|v| v > 0.0)
@@ -541,9 +575,8 @@ fn classify_bottleneck(
             ));
         }
     }
-    let comm_pct = raw_get("comm_overlap_pct").or_else(|| {
-        raw_get("comm_overlap_ratio").map(|r| if r <= 1.0 { r * 100.0 } else { r })
-    });
+    let comm_pct = raw_get("comm_overlap_pct")
+        .or_else(|| raw_get("comm_overlap_ratio").map(|r| if r <= 1.0 { r * 100.0 } else { r }));
     if let Some(pct) = comm_pct {
         if pct > 25.0 {
             levers.push(format!(
@@ -610,7 +643,9 @@ pub fn analyze_profile(req: &ProfileAnalyzeRequest) -> Result<ProfileAnalysisRep
 
         if backend == "mcprofiler" {
             let has_window_key = k.total_cycles.is_some()
-                || k.raw_metrics.keys().any(|mk| is_fixed_window_metric_key(mk));
+                || k.raw_metrics
+                    .keys()
+                    .any(|mk| is_fixed_window_metric_key(mk));
             if has_window_key {
                 let msg = "mcprofiler_fixed_window_total_cycles: Summary Total Cycles on mcProfiler can reflect a fixed sampling window (~8.2k-8.9k cycles), not kernel duration; use device_time_us for latency and wave_life_cycles for CTA chain length.".to_string();
                 kwarnings.push(msg.clone());
@@ -682,7 +717,9 @@ pub fn analyze_profile(req: &ProfileAnalyzeRequest) -> Result<ProfileAnalysisRep
             arch.copy_bandwidth_gbps,
             arch.launch_floor_us,
         ) {
-            (Some(t), Some(b), Some(bw), Some(lf)) if t > 0.0 && b >= 0.0 && bw > 0.0 && lf >= 0.0 => {
+            (Some(t), Some(b), Some(bw), Some(lf))
+                if t > 0.0 && b >= 0.0 && bw > 0.0 && lf >= 0.0 =>
+            {
                 byte_floor_check(t, b as u64, bw, lf, 0.05).ok()
             }
             _ => None,
@@ -757,7 +794,9 @@ pub fn analyze_profile(req: &ProfileAnalyzeRequest) -> Result<ProfileAnalysisRep
                     }
                 }
             }
-            if let (Some(t), Some(b), Some(bw)) = (k.device_time_us, k.dram_bytes, arch.copy_bandwidth_gbps) {
+            if let (Some(t), Some(b), Some(bw)) =
+                (k.device_time_us, k.dram_bytes, arch.copy_bandwidth_gbps)
+            {
                 if t > 0.0 && b > 0.0 && bw > 0.0 {
                     let obs_gbps = (b / (t * 1e-6)) / 1e9;
                     if obs_gbps > bw * 1.05 {
@@ -795,7 +834,11 @@ pub fn analyze_profile(req: &ProfileAnalyzeRequest) -> Result<ProfileAnalysisRep
         "insufficient".to_string()
     } else if full_occ_count == req.kernels.len() && global_missing.is_empty() {
         "complete".to_string()
-    } else if full_occ_count > 0 || diagnoses.iter().any(|d| d.occupancy.coverage == "partial_upper_bound") {
+    } else if full_occ_count > 0
+        || diagnoses
+            .iter()
+            .any(|d| d.occupancy.coverage == "partial_upper_bound")
+    {
         "partial_upper_bound".to_string()
     } else {
         "insufficient".to_string()
@@ -1156,7 +1199,8 @@ pub fn align_stage_trace(req: &StageTraceAlignRequest) -> Result<StageTraceAlign
                 let bytes = (sorted[i].dram_read_bytes + sorted[i].dram_write_bytes).max(0.0);
                 // bytes / ns == GB/s (1e9 B/s).
                 let bw_gbps = bytes / (dt_ns as f64);
-                let kernel_center_us = (sorted[i].timestamp_ns.saturating_sub(hw_start) as f64) / 1000.0;
+                let kernel_center_us =
+                    (sorted[i].timestamp_ns.saturating_sub(hw_start) as f64) / 1000.0;
                 let kernel_left_us = (left_ts.saturating_sub(hw_start) as f64) / 1000.0;
                 let kernel_right_us = (right_ts.saturating_sub(hw_start) as f64) / 1000.0;
 
@@ -1403,9 +1447,21 @@ fn selftest_stage_trace_alignment() -> bool {
         replay_passes: 1,
         dropped_samples: 0,
         pm_samples: vec![
-            PMSampleInput { timestamp_ns: 1_015_000, dram_read_bytes: 20_000_000.0, dram_write_bytes: 0.0 },
-            PMSampleInput { timestamp_ns: 1_055_000, dram_read_bytes: 1_000_000.0, dram_write_bytes: 0.0 }, // dip!
-            PMSampleInput { timestamp_ns: 1_090_000, dram_read_bytes: 20_000_000.0, dram_write_bytes: 0.0 },
+            PMSampleInput {
+                timestamp_ns: 1_015_000,
+                dram_read_bytes: 20_000_000.0,
+                dram_write_bytes: 0.0,
+            },
+            PMSampleInput {
+                timestamp_ns: 1_055_000,
+                dram_read_bytes: 1_000_000.0,
+                dram_write_bytes: 0.0,
+            }, // dip!
+            PMSampleInput {
+                timestamp_ns: 1_090_000,
+                dram_read_bytes: 20_000_000.0,
+                dram_write_bytes: 0.0,
+            },
         ],
         events: vec![
             StageTraceEvent {
@@ -1508,7 +1564,11 @@ fn selftest_stage_trace_alignment() -> bool {
             rep.clock_halfwidth_us == Some(2.0)
                 && rep.minimum_bandwidth_sample.as_ref().map(|s| s.index) == Some(1)
                 && rep.top_blockers.first().map(|b| b.producer_task_id) == Some(10)
-                && rep.top_blockers.first().map(|b| b.recommended_gos_axis.as_str()) == Some("S")
+                && rep
+                    .top_blockers
+                    .first()
+                    .map(|b| b.recommended_gos_axis.as_str())
+                    == Some("S")
                 && rep.wait_chain == vec![20, 10]
         }
         Err(_) => false,
@@ -1562,9 +1622,18 @@ mod tests {
         })
         .unwrap();
         let joined = rep.kernels[0].recommended_levers.join(" | ");
-        assert!(joined.contains("SwizzlePerf"), "missing SwizzlePerf: {joined}");
-        assert!(joined.contains("pid % 8"), "missing XCD modulo remap: {joined}");
-        assert!(joined.contains("2048 KiB"), "missing 50% partition budget: {joined}");
+        assert!(
+            joined.contains("SwizzlePerf"),
+            "missing SwizzlePerf: {joined}"
+        );
+        assert!(
+            joined.contains("pid % 8"),
+            "missing XCD modulo remap: {joined}"
+        );
+        assert!(
+            joined.contains("2048 KiB"),
+            "missing 50% partition budget: {joined}"
+        );
 
         // Single-wave grid (grid_ctas <= num_cus) must NOT emit swizzling churn advice.
         let small = analyze_profile(&ProfileAnalyzeRequest {
@@ -1584,7 +1653,10 @@ mod tests {
         })
         .unwrap();
         assert!(
-            !small.kernels[0].recommended_levers.iter().any(|l| l.contains("SwizzlePerf")),
+            !small.kernels[0]
+                .recommended_levers
+                .iter()
+                .any(|l| l.contains("SwizzlePerf")),
             "unexpected SwizzlePerf on single-wave grid: {:?}",
             small.kernels[0].recommended_levers
         );
@@ -1610,7 +1682,10 @@ mod tests {
         })
         .unwrap();
         let sjoined = srep.kernels[0].recommended_levers.join(" | ");
-        assert!(sjoined.contains("24576 KiB"), "expected 50% L2 budget: {sjoined}");
+        assert!(
+            sjoined.contains("24576 KiB"),
+            "expected 50% L2 budget: {sjoined}"
+        );
     }
 
     #[test]
@@ -1782,10 +1857,22 @@ mod tests {
                 shared_mem_bytes: Some(16384),
                 l2_hit_pct: Some(32.5),
                 stall_top: vec![
-                    StallSample { reason: "long_scoreboard".into(), pct: 34.0 },
-                    StallSample { reason: "barrier".into(), pct: 21.0 },
-                    StallSample { reason: "short_scoreboard".into(), pct: 15.0 },
-                    StallSample { reason: "not_selected".into(), pct: 4.0 },
+                    StallSample {
+                        reason: "long_scoreboard".into(),
+                        pct: 34.0,
+                    },
+                    StallSample {
+                        reason: "barrier".into(),
+                        pct: 21.0,
+                    },
+                    StallSample {
+                        reason: "short_scoreboard".into(),
+                        pct: 15.0,
+                    },
+                    StallSample {
+                        reason: "not_selected".into(),
+                        pct: 4.0,
+                    },
                 ],
                 ..Default::default()
             }],
@@ -1794,11 +1881,26 @@ mod tests {
         .unwrap();
         let k = &rep.kernels[0];
         let joined = k.recommended_levers.join("\n");
-        assert!(joined.contains("cp.async"), "expected long_scoreboard lever: {joined}");
-        assert!(joined.contains("O_L/O_R"), "expected barrier lever: {joined}");
-        assert!(joined.contains("XOR swizzling"), "expected bank conflict lever: {joined}");
-        assert!(joined.contains("Low L2 hit rate"), "expected L2 hit lever: {joined}");
-        assert!(!joined.contains("not_selected"), "low-pct stall should be ignored: {joined}");
+        assert!(
+            joined.contains("cp.async"),
+            "expected long_scoreboard lever: {joined}"
+        );
+        assert!(
+            joined.contains("O_L/O_R"),
+            "expected barrier lever: {joined}"
+        );
+        assert!(
+            joined.contains("XOR swizzling"),
+            "expected bank conflict lever: {joined}"
+        );
+        assert!(
+            joined.contains("Low L2 hit rate"),
+            "expected L2 hit lever: {joined}"
+        );
+        assert!(
+            !joined.contains("not_selected"),
+            "low-pct stall should be ignored: {joined}"
+        );
     }
 
     #[test]
@@ -1847,7 +1949,10 @@ mod tests {
         })
         .unwrap();
         let joined_zero = rep_zero.kernels[0].recommended_levers.join("\n");
-        assert!(!joined_zero.contains("STALL_005"), "0.0 WSM should not trigger STALL_005: {joined_zero}");
+        assert!(
+            !joined_zero.contains("STALL_005"),
+            "0.0 WSM should not trigger STALL_005: {joined_zero}"
+        );
     }
 
     #[test]
@@ -1870,10 +1975,19 @@ mod tests {
         .unwrap();
         let k = &rep.kernels[0];
         assert_ne!(k.bottleneck, "compute_mte_bound");
-        assert!(rep.warnings.iter().any(|w| w.contains("mcprofiler_invalid_duty_overflow")));
-        assert!(k.warnings.iter().any(|w| w.contains("mcprofiler_invalid_duty_overflow")));
+        assert!(rep
+            .warnings
+            .iter()
+            .any(|w| w.contains("mcprofiler_invalid_duty_overflow")));
+        assert!(k
+            .warnings
+            .iter()
+            .any(|w| w.contains("mcprofiler_invalid_duty_overflow")));
         assert_eq!(
-            k.recommended_levers.iter().filter(|l| l.contains("Low L2 hit rate")).count(),
+            k.recommended_levers
+                .iter()
+                .filter(|l| l.contains("Low L2 hit rate"))
+                .count(),
             1
         );
     }
@@ -1998,9 +2112,21 @@ mod tests {
         })
         .unwrap();
         let levers = rep.kernels[0].recommended_levers.join("\n");
-        assert!(levers.contains("Framework implicit glue"), "missing glue lever: {levers}");
-        assert!(levers.contains("STALL_007"), "missing comm overlap lever: {levers}");
-        assert!(levers.contains("global-memory wait"), "missing gmem wait lever: {levers}");
-        assert!(levers.contains("shared-memory/barrier wait"), "missing shmem wait lever: {levers}");
+        assert!(
+            levers.contains("Framework implicit glue"),
+            "missing glue lever: {levers}"
+        );
+        assert!(
+            levers.contains("STALL_007"),
+            "missing comm overlap lever: {levers}"
+        );
+        assert!(
+            levers.contains("global-memory wait"),
+            "missing gmem wait lever: {levers}"
+        );
+        assert!(
+            levers.contains("shared-memory/barrier wait"),
+            "missing shmem wait lever: {levers}"
+        );
     }
 }

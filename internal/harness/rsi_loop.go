@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/datarsi"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/rsi"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
@@ -318,7 +319,7 @@ func backupAndApplyLive(stateDir, liveDir, versionID string, next Tree) error {
 		}
 	}
 	mb, _ := json.MarshalIndent(existed, "", "  ")
-	if err := os.WriteFile(filepath.Join(bdir, "manifest.json"), mb, 0o644); err != nil {
+	if err := proc.WriteFileAtomic(filepath.Join(bdir, "manifest.json"), mb, 0o644); err != nil {
 		return err
 	}
 	return materializeTree(liveDir, next)
@@ -354,7 +355,7 @@ func RollbackHarness(stateDir, liveDir, versionID string) error {
 		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 			return err
 		}
-		if err := os.WriteFile(target, b, 0o644); err != nil {
+		if err := proc.WriteFileAtomic(target, b, 0o644); err != nil {
 			return err
 		}
 	}

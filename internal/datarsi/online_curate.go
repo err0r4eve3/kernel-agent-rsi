@@ -44,12 +44,6 @@ func pairKey(before, after, diff string) string {
 	return strings.TrimSpace(before) + "\x00" + strings.TrimSpace(after) + "\x00" + strings.TrimSpace(diff)
 }
 
-// undecided reports whether a measurement ended without a result, which neither supports nor refutes
-// the family. An invalid measurement still counts in the failure clusters, whose rules address the cause.
-func undecided(verdict string) bool {
-	return memory.IsUndecidedVerdict(verdict)
-}
-
 // teachesGain reports whether t is a verified gain that may become shared experience: decided, unmasked, without a semantic
 // regression (a checklist maturity drop despite the speedup), and, for a campaign submission, on the lineage of the confirmed champion.
 func (t Trajectory) teachesGain() bool {
@@ -78,8 +72,8 @@ func withdrawOverturned(ctx context.Context, db *store.DB, trajs []Trajectory) e
 // CurateOnline idempotently populates AccelOpt slow->fast pairs, KOPE experience edges,
 // and ACE incremental delta-bullet playbook entries from datarsi_trajectories and failure clusters.
 func CurateOnline(ctx context.Context, db *store.DB, cfg OnlineCurateConfig) (OnlineCurateReport, error) {
-	if err := EnsureSchema(ctx, db); err != nil {
-		return OnlineCurateReport{}, err
+	if db == nil {
+		return OnlineCurateReport{}, fmt.Errorf("datarsi.CurateOnline: db is nil")
 	}
 	if cfg.CampaignID == "" {
 		cfg.CampaignID = "default"
@@ -151,7 +145,7 @@ func CurateOnline(ctx context.Context, db *store.DB, cfg OnlineCurateConfig) (On
 			continue
 		}
 		v := strings.ToUpper(strings.TrimSpace(t.Verdict))
-		if undecided(v) {
+		if memory.IsUndecidedVerdict(v) {
 			continue
 		}
 

@@ -221,9 +221,7 @@ fn parse_pairs(raw: &[Value]) -> Result<Vec<[f64; 2]>, String> {
             .as_array()
             .ok_or_else(|| format!("each timing pair must be an array of 2 values, got {item}"))?;
         if arr.len() != 2 {
-            return Err(format!(
-                "each timing pair must have 2 values, got {item}"
-            ));
+            return Err(format!("each timing pair must have 2 values, got {item}"));
         }
         let ctrl = arr[0]
             .as_f64()
@@ -278,7 +276,10 @@ fn exact_int(v: &Value) -> Option<i64> {
     v.as_i64()
 }
 
-pub fn validate_cold_protocol(protocol: &Value, expected_flush_bytes: Option<i64>) -> Result<(), String> {
+pub fn validate_cold_protocol(
+    protocol: &Value,
+    expected_flush_bytes: Option<i64>,
+) -> Result<(), String> {
     let obj = protocol.as_object().ok_or_else(|| {
         format!("missing or invalid cold protocol schema (expected {COLD_SCHEMA})")
     })?;
@@ -287,17 +288,12 @@ pub fn validate_cold_protocol(protocol: &Value, expected_flush_bytes: Option<i64
             "missing or invalid cold protocol schema (expected {COLD_SCHEMA})"
         ));
     }
-    let samples = obj.get("samples").and_then(exact_int);
-    match samples {
-        Some(s) if s >= 2 => {}
-        _ => {
-            return Err(format!(
-                "cold timing requires samples >= 2, got {:?}",
-                obj.get("samples")
-            ));
-        }
-    }
-    let samples = samples.unwrap();
+    let Some(samples) = obj.get("samples").and_then(exact_int).filter(|&s| s >= 2) else {
+        return Err(format!(
+            "cold timing requires samples >= 2, got {:?}",
+            obj.get("samples")
+        ));
+    };
     let flushes = obj.get("pre_call_flushes").and_then(exact_int);
     if flushes != Some(samples) {
         return Err(format!(
@@ -496,18 +492,27 @@ fn validate_env_extras(obj: &serde_json::Map<String, Value>) -> Result<(), Strin
 
 fn check_native_identity(row: &PairedRow, allow_identical: &[Value]) -> Vec<String> {
     let mut issues = Vec::new();
-    let ctrl_sha = row.control_source_sha256.as_deref().filter(|s| !s.is_empty());
-    let cand_sha = row.candidate_source_sha256.as_deref().filter(|s| !s.is_empty());
+    let ctrl_sha = row
+        .control_source_sha256
+        .as_deref()
+        .filter(|s| !s.is_empty());
+    let cand_sha = row
+        .candidate_source_sha256
+        .as_deref()
+        .filter(|s| !s.is_empty());
 
     let unchanged = row.unchanged_control_case.unwrap_or(false)
         || allow_identical.iter().any(|c| c == &row.case);
-    if let (Some(ca), Some(cb)) =
-        (row.control_cache_dir.as_deref(), row.candidate_cache_dir.as_deref())
-    {
+    if let (Some(ca), Some(cb)) = (
+        row.control_cache_dir.as_deref(),
+        row.candidate_cache_dir.as_deref(),
+    ) {
         if ca == cb && !unchanged {
             match (ctrl_sha, cand_sha) {
                 (Some(a), Some(b)) if a != b => {
-                    issues.push("distinct sources shared the same compilation cache directory".into());
+                    issues.push(
+                        "distinct sources shared the same compilation cache directory".into(),
+                    );
                 }
                 (None, _) | (_, None) => {
                     issues.push("missing source_sha256 for shared cache directory check".into());
@@ -553,7 +558,8 @@ fn check_native_identity(row: &PairedRow, allow_identical: &[Value]) -> Vec<Stri
     if let (Some(cs), Some(ks)) = (ctrl_sig, cand_sig) {
         if cs == ks && !unchanged && !is_aa {
             issues.push(
-                "control and candidate native signatures are identical; route may not be hit".into(),
+                "control and candidate native signatures are identical; route may not be hit"
+                    .into(),
             );
         }
     }
@@ -672,11 +678,14 @@ pub fn evaluate_case(row: &PairedRow, opts: &VerdictOptions) -> VerdictResult {
     }
     if norm_timing_mode.as_deref() == Some("cold") {
         match row.cold_protocols.as_ref().and_then(Value::as_object) {
-            None => measurement_issues.push("timing_mode='cold' requires per-process cold_protocols".into()),
+            None => measurement_issues
+                .push("timing_mode='cold' requires per-process cold_protocols".into()),
             Some(cold_map) => {
                 for side in ["control", "candidate"] {
                     match cold_map.get(side).and_then(Value::as_array) {
-                        None => measurement_issues.push(format!("missing cold_protocols for {side}")),
+                        None => {
+                            measurement_issues.push(format!("missing cold_protocols for {side}"))
+                        }
                         Some(protos) if protos.is_empty() => {
                             measurement_issues.push(format!("missing cold_protocols for {side}"));
                         }
@@ -688,8 +697,11 @@ pub fn evaluate_case(row: &PairedRow, opts: &VerdictOptions) -> VerdictResult {
                                 ));
                             }
                             for (idx, proto) in protos.iter().enumerate() {
-                                if let Err(reason) = validate_cold_protocol(proto, opts.expected_flush_bytes) {
-                                    measurement_issues.push(format!("{side} cold_protocol[{idx}]: {reason}"));
+                                if let Err(reason) =
+                                    validate_cold_protocol(proto, opts.expected_flush_bytes)
+                                {
+                                    measurement_issues
+                                        .push(format!("{side} cold_protocol[{idx}]: {reason}"));
                                 }
                             }
                         }
@@ -700,14 +712,21 @@ pub fn evaluate_case(row: &PairedRow, opts: &VerdictOptions) -> VerdictResult {
     }
 
     // 2. Per-process external GPU utilization guard.
-    match row.environment_protocols.as_ref().and_then(Value::as_object) {
+    match row
+        .environment_protocols
+        .as_ref()
+        .and_then(Value::as_object)
+    {
         None => measurement_issues.push("missing per-process environment_protocols".into()),
         Some(env_map) => {
             for side in ["control", "candidate"] {
                 match env_map.get(side).and_then(Value::as_array) {
-                    None => measurement_issues.push(format!("missing environment_protocols for {side}")),
+                    None => {
+                        measurement_issues.push(format!("missing environment_protocols for {side}"))
+                    }
                     Some(protos) if protos.is_empty() => {
-                        measurement_issues.push(format!("missing environment_protocols for {side}"));
+                        measurement_issues
+                            .push(format!("missing environment_protocols for {side}"));
                     }
                     Some(protos) => {
                         if expected_count > 0 && protos.len() != expected_count {
@@ -730,25 +749,33 @@ pub fn evaluate_case(row: &PairedRow, opts: &VerdictOptions) -> VerdictResult {
     // 3. Source, cache, and native identity checks.
     measurement_issues.extend(check_native_identity(row, &opts.allow_identical_cases));
 
-    if !measurement_issues.is_empty() || mean_red.is_none() || margin.is_none() {
+    let (Some(mr), Some(mg)) = (mean_red, margin) else {
         if measurement_issues.is_empty() {
             measurement_issues.push("no valid timing pairs present".into());
         }
         return emit(Verdict::CheckMeasurement, measurement_issues);
+    };
+    if !measurement_issues.is_empty() {
+        return emit(Verdict::CheckMeasurement, measurement_issues);
     }
 
-    let mr = mean_red.unwrap();
-    let mg = margin.unwrap();
-
     // 4. Same-source A/A sanity check.
-    let ctrl_sha = row.control_source_sha256.as_deref().filter(|s| !s.is_empty());
-    let cand_sha = row.candidate_source_sha256.as_deref().filter(|s| !s.is_empty());
+    let ctrl_sha = row
+        .control_source_sha256
+        .as_deref()
+        .filter(|s| !s.is_empty());
+    let cand_sha = row
+        .candidate_source_sha256
+        .as_deref()
+        .filter(|s| !s.is_empty());
     let is_aa = matches!((ctrl_sha, cand_sha), (Some(a), Some(b)) if a == b);
     if is_aa {
         if mr.abs() > mg {
             return emit(
                 Verdict::CheckMeasurement,
-                vec![format!("same-source A/A drift {mr:+.2}% exceeds margin ±{mg:.2}%")],
+                vec![format!(
+                    "same-source A/A drift {mr:+.2}% exceeds margin ±{mg:.2}%"
+                )],
             );
         }
         if row.correct == Some(false) {
@@ -832,7 +859,9 @@ pub fn evaluate_case(row: &PairedRow, opts: &VerdictOptions) -> VerdictResult {
     } else {
         emit(
             Verdict::Regression,
-            vec![format!("mean regression {mr:+.2}% exceeds margin ±{mg:.2}%")],
+            vec![format!(
+                "mean regression {mr:+.2}% exceeds margin ±{mg:.2}%"
+            )],
         )
     }
 }
@@ -853,7 +882,8 @@ pub fn render_verdict_markdown(results: &[VerdictResult], title: &str) -> String
     let mut lines = vec![
         format!("# {title}"),
         String::new(),
-        "| Case | Verdict | Control (us) | Candidate (us) | Reduction | Margin | Pairs | Reason |".into(),
+        "| Case | Verdict | Control (us) | Candidate (us) | Reduction | Margin | Pairs | Reason |"
+            .into(),
         "|---|---|---:|---:|---:|---:|---:|---|".into(),
     ];
     let mut counts: BTreeMap<&'static str, usize> = BTreeMap::new();
@@ -1007,7 +1037,7 @@ mod tests {
         let res = evaluate_case(&base_row(), &opts);
         assert_eq!(res.verdict, Verdict::Gain);
         assert!(res.mean_reduction_pct.unwrap() > 7.0);
-        assert_eq!(exit_code_for_verdicts(&[res.clone()]), 0);
+        assert_eq!(exit_code_for_verdicts(std::slice::from_ref(&res)), 0);
         assert!(render_verdict_markdown(&[res], "VERDICT").contains("`GAIN`"));
     }
 
@@ -1053,8 +1083,11 @@ mod tests {
             "schema": ENVIRONMENT_SCHEMA, "backend": "mock",
             "before_percent": 0, "after_percent": 0
         });
-        row.cold_protocols = Some(json!({"control": [cold.clone(), cold.clone()], "candidate": [cold.clone(), cold]}));
-        row.environment_protocols = Some(json!({"control": [env.clone(), env.clone()], "candidate": [env.clone(), env]}));
+        row.cold_protocols = Some(
+            json!({"control": [cold.clone(), cold.clone()], "candidate": [cold.clone(), cold]}),
+        );
+        row.environment_protocols =
+            Some(json!({"control": [env.clone(), env.clone()], "candidate": [env.clone(), env]}));
         assert_eq!(
             evaluate_case(&row, &VerdictOptions::default()).verdict,
             Verdict::Inconclusive
@@ -1183,19 +1216,28 @@ mod tests {
         none_ctrl.control_native_signature = None;
         let r1 = evaluate_case(&none_ctrl, &VerdictOptions::default());
         assert_eq!(r1.verdict, Verdict::CheckMeasurement);
-        assert!(r1.reasons.iter().any(|s| s.contains("control_native_signature")));
+        assert!(r1
+            .reasons
+            .iter()
+            .any(|s| s.contains("control_native_signature")));
 
         let mut none_cand = base_row();
         none_cand.candidate_native_signature = None;
         let r2 = evaluate_case(&none_cand, &VerdictOptions::default());
         assert_eq!(r2.verdict, Verdict::CheckMeasurement);
-        assert!(r2.reasons.iter().any(|s| s.contains("candidate_native_signature")));
+        assert!(r2
+            .reasons
+            .iter()
+            .any(|s| s.contains("candidate_native_signature")));
 
         let mut blank_cand = base_row();
         blank_cand.candidate_native_signature = Some("   ".into());
         let r3 = evaluate_case(&blank_cand, &VerdictOptions::default());
         assert_eq!(r3.verdict, Verdict::CheckMeasurement);
-        assert!(r3.reasons.iter().any(|s| s.contains("candidate_native_signature")));
+        assert!(r3
+            .reasons
+            .iter()
+            .any(|s| s.contains("candidate_native_signature")));
     }
 
     #[test]
@@ -1220,13 +1262,19 @@ mod tests {
         hg.environment_protocols.as_mut().unwrap()["control"][0]["host_guard_ok"] = json!(false);
         let r3 = evaluate_case(&hg, &VerdictOptions::default());
         assert_eq!(r3.verdict, Verdict::CheckMeasurement);
-        assert!(r3.reasons.iter().any(|s| s.contains("host memory/process guard")));
+        assert!(r3
+            .reasons
+            .iter()
+            .any(|s| s.contains("host memory/process guard")));
 
         // Benign throttle "none" / small clock drift keep GAIN.
         let mut ok = base_row();
-        ok.environment_protocols.as_mut().unwrap()["control"][0]["throttle_reasons"] = json!("none");
-        ok.environment_protocols.as_mut().unwrap()["control"][0]["sm_clock_mhz_before"] = json!(1800);
-        ok.environment_protocols.as_mut().unwrap()["control"][0]["sm_clock_mhz_after"] = json!(1785);
+        ok.environment_protocols.as_mut().unwrap()["control"][0]["throttle_reasons"] =
+            json!("none");
+        ok.environment_protocols.as_mut().unwrap()["control"][0]["sm_clock_mhz_before"] =
+            json!(1800);
+        ok.environment_protocols.as_mut().unwrap()["control"][0]["sm_clock_mhz_after"] =
+            json!(1785);
         ok.environment_protocols.as_mut().unwrap()["control"][0]["host_guard_ok"] = json!(true);
         assert_eq!(
             evaluate_case(&ok, &VerdictOptions::default()).verdict,
@@ -1243,7 +1291,10 @@ mod tests {
             json!("0x0000000000000001");
         idle.environment_protocols.as_mut().unwrap()["candidate"][0]["throttle_reasons"] =
             json!("0x0000000000000003");
-        assert_eq!(evaluate_case(&idle, &VerdictOptions::default()).verdict, Verdict::Gain);
+        assert_eq!(
+            evaluate_case(&idle, &VerdictOptions::default()).verdict,
+            Verdict::Gain
+        );
         assert!(throttle_is_active("0x0000000000000005"));
         assert!(!throttle_is_active("0x1"));
 
@@ -1258,13 +1309,20 @@ mod tests {
         let n = ok.pairs_us.as_ref().map(|p| p.len()).unwrap_or(0);
         let arr: Vec<Value> = (0..n).map(|_| fp.clone()).collect();
         ok.environment_protocols = Some(json!({"control": arr.clone(), "candidate": arr}));
-        assert_eq!(evaluate_case(&ok, &VerdictOptions::default()).verdict, Verdict::Gain);
+        assert_eq!(
+            evaluate_case(&ok, &VerdictOptions::default()).verdict,
+            Verdict::Gain
+        );
 
         let mut shared = ok.clone();
-        shared.environment_protocols.as_mut().unwrap()["candidate"][0]["foreign_procs_after"] = json!(1);
+        shared.environment_protocols.as_mut().unwrap()["candidate"][0]["foreign_procs_after"] =
+            json!(1);
         let r = evaluate_case(&shared, &VerdictOptions::default());
         assert_eq!(r.verdict, Verdict::CheckMeasurement);
-        assert!(r.reasons.iter().any(|s| s.contains("foreign compute process")));
+        assert!(r
+            .reasons
+            .iter()
+            .any(|s| s.contains("foreign compute process")));
 
         // Historical regression from Colab A100 fused_moe (fmoe-a100-s0005, 15.36x speedup):
         // pure SwPowerCap (0x4) at 47C with verified <=5% SM clock trim (1410 -> 1380 MHz, 2.1%)
@@ -1283,12 +1341,16 @@ mod tests {
         });
         let mut fmoe_ok = base_row();
         let arr_tdp: Vec<Value> = (0..n).map(|_| a100_tdp.clone()).collect();
-        fmoe_ok.environment_protocols = Some(json!({"control": arr_tdp.clone(), "candidate": arr_tdp}));
-        assert_eq!(evaluate_case(&fmoe_ok, &VerdictOptions::default()).verdict, Verdict::Gain);
+        fmoe_ok.environment_protocols =
+            Some(json!({"control": arr_tdp.clone(), "candidate": arr_tdp}));
+        assert_eq!(
+            evaluate_case(&fmoe_ok, &VerdictOptions::default()).verdict,
+            Verdict::Gain
+        );
 
         let mut fmoe_deep_drop = fmoe_ok.clone();
-        fmoe_deep_drop.environment_protocols.as_mut().unwrap()["candidate"][0]["sm_clock_mhz_after"] =
-            json!(1250); // 11.3% drop > 5%
+        fmoe_deep_drop.environment_protocols.as_mut().unwrap()["candidate"][0]
+            ["sm_clock_mhz_after"] = json!(1250); // 11.3% drop > 5%
         assert_eq!(
             evaluate_case(&fmoe_deep_drop, &VerdictOptions::default()).verdict,
             Verdict::CheckMeasurement
@@ -1340,7 +1402,11 @@ mod tests {
             json!([100.0, 98.2]),
         ]);
         let single = evaluate_case(&row, &VerdictOptions::default());
-        assert_eq!(single.verdict, Verdict::Gain, "expected GAIN at m=0: {single:?}");
+        assert_eq!(
+            single.verdict,
+            Verdict::Gain,
+            "expected GAIN at m=0: {single:?}"
+        );
 
         let fwer = evaluate_case(
             &row,
@@ -1349,7 +1415,11 @@ mod tests {
                 ..Default::default()
             },
         );
-        assert_eq!(fwer.verdict, Verdict::Inconclusive, "expected INCONCLUSIVE at m=20: {fwer:?}");
+        assert_eq!(
+            fwer.verdict,
+            Verdict::Inconclusive,
+            "expected INCONCLUSIVE at m=20: {fwer:?}"
+        );
         assert!(fwer.reasons.iter().any(|r| r.contains("FWER Bonferroni")));
     }
 
@@ -1365,7 +1435,10 @@ mod tests {
         let res = evaluate_case(&row, &VerdictOptions::default());
         assert_eq!(res.verdict, Verdict::Gain);
         assert!(res.anomaly_speedup_audit);
-        assert!(res.reasons.iter().any(|r| r.contains("anomaly_speedup_audit")));
+        assert!(res
+            .reasons
+            .iter()
+            .any(|r| r.contains("anomaly_speedup_audit")));
 
         let normal = evaluate_case(
             &row,
@@ -1385,7 +1458,10 @@ mod tests {
         bad_mode.timing_mode = Some("lukewarm".into());
         let r_mode = evaluate_case(&bad_mode, &VerdictOptions::default());
         assert_eq!(r_mode.verdict, Verdict::CheckMeasurement);
-        assert!(r_mode.reasons.iter().any(|s| s.contains("unsupported timing_mode")));
+        assert!(r_mode
+            .reasons
+            .iter()
+            .any(|s| s.contains("unsupported timing_mode")));
 
         // Idle clock fallback detects severe SM clock drop between idle_before and idle_after.
         let mut clk_row = base_row();
@@ -1393,7 +1469,11 @@ mod tests {
         env["candidate"][0]["sm_clock_mhz_idle_before"] = json!(1800);
         env["candidate"][0]["sm_clock_mhz_idle_after"] = json!(1200);
         let r_clk = evaluate_case(&clk_row, &VerdictOptions::default());
-        assert_eq!(r_clk.verdict, Verdict::CheckMeasurement, "expected clock drift caught via idle fallback: {r_clk:?}");
+        assert_eq!(
+            r_clk.verdict,
+            Verdict::CheckMeasurement,
+            "expected clock drift caught via idle fallback: {r_clk:?}"
+        );
 
         // Process-boundary 0%-idle <-> 0%-idle DVFS base/boost hysteresis (e.g. Colab A100
         // 1095 -> 1410 MHz ramp-up or 1350 -> 1095 MHz post-exit settle with zero throttle bits)

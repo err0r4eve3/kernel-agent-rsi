@@ -345,20 +345,11 @@ func ExportExperienceBundle(ctx context.Context, mem *Store, db *store.DB, opts 
 			})
 		}
 
-		rows, err := db.Raw().QueryContext(ctx, `
-			SELECT id, title, summary, why, edits_json, trajectory_ids_json, tags, created_at
-			FROM experience_entries
-			ORDER BY created_at ASC, id ASC
-			LIMIT 200`)
+		entries, err := db.ListExperienceEntries(ctx, 200)
 		if err != nil {
 			return out, err
 		}
-		defer rows.Close()
-		for rows.Next() {
-			var e bundleExperience
-			if err := rows.Scan(&e.ID, &e.Title, &e.Summary, &e.Why, &e.EditsJSON, &e.TrajectoryIDs, &e.Tags, &e.CreatedAt); err != nil {
-				return out, err
-			}
+		for _, e := range entries {
 			var serr error
 			if e.Title, serr = scrub(e.Title); serr != nil {
 				return out, serr
@@ -372,10 +363,16 @@ func ExportExperienceBundle(ctx context.Context, mem *Store, db *store.DB, opts 
 			if e.EditsJSON, serr = scrub(e.EditsJSON); serr != nil {
 				return out, serr
 			}
-			out.Experiences = append(out.Experiences, e)
-		}
-		if err := rows.Err(); err != nil {
-			return out, err
+			out.Experiences = append(out.Experiences, bundleExperience{
+				ID:            e.ID,
+				Title:         e.Title,
+				Summary:       e.Summary,
+				Why:           e.Why,
+				EditsJSON:     e.EditsJSON,
+				TrajectoryIDs: e.TrajectoryIDs,
+				Tags:          e.Tags,
+				CreatedAt:     e.CreatedAt,
+			})
 		}
 	}
 

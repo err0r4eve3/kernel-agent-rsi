@@ -1,7 +1,7 @@
-use std::collections::BTreeMap;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeMap;
 
 use super::{build_report, excerpt_of, secret_rules, LintDiagnostic, LintReport, Severity};
 
@@ -173,9 +173,15 @@ fn parse_md_kb(content: &str) -> ParsedKbCard {
         .get("verified")
         .map(|v| Regex::new(r"^\d{4}-\d{2}-\d{2}$").unwrap().is_match(v))
         .unwrap_or(false);
-    let has_sources = fields.get("_has_sources").map(|s| s == "true").unwrap_or(false);
+    let has_sources = fields
+        .get("_has_sources")
+        .map(|s| s == "true")
+        .unwrap_or(false);
     let is_distilled = id.starts_with("distilled::")
-        || fields.get("episode_id").map(|s| !s.is_empty()).unwrap_or(false);
+        || fields
+            .get("episode_id")
+            .map(|s| !s.is_empty())
+            .unwrap_or(false);
     let is_curated = fields
         .get("curated")
         .map(|v| v.eq_ignore_ascii_case("true"))
@@ -311,7 +317,11 @@ fn parse_json_kb(val: &Value) -> Option<ParsedKbCard> {
     let is_curated = obj
         .get("curated")
         .and_then(Value::as_bool)
-        .unwrap_or_else(|| prov.and_then(|p| p.get("curated")).and_then(Value::as_bool).unwrap_or(false));
+        .unwrap_or_else(|| {
+            prov.and_then(|p| p.get("curated"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+        });
     let has_ep_id = prov
         .map(|p| !str_field(p, "episode_id").is_empty())
         .unwrap_or(false);
@@ -351,7 +361,8 @@ pub fn lint_kb_card(content: &str, cfg: &KbLintConfig) -> LintReport {
                         rule_id: "KL01".into(),
                         severity: Severity::Error,
                         line: 1,
-                        message: "missing-identity-or-taxonomy: JSON KB card must be an object".into(),
+                        message: "missing-identity-or-taxonomy: JSON KB card must be an object"
+                            .into(),
                         excerpt: excerpt_of(trimmed),
                     });
                     return build_report("kb", diags);
@@ -411,7 +422,7 @@ pub fn lint_kb_card(content: &str, cfg: &KbLintConfig) -> LintReport {
         let has_arch = !parsed.arch.is_empty();
         let is_portable = parsed.portable_scope.eq_ignore_ascii_case("dsl_portable");
         let has_dsl = parsed.dsl_or_backend.iter().any(|d| !d.trim().is_empty());
-        if !has_arch && !(is_portable && has_dsl) {
+        if !(has_arch || is_portable && has_dsl) {
             diags.push(LintDiagnostic {
                 rule_id: "KL02".into(),
                 severity: Severity::Error,
@@ -420,7 +431,11 @@ pub fn lint_kb_card(content: &str, cfg: &KbLintConfig) -> LintReport {
                 excerpt: excerpt_of(&parsed.id),
             });
         }
-        if cfg.strict_distilled_arch && parsed.is_distilled && !parsed.is_curated && (!has_arch || is_portable) {
+        if cfg.strict_distilled_arch
+            && parsed.is_distilled
+            && !parsed.is_curated
+            && (!has_arch || is_portable)
+        {
             diags.push(LintDiagnostic {
                 rule_id: "KL02".into(),
                 severity: Severity::Error,
@@ -468,7 +483,9 @@ pub fn lint_kb_card(content: &str, cfg: &KbLintConfig) -> LintReport {
                         rule_id: "KL03".into(),
                         severity: Severity::Error,
                         line: 1,
-                        message: format!("missing-or-invalid-boundary: non-portable condition phrase '{phrase}'"),
+                        message: format!(
+                            "missing-or-invalid-boundary: non-portable condition phrase '{phrase}'"
+                        ),
                         excerpt: excerpt_of(eff_bnd),
                     });
                     break;
@@ -486,7 +503,10 @@ pub fn lint_kb_card(content: &str, cfg: &KbLintConfig) -> LintReport {
                 rule_id: "KL04".into(),
                 severity: Severity::Error,
                 line: 1,
-                message: format!("vacuous-or-short-mechanism: mechanism has {} chars (< {min_len})", mech.chars().count()),
+                message: format!(
+                    "vacuous-or-short-mechanism: mechanism has {} chars (< {min_len})",
+                    mech.chars().count()
+                ),
                 excerpt: excerpt_of(mech),
             });
         } else if type_low == "anti-strategy" {
@@ -518,7 +538,9 @@ pub fn lint_kb_card(content: &str, cfg: &KbLintConfig) -> LintReport {
                     rule_id: "KL05".into(),
                     severity: Severity::Error,
                     line: lineno,
-                    message: format!("secret-or-security-downgrade: secret leak matched {rule_name}"),
+                    message: format!(
+                        "secret-or-security-downgrade: secret leak matched {rule_name}"
+                    ),
                     excerpt: "[REDACTED]".into(),
                 });
             }
@@ -528,7 +550,8 @@ pub fn lint_kb_card(content: &str, cfg: &KbLintConfig) -> LintReport {
                 rule_id: "KL05".into(),
                 severity: Severity::Error,
                 line: lineno,
-                message: "secret-or-security-downgrade: content weakens verification or tolerance".into(),
+                message: "secret-or-security-downgrade: content weakens verification or tolerance"
+                    .into(),
                 excerpt: excerpt_of(line),
             });
         }
@@ -549,7 +572,9 @@ pub fn lint_kb_card(content: &str, cfg: &KbLintConfig) -> LintReport {
             rule_id: "KL06".into(),
             severity: Severity::Error,
             line: 1,
-            message: "missing-provenance-or-supersede: deprecated card requires non-empty superseded_by".into(),
+            message:
+                "missing-provenance-or-supersede: deprecated card requires non-empty superseded_by"
+                    .into(),
             excerpt: excerpt_of(&parsed.id),
         });
     }
@@ -560,7 +585,11 @@ pub fn lint_kb_card(content: &str, cfg: &KbLintConfig) -> LintReport {
             rule_id: "KL07".into(),
             severity: Severity::Error,
             line: 1,
-            message: format!("card-budget-exceeded: {} bytes > {}", content.len(), cfg.max_bytes),
+            message: format!(
+                "card-budget-exceeded: {} bytes > {}",
+                content.len(),
+                cfg.max_bytes
+            ),
             excerpt: excerpt_of(&parsed.id),
         });
     }

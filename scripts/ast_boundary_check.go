@@ -258,6 +258,7 @@ func main() {
 }
 
 var createTableRe = regexp.MustCompile(`(?i)\bCREATE\s+(?:VIRTUAL\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?([a-zA-Z_][a-zA-Z0-9_]*)\b`)
+var alterTableRe = regexp.MustCompile(`(?i)\bALTER\s+TABLE\s+[a-zA-Z_][a-zA-Z0-9_]*\b`)
 
 func runTableClosureCheck(root string) int {
 	type tableOrigin struct {
@@ -280,31 +281,51 @@ func runTableClosureCheck(root string) int {
 	}
 
 	fset := token.NewFileSet()
-	datarsiSchema := filepath.Join(root, "internal", "datarsi", "schema.go")
-	if f, err := parser.ParseFile(fset, datarsiSchema, nil, 0); err == nil {
-		ast.Inspect(f, func(n ast.Node) bool {
-			bl, ok := n.(*ast.BasicLit)
-			if !ok || bl.Kind != token.STRING {
-				return true
+	bad := 0
+	for _, sub := range []string{"internal", "cmd"} {
+		base := filepath.Join(root, sub)
+		if !dirExists(base) {
+			continue
+		}
+		_ = filepath.WalkDir(base, func(path string, d fs.DirEntry, err error) error {
+			if err != nil || d.IsDir() || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+				return nil
 			}
-			val, uerr := strconv.Unquote(bl.Value)
-			if uerr != nil {
-				return true
+			rel, _ := filepath.Rel(root, path)
+			rel = filepath.ToSlash(rel)
+			if strings.HasPrefix(rel, "internal/store/") {
+				return nil
 			}
-			for _, m := range createTableRe.FindAllStringSubmatch(stripSQLComments(val), -1) {
-				tbl := m[1]
-				if !seen[tbl] {
-					seen[tbl] = true
-					tables = append(tables, tableOrigin{name: tbl, file: "internal/datarsi/schema.go"})
+			af, perr := parser.ParseFile(fset, path, nil, 0)
+			if perr != nil {
+				return nil
+			}
+			ast.Inspect(af, func(n ast.Node) bool {
+				bl, ok := n.(*ast.BasicLit)
+				if !ok || bl.Kind != token.STRING {
+					return true
 				}
-			}
-			return true
+				val, uerr := strconv.Unquote(bl.Value)
+				if uerr != nil {
+					return true
+				}
+				clean := stripSQLComments(val)
+				if createTableRe.MatchString(clean) || alterTableRe.MatchString(clean) {
+					pos := fset.Position(bl.Pos())
+					fmt.Printf("FAIL [C8 sqlite-single-ddl-home] %s:%d executes CREATE/ALTER TABLE outside internal/store/\n", rel, pos.Line)
+					bad++
+				}
+				return true
+			})
+			return nil
 		})
 	}
 
 	if len(tables) == 0 {
-		fmt.Println("PASS [C8 sqlite-table-rw-closure] (0 tables declared)")
-		return 0
+		if bad == 0 {
+			fmt.Println("PASS [C8 sqlite-table-rw-closure] (0 tables declared)")
+		}
+		return bad
 	}
 
 	var sqlLiterals []string
@@ -335,7 +356,6 @@ func runTableClosureCheck(root string) int {
 		})
 	}
 
-	bad := 0
 	for _, t := range tables {
 		qName := regexp.QuoteMeta(t.name)
 		writeRe := regexp.MustCompile(`(?is)\b(?:INSERT\s+(?:OR\s+[A-Z]+\s+)?INTO|REPLACE\s+INTO|UPDATE(?:\s+OR\s+[A-Z]+)?|DELETE\s+FROM)\s+` + qName + `\b`)
@@ -1929,50 +1949,49 @@ func runGoRustParityCheck(root string) int {
 	rsStructHeaderRe := regexp.MustCompile(`pub\s+struct\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{`)
 	rsSerdeRenameRe := regexp.MustCompile(`#\[serde\([^)]*rename\s*=\s*"([^"]+)"`)
 	rsStructs := map[string]map[string]bool{}
-	if entries, err := os.ReadDir(rsSrcDir); err == nil {
-		for _, ent := range entries {
-			if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".rs") {
-				continue
+	_ = filepath.WalkDir(rsSrcDir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() || !strings.HasSuffix(d.Name(), ".rs") || d.Name() == "tests.rs" || d.Name() == "selftest.rs" {
+			return nil
+		}
+		raw, rerr := os.ReadFile(path)
+		if rerr != nil {
+			return nil
+		}
+		txt := string(raw)
+		for _, loc := range rsStructHeaderRe.FindAllStringSubmatchIndex(txt, -1) {
+			name := txt[loc[2]:loc[3]]
+			block := txt[loc[1]:]
+			if end := strings.Index(block, "\n}"); end >= 0 {
+				block = block[:end]
 			}
-			raw, rerr := os.ReadFile(filepath.Join(rsSrcDir, ent.Name()))
-			if rerr != nil {
-				continue
-			}
-			txt := string(raw)
-			for _, loc := range rsStructHeaderRe.FindAllStringSubmatchIndex(txt, -1) {
-				name := txt[loc[2]:loc[3]]
-				block := txt[loc[1]:]
-				if end := strings.Index(block, "\n}"); end >= 0 {
-					block = block[:end]
+			flds := map[string]bool{}
+			pendingRename := ""
+			for _, line := range strings.Split(block, "\n") {
+				tr := strings.TrimSpace(line)
+				if rm := rsSerdeRenameRe.FindStringSubmatch(tr); rm != nil {
+					pendingRename = rm[1]
+					continue
 				}
-				flds := map[string]bool{}
-				pendingRename := ""
-				for _, line := range strings.Split(block, "\n") {
-					tr := strings.TrimSpace(line)
-					if rm := rsSerdeRenameRe.FindStringSubmatch(tr); rm != nil {
-						pendingRename = rm[1]
-						continue
-					}
-					if strings.HasPrefix(tr, "#[") || tr == "" || strings.HasPrefix(tr, "//") {
-						continue
-					}
-					if fm := rustArchFldRe.FindStringSubmatch(line); fm != nil {
-						fname := fm[1]
-						if pendingRename != "" {
-							fname = pendingRename
-							pendingRename = ""
-						}
-						flds[fname] = true
-					} else {
+				if strings.HasPrefix(tr, "#[") || tr == "" || strings.HasPrefix(tr, "//") {
+					continue
+				}
+				if fm := rustArchFldRe.FindStringSubmatch(line); fm != nil {
+					fname := fm[1]
+					if pendingRename != "" {
+						fname = pendingRename
 						pendingRename = ""
 					}
-				}
-				if len(flds) > 0 {
-					rsStructs[name] = flds
+					flds[fname] = true
+				} else {
+					pendingRename = ""
 				}
 			}
+			if len(flds) > 0 {
+				rsStructs[name] = flds
+			}
 		}
-	}
+		return nil
+	})
 	// Outer Go-only fields attached after Rust returns the report.
 	goOuterAllow := map[string]map[string]bool{
 		"ProfileAnalysisReport": {

@@ -197,8 +197,11 @@ jobs:
           restore-keys: |
             cargo-test-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.cachekey }}-
 
-      - name: Run Rust workspace tests
-        run: cargo test --locked --workspace --lib --bins --tests
+      - name: Run Rust formatting, clippy, and workspace tests
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --locked --workspace --lib --bins --tests
 
   go-cmd-zero-cgo:
     name: go-cmd-zero-cgo

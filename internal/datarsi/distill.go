@@ -188,10 +188,8 @@ func BuildDistillPrompts(pkt DistillEvidencePacket) (systemPrompt, userPrompt st
 // DistillCampaign runs offline Extract -> Distill -> 4-Track Gate -> Incremental Card Write.
 // When caller == nil, runs in deterministic zero-LLM mode.
 func DistillCampaign(ctx context.Context, db *store.DB, cfg DistillConfig, caller DistillCaller) (DistillReport, error) {
-	if !cfg.ReadOnly {
-		if err := EnsureSchema(ctx, db); err != nil {
-			return DistillReport{}, err
-		}
+	if db == nil {
+		return DistillReport{}, fmt.Errorf("datarsi.DistillCampaign: db is nil")
 	}
 	if cfg.CampaignID == "" {
 		cfg.CampaignID = "default"

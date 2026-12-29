@@ -162,27 +162,9 @@ func OpenReadOnly(path string) (*DB, error) {
 // migrateToV4 idempotently adds v4 anti-poisoning and Q1/Q2 columns to existing v2/v3
 // slow_fast_pairs tables without losing historical rows.
 func migrateToV4(sqlDB *sql.DB) error {
-	rows, err := sqlDB.Query(`PRAGMA table_info(slow_fast_pairs);`)
-	if err != nil {
+	cols, err := tableColumns(context.Background(), sqlDB, "slow_fast_pairs")
+	if err != nil || len(cols) == 0 {
 		return err
-	}
-	cols := make(map[string]bool)
-	for rows.Next() {
-		var cid int
-		var name, ctype string
-		var notnull, pk int
-		var dflt sql.NullString
-		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
-			_ = rows.Close()
-			return err
-		}
-		cols[name] = true
-	}
-	if err := rows.Close(); err != nil {
-		return err
-	}
-	if len(cols) == 0 {
-		return nil
 	}
 	additions := []struct {
 		name string
@@ -210,27 +192,9 @@ func migrateToV4(sqlDB *sql.DB) error {
 
 // migrateToV7 idempotently adds zero_gpu_t0 and quota_exempt to existing campaign_submissions tables.
 func migrateToV7(sqlDB *sql.DB) error {
-	rows, err := sqlDB.Query(`PRAGMA table_info(campaign_submissions);`)
-	if err != nil {
+	cols, err := tableColumns(context.Background(), sqlDB, "campaign_submissions")
+	if err != nil || len(cols) == 0 {
 		return err
-	}
-	cols := make(map[string]bool)
-	for rows.Next() {
-		var cid int
-		var name, ctype string
-		var notnull, pk int
-		var dflt sql.NullString
-		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
-			_ = rows.Close()
-			return err
-		}
-		cols[name] = true
-	}
-	if err := rows.Close(); err != nil {
-		return err
-	}
-	if len(cols) == 0 {
-		return nil
 	}
 	if !cols["zero_gpu_t0"] {
 		if _, err := sqlDB.Exec(`ALTER TABLE campaign_submissions ADD COLUMN zero_gpu_t0 INTEGER NOT NULL DEFAULT 0 CHECK (zero_gpu_t0 IN (0, 1));`); err != nil {
@@ -247,22 +211,8 @@ func migrateToV7(sqlDB *sql.DB) error {
 
 // migrateToV10 idempotently adds evidence_refs_json to existing campaign_submissions tables.
 func migrateToV10(sqlDB *sql.DB) error {
-	rows, err := sqlDB.Query(`PRAGMA table_info(campaign_submissions);`)
+	cols, err := tableColumns(context.Background(), sqlDB, "campaign_submissions")
 	if err != nil {
-		return err
-	}
-	cols := make(map[string]bool)
-	for rows.Next() {
-		var cid, notnull, pk int
-		var name, ctype string
-		var dflt sql.NullString
-		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
-			_ = rows.Close()
-			return err
-		}
-		cols[name] = true
-	}
-	if err := rows.Close(); err != nil {
 		return err
 	}
 	if len(cols) > 0 && !cols["evidence_refs_json"] {
@@ -275,27 +225,9 @@ func migrateToV10(sqlDB *sql.DB) error {
 
 // migrateToV9 idempotently adds symptom-first contract columns to existing v8 campaign_frictions tables.
 func migrateToV9(sqlDB *sql.DB) error {
-	rows, err := sqlDB.Query(`PRAGMA table_info(campaign_frictions);`)
-	if err != nil {
+	cols, err := tableColumns(context.Background(), sqlDB, "campaign_frictions")
+	if err != nil || len(cols) == 0 {
 		return err
-	}
-	cols := make(map[string]bool)
-	for rows.Next() {
-		var cid int
-		var name, ctype string
-		var notnull, pk int
-		var dflt sql.NullString
-		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
-			_ = rows.Close()
-			return err
-		}
-		cols[name] = true
-	}
-	if err := rows.Close(); err != nil {
-		return err
-	}
-	if len(cols) == 0 {
-		return nil
 	}
 	for _, c := range []string{"raw_kind", "pattern_key", "what_i_tried", "workaround"} {
 		if !cols[c] {

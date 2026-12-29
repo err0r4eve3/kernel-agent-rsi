@@ -144,7 +144,8 @@ fn test_golden_vectors_rust() {
             "lint_kernel passed mismatch for {name}: {:?}",
             rep.diagnostics
         );
-        let got_rules: BTreeSet<&str> = rep.diagnostics.iter().map(|d| d.rule_id.as_str()).collect();
+        let got_rules: BTreeSet<&str> =
+            rep.diagnostics.iter().map(|d| d.rule_id.as_str()).collect();
         for want_rule in tc["expected_rules"].as_array().unwrap() {
             let wr = want_rule.as_str().unwrap();
             assert!(

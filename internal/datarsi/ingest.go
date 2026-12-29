@@ -328,10 +328,10 @@ func computeChainReturns(trajs []Trajectory, gamma float64) (chainsLinked, compi
 
 // IngestTrajectories normalizes, chains, scores, persists trajectories, and updates failure clusters.
 func IngestTrajectories(ctx context.Context, db *store.DB, trajs []Trajectory, opts IngestOptions) (IngestReport, error) {
-	opts = normalizeOpts(opts)
-	if err := EnsureSchema(ctx, db); err != nil {
-		return IngestReport{}, err
+	if db == nil {
+		return IngestReport{}, errors.New("datarsi.IngestTrajectories: db is nil")
 	}
+	opts = normalizeOpts(opts)
 	now := nowUTC()
 	out := make([]Trajectory, len(trajs))
 	copy(out, trajs)
@@ -343,22 +343,28 @@ func IngestTrajectories(ctx context.Context, db *store.DB, trajs []Trajectory, o
 	type regradeOf struct{ verdict, oracle string }
 	regraded := make(map[string]regradeOf)
 	// Seed known parent IDs and mask states from previously ingested rows in this campaign.
-	if dbRows, qerr := db.Raw().QueryContext(ctx, `SELECT episode_id, mask_sample, mask_reason, regraded, verdict, oracle_version FROM datarsi_trajectories WHERE campaign_id = ?`, opts.CampaignID); qerr == nil {
-		for dbRows.Next() {
-			var eid, mreason, verdict, oracle string
-			var msk, reg int
-			if dbRows.Scan(&eid, &msk, &mreason, &reg, &verdict, &oracle) == nil {
-				knownID[eid] = true
-				if reg != 0 {
-					regraded[eid] = regradeOf{verdict, oracle}
-				}
-				if msk != 0 {
-					maskedByID[eid] = true
-					maskReasonByID[eid] = mreason
-				}
-			}
+	dbRows, qerr := db.Raw().QueryContext(ctx, `SELECT episode_id, mask_sample, mask_reason, regraded, verdict, oracle_version FROM datarsi_trajectories WHERE campaign_id = ?`, opts.CampaignID)
+	if qerr != nil {
+		return IngestReport{}, fmt.Errorf("seed trajectories for %s: %w", opts.CampaignID, qerr)
+	}
+	for dbRows.Next() {
+		var eid, mreason, verdict, oracle string
+		var msk, reg int
+		if err := dbRows.Scan(&eid, &msk, &mreason, &reg, &verdict, &oracle); err != nil {
+			_ = dbRows.Close()
+			return IngestReport{}, fmt.Errorf("scan trajectory seed for %s: %w", opts.CampaignID, err)
 		}
-		_ = dbRows.Close()
+		knownID[eid] = true
+		if reg != 0 {
+			regraded[eid] = regradeOf{verdict, oracle}
+		}
+		if msk != 0 {
+			maskedByID[eid] = true
+			maskReasonByID[eid] = mreason
+		}
+	}
+	if err := errors.Join(dbRows.Err(), dbRows.Close()); err != nil {
+		return IngestReport{}, fmt.Errorf("iterate trajectory seed for %s: %w", opts.CampaignID, err)
 	}
 	hasNew := false
 	for i := range out {
@@ -662,7 +668,9 @@ func rebuildFailureClustersTx(ctx context.Context, conn *sql.Conn, campaignID, n
 		}
 		escalatedPrev[cid] = esc != 0
 	}
-	_ = erows.Close()
+	if err := errors.Join(erows.Err(), erows.Close()); err != nil {
+		return 0, err
+	}
 
 	rows, err := conn.QueryContext(ctx, `
 		SELECT episode_id, verdict, fail_class, trace_excerpt, summary, diff_hunk
@@ -710,7 +718,7 @@ func rebuildFailureClustersTx(ctx context.Context, conn *sql.Conn, campaignID, n
 			a.diffs = append(a.diffs, diff)
 		}
 	}
-	if err := rows.Close(); err != nil {
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
 		return 0, err
 	}
 
@@ -871,14 +879,22 @@ func IngestMemoryStore(ctx context.Context, db *store.DB, st *memory.Store, opts
 	// Deduplicate against authoritative ledger submissions already ingested for this campaign.
 	if db != nil && opts.CampaignID != "" && len(trajs) > 0 {
 		existingSubs := make(map[string]bool)
-		if rows, qerr := db.Raw().QueryContext(ctx, `SELECT submission_id FROM datarsi_trajectories WHERE campaign_id = ? AND submission_id <> ''`, opts.CampaignID); qerr == nil {
-			for rows.Next() {
-				var sid string
-				if rows.Scan(&sid) == nil && sid != "" {
-					existingSubs[sid] = true
-				}
+		rows, qerr := db.Raw().QueryContext(ctx, `SELECT submission_id FROM datarsi_trajectories WHERE campaign_id = ? AND submission_id <> ''`, opts.CampaignID)
+		if qerr != nil {
+			return IngestReport{}, fmt.Errorf("load ingested submission ids for %s: %w", opts.CampaignID, qerr)
+		}
+		for rows.Next() {
+			var sid string
+			if err := rows.Scan(&sid); err != nil {
+				_ = rows.Close()
+				return IngestReport{}, fmt.Errorf("scan ingested submission id for %s: %w", opts.CampaignID, err)
 			}
-			_ = rows.Close()
+			if sid != "" {
+				existingSubs[sid] = true
+			}
+		}
+		if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+			return IngestReport{}, fmt.Errorf("iterate ingested submission ids for %s: %w", opts.CampaignID, err)
 		}
 		if len(existingSubs) > 0 {
 			filtered := trajs[:0]

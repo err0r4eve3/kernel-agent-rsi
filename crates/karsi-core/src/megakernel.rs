@@ -176,14 +176,22 @@ fn validate_graph_nodes(graph: &TaskGraphSpec) -> Result<(), String> {
     }
     for (i, t) in graph.tasks.iter().enumerate() {
         if t.id != i {
-            return Err(format!("task index mismatch at position {i}: got task.id={}", t.id));
+            return Err(format!(
+                "task index mismatch at position {i}: got task.id={}",
+                t.id
+            ));
         }
         if !t.nominal_bytes.is_finite() || t.nominal_bytes < 0.0 {
-            return Err(format!("task {i} has invalid nominal_bytes={}", t.nominal_bytes));
+            return Err(format!(
+                "task {i} has invalid nominal_bytes={}",
+                t.nominal_bytes
+            ));
         }
         for &p in &t.parents {
             if p >= n {
-                return Err(format!("task {i} references out-of-range parent {p} (n={n})"));
+                return Err(format!(
+                    "task {i} references out-of-range parent {p} (n={n})"
+                ));
             }
             if p == i {
                 return Err(format!("task {i} has a self-dependency"));
@@ -268,7 +276,9 @@ pub fn validate_task_schedule(
                     queue_hash: q_hash,
                     linear_order: Vec::new(),
                     cycle_witness: None,
-                    error: Some(format!("worker {w} pos {pos} references out-of-range task {t} (n={n})")),
+                    error: Some(format!(
+                        "worker {w} pos {pos} references out-of-range task {t} (n={n})"
+                    )),
                     estimated_makespan_us: None,
                     work_bound_us: None,
                     dag_critical_path_us: None,
@@ -348,7 +358,7 @@ pub fn validate_task_schedule(
     }
 
     // Min-heap Kahn topological sort (ties broken by smallest task ID).
-    let mut ready: BinaryHeap< std::cmp::Reverse<usize> > = BinaryHeap::new();
+    let mut ready: BinaryHeap<std::cmp::Reverse<usize>> = BinaryHeap::new();
     for (t, &d) in indeg.iter().enumerate() {
         if d == 0 {
             ready.push(std::cmp::Reverse(t));
@@ -547,7 +557,11 @@ fn build_cycle_witness(
         // Prefer unresolved FIFO predecessor, otherwise unresolved DAG parent (MAGOS _cycle_witness).
         if let Some((prev, w, prev_pos)) = fifo_pred[cur] {
             if !done[prev] {
-                edges_into.push(format!(" --FIFO worker {w}[{}->{}]--> ", prev_pos, prev_pos + 1));
+                edges_into.push(format!(
+                    " --FIFO worker {w}[{}->{}]--> ",
+                    prev_pos,
+                    prev_pos + 1
+                ));
                 cur = prev;
                 continue;
             }
@@ -561,11 +575,18 @@ fn build_cycle_witness(
     }
 }
 
-fn task_costs_for_table(graph: &TaskGraphSpec, table: &ScalarCostTable) -> Result<Vec<f64>, String> {
+fn task_costs_for_table(
+    graph: &TaskGraphSpec,
+    table: &ScalarCostTable,
+) -> Result<Vec<f64>, String> {
     let use_bytes = match table.base.as_str() {
         "bytes" | "" => true,
         "unit" => false,
-        other => return Err(format!("unsupported cost base '{other}' (expected 'bytes' or 'unit')")),
+        other => {
+            return Err(format!(
+                "unsupported cost base '{other}' (expected 'bytes' or 'unit')"
+            ))
+        }
     };
     let mut out = Vec::with_capacity(graph.tasks.len());
     for t in &graph.tasks {
@@ -577,9 +598,16 @@ fn task_costs_for_table(graph: &TaskGraphSpec, table: &ScalarCostTable) -> Resul
             .or_else(|| table.global.get(&t.opcode).copied())
             .unwrap_or(1.0);
         if !mult.is_finite() || mult <= 0.0 {
-            return Err(format!("cost multiplier for task {} must be finite and > 0, got {mult}", t.id));
+            return Err(format!(
+                "cost multiplier for task {} must be finite and > 0, got {mult}",
+                t.id
+            ));
         }
-        let c = if use_bytes { mult * t.nominal_bytes } else { mult };
+        let c = if use_bytes {
+            mult * t.nominal_bytes
+        } else {
+            mult
+        };
         out.push(c);
     }
     Ok(out)
@@ -709,7 +737,9 @@ pub fn rank_plan(graph: &TaskGraphSpec, costs: &[f64]) -> Result<Vec<Vec<usize>>
     let mut queues = vec![Vec::new(); graph.workers];
 
     while let Some(item) = ready.pop() {
-        let wl = load_heap.pop().ok_or_else(|| "empty worker heap".to_string())?;
+        let wl = load_heap
+            .pop()
+            .ok_or_else(|| "empty worker heap".to_string())?;
         queues[wl.worker_id].push(item.task_id);
         load_heap.push(WorkerLoad {
             load: wl.load + costs[item.task_id],
@@ -821,11 +851,15 @@ fn expand_cost_grid(spec: &CostTableSpec) -> Result<Vec<ScalarCostTable>, String
     let mut axes: Vec<(AxisKey, Vec<f64>)> = Vec::new();
     for (&op, vals) in &spec.global {
         if vals.is_empty() {
-            return Err(format!("global cost list for opcode {op} must not be empty"));
+            return Err(format!(
+                "global cost list for opcode {op} must not be empty"
+            ));
         }
         for &v in vals {
             if !v.is_finite() || v <= 0.0 {
-                return Err(format!("cost multiplier for opcode {op} must be finite and > 0"));
+                return Err(format!(
+                    "cost multiplier for opcode {op} must be finite and > 0"
+                ));
             }
         }
         axes.push((AxisKey::Global(op), vals.clone()));
@@ -833,11 +867,15 @@ fn expand_cost_grid(spec: &CostTableSpec) -> Result<Vec<ScalarCostTable>, String
     for (&layer, ops) in &spec.layers {
         for (&op, vals) in ops {
             if vals.is_empty() {
-                return Err(format!("layer {layer} opcode {op} cost list must not be empty"));
+                return Err(format!(
+                    "layer {layer} opcode {op} cost list must not be empty"
+                ));
             }
             for &v in vals {
                 if !v.is_finite() || v <= 0.0 {
-                    return Err(format!("cost multiplier for layer {layer} opcode {op} must be finite and > 0"));
+                    return Err(format!(
+                        "cost multiplier for layer {layer} opcode {op} must be finite and > 0"
+                    ));
                 }
             }
             axes.push((AxisKey::Layer(layer, op), vals.clone()));
@@ -849,7 +887,9 @@ fn expand_cost_grid(spec: &CostTableSpec) -> Result<Vec<ScalarCostTable>, String
         total = total
             .checked_mul(vals.len())
             .filter(|&c| c <= MAX_GRID_COMBINATIONS)
-            .ok_or_else(|| format!("cost grid exceeds maximum {MAX_GRID_COMBINATIONS} combinations"))?;
+            .ok_or_else(|| {
+                format!("cost grid exceeds maximum {MAX_GRID_COMBINATIONS} combinations")
+            })?;
     }
 
     let mut tables = vec![ScalarCostTable {
@@ -994,10 +1034,34 @@ pub fn selftest_megakernel() -> bool {
         workers: 2,
         inter_worker_handoff_us: 0.0,
         tasks: vec![
-            TaskNode { id: 0, opcode: 1, layer: Some(0), nominal_bytes: 1024.0, parents: vec![] },
-            TaskNode { id: 1, opcode: 1, layer: Some(0), nominal_bytes: 1024.0, parents: vec![] },
-            TaskNode { id: 2, opcode: 2, layer: Some(0), nominal_bytes: 1024.0, parents: vec![0] },
-            TaskNode { id: 3, opcode: 2, layer: Some(0), nominal_bytes: 1024.0, parents: vec![1] },
+            TaskNode {
+                id: 0,
+                opcode: 1,
+                layer: Some(0),
+                nominal_bytes: 1024.0,
+                parents: vec![],
+            },
+            TaskNode {
+                id: 1,
+                opcode: 1,
+                layer: Some(0),
+                nominal_bytes: 1024.0,
+                parents: vec![],
+            },
+            TaskNode {
+                id: 2,
+                opcode: 2,
+                layer: Some(0),
+                nominal_bytes: 1024.0,
+                parents: vec![0],
+            },
+            TaskNode {
+                id: 3,
+                opcode: 2,
+                layer: Some(0),
+                nominal_bytes: 1024.0,
+                parents: vec![1],
+            },
         ],
     };
     let bad_queues = vec![vec![2, 1], vec![3, 0]];
@@ -1009,7 +1073,10 @@ pub fn selftest_megakernel() -> bool {
         Some(ref w) => w,
         None => return false,
     };
-    if !wit.contains("DAG + FIFO cycle") || !wit.contains("--FIFO worker") || !wit.contains("--DAG-->") {
+    if !wit.contains("DAG + FIFO cycle")
+        || !wit.contains("--FIFO worker")
+        || !wit.contains("--DAG-->")
+    {
         return false;
     }
 
@@ -1043,7 +1110,8 @@ pub fn selftest_megakernel() -> bool {
         Ok(r) => r,
         Err(_) => return false,
     };
-    if grid_rep.total_trials != 2 || grid_rep.unique_plans != 1 || grid_rep.duplicates_skipped != 1 {
+    if grid_rep.total_trials != 2 || grid_rep.unique_plans != 1 || grid_rep.duplicates_skipped != 1
+    {
         return false;
     }
 
@@ -1052,8 +1120,20 @@ pub fn selftest_megakernel() -> bool {
         workers: 2,
         inter_worker_handoff_us: 0.0,
         tasks: vec![
-            TaskNode { id: 0, opcode: 1, layer: Some(0), nominal_bytes: 512.0, parents: vec![] },
-            TaskNode { id: 1, opcode: 1, layer: Some(0), nominal_bytes: 512.0, parents: vec![] },
+            TaskNode {
+                id: 0,
+                opcode: 1,
+                layer: Some(0),
+                nominal_bytes: 512.0,
+                parents: vec![],
+            },
+            TaskNode {
+                id: 1,
+                opcode: 1,
+                layer: Some(0),
+                nominal_bytes: 512.0,
+                parents: vec![],
+            },
         ],
     };
     let mut old_tbl = ScalarCostTable {
@@ -1076,13 +1156,28 @@ pub fn selftest_megakernel() -> bool {
         workers: 2,
         inter_worker_handoff_us: 1.05,
         tasks: vec![
-            TaskNode { id: 0, opcode: 1, layer: Some(0), nominal_bytes: 1_000_000.0, parents: vec![] },
-            TaskNode { id: 1, opcode: 2, layer: Some(0), nominal_bytes: 1_000_000.0, parents: vec![0] },
+            TaskNode {
+                id: 0,
+                opcode: 1,
+                layer: Some(0),
+                nominal_bytes: 1_000_000.0,
+                parents: vec![],
+            },
+            TaskNode {
+                id: 1,
+                opcode: 2,
+                layer: Some(0),
+                nominal_bytes: 1_000_000.0,
+                parents: vec![0],
+            },
         ],
     };
     let cross_rep = validate_task_schedule(&handoff_graph, &[vec![0], vec![1]], Some(1000.0));
     let same_rep = validate_task_schedule(&handoff_graph, &[vec![0, 1], vec![]], Some(1000.0));
-    match (cross_rep.estimated_makespan_us, same_rep.estimated_makespan_us) {
+    match (
+        cross_rep.estimated_makespan_us,
+        same_rep.estimated_makespan_us,
+    ) {
         (Some(mc), Some(ms)) => ((mc - ms) - 1.05).abs() < 1e-9,
         _ => false,
     }
@@ -1105,10 +1200,34 @@ mod tests {
             workers: 2,
             inter_worker_handoff_us: 0.0,
             tasks: vec![
-                TaskNode { id: 0, opcode: 10, layer: Some(0), nominal_bytes: 8_000_000.0, parents: vec![] },
-                TaskNode { id: 1, opcode: 20, layer: Some(0), nominal_bytes: 2_000_000.0, parents: vec![] },
-                TaskNode { id: 2, opcode: 30, layer: Some(0), nominal_bytes: 4_000_000.0, parents: vec![1] },
-                TaskNode { id: 3, opcode: 30, layer: Some(0), nominal_bytes: 4_000_000.0, parents: vec![1] },
+                TaskNode {
+                    id: 0,
+                    opcode: 10,
+                    layer: Some(0),
+                    nominal_bytes: 8_000_000.0,
+                    parents: vec![],
+                },
+                TaskNode {
+                    id: 1,
+                    opcode: 20,
+                    layer: Some(0),
+                    nominal_bytes: 2_000_000.0,
+                    parents: vec![],
+                },
+                TaskNode {
+                    id: 2,
+                    opcode: 30,
+                    layer: Some(0),
+                    nominal_bytes: 4_000_000.0,
+                    parents: vec![1],
+                },
+                TaskNode {
+                    id: 3,
+                    opcode: 30,
+                    layer: Some(0),
+                    nominal_bytes: 4_000_000.0,
+                    parents: vec![1],
+                },
             ],
         };
         let stalled_queues = vec![vec![0, 1], vec![2, 3]];
@@ -1130,7 +1249,9 @@ mod tests {
         )
         .unwrap();
         assert!(grid.best_estimated_makespan_us.unwrap() < stalled.estimated_makespan_us.unwrap());
-        assert!(grid.best_estimated_idle_fraction.unwrap() < stalled.estimated_idle_fraction.unwrap());
+        assert!(
+            grid.best_estimated_idle_fraction.unwrap() < stalled.estimated_idle_fraction.unwrap()
+        );
     }
 
     #[test]

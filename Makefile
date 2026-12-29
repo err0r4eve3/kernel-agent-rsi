@@ -55,6 +55,8 @@ check: build check-py-scope
 	./scripts/real_boundary_audit.sh
 	./scripts/real_boundary_audit.sh --selftest
 	CGO_ENABLED=0 go vet ./internal/... ./cmd/...
+	cargo fmt --all -- --check
+	cargo clippy --workspace --all-targets -- -D warnings
 	./$(RUST_BIN) selftest > /dev/null
 	./$(GO_BIN) leak-check --selftest > /dev/null
 	./$(GO_BIN) leak-check .

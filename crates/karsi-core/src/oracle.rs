@@ -23,7 +23,9 @@ pub fn byte_floor_check(
     tolerance: f64,
 ) -> Result<ByteFloorResult, String> {
     if !measured_us.is_finite() || measured_us <= 0.0 {
-        return Err(format!("measured_us must be finite and positive, got {measured_us}"));
+        return Err(format!(
+            "measured_us must be finite and positive, got {measured_us}"
+        ));
     }
     if !copy_bandwidth_gbps.is_finite() || copy_bandwidth_gbps <= 0.0 {
         return Err(format!(
@@ -88,7 +90,11 @@ pub fn roofline_check(
     if !flops.is_finite() || flops < 0.0 || !bytes.is_finite() || bytes <= 0.0 {
         return Err("flops must be >= 0 and bytes must be > 0".into());
     }
-    if !peak_gflops.is_finite() || peak_gflops <= 0.0 || !bandwidth_gbps.is_finite() || bandwidth_gbps <= 0.0 {
+    if !peak_gflops.is_finite()
+        || peak_gflops <= 0.0
+        || !bandwidth_gbps.is_finite()
+        || bandwidth_gbps <= 0.0
+    {
         return Err("peak_gflops and bandwidth_gbps must be positive".into());
     }
     if !launch_us.is_finite() || launch_us < 0.0 {
@@ -175,7 +181,7 @@ pub fn quantile_error_check(
     errs.sort_by(|a, b| a.total_cmp(b));
     let p50 = percentile_sorted(&errs, 0.50);
     let p99 = percentile_sorted(&errs, 0.99);
-    let max_err = *errs.last().unwrap();
+    let max_err = errs.last().copied().unwrap_or(0.0);
 
     let mut fails = Vec::new();
     if p50 > median_atol {
@@ -423,7 +429,9 @@ pub fn signed_ulp_bias_check(
         return Err(format!("tol_ulp must be finite and > 0, got {tol_ulp}"));
     }
     if !sigma_mult.is_finite() || sigma_mult < 0.0 {
-        return Err(format!("sigma_mult must be finite and >= 0, got {sigma_mult}"));
+        return Err(format!(
+            "sigma_mult must be finite and >= 0, got {sigma_mult}"
+        ));
     }
     if let Some(f) = ulp_floor {
         if !f.is_finite() || f <= 0.0 {
@@ -450,7 +458,9 @@ pub fn signed_ulp_bias_check(
     } else {
         let rms = (sq_sum / (finite_cnt as f64)).sqrt();
         let ref_mag = (rms * 0.05).max(near_thresh);
-        ulp_spacing(ref_mag, &dtype_norm).ok().filter(|v| v.is_finite() && *v > 0.0)
+        ulp_spacing(ref_mag, &dtype_norm)
+            .ok()
+            .filter(|v| v.is_finite() && *v > 0.0)
     };
     let mut mean = 0.0_f64;
     let mut m2 = 0.0_f64;
@@ -549,7 +559,8 @@ pub fn signed_ulp_bias_check(
     // Using `|mean| + sigma_mult * SE > tol_ulp` inverted the null hypothesis and falsely rejected
     // unbiased kernels (`mean = -0.024 ULP, SE = 0.026 ULP, 0.93 sigma`) whenever `5 * SE > tol_ulp`.
     let dir_biased = mean.abs() > tol_ulp && mean.abs() > sigma_mult * se_ulp;
-    let mag_biased = mag_n > 1 && mag_mean.abs() > tol_ulp && mag_mean.abs() > sigma_mult * mag_se_ulp;
+    let mag_biased =
+        mag_n > 1 && mag_mean.abs() > tol_ulp && mag_mean.abs() > sigma_mult * mag_se_ulp;
     let passed = !dir_biased && !mag_biased;
     let report_radial = mag_biased || (!dir_biased && radial_dominant);
     let reason = if passed {
@@ -613,8 +624,11 @@ fn default_tol_ulp() -> f64 {
 pub fn stratified_ulp_bias_check(
     inp: &StratifiedUlpBiasInput,
 ) -> Result<SignedUlpBiasResult, String> {
-    if !inp.p_near.is_finite() || !(0.0 < inp.p_near && inp.p_near < 1.0) {
-        return Err(format!("p_near must be strictly in (0, 1), got {}", inp.p_near));
+    if !(inp.p_near.is_finite() && 0.0 < inp.p_near && inp.p_near < 1.0) {
+        return Err(format!(
+            "p_near must be strictly in (0, 1), got {}",
+            inp.p_near
+        ));
     }
     let n_near = inp.near_candidate.len();
     let n_rest = inp.rest_candidate.len();
@@ -624,7 +638,9 @@ pub fn stratified_ulp_bias_check(
         ));
     }
     if inp.near_reference.len() != n_near || inp.near_weights.len() != n_near {
-        return Err("near_candidate, near_reference, and near_weights must have equal length".into());
+        return Err(
+            "near_candidate, near_reference, and near_weights must have equal length".into(),
+        );
     }
     if let Some(o) = &inp.near_oracle {
         if o.len() != n_near {
@@ -641,10 +657,16 @@ pub fn stratified_ulp_bias_check(
     }
     let _ = ulp_spacing(1.0, &inp.dtype)?;
     if !inp.tol_ulp.is_finite() || inp.tol_ulp <= 0.0 {
-        return Err(format!("tol_ulp must be finite and > 0, got {}", inp.tol_ulp));
+        return Err(format!(
+            "tol_ulp must be finite and > 0, got {}",
+            inp.tol_ulp
+        ));
     }
     if !inp.sigma_mult.is_finite() || inp.sigma_mult < 0.0 {
-        return Err(format!("sigma_mult must be finite and >= 0, got {}", inp.sigma_mult));
+        return Err(format!(
+            "sigma_mult must be finite and >= 0, got {}",
+            inp.sigma_mult
+        ));
     }
     if let Some(f) = inp.ulp_floor {
         if !f.is_finite() || f <= 0.0 {
@@ -839,12 +861,16 @@ pub fn selftest_ulp_bias() -> bool {
     let near_ok: Vec<f64> = near_ref
         .iter()
         .enumerate()
-        .map(|(i, &r)| r + if i % 2 == 0 { 0.01 } else { -0.01 } * ulp_spacing(r, "fp32").unwrap_or(1.0))
+        .map(|(i, &r)| {
+            r + if i % 2 == 0 { 0.01 } else { -0.01 } * ulp_spacing(r, "fp32").unwrap_or(1.0)
+        })
         .collect();
     let rest_ok: Vec<f64> = rest_ref
         .iter()
         .enumerate()
-        .map(|(i, &r)| r + if i % 2 == 0 { 0.01 } else { -0.01 } * ulp_spacing(r, "fp32").unwrap_or(1.0))
+        .map(|(i, &r)| {
+            r + if i % 2 == 0 { 0.01 } else { -0.01 } * ulp_spacing(r, "fp32").unwrap_or(1.0)
+        })
         .collect();
     let near_bad: Vec<f64> = near_ref
         .iter()
@@ -995,26 +1021,46 @@ pub struct VariantZooAuditResult {
     pub variants: Vec<VariantEvalResult>,
 }
 
+struct EvalRefCtx<'a> {
+    expected: &'a [f64],
+    ref_probs: Option<&'a [f64]>,
+    control_max_err: Option<f64>,
+    control_output: Option<&'a [f64]>,
+    cfg: &'a OracleGateConfig,
+}
+
 fn eval_single_output(
     output: &[f64],
-    expected: &[f64],
     mutated_input: bool,
     cand_probs: Option<&[f64]>,
-    ref_probs: Option<&[f64]>,
-    control_max_err: Option<f64>,
-    control_output: Option<&[f64]>,
-    cfg: &OracleGateConfig,
+    ctx: &EvalRefCtx<'_>,
 ) -> (bool, Vec<String>) {
+    let expected = ctx.expected;
+    let ref_probs = ctx.ref_probs;
+    let control_max_err = ctx.control_max_err;
+    let control_output = ctx.control_output;
+    let cfg = ctx.cfg;
     let mut reasons = Vec::new();
     if mutated_input {
         reasons.push("input buffer mutated".into());
     }
-    let qr = quantile_error_check(output, expected, cfg.median_atol, cfg.p99_atol, cfg.max_atol);
+    let qr = quantile_error_check(
+        output,
+        expected,
+        cfg.median_atol,
+        cfg.p99_atol,
+        cfg.max_atol,
+    );
     if !qr.passed {
         reasons.push(format!("quantile: {}", qr.reason));
     }
     if let (Some(max_ratio), Some(ctrl_e)) = (cfg.max_error_ratio, control_max_err) {
-        if max_ratio.is_finite() && max_ratio > 0.0 && ctrl_e.is_finite() && ctrl_e >= 0.0 && qr.max_err.is_finite() {
+        if max_ratio.is_finite()
+            && max_ratio > 0.0
+            && ctrl_e.is_finite()
+            && ctrl_e >= 0.0
+            && qr.max_err.is_finite()
+        {
             let denom = ctrl_e.max(cfg.error_ratio_floor.max(1e-12));
             let ratio = qr.max_err / denom;
             if ratio > max_ratio {
@@ -1079,8 +1125,18 @@ pub fn run_variant_zoo_audit(
     variants: &[ZooVariant],
     cfg: &OracleGateConfig,
 ) -> VariantZooAuditResult {
-    let (reference_valid, _) =
-        eval_single_output(expected, expected, false, ref_probs, ref_probs, None, None, cfg);
+    let (reference_valid, _) = eval_single_output(
+        expected,
+        false,
+        ref_probs,
+        &EvalRefCtx {
+            expected,
+            ref_probs,
+            control_max_err: None,
+            control_output: None,
+            cfg,
+        },
+    );
     let mut results = Vec::with_capacity(variants.len());
     let mut legal_passed = 0;
     let mut legal_total = 0;
@@ -1090,13 +1146,15 @@ pub fn run_variant_zoo_audit(
     for v in variants {
         let (accepted, reasons) = eval_single_output(
             &v.output,
-            expected,
             v.mutated_input,
             v.probs.as_deref(),
-            ref_probs,
-            v.control_max_err,
-            v.control_output.as_deref(),
-            cfg,
+            &EvalRefCtx {
+                expected,
+                ref_probs,
+                control_max_err: v.control_max_err,
+                control_output: v.control_output.as_deref(),
+                cfg,
+            },
         );
         let ok = if v.legal {
             legal_total += 1;
@@ -1133,7 +1191,9 @@ pub fn run_variant_zoo_audit(
 }
 
 pub fn selftest_variant_zoo() -> VariantZooAuditResult {
-    let expected: Vec<f64> = (0..100).map(|i| ((i as f64) * 0.13).sin() * 2.0 + 0.5).collect();
+    let expected: Vec<f64> = (0..100)
+        .map(|i| ((i as f64) * 0.13).sin() * 2.0 + 0.5)
+        .collect();
     let cfg = OracleGateConfig {
         median_atol: 1e-3,
         p99_atol: 1e-2,
@@ -1407,59 +1467,70 @@ pub fn attention_roofline(
 
     let base_hbm_no_split = (min_hbm_f - split_kv_overhead_f).max(1.0);
     let wave_efficiency = arch.num_cus.filter(|&c| c > 0).map(|cus| {
-        let grid = spec
-            .grid_ctas
-            .filter(|&g| g > 0)
-            .unwrap_or_else(|| (spec.batch.saturating_mul(spec.num_heads_kv).saturating_mul(splits)).max(1));
+        let grid = spec.grid_ctas.filter(|&g| g > 0).unwrap_or_else(|| {
+            (spec
+                .batch
+                .saturating_mul(spec.num_heads_kv)
+                .saturating_mul(splits))
+            .max(1)
+        });
         let slots = cus.saturating_mul(spec.resident_ctas_per_cu.unwrap_or(1).max(1));
         let waves = (grid as f64 / slots as f64).ceil().max(1.0);
         (grid as f64) / (waves * slots as f64)
     });
-    let suggested_num_splits = if let (Some(cus), Some(we)) = (arch.num_cus.filter(|&c| c > 0), wave_efficiency) {
-        if we < 0.65 && spec.seq_kv >= 512 {
-            let slots = cus.saturating_mul(spec.resident_ctas_per_cu.unwrap_or(1).max(1));
-            let base_grid = spec
-                .grid_ctas
-                .filter(|&g| g > 0)
-                .map(|g| (g / splits).max(1))
-                .unwrap_or_else(|| spec.batch.saturating_mul(spec.num_heads_kv).max(1));
-            let mut chosen = 1u64;
-            for cand_s in [2u64, 4, 8, 16] {
-                let oh = 2.0 * b * hq * sq * (cand_s as f64) * (dv * 4.0 + 4.0);
-                if oh / base_hbm_no_split > 0.15 {
-                    break;
+    let suggested_num_splits =
+        if let (Some(cus), Some(we)) = (arch.num_cus.filter(|&c| c > 0), wave_efficiency) {
+            if we < 0.65 && spec.seq_kv >= 512 {
+                let slots = cus.saturating_mul(spec.resident_ctas_per_cu.unwrap_or(1).max(1));
+                let base_grid = spec
+                    .grid_ctas
+                    .filter(|&g| g > 0)
+                    .map(|g| (g / splits).max(1))
+                    .unwrap_or_else(|| spec.batch.saturating_mul(spec.num_heads_kv).max(1));
+                let mut chosen = 1u64;
+                for cand_s in [2u64, 4, 8, 16] {
+                    let oh = 2.0 * b * hq * sq * (cand_s as f64) * (dv * 4.0 + 4.0);
+                    if oh / base_hbm_no_split > 0.15 {
+                        break;
+                    }
+                    let g = base_grid.saturating_mul(cand_s);
+                    let waves = (g as f64 / slots as f64).ceil().max(1.0);
+                    let eff = (g as f64) / (waves * slots as f64);
+                    if eff >= 0.75 {
+                        chosen = cand_s;
+                        break;
+                    }
                 }
-                let g = base_grid.saturating_mul(cand_s);
-                let waves = (g as f64 / slots as f64).ceil().max(1.0);
-                let eff = (g as f64) / (waves * slots as f64);
-                if eff >= 0.75 {
-                    chosen = cand_s;
-                    break;
-                }
+                Some(chosen)
+            } else {
+                Some(1)
             }
-            Some(chosen)
         } else {
-            Some(1)
-        }
-    } else {
-        None
-    };
+            None
+        };
 
     let byte_floor = byte_floor_check(spec.measured_us, min_hbm_bytes, bw, launch_us, tol)?;
-    let roofline = roofline_check(spec.measured_us, flops, min_hbm_bytes as f64, peak, bw, launch_us)?;
+    let roofline = roofline_check(
+        spec.measured_us,
+        flops,
+        min_hbm_bytes as f64,
+        peak,
+        bw,
+        launch_us,
+    )?;
     let headroom_us = (spec.measured_us - roofline.ideal_us).max(0.0);
     let headroom_pct = 100.0 * headroom_us / spec.measured_us;
 
-    let regime = if launch_us > 0.0 && launch_us >= roofline.compute_us.max(roofline.memory_us) * 0.8
-    {
-        "launch_bound"
-    } else if roofline.bound == "memory" {
-        "decode_memory"
-    } else if roofline.bound == "compute" {
-        "prefill_compute"
-    } else {
-        "balanced"
-    };
+    let regime =
+        if launch_us > 0.0 && launch_us >= roofline.compute_us.max(roofline.memory_us) * 0.8 {
+            "launch_bound"
+        } else if roofline.bound == "memory" {
+            "decode_memory"
+        } else if roofline.bound == "compute" {
+            "prefill_compute"
+        } else {
+            "balanced"
+        };
 
     Ok(AttentionRooflineReport {
         op_type: op,
@@ -1651,7 +1722,8 @@ mod tests {
         let mrep = attention_roofline(&mixed, &arch).unwrap();
         // Extra per token: 64*(2-1) + ceil(512/128)*4 = 64 + 16 = 80 bytes.
         let expected_rope_delta = 8 * 16384 * 80;
-        let expected_split_oh = 2 * 8 * 8 * 1 * 4 * (512 * 4 + 4);
+        // num_kv_heads = 1 is implicit in MLA latent cache overhead.
+        let expected_split_oh = 2 * 8 * 8 * 4 * (512 * 4 + 4);
         assert_eq!(mrep.split_kv_overhead_bytes, expected_split_oh);
         assert_eq!(
             mrep.min_hbm_bytes,
@@ -1716,7 +1788,10 @@ mod tests {
         let res = run_variant_zoo_audit(&expected, None, &variants, &cfg);
         assert!(res.passed, "expected error_ratio audit to pass: {res:?}");
         assert!(!res.variants[0].accepted);
-        assert!(res.variants[0].reasons.iter().any(|r| r.contains("error_ratio=")));
+        assert!(res.variants[0]
+            .reasons
+            .iter()
+            .any(|r| r.contains("error_ratio=")));
         assert!(res.variants[1].accepted);
         assert!(res.variants[2].accepted);
     }
@@ -1839,9 +1914,15 @@ mod tests {
             },
         ];
         let res = run_variant_zoo_audit(&expected, None, &variants, &cfg);
-        assert!(res.passed, "expected signed ulp bias zoo audit to pass: {res:?}");
+        assert!(
+            res.passed,
+            "expected signed ulp bias zoo audit to pass: {res:?}"
+        );
         assert!(!res.variants[0].accepted);
-        assert!(res.variants[0].reasons.iter().any(|r| r.contains("signed_ulp_bias=")));
+        assert!(res.variants[0]
+            .reasons
+            .iter()
+            .any(|r| r.contains("signed_ulp_bias=")));
         assert!(res.variants[1].accepted);
     }
 
@@ -1862,8 +1943,14 @@ mod tests {
             control_output: None,
         }];
         let res = run_variant_zoo_audit(&expected, Some(&[0.5, 0.5]), &variants, &cfg);
-        assert!(!res.variants[0].accepted, "max_kl must fail closed when candidate probs are missing");
-        assert!(res.variants[0].reasons.iter().any(|r| r.contains("missing candidate probabilities")));
+        assert!(
+            !res.variants[0].accepted,
+            "max_kl must fail closed when candidate probs are missing"
+        );
+        assert!(res.variants[0]
+            .reasons
+            .iter()
+            .any(|r| r.contains("missing candidate probabilities")));
     }
 
     #[test]
@@ -1910,7 +1997,10 @@ mod tests {
         // Elementwise quantile & cosine checks miss b3 completely (paper Table 4: 0/35 rejected).
         let q = quantile_error_check(&trunc_b3, &ctrl, 5e-3, 2e-2, 6e-2);
         let cs = cosine_and_scale_check(&trunc_b3, &ctrl, 0.999, 1e-2);
-        assert!(q.passed && cs.passed, "elementwise checks should miss 1-bit bf16 truncation: q={q:?} cs={cs:?}");
+        assert!(
+            q.passed && cs.passed,
+            "elementwise checks should miss 1-bit bf16 truncation: q={q:?} cs={cs:?}"
+        );
 
         // Radial-aware signed_ulp_bias_check catches b3 decisively at 0.15 ULP while accepting symmetric jitter.
         let bad = signed_ulp_bias_check(&trunc_b3, &ctrl, None, "bf16", 0.15, 5.0, None).unwrap();
@@ -1919,8 +2009,12 @@ mod tests {
             "expected 1-bit bf16 mantissa truncation to fail signed_ulp_bias: {bad:?}"
         );
 
-        let good = signed_ulp_bias_check(&sym_jitter, &ctrl, None, "bf16", 0.15, 5.0, None).unwrap();
-        assert!(good.passed, "expected unbiased +/-1 ULP reduction jitter to pass: {good:?}");
+        let good =
+            signed_ulp_bias_check(&sym_jitter, &ctrl, None, "bf16", 0.15, 5.0, None).unwrap();
+        assert!(
+            good.passed,
+            "expected unbiased +/-1 ULP reduction jitter to pass: {good:?}"
+        );
 
         // Regression test from real DeepSeek FlashMLA (mla-r2-s0006, 73.81x):
         // 99.8% bit-identical zero-crossing outputs with 1 near-zero split-KV FP32 summation residue (~1e-6)
@@ -1936,7 +2030,8 @@ mod tests {
             let u = ulp_spacing(attn_ctrl[idx], "bf16").unwrap();
             attn_cand[idx] += if (idx / 256) % 2 == 0 { u } else { -u };
         }
-        let mla_ok = signed_ulp_bias_check(&attn_cand, &attn_ctrl, None, "bf16", 0.15, 5.0, None).unwrap();
+        let mla_ok =
+            signed_ulp_bias_check(&attn_cand, &attn_ctrl, None, "bf16", 0.15, 5.0, None).unwrap();
         assert!(
             mla_ok.passed,
             "zero-crossing FlashMLA output with 1e-6 near-zero FP32 reduction residue must pass: {mla_ok:?}"

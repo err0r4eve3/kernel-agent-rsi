@@ -68,18 +68,41 @@ pub(super) fn excerpt_of(line: &str) -> String {
 
 pub(super) fn secret_rules() -> Vec<(&'static str, Regex)> {
     vec![
-        ("macos_home_path", Regex::new(r"/Users/[A-Za-z0-9._-]+/").unwrap()),
+        (
+            "macos_home_path",
+            Regex::new(r"/Users/[A-Za-z0-9._-]+/").unwrap(),
+        ),
         (
             "linux_home_path",
-            Regex::new(&format!(r"/(?:{0}|[a-z]+_{0})/[A-Za-z0-9._-]+(?:/|\b)", "home")).unwrap(),
+            Regex::new(&format!(
+                r"/(?:{0}|[a-z]+_{0})/[A-Za-z0-9._-]+(?:/|\b)",
+                "home"
+            ))
+            .unwrap(),
         ),
-        ("github_token", Regex::new(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b").unwrap()),
-        ("openai_key", Regex::new(r"\bsk-[A-Za-z0-9_-]{20,}\b").unwrap()),
-        ("aws_access_key", Regex::new(r"\bAKIA[0-9A-Z]{16}\b").unwrap()),
-        ("slack_token", Regex::new(r"\bxox[baprs]-[A-Za-z0-9-]{16,}\b").unwrap()),
+        (
+            "github_token",
+            Regex::new(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b").unwrap(),
+        ),
+        (
+            "openai_key",
+            Regex::new(r"\bsk-[A-Za-z0-9_-]{20,}\b").unwrap(),
+        ),
+        (
+            "aws_access_key",
+            Regex::new(r"\bAKIA[0-9A-Z]{16}\b").unwrap(),
+        ),
+        (
+            "slack_token",
+            Regex::new(r"\bxox[baprs]-[A-Za-z0-9-]{16,}\b").unwrap(),
+        ),
         (
             "private_key_block",
-            Regex::new(&format!(r"-----{} [A-Z0-9 ]*{}-----", "BEGIN", "PRIVATE KEY")).unwrap(),
+            Regex::new(&format!(
+                r"-----{} [A-Z0-9 ]*{}-----",
+                "BEGIN", "PRIVATE KEY"
+            ))
+            .unwrap(),
         ),
         (
             "sshpass_literal",
@@ -204,7 +227,6 @@ impl Default for PreflightPolicy {
         }
     }
 }
-
 
 mod artifact;
 mod kb;

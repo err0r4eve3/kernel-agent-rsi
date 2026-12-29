@@ -202,22 +202,8 @@ const frictionCols = `id, campaign_id, source, kind, raw_kind, pattern_key, sign
 func frictionSelectCols(ctx context.Context, q interface {
 	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
 }) (string, error) {
-	rows, err := q.QueryContext(ctx, `PRAGMA table_info(campaign_frictions);`)
+	has, err := tableColumns(ctx, q, "campaign_frictions")
 	if err != nil {
-		return "", err
-	}
-	has := make(map[string]bool)
-	for rows.Next() {
-		var cid, notnull, pk int
-		var name, ctype string
-		var dflt sql.NullString
-		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
-			_ = rows.Close()
-			return "", err
-		}
-		has[name] = true
-	}
-	if err := rows.Close(); err != nil {
 		return "", err
 	}
 	colOrEmpty := func(name string) string {

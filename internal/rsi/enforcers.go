@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 )
 
 // Tier represents the enforcement ladder in strictly descending strength:
@@ -73,7 +75,7 @@ func (r *EnforcerRegistry) Save() error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(r.path, append(b, '\n'), 0o644)
+	return proc.WriteFileAtomic(r.path, append(b, '\n'), 0o644)
 }
 
 // Upsert registers or promotes a rule. Demoting a rule to a weaker tier requires allowDemote=true.
@@ -128,7 +130,7 @@ func DefaultEnforcers() []EnforcerEntry {
 		{RuleID: "arch-layer-and-boundaries", Title: "Enforce L0->L4 layers, single HTTP/probe/PGID gates, zero orphans, CLI builds, frozen package isolation", Tier: TierLint, Enforcer: "scripts/arch_lint.sh + docs/arch-contract.json", RegressionFixture: "scripts/arch_lint.sh --selftest"},
 		{RuleID: "single-exec-boundary", Title: "Restrict os/exec imports outside internal/proc allowlist", Tier: TierLint, Enforcer: "scripts/arch_lint.sh (A7) + internal/proc/proc.go", RegressionFixture: "scripts/arch_lint.sh --selftest"},
 		{RuleID: "real-boundary-examples-and-callers", Title: "Example refs exist, shipped kernels pass T0, core APIs have prod callers", Tier: TierLint, Enforcer: "scripts/real_boundary_audit.sh (C1-C7)", RegressionFixture: "scripts/real_boundary_audit.sh --selftest"},
-		{RuleID: "sqlite-table-rw-closure", Title: "Every SQLite table (including VIRTUAL TABLE) in schema.sql and datarsi/schema.go has >=1 non-test writer and reader", Tier: TierLint, Enforcer: "scripts/ast_boundary_check.go + scripts/real_boundary_audit.sh (C8)", RegressionFixture: "scripts/real_boundary_audit.sh --selftest"},
+		{RuleID: "sqlite-table-rw-closure", Title: "internal/store/schema.sql is the sole SQLite DDL source and every table (including VIRTUAL TABLE) has >=1 non-test writer and reader", Tier: TierLint, Enforcer: "scripts/ast_boundary_check.go + scripts/real_boundary_audit.sh (C8)", RegressionFixture: "scripts/real_boundary_audit.sh --selftest"},
 		{RuleID: "zero-orphan-internal-exports", Title: "Whole-program go/types reachability from cmd main/init (zero dead funcs/methods/types/consts/vars and zero unread untagged fields across internal/* and cmd/*)", Tier: TierLint, Enforcer: "scripts/ast_boundary_check.go + scripts/real_boundary_audit.sh (C9)", RegressionFixture: "scripts/real_boundary_audit.sh --selftest"},
 		{RuleID: "mcp-focused-hint-reachability", Title: "Every tool suggested in prompts, hints, and SKILL/AGENTS docs is reachable in focused MCP mode and never names removed inner-loop tools", Tier: TierLint, Enforcer: "scripts/ast_boundary_check.go + internal/mcp/server.go + scripts/real_boundary_audit.sh (C10)", RegressionFixture: "scripts/real_boundary_audit.sh --selftest"},
 		{RuleID: "anti-regression-router-skill-harness", Title: "Block EXACT_SHAPE_ROUTE lookup tables, 2D-grid SKILL.md drift, and toy BaseTree/filename-haystack stubs", Tier: TierLint, Enforcer: "scripts/real_boundary_audit.sh (C11) + internal/search/python_router_synth.go + internal/harness/rsi_loop.go", RegressionFixture: "scripts/real_boundary_audit.sh --selftest"},

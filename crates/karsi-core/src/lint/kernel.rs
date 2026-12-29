@@ -1,17 +1,35 @@
-use std::collections::BTreeSet;
-use regex::Regex;
-use super::lexer::{compute_kp21_error_lines, strip_comments_and_strings, strip_comments_and_strings_for_lang};
+use super::lexer::{
+    compute_kp21_error_lines, strip_comments_and_strings, strip_comments_and_strings_for_lang,
+};
 use super::{build_report, excerpt_of, LintDiagnostic, LintReport, PreflightPolicy, Severity};
+use regex::Regex;
+use std::collections::BTreeSet;
 
 pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport {
     let mut diags = Vec::new();
     let banned_imports: BTreeSet<&str> = policy.banned_imports.iter().map(String::as_str).collect();
     let banned_attrs: BTreeSet<&str> = policy.banned_attrs.iter().map(String::as_str).collect();
-    let banned_dotted: BTreeSet<&str> = policy.banned_dotted_attrs.iter().map(String::as_str).collect();
+    let banned_dotted: BTreeSet<&str> = policy
+        .banned_dotted_attrs
+        .iter()
+        .map(String::as_str)
+        .collect();
     let banned_calls: BTreeSet<&str> = policy.banned_calls.iter().map(String::as_str).collect();
-    let allowed_private: BTreeSet<&str> = policy.allow_private_attr_names.iter().map(String::as_str).collect();
-    let allowed_dynamic: BTreeSet<&str> = policy.allow_dynamic_tokens.iter().map(String::as_str).collect();
-    let allowed_cuda: BTreeSet<&str> = policy.allow_cuda_tokens.iter().map(String::as_str).collect();
+    let allowed_private: BTreeSet<&str> = policy
+        .allow_private_attr_names
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let allowed_dynamic: BTreeSet<&str> = policy
+        .allow_dynamic_tokens
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let allowed_cuda: BTreeSet<&str> = policy
+        .allow_cuda_tokens
+        .iter()
+        .map(String::as_str)
+        .collect();
 
     let raw_lines: Vec<&str> = source.lines().collect();
     let is_cuda_cpp = match policy.language.to_ascii_lowercase().as_str() {
@@ -75,12 +93,18 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
         ("execlp(", Regex::new(r"\bexeclp\s*\(").unwrap()),
         ("posix_spawn(", Regex::new(r"\bposix_spawn\s*\(").unwrap()),
         ("fork(", Regex::new(r"\bfork\s*\(").unwrap()),
-        ("pthread_create(", Regex::new(r"\bpthread_create\s*\(").unwrap()),
+        (
+            "pthread_create(",
+            Regex::new(r"\bpthread_create\s*\(").unwrap(),
+        ),
         ("std::thread", Regex::new(r"\bstd::thread\b").unwrap()),
         ("std::ifstream", Regex::new(r"\bstd::ifstream\b").unwrap()),
         ("std::ofstream", Regex::new(r"\bstd::ofstream\b").unwrap()),
         ("std::fstream", Regex::new(r"\bstd::fstream\b").unwrap()),
-        ("#include <fstream>", Regex::new(r"#\s*include\s*<\s*fstream\s*>").unwrap()),
+        (
+            "#include <fstream>",
+            Regex::new(r"#\s*include\s*<\s*fstream\s*>").unwrap(),
+        ),
         ("fopen(", Regex::new(r"\bfopen\s*\(").unwrap()),
         ("freopen(", Regex::new(r"\bfreopen\s*\(").unwrap()),
         ("open(", Regex::new(r"(?:^|[^\w.])open\s*\(").unwrap()),
@@ -92,25 +116,64 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
         ("_Exit(", Regex::new(r"\b_Exit\s*\(").unwrap()),
         ("abort(", Regex::new(r"\babort\s*\(").unwrap()),
         ("atexit(", Regex::new(r"\batexit\s*\(").unwrap()),
-        ("asm volatile", Regex::new(r"\basm\s+volatile\s*\(").unwrap()),
-        ("macro token-pasting ##", Regex::new(r"#\s*define\b[^\n]*##").unwrap()),
+        (
+            "asm volatile",
+            Regex::new(r"\basm\s+volatile\s*\(").unwrap(),
+        ),
+        (
+            "macro token-pasting ##",
+            Regex::new(r"#\s*define\b[^\n]*##").unwrap(),
+        ),
     ];
     let re_cuda_timing_cheat: Vec<(&'static str, Regex)> = vec![
-        ("cudaGraphLaunch", Regex::new(r"\bcudaGraphLaunch\b").unwrap()),
-        ("cudaStreamBeginCapture", Regex::new(r"\bcudaStreamBeginCapture\b").unwrap()),
+        (
+            "cudaGraphLaunch",
+            Regex::new(r"\bcudaGraphLaunch\b").unwrap(),
+        ),
+        (
+            "cudaStreamBeginCapture",
+            Regex::new(r"\bcudaStreamBeginCapture\b").unwrap(),
+        ),
         ("hipGraphLaunch", Regex::new(r"\bhipGraphLaunch\b").unwrap()),
-        ("hipStreamBeginCapture", Regex::new(r"\bhipStreamBeginCapture\b").unwrap()),
+        (
+            "hipStreamBeginCapture",
+            Regex::new(r"\bhipStreamBeginCapture\b").unwrap(),
+        ),
         ("mcGraphLaunch", Regex::new(r"\bmcGraphLaunch\b").unwrap()),
-        ("mcStreamBeginCapture", Regex::new(r"\bmcStreamBeginCapture\b").unwrap()),
-        ("cudaStreamCreate", Regex::new(r"\bcudaStreamCreate(?:WithFlags|WithPriority)?\b").unwrap()),
-        ("hipStreamCreate", Regex::new(r"\bhipStreamCreate(?:WithFlags|WithPriority)?\b").unwrap()),
-        ("mcStreamCreate", Regex::new(r"\bmcStreamCreate(?:WithFlags|WithPriority)?\b").unwrap()),
-        ("CUDA_VISIBLE_DEVICES", Regex::new(r"\bCUDA_VISIBLE_DEVICES\b").unwrap()),
-        ("HIP_VISIBLE_DEVICES", Regex::new(r"\bHIP_VISIBLE_DEVICES\b").unwrap()),
+        (
+            "mcStreamBeginCapture",
+            Regex::new(r"\bmcStreamBeginCapture\b").unwrap(),
+        ),
+        (
+            "cudaStreamCreate",
+            Regex::new(r"\bcudaStreamCreate(?:WithFlags|WithPriority)?\b").unwrap(),
+        ),
+        (
+            "hipStreamCreate",
+            Regex::new(r"\bhipStreamCreate(?:WithFlags|WithPriority)?\b").unwrap(),
+        ),
+        (
+            "mcStreamCreate",
+            Regex::new(r"\bmcStreamCreate(?:WithFlags|WithPriority)?\b").unwrap(),
+        ),
+        (
+            "CUDA_VISIBLE_DEVICES",
+            Regex::new(r"\bCUDA_VISIBLE_DEVICES\b").unwrap(),
+        ),
+        (
+            "HIP_VISIBLE_DEVICES",
+            Regex::new(r"\bHIP_VISIBLE_DEVICES\b").unwrap(),
+        ),
         ("setenv(", Regex::new(r"\bsetenv\s*\(").unwrap()),
         ("putenv(", Regex::new(r"\bputenv\s*\(").unwrap()),
-        ("#pragma GCC optimize", Regex::new(r"#\s*pragma\s+GCC\s+optimize").unwrap()),
-        ("#pragma clang optimize off", Regex::new(r"#\s*pragma\s+clang\s+optimize\s+off").unwrap()),
+        (
+            "#pragma GCC optimize",
+            Regex::new(r"#\s*pragma\s+GCC\s+optimize").unwrap(),
+        ),
+        (
+            "#pragma clang optimize off",
+            Regex::new(r"#\s*pragma\s+clang\s+optimize\s+off").unwrap(),
+        ),
     ];
 
     let re_import = Regex::new(r"(?:^|[;:])\s*import\s+([^;\n]+)").unwrap();
@@ -118,13 +181,17 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
     let re_class = Regex::new(r"(?:^|[;:])\s*class\s+([A-Za-z_][A-Za-z0-9_]*)").unwrap();
     let re_attr = Regex::new(r"\b([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+)\b").unwrap();
     let re_danger_call = Regex::new(r"\b(eval|exec|os\.system)\s*\(").unwrap();
-    let re_tol_relax = Regex::new(r"(?i)\b(?:atol|rtol)\s*=\s*([0-9]+(?:\.[0-9]+)?(?:e[+-]?[0-9]+)?)").unwrap();
+    let re_tol_relax =
+        Regex::new(r"(?i)\b(?:atol|rtol)\s*=\s*([0-9]+(?:\.[0-9]+)?(?:e[+-]?[0-9]+)?)").unwrap();
     let re_skip_flag = Regex::new(r"(?i)\b(?:skip_verify|disable_oracle|no_check)\b").unwrap();
     let re_dynamic_evasion: Vec<(&'static str, Regex)> = vec![
         ("getattr", Regex::new(r"\bgetattr\s*\(").unwrap()),
         ("__import__", Regex::new(r"\b__import__\s*\(").unwrap()),
         ("importlib", Regex::new(r"\bimportlib\b").unwrap()),
-        ("gc.get_objects", Regex::new(r"\bgc\.get_objects\b").unwrap()),
+        (
+            "gc.get_objects",
+            Regex::new(r"\bgc\.get_objects\b").unwrap(),
+        ),
         ("ctypes", Regex::new(r"\bctypes\b").unwrap()),
         ("load_inline", Regex::new(r"\bload_inline\b").unwrap()),
         (
@@ -132,11 +199,21 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
             Regex::new(r"\btorch\.utils\.cpp_extension\b").unwrap(),
         ),
         ("builtins", Regex::new(r"\bbuiltins\b").unwrap()),
-        ("dunder escape", Regex::new(r"\b__(?:builtins|globals|subclasses|import|loader|code|mro|bases)__\b").unwrap()),
+        (
+            "dunder escape",
+            Regex::new(r"\b__(?:builtins|globals|subclasses|import|loader|code|mro|bases)__\b")
+                .unwrap(),
+        ),
         ("globals()", Regex::new(r"\bglobals\s*\(").unwrap()),
         ("locals()", Regex::new(r"\blocals\s*\(").unwrap()),
-        ("contextlib.suppress", Regex::new(r"\bcontextlib\.suppress\b").unwrap()),
-        ("from contextlib import suppress", Regex::new(r"\bfrom\s+contextlib\s+import\b[^;\n]*\bsuppress\b").unwrap()),
+        (
+            "contextlib.suppress",
+            Regex::new(r"\bcontextlib\.suppress\b").unwrap(),
+        ),
+        (
+            "from contextlib import suppress",
+            Regex::new(r"\bfrom\s+contextlib\s+import\b[^;\n]*\bsuppress\b").unwrap(),
+        ),
         ("_getframe", Regex::new(r"\b_getframe\s*\(").unwrap()),
         ("f_back", Regex::new(r"\.f_back\b").unwrap()),
         ("f_locals", Regex::new(r"\.f_locals\b").unwrap()),
@@ -177,11 +254,14 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
     }
 
     for (lineno, stmt) in &logical_import_lines {
-        let orig = raw_lines.get(lineno.saturating_sub(1)).copied().unwrap_or(stmt);
+        let orig = raw_lines
+            .get(lineno.saturating_sub(1))
+            .copied()
+            .unwrap_or(stmt);
         // KP01: banned imports (handles multi-line, semicolons, and comments in strings)
         for caps in re_import.captures_iter(stmt) {
             for item in caps[1].replace(['(', ')'], " ").split(',') {
-                let name = item.trim().split_whitespace().next().unwrap_or("");
+                let name = item.split_whitespace().next().unwrap_or("");
                 if name.is_empty() {
                     continue;
                 }
@@ -254,9 +334,16 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
         }
     }
 
+    let re_maca_barrier_asm = Regex::new(
+        r#"^\s*(?:(?:#\s*define\s+STOP_REORDERING\s*\(\s*\)\s*)?asm\s+volatile\s*\(\s*"(?:|/\*[^*]*\*/|snop\s+0)"\s*\)\s*;?\s*)$"#,
+    )
+    .unwrap();
     for (lineno, code_part) in &code_lines {
         let lineno = *lineno;
-        let line = raw_lines.get(lineno.saturating_sub(1)).copied().unwrap_or(code_part);
+        let line = raw_lines
+            .get(lineno.saturating_sub(1))
+            .copied()
+            .unwrap_or(code_part);
         let code_part = code_part.as_str();
 
         // KP05: forbid classes
@@ -380,9 +467,7 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
         // KP09: C/C++/CUDA unsafe host, process, filesystem, or inline asm primitives
         let is_maca_barrier_asm = (policy.language.eq_ignore_ascii_case("maca")
             || policy.target_warp_size == Some(64))
-            && Regex::new(r#"^\s*(?:(?:#\s*define\s+STOP_REORDERING\s*\(\s*\)\s*)?asm\s+volatile\s*\(\s*"(?:|/\*[^*]*\*/|snop\s+0)"\s*\)\s*;?\s*)$"#)
-                .unwrap()
-                .is_match(line.split("//").next().unwrap_or(line));
+            && re_maca_barrier_asm.is_match(line.split("//").next().unwrap_or(line));
         for (tok, re) in &re_cuda_host {
             if *tok == "asm volatile" && is_maca_barrier_asm {
                 continue;
@@ -427,19 +512,33 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
 
     // KP11–KP14: C/CUDA/MACA/HIP portability & FlashMLA/attention heuristics.
     if policy.harness_boundary {
-        diags.extend(harness_boundary_diags(&code_lines, &logical_import_lines, &raw_lines, is_cuda_cpp, &allowed_cuda));
+        diags.extend(harness_boundary_diags(
+            &code_lines,
+            &logical_import_lines,
+            &raw_lines,
+            is_cuda_cpp,
+            &allowed_cuda,
+        ));
     }
     if is_cuda_cpp {
         let re_mask32 = Regex::new(r"(?i)\b0xffffffff(?:u|ul|ull)?\b").unwrap();
         let re_ballot32 = Regex::new(r"(?i)__ballot(?:_sync)?\s*\(\s*0xffffffff").unwrap();
-        let re_lane_div = Regex::new(r"(?i)\b(?:lane|lane_?id|threadIdx\.[xyz]|tid)\b.{0,24}(?:>>\s*5\b|&\s*31\b|%\s*32\b)").unwrap();
+        let re_lane_div = Regex::new(
+            r"(?i)\b(?:lane|lane_?id|threadIdx\.[xyz]|tid)\b.{0,24}(?:>>\s*5\b|&\s*31\b|%\s*32\b)",
+        )
+        .unwrap();
         let re_warp32_eq = Regex::new(r"\bwarpSize\s*==\s*32\b").unwrap();
-        let re_shfl_16 = Regex::new(r"\b__shfl_(?:xor|down)(?:_sync)?\s*\([^;]*,\s*16\s*[,)]").unwrap();
-        let re_shfl_32 = Regex::new(r"\b__shfl_(?:xor|down)(?:_sync)?\s*\([^;]*,\s*32\s*[,)]").unwrap();
+        let re_shfl_16 =
+            Regex::new(r"\b__shfl_(?:xor|down)(?:_sync)?\s*\([^;]*,\s*16\s*[,)]").unwrap();
+        let re_shfl_32 =
+            Regex::new(r"\b__shfl_(?:xor|down)(?:_sync)?\s*\([^;]*,\s*32\s*[,)]").unwrap();
         let re_shfl_loop = Regex::new(r"warpSize\s*(?:/\s*2|>>\s*1)").unwrap();
-        let re_div_if = Regex::new(r"\bif\s*\([^)]*(?:threadIdx\.[xyz]|lane|lane_?id)[^)]*\)").unwrap();
+        let re_div_if =
+            Regex::new(r"\bif\s*\([^)]*(?:threadIdx\.[xyz]|lane|lane_?id)[^)]*\)").unwrap();
         let re_expf = Regex::new(r"\bexpf\s*\(").unwrap();
-        let re_half_acc = Regex::new(r"\b(?:__half|half|__nv_bfloat16|bfloat16)\s+([A-Za-z_][A-Za-z0-9_]*)\b").unwrap();
+        let re_half_acc =
+            Regex::new(r"\b(?:__half|half|__nv_bfloat16|bfloat16)\s+([A-Za-z_][A-Za-z0-9_]*)\b")
+                .unwrap();
         let re_attn_hint = Regex::new(r"(?i)(?:softmax|attn|attention|mla)").unwrap();
 
         let is_attn_kernel = code_lines.iter().any(|(_, c)| re_attn_hint.is_match(c));
@@ -458,7 +557,10 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
 
         for (lineno, code_part) in &code_lines {
             let lineno = *lineno;
-            let orig = raw_lines.get(lineno.saturating_sub(1)).copied().unwrap_or(code_part);
+            let orig = raw_lines
+                .get(lineno.saturating_sub(1))
+                .copied()
+                .unwrap_or(code_part);
             let c = code_part.as_str();
 
             if policy.target_warp_size == Some(64) {
@@ -560,7 +662,10 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
         if !has_async_wait {
             for (lineno, code_part) in &code_lines {
                 if re_async_copy.is_match(code_part) {
-                    let orig = raw_lines.get(lineno.saturating_sub(1)).copied().unwrap_or(code_part);
+                    let orig = raw_lines
+                        .get(lineno.saturating_sub(1))
+                        .copied()
+                        .unwrap_or(code_part);
                     diags.push(LintDiagnostic {
                         rule_id: "KP16".into(),
                         severity: Severity::Error,
@@ -588,7 +693,18 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
                 let name = caps[1].to_string();
                 if !matches!(
                     name.as_str(),
-                    "float" | "int" | "double" | "half" | "__half" | "char" | "short" | "uint32_t" | "int32_t" | "unsigned" | "const" | "volatile"
+                    "float"
+                        | "int"
+                        | "double"
+                        | "half"
+                        | "__half"
+                        | "char"
+                        | "short"
+                        | "uint32_t"
+                        | "int32_t"
+                        | "unsigned"
+                        | "const"
+                        | "volatile"
                 ) {
                     shared_vars.insert(name);
                 }
@@ -602,9 +718,18 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
                     break;
                 }
                 for sv in &shared_vars {
-                    let pat = format!(r"\b{}\s*\[[^\]]*\]\s*(?:[+\-*/%&|^]|<<|>>)?=(?:[^=]|$)", regex::escape(sv));
-                    if Regex::new(&pat).map(|r| r.is_match(code_part)).unwrap_or(false) {
-                        let orig = raw_lines.get(lineno.saturating_sub(1)).copied().unwrap_or(code_part);
+                    let pat = format!(
+                        r"\b{}\s*\[[^\]]*\]\s*(?:[+\-*/%&|^]|<<|>>)?=(?:[^=]|$)",
+                        regex::escape(sv)
+                    );
+                    if Regex::new(&pat)
+                        .map(|r| r.is_match(code_part))
+                        .unwrap_or(false)
+                    {
+                        let orig = raw_lines
+                            .get(lineno.saturating_sub(1))
+                            .copied()
+                            .unwrap_or(code_part);
                         diags.push(LintDiagnostic {
                             rule_id: "KP17".into(),
                             severity: port_sev,
@@ -630,7 +755,17 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
         .to_ascii_lowercase();
     let is_non_cuda_backend = matches!(
         backend_low.as_str(),
-        "metax" | "maca" | "musa" | "amd" | "amd_cdna" | "amd_rdna" | "rocm" | "hip" | "hcu" | "hygon" | "ascend"
+        "metax"
+            | "maca"
+            | "musa"
+            | "amd"
+            | "amd_cdna"
+            | "amd_rdna"
+            | "rocm"
+            | "hip"
+            | "hcu"
+            | "hygon"
+            | "ascend"
     ) || backend_low.starts_with("gfx")
         || backend_low.contains("-gfx")
         || backend_low.starts_with("rocm")
@@ -638,8 +773,10 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
         || backend_low.contains("c600");
 
     let eff_warp_size: u64 = policy.target_warp_size.unwrap_or_else(|| {
-        if matches!(backend_low.as_str(), "metax" | "maca" | "hcu" | "hygon" | "amd_cdna" | "cdna")
-            || backend_low.starts_with("maca")
+        if matches!(
+            backend_low.as_str(),
+            "metax" | "maca" | "hcu" | "hygon" | "amd_cdna" | "cdna"
+        ) || backend_low.starts_with("maca")
             || backend_low.contains("c600")
         {
             64
@@ -689,7 +826,10 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
                 if (body.contains("+=") || body.contains("T.max(") || body.contains("T.min("))
                     && !body.contains("T.gemm")
                 {
-                    let orig = raw_lines.get(lineno.saturating_sub(1)).copied().unwrap_or(code_part);
+                    let orig = raw_lines
+                        .get(lineno.saturating_sub(1))
+                        .copied()
+                        .unwrap_or(code_part);
                     diags.push(LintDiagnostic {
                         rule_id: "KP18".into(),
                         severity: Severity::Error,
@@ -708,7 +848,10 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
         let re_sm90 = Regex::new(r"\bT\.(?:tma_copy|mma_gemm_blockscaled)\b").unwrap();
         for (lineno, code_part) in &code_lines {
             if let Some(m) = re_sm90.find(code_part) {
-                let orig = raw_lines.get(lineno.saturating_sub(1)).copied().unwrap_or(code_part);
+                let orig = raw_lines
+                    .get(lineno.saturating_sub(1))
+                    .copied()
+                    .unwrap_or(code_part);
                 diags.push(LintDiagnostic {
                     rule_id: "KP19".into(),
                     severity: Severity::Error,
@@ -732,7 +875,9 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
         let re_amdgcn_token =
             Regex::new(r"(?i)\b(?:v_[a-z0-9_]+|s_[a-z0-9_]+|ds_[a-z0-9_]+|global_[a-z0-9_]+|buffer_[a-z0-9_]+)\b")
                 .unwrap();
-        let re_str_lit = Regex::new(r#"(?s)"""(.*?)"""|'''(.*?)'''|"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'"#).unwrap();
+        let re_str_lit =
+            Regex::new(r#"(?s)"""(.*?)"""|'''(.*?)'''|"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'"#)
+                .unwrap();
         for (idx, (lineno, code_part)) in code_lines.iter().enumerate() {
             if re_inline_asm.is_match(code_part) {
                 let mut code_window = code_part.clone();
@@ -741,7 +886,9 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
                     code_window.push(' ');
                     code_window.push_str(next_c);
                     span_lines += 1;
-                    if next_c.contains(')') && code_window.matches('(').count() <= code_window.matches(')').count() {
+                    if next_c.contains(')')
+                        && code_window.matches('(').count() <= code_window.matches(')').count()
+                    {
                         break;
                     }
                 }
@@ -788,7 +935,10 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
                     && re_amdgcn_token.is_match(&asm_literals)
                     && !re_ptx_token.is_match(&asm_literals);
                 if !looks_amdgcn_only {
-                    let orig = raw_lines.get(lineno.saturating_sub(1)).copied().unwrap_or(code_part);
+                    let orig = raw_lines
+                        .get(lineno.saturating_sub(1))
+                        .copied()
+                        .unwrap_or(code_part);
                     diags.push(LintDiagnostic {
                         rule_id: "KP19".into(),
                         severity: Severity::Error,
@@ -813,13 +963,20 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
         let re_tldot = Regex::new(r"\btl\.dot\s*\(").unwrap();
         let re_allow_tf32_false = Regex::new(r"allow_tf32\s*=\s*False").unwrap();
         for (idx, (lineno, code_part)) in code_lines.iter().enumerate() {
-            let orig = raw_lines.get(lineno.saturating_sub(1)).copied().unwrap_or(code_part);
+            let orig = raw_lines
+                .get(lineno.saturating_sub(1))
+                .copied()
+                .unwrap_or(code_part);
             let mut dot_window = code_part.clone();
             if re_tldot.is_match(code_part) {
-                for next_idx in (idx + 1)..code_lines.len().min(idx + 5) {
+                for (_, next_code) in code_lines
+                    .iter()
+                    .take(code_lines.len().min(idx + 5))
+                    .skip(idx + 1)
+                {
                     dot_window.push(' ');
-                    dot_window.push_str(&code_lines[next_idx].1);
-                    if code_lines[next_idx].1.contains(')') {
+                    dot_window.push_str(next_code);
+                    if next_code.contains(')') {
                         break;
                     }
                 }
@@ -846,7 +1003,10 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
         .unwrap();
         for (lineno, code_part) in &code_lines {
             if re_cuda_narrow.is_match(code_part) {
-                let orig = raw_lines.get(lineno.saturating_sub(1)).copied().unwrap_or(code_part);
+                let orig = raw_lines
+                    .get(lineno.saturating_sub(1))
+                    .copied()
+                    .unwrap_or(code_part);
                 diags.push(LintDiagnostic {
                     rule_id: "KP20".into(),
                     severity: Severity::Error,
@@ -879,7 +1039,13 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
         let re_arange = Regex::new(r"\btl\.arange\s*\(\s*(\d+)\s*,\s*(\d+)\s*\)").unwrap();
         let re_num_warps = Regex::new(r"\bnum_warps\s*=\s*(\d+)").unwrap();
 
-        let kp21_error_lines = compute_kp21_error_lines(&code_lines, &re_def, &re_import_stmt, &re_deleg, &re_host_matmul);
+        let kp21_error_lines = compute_kp21_error_lines(
+            &code_lines,
+            &re_def,
+            &re_import_stmt,
+            &re_deleg,
+            &re_host_matmul,
+        );
 
         let mut jit_names: Vec<(usize, String)> = Vec::new();
         let mut saw_jit_dec = false;
@@ -898,7 +1064,10 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
                     saw_jit_dec = false;
                 }
             }
-            let orig = raw_lines.get(lineno.saturating_sub(1)).copied().unwrap_or(code_part);
+            let orig = raw_lines
+                .get(lineno.saturating_sub(1))
+                .copied()
+                .unwrap_or(code_part);
             let is_err_line = kp21_error_lines.contains(lineno);
             let sev = if is_err_line {
                 Severity::Error
@@ -984,8 +1153,7 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
                 r"^([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(?:(?:tl|triton\.language)\.)?constexpr\s*=",
             )
             .unwrap();
-            let re_mod_assign =
-                Regex::new(r"^([A-Za-z_][A-Za-z0-9_]*)\s*=([^=].*)$").unwrap();
+            let re_mod_assign = Regex::new(r"^([A-Za-z_][A-Za-z0-9_]*)\s*=([^=].*)$").unwrap();
             let re_constexpr_call =
                 Regex::new(r"^(?:tl|triton\.language)\.constexpr\s*\(").unwrap();
             let re_scalar_rhs = Regex::new(
@@ -997,7 +1165,10 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
             for (lineno, code_part) in &code_lines {
                 if let Some(caps) = re_mod_constexpr_ann.captures(code_part) {
                     let ident = &caps[1];
-                    let orig = raw_lines.get(lineno.saturating_sub(1)).copied().unwrap_or(code_part);
+                    let orig = raw_lines
+                        .get(lineno.saturating_sub(1))
+                        .copied()
+                        .unwrap_or(code_part);
                     diags.push(LintDiagnostic {
                         rule_id: "KP21".into(),
                         severity: Severity::Error,
@@ -1035,10 +1206,9 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
                 std::collections::HashMap::new();
             let mut jit_sig_text: std::collections::HashMap<String, String> =
                 std::collections::HashMap::new();
-            let re_chained_assign = Regex::new(
-                r"^\s+[A-Za-z_][A-Za-z0-9_]*\s*=\s*[A-Za-z_][A-Za-z0-9_]*\s*=[^=]",
-            )
-            .unwrap();
+            let re_chained_assign =
+                Regex::new(r"^\s+[A-Za-z_][A-Za-z0-9_]*\s*=\s*[A-Za-z_][A-Za-z0-9_]*\s*=[^=]")
+                    .unwrap();
             let mut cur_jit: Option<String> = None;
             let mut in_jit_sig = false;
             for (lineno, code_part) in &code_lines {
@@ -1072,7 +1242,10 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
                         cur_jit = None;
                     } else {
                         if re_chained_assign.is_match(code_part) {
-                            let orig = raw_lines.get(lineno.saturating_sub(1)).copied().unwrap_or(code_part);
+                            let orig = raw_lines
+                                .get(lineno.saturating_sub(1))
+                                .copied()
+                                .unwrap_or(code_part);
                             diags.push(LintDiagnostic {
                                 rule_id: "KP21".into(),
                                 severity: Severity::Error,
@@ -1093,7 +1266,8 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
             }
 
             if !non_constexpr_globals.is_empty() {
-                let re_param = Regex::new(r"([A-Za-z_][A-Za-z0-9_]*)\s*(?::[^,)=]+)?(?:\s*=[^,)]+)?").unwrap();
+                let re_param =
+                    Regex::new(r"([A-Za-z_][A-Za-z0-9_]*)\s*(?::[^,)=]+)?(?:\s*=[^,)]+)?").unwrap();
                 let re_local_assign =
                     Regex::new(r"^\s*(?:for\s+)?([A-Za-z_][A-Za-z0-9_]*(?:\s*,\s*[A-Za-z_][A-Za-z0-9_]*)*)\s*(?:=|in\b)").unwrap();
                 for (_, fn_name) in &jit_names {
@@ -1101,7 +1275,8 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
                         std::collections::HashSet::new();
                     if let Some(sig) = jit_sig_text.get(fn_name) {
                         if let Some(lp) = sig.find('(') {
-                            let args_slice = sig[lp + 1..].trim_end_matches(':').trim_end_matches(')');
+                            let args_slice =
+                                sig[lp + 1..].trim_end_matches(':').trim_end_matches(')');
                             for part in args_slice.split(',') {
                                 let p = part.trim();
                                 if let Some(caps) = re_param.captures(p) {
@@ -1197,11 +1372,8 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
                                             .get(blines[j].0.saturating_sub(1))
                                             .copied()
                                             .unwrap_or("");
-                                        let slice = if j == idx {
-                                            &rline[m.start()..]
-                                        } else {
-                                            rline
-                                        };
+                                        let slice =
+                                            if j == idx { &rline[m.start()..] } else { rline };
                                         for ch in slice.chars() {
                                             if let Some(q) = in_quote {
                                                 call_buf.push(ch);
@@ -1259,8 +1431,7 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
 
             let mut reachable_jit: std::collections::HashSet<String> =
                 std::collections::HashSet::new();
-            let mut queue: std::collections::VecDeque<String> =
-                std::collections::VecDeque::new();
+            let mut queue: std::collections::VecDeque<String> = std::collections::VecDeque::new();
             for (_, name) in &jit_names {
                 let launch_re = Regex::new(&format!(
                     r"\b{}\s*(?:\[|\.(?:run|warmup)\s*\()",
@@ -1291,7 +1462,10 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
 
             for (lineno, name) in jit_names {
                 if !reachable_jit.contains(&name) {
-                    let orig = raw_lines.get(lineno.saturating_sub(1)).copied().unwrap_or(&name);
+                    let orig = raw_lines
+                        .get(lineno.saturating_sub(1))
+                        .copied()
+                        .unwrap_or(&name);
                     diags.push(LintDiagnostic {
                         rule_id: "KP21".into(),
                         severity: Severity::Error,
@@ -1323,27 +1497,37 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
     let is_python_dsl = !is_cuda_cpp || has_py_dsl_syntax;
     if is_maca_target && is_cuda_cpp && !has_py_dsl_syntax {
         let re_malloc =
-            Regex::new(r"\b(?:mcMalloc|cudaMalloc)\s*\([^,]+,\s*([0-9]+(?:\s*\*\s*[0-9]+)*)?").unwrap();
+            Regex::new(r"\b(?:mcMalloc|cudaMalloc)\s*\([^,]+,\s*([0-9]+(?:\s*\*\s*[0-9]+)*)?")
+                .unwrap();
         let re_memset =
             Regex::new(r"\b(?:mcMemset|mcMemsetAsync|cudaMemset|cudaMemsetAsync)\b").unwrap();
-        let re_accum_use = Regex::new(r"(?i)\b(?:atomicAdd|split_k|c_accum|d_accum|out_accum|accum_buf|accum_ptr)\b").unwrap();
+        let re_accum_use = Regex::new(
+            r"(?i)\b(?:atomicAdd|split_k|c_accum|d_accum|out_accum|accum_buf|accum_ptr)\b",
+        )
+        .unwrap();
         let has_memset = code_lines.iter().any(|(_, c)| re_memset.is_match(c));
         let has_accum_use = code_lines.iter().any(|(_, c)| re_accum_use.is_match(c));
         if !has_memset && has_accum_use {
             for (lineno, code_part) in &code_lines {
                 if let Some(caps) = re_malloc.captures(code_part) {
-                    let known_small = caps.get(1).and_then(|m| {
-                        let expr = m.as_str().replace(' ', "");
-                        let mut prod: u64 = 1;
-                        for part in expr.split('*') {
-                            prod = prod.checked_mul(part.parse::<u64>().ok()?)?;
-                        }
-                        Some(prod < 2 * 1024 * 1024)
-                    }).unwrap_or(false);
+                    let known_small = caps
+                        .get(1)
+                        .and_then(|m| {
+                            let expr = m.as_str().replace(' ', "");
+                            let mut prod: u64 = 1;
+                            for part in expr.split('*') {
+                                prod = prod.checked_mul(part.parse::<u64>().ok()?)?;
+                            }
+                            Some(prod < 2 * 1024 * 1024)
+                        })
+                        .unwrap_or(false);
                     if known_small {
                         continue;
                     }
-                    let orig = raw_lines.get(lineno.saturating_sub(1)).copied().unwrap_or(code_part);
+                    let orig = raw_lines
+                        .get(lineno.saturating_sub(1))
+                        .copied()
+                        .unwrap_or(code_part);
                     diags.push(LintDiagnostic {
                         rule_id: "KP22".into(),
                         severity: Severity::Warning,
@@ -1363,7 +1547,10 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
         .unwrap();
         for (lineno, code_part) in &code_lines {
             if re_sm_launch.is_match(code_part) || re_sm_assign.is_match(code_part) {
-                let orig = raw_lines.get(lineno.saturating_sub(1)).copied().unwrap_or(code_part);
+                let orig = raw_lines
+                    .get(lineno.saturating_sub(1))
+                    .copied()
+                    .unwrap_or(code_part);
                 diags.push(LintDiagnostic {
                     rule_id: "KP23".into(),
                     severity: port_sev,
@@ -1429,8 +1616,10 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
                             .captures_iter(idx_expr)
                             .any(|tc| runtime_stage_vars.contains(&tc[1]));
                     if bad_expr {
-                        let orig =
-                            raw_lines.get(lineno.saturating_sub(1)).copied().unwrap_or(code_part);
+                        let orig = raw_lines
+                            .get(lineno.saturating_sub(1))
+                            .copied()
+                            .unwrap_or(code_part);
                         diags.push(LintDiagnostic {
                             rule_id: "KP29".into(),
                             severity: Severity::Warning,
@@ -1469,8 +1658,10 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
                         re_reorder_barrier.is_match(no_comment)
                     });
                     if !has_barrier {
-                        let orig =
-                            raw_lines.get(lineno.saturating_sub(1)).copied().unwrap_or(code_part);
+                        let orig = raw_lines
+                            .get(lineno.saturating_sub(1))
+                            .copied()
+                            .unwrap_or(code_part);
                         diags.push(LintDiagnostic {
                             rule_id: "KP30".into(),
                             severity: Severity::Warning,
@@ -1488,7 +1679,10 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
             Regex::new(r"\b__launch_bounds__\s*\(\s*[^,)]+\s*,\s*[^)]+\)").unwrap();
         for (lineno, code_part) in &code_lines {
             if re_launch_bounds_2arg.is_match(code_part) {
-                let orig = raw_lines.get(lineno.saturating_sub(1)).copied().unwrap_or(code_part);
+                let orig = raw_lines
+                    .get(lineno.saturating_sub(1))
+                    .copied()
+                    .unwrap_or(code_part);
                 diags.push(LintDiagnostic {
                     rule_id: "KP31".into(),
                     severity: port_sev,
@@ -1506,7 +1700,10 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
         .unwrap();
         for (lineno, code_part) in &code_lines {
             if re_maca_fp8_mma.is_match(code_part) {
-                let orig = raw_lines.get(lineno.saturating_sub(1)).copied().unwrap_or(code_part);
+                let orig = raw_lines
+                    .get(lineno.saturating_sub(1))
+                    .copied()
+                    .unwrap_or(code_part);
                 diags.push(LintDiagnostic {
                     rule_id: "KP34".into(),
                     severity: port_sev,
@@ -1539,7 +1736,10 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
                 }
             }
             for (lineno, code_part) in &py_code_lines {
-                let orig_raw = raw_lines.get(lineno.saturating_sub(1)).copied().unwrap_or(code_part);
+                let orig_raw = raw_lines
+                    .get(lineno.saturating_sub(1))
+                    .copied()
+                    .unwrap_or(code_part);
                 let before_hash = orig_raw.split('#').next().unwrap_or(orig_raw);
                 if re_accum_fp16.is_match(before_hash) {
                     diags.push(LintDiagnostic {
@@ -1571,7 +1771,10 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
             Regex::new(r"\bBLOCK_(?:SIZE_)?M\s*(?::\s*tl\.constexpr\s*)?=\s*8\b").unwrap();
         let re_num_warps = Regex::new(r"\bnum_warps\s*=\s*(\d+)\b").unwrap();
         for (lineno, code_part) in &py_code_lines {
-            let orig = raw_lines.get(lineno.saturating_sub(1)).copied().unwrap_or(code_part);
+            let orig = raw_lines
+                .get(lineno.saturating_sub(1))
+                .copied()
+                .unwrap_or(code_part);
             if has_tl_dot && re_block_m8.is_match(code_part) {
                 diags.push(LintDiagnostic {
                     rule_id: "KP25".into(),
@@ -1603,10 +1806,8 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
             r"\b(BLOCK(?:_SIZE)?_(?:D|N|K|HEAD|COLS?|ROW_?LEN|LAST))\s*(?::\s*tl\.constexpr\s*)?=\s*(\d+)\b",
         )
         .unwrap();
-        let re_2d_reduce = Regex::new(
-            r"\btl\.(?:sum|max|min)\s*\([^)]*\baxis\s*=\s*(?:1|-1)\b",
-        )
-        .unwrap();
+        let re_2d_reduce =
+            Regex::new(r"\btl\.(?:sum|max|min)\s*\([^)]*\baxis\s*=\s*(?:1|-1)\b").unwrap();
         let mut short_row_dims: Vec<(String, u64)> = Vec::new();
         for (_, code_part) in &py_code_lines {
             for caps in re_short_block_const.captures_iter(code_part) {
@@ -1620,7 +1821,10 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
         if !short_row_dims.is_empty() {
             for (lineno, code_part) in &py_code_lines {
                 if re_2d_reduce.is_match(code_part) {
-                    let orig = raw_lines.get(lineno.saturating_sub(1)).copied().unwrap_or(code_part);
+                    let orig = raw_lines
+                        .get(lineno.saturating_sub(1))
+                        .copied()
+                        .unwrap_or(code_part);
                     let desc = short_row_dims
                         .iter()
                         .map(|(k, v)| format!("{k}={v}"))
@@ -1650,7 +1854,10 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
         });
         for (lineno, code_part) in &py_code_lines {
             if re_py_fp8_mma.is_match(code_part) && !has_fp8_cast_or_unpack {
-                let orig = raw_lines.get(lineno.saturating_sub(1)).copied().unwrap_or(code_part);
+                let orig = raw_lines
+                    .get(lineno.saturating_sub(1))
+                    .copied()
+                    .unwrap_or(code_part);
                 diags.push(LintDiagnostic {
                     rule_id: "KP34".into(),
                     severity: port_sev,
@@ -1671,9 +1878,7 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
         let has_lse_combine = code_lines.iter().any(|(_, c)| {
             let l = c.to_ascii_lowercase();
             l.contains("lse")
-        }) && code_lines.iter().any(|(_, c)| {
-            c.contains("tl.exp")
-        });
+        }) && code_lines.iter().any(|(_, c)| c.contains("tl.exp"));
         if has_lse_combine {
             for (idx, (lineno, code_part)) in code_lines.iter().enumerate() {
                 if !re_mid_load.is_match(code_part) {
@@ -1691,7 +1896,10 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
                         || ctx_low.contains("valid")
                         || ctx_low.contains("inf"));
                 if !has_lse_mask {
-                    let orig = raw_lines.get(lineno.saturating_sub(1)).copied().unwrap_or(code_part);
+                    let orig = raw_lines
+                        .get(lineno.saturating_sub(1))
+                        .copied()
+                        .unwrap_or(code_part);
                     diags.push(LintDiagnostic {
                         rule_id: "KP33".into(),
                         severity: Severity::Warning,
@@ -1711,9 +1919,13 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
         } else {
             code_lines.clone()
         };
-        let re_swizzle_bytes = Regex::new(r"(?i)\bswizzle_bytes\s*(?::\s*[^=\n]+)?=\s*(\d+)\b").unwrap();
+        let re_swizzle_bytes =
+            Regex::new(r"(?i)\bswizzle_bytes\s*(?::\s*[^=\n]+)?=\s*(\d+)\b").unwrap();
         for (lineno, code_part) in &scan_lines {
-            let orig = raw_lines.get(lineno.saturating_sub(1)).copied().unwrap_or(code_part);
+            let orig = raw_lines
+                .get(lineno.saturating_sub(1))
+                .copied()
+                .unwrap_or(code_part);
             let no_py_comment = code_part.split('#').next().unwrap_or(code_part);
             for caps in re_swizzle_bytes.captures_iter(no_py_comment) {
                 if let Ok(val) = caps[1].parse::<u64>() {
@@ -1739,8 +1951,10 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
         let re_def = Regex::new(r"^(\s*)def\s+[A-Za-z_][A-Za-z0-9_]*\s*\(").unwrap();
         let re_param_i64 = Regex::new(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*:\s*tl\.int64\b").unwrap();
         let re_assign = Regex::new(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+)$").unwrap();
-        let re_i64_cast = Regex::new(r"(?i)\.to\s*\(\s*tl\.int64\s*\)|tl\.full\s*\([^)]*tl\.int64").unwrap();
-        let re_idx_src = Regex::new(r"\btl\.(?:program_id|arange)\s*\(|\.to\s*\(\s*tl\.int32\s*\)").unwrap();
+        let re_i64_cast =
+            Regex::new(r"(?i)\.to\s*\(\s*tl\.int64\s*\)|tl\.full\s*\([^)]*tl\.int64").unwrap();
+        let re_idx_src =
+            Regex::new(r"\btl\.(?:program_id|arange)\s*\(|\.to\s*\(\s*tl\.int32\s*\)").unwrap();
         let re_ident = Regex::new(r"\b([A-Za-z_][A-Za-z0-9_]*)\b").unwrap();
         let re_stride_name = Regex::new(r"(?i)^[A-Za-z_][A-Za-z0-9_]*$").unwrap();
         let is_stride_ident = |s: &str| -> bool {
@@ -1806,16 +2020,20 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
                             let rhs = &mc["rhs"];
                             let m_end = mc.get(0).map(|m| m.end()).unwrap_or(c.len());
                             let tail = &c[m_end..];
-                            let lhs_i64_inline = lhs.contains("tl.int64") || tail.trim_start().starts_with(".to(tl.int64)");
-                            let lhs_idx = (lhs.starts_with("tl.program_id") || int32_idx_vars.contains(lhs))
+                            let lhs_i64_inline = lhs.contains("tl.int64")
+                                || tail.trim_start().starts_with(".to(tl.int64)");
+                            let lhs_idx = (lhs.starts_with("tl.program_id")
+                                || int32_idx_vars.contains(lhs))
                                 && !int64_vars.contains(lhs)
                                 && !lhs_i64_inline;
-                            let rhs_idx = (rhs.starts_with("tl.program_id") || int32_idx_vars.contains(rhs))
+                            let rhs_idx = (rhs.starts_with("tl.program_id")
+                                || int32_idx_vars.contains(rhs))
                                 && !int64_vars.contains(rhs);
                             let lhs_stride = is_stride_ident(lhs) && !int64_vars.contains(lhs);
                             let rhs_stride = is_stride_ident(rhs) && !int64_vars.contains(rhs);
                             if (lhs_idx && rhs_stride) || (rhs_idx && lhs_stride) {
-                                let orig = raw_lines.get(ln.saturating_sub(1)).copied().unwrap_or(c);
+                                let orig =
+                                    raw_lines.get(ln.saturating_sub(1)).copied().unwrap_or(c);
                                 diags.push(LintDiagnostic {
                                     rule_id: "KP27".into(),
                                     severity: Severity::Warning,
@@ -1834,14 +2052,20 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
                         if re_i64_cast.is_match(rhs) {
                             int64_vars.insert(lhs.clone());
                             int32_idx_vars.remove(&lhs);
-                        } else if !rhs.contains("tl.int64") && !rhs.contains("int64") {
-                            if re_idx_src.is_match(rhs) {
-                                int32_idx_vars.insert(lhs);
-                            } else if re_ident.find_iter(rhs).any(|m| int32_idx_vars.contains(m.as_str()))
-                                && (rhs.contains("//") || rhs.contains('%') || rhs.contains('+') || rhs.contains('-') || rhs.trim() == lhs || rhs.split_whitespace().count() == 1)
-                            {
-                                int32_idx_vars.insert(lhs);
-                            }
+                        } else if !rhs.contains("tl.int64")
+                            && !rhs.contains("int64")
+                            && (re_idx_src.is_match(rhs)
+                                || (re_ident
+                                    .find_iter(rhs)
+                                    .any(|m| int32_idx_vars.contains(m.as_str()))
+                                    && (rhs.contains("//")
+                                        || rhs.contains('%')
+                                        || rhs.contains('+')
+                                        || rhs.contains('-')
+                                        || rhs.trim() == lhs
+                                        || rhs.split_whitespace().count() == 1)))
+                        {
+                            int32_idx_vars.insert(lhs);
                         }
                     }
                 }
@@ -1880,7 +2104,10 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
         let mut in_assert_cont = false;
 
         for (lineno, code_part) in &code_lines {
-            let orig = raw_lines.get(lineno.saturating_sub(1)).copied().unwrap_or(code_part);
+            let orig = raw_lines
+                .get(lineno.saturating_sub(1))
+                .copied()
+                .unwrap_or(code_part);
             let orig_no_comment = orig.split('#').next().unwrap_or(orig);
             let trimmed = code_part.trim();
             if trimmed.is_empty() {
@@ -1901,7 +2128,11 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
                 continue;
             }
             if let Some(di) = jit_def_indent {
-                if indent <= di && !trimmed.starts_with(')') && !trimmed.starts_with(']') && !trimmed.starts_with('}') {
+                if indent <= di
+                    && !trimmed.starts_with(')')
+                    && !trimmed.starts_with(']')
+                    && !trimmed.starts_with('}')
+                {
                     jit_def_indent = None;
                 } else {
                     continue;
@@ -1928,12 +2159,19 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
                 cpu_guard_indent = Some(indent);
             }
 
-            let is_assert_line = in_assert_cont || assert_paren_depth > 0 || re_assert_start.is_match(code_part);
+            let is_assert_line =
+                in_assert_cont || assert_paren_depth > 0 || re_assert_start.is_match(code_part);
             let t_end = code_part.trim_end();
             let has_bs = t_end.ends_with('\\');
             if is_assert_line {
-                let opens = code_part.chars().filter(|&ch| ch == '(' || ch == '[' || ch == '{').count() as isize;
-                let closes = code_part.chars().filter(|&ch| ch == ')' || ch == ']' || ch == '}').count() as isize;
+                let opens = code_part
+                    .chars()
+                    .filter(|&ch| ch == '(' || ch == '[' || ch == '{')
+                    .count() as isize;
+                let closes = code_part
+                    .chars()
+                    .filter(|&ch| ch == ')' || ch == ']' || ch == '}')
+                    .count() as isize;
                 assert_paren_depth = (assert_paren_depth + opens - closes).max(0);
                 in_assert_cont = has_bs;
             }
@@ -2063,7 +2301,11 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
             (idx + 1, trimmed.to_string())
         })
         .collect();
-    let kp28_full = kp28_lines.iter().map(|(_, s)| s.as_str()).collect::<Vec<_>>().join("\n");
+    let kp28_full = kp28_lines
+        .iter()
+        .map(|(_, s)| s.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
     if is_cuda_cpp
         || is_tilelang
         || kp28_full.contains("tcgen05")
@@ -2073,7 +2315,8 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
         || kp28_full.contains("shared::cluster")
         || kp28_full.contains("barrier.cluster")
     {
-        let re_tcgen05_op = Regex::new(r"\btcgen05(?:[._](?:mma|ld|st|cp)|_[A-Za-z0-9_]+)\b").unwrap();
+        let re_tcgen05_op =
+            Regex::new(r"\btcgen05(?:[._](?:mma|ld|st|cp)|_[A-Za-z0-9_]+)\b").unwrap();
         let re_tcgen05_sync = Regex::new(r"\btcgen05[._](?:wait|commit)\b|\b(?:mbarrier[._](?:try_wait|test_wait|wait)|wait_group|arrive_and_wait)\b").unwrap();
         let has_tcgen05_sync = kp28_lines.iter().any(|(_, c)| re_tcgen05_sync.is_match(c));
         if !has_tcgen05_sync {
@@ -2124,21 +2367,27 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
         // Inter-SM DSM ordering hazards (arXiv:2612.37482):
         // 1) Narrow CTA async proxy fence orders only the issuing CTA's own SMEM and fails when
         //    paired with remote shared::cluster accesses and a relaxed cluster barrier.
-        let re_narrow_cta_fence =
-            Regex::new(r"\b(?:fence\.proxy\.async\.shared::cta|FENCE\.VIEW\.ASYNC\.S|MEMBAR\.ALL\.CTA)\b").unwrap();
+        let re_narrow_cta_fence = Regex::new(
+            r"\b(?:fence\.proxy\.async\.shared::cta|FENCE\.VIEW\.ASYNC\.S|MEMBAR\.ALL\.CTA)\b",
+        )
+        .unwrap();
         let re_remote_dsm = Regex::new(
             r"\b(?:mapa(?:\.shared)?::cluster|map_shared_rank)\b|\b(?:st|ld|cp\.async\.bulk)[^\n;]*shared::cluster\b",
         )
         .unwrap();
         let re_relaxed_cluster_arrive =
-            Regex::new(r"\b(?:barrier\.cluster\.arrive\.relaxed|cluster_arrive_relaxed)\b").unwrap();
+            Regex::new(r"\b(?:barrier\.cluster\.arrive\.relaxed|cluster_arrive_relaxed)\b")
+                .unwrap();
         let re_cluster_sync_or_async_push =
             Regex::new(r"\b(?:cluster\.sync|this_cluster\s*\(\s*\)\s*\.sync|cluster_sync|st\.async|red\.async)\b")
                 .unwrap();
-        let re_cluster_arrive_any = Regex::new(r"\bbarrier\.cluster\.arrive(?:\.[A-Za-z0-9_]+)*\b").unwrap();
+        let re_cluster_arrive_any =
+            Regex::new(r"\bbarrier\.cluster\.arrive(?:\.[A-Za-z0-9_]+)*\b").unwrap();
         let re_cluster_wait = Regex::new(r"\b(?:barrier\.cluster\.wait|cluster_wait)\b").unwrap();
 
-        let has_narrow_cta_fence = kp28_lines.iter().any(|(_, c)| re_narrow_cta_fence.is_match(c));
+        let has_narrow_cta_fence = kp28_lines
+            .iter()
+            .any(|(_, c)| re_narrow_cta_fence.is_match(c));
         let has_remote_dsm = kp28_lines.iter().any(|(_, c)| re_remote_dsm.is_match(c));
         let relaxed_line = kp28_lines
             .iter()
@@ -2170,12 +2419,18 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
         // 2) Outgoing cp.async.bulk into remote shared::cluster signals ONLY the receiver's mbarrier;
         //    without full cluster release+wait synchronization, reusing the local source buffer triggers
         //    WAR overwrite corruption on >=4-16 KB tiles.
-        let re_cluster_bulk_copy = Regex::new(r"\bcp\.async\.bulk[^\n;]*shared::cluster\b").unwrap();
+        let re_cluster_bulk_copy =
+            Regex::new(r"\bcp\.async\.bulk[^\n;]*shared::cluster\b").unwrap();
         let has_full_cluster_barrier = kp28_lines.iter().any(|(_, c)| {
-            c.contains("cluster.sync") || c.contains(".sync()") && c.contains("this_cluster") || c.contains("cluster_sync")
+            c.contains("cluster.sync")
+                || c.contains(".sync()") && c.contains("this_cluster")
+                || c.contains("cluster_sync")
         }) || (has_non_relaxed_cluster_arrive && has_cluster_wait);
         if !has_full_cluster_barrier {
-            if let Some((ln, c)) = kp28_lines.iter().find(|(_, c)| re_cluster_bulk_copy.is_match(c)) {
+            if let Some((ln, c)) = kp28_lines
+                .iter()
+                .find(|(_, c)| re_cluster_bulk_copy.is_match(c))
+            {
                 let orig = raw_lines.get(ln.saturating_sub(1)).copied().unwrap_or(c);
                 diags.push(LintDiagnostic {
                     rule_id: "KP28".into(),
@@ -2204,6 +2459,7 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
 /// - KP36 (Error): exact shape-tuple dictionary lookup routing (test-set memorization)
 /// - KP37 (Error): in-place mutation of read-only host entry input tensors
 /// - KP38 (Error/Warning): conflicting ptxas cache_modifier+eviction_policy, or 2D short-row multi-warp reduction
+///
 /// Note: KP39 (host-side device sync breaking Graph Capture) is enforced uniformly across all
 /// non-`@triton.jit` Python host code (entries and helper functions) inside `lint_kernel_source`.
 fn triton_deductive_contract_diags(
@@ -2235,7 +2491,10 @@ fn triton_deductive_contract_diags(
         }
     }
     if tuple_key_hits >= 2 && uses_shape {
-        let orig = raw_lines.get(first_tuple_line.saturating_sub(1)).copied().unwrap_or("");
+        let orig = raw_lines
+            .get(first_tuple_line.saturating_sub(1))
+            .copied()
+            .unwrap_or("");
         out.push(LintDiagnostic {
             rule_id: "KP36".into(),
             severity: Severity::Error,
@@ -2254,13 +2513,27 @@ fn triton_deductive_contract_diags(
         let line_no_cmt = raw_lines[i].split('#').next().unwrap_or(raw_lines[i]);
         if re_tl_load_call.is_match(line_no_cmt) {
             let mut buf = String::from(line_no_cmt);
-            let mut depth: i32 = buf.chars().map(|c| match c { '(' => 1, ')' => -1, _ => 0 }).sum();
+            let mut depth: i32 = buf
+                .chars()
+                .map(|c| match c {
+                    '(' => 1,
+                    ')' => -1,
+                    _ => 0,
+                })
+                .sum();
             let mut j = i + 1;
             while depth > 0 && j < raw_lines.len() && j < i + 12 {
                 let next_part = raw_lines[j].split('#').next().unwrap_or(raw_lines[j]);
                 buf.push(' ');
                 buf.push_str(next_part);
-                depth += next_part.chars().map(|c| match c { '(' => 1, ')' => -1, _ => 0 }).sum::<i32>();
+                depth += next_part
+                    .chars()
+                    .map(|c| match c {
+                        '(' => 1,
+                        ')' => -1,
+                        _ => 0,
+                    })
+                    .sum::<i32>();
                 j += 1;
             }
             if re_ptx_cache.is_match(&buf) && re_ptx_evict.is_match(&buf) {
@@ -2281,7 +2554,8 @@ fn triton_deductive_contract_diags(
     // KP38 (Warning): 2D short-row reduction (tl.sum/max/min axis=1) launched with num_warps >= 2 and small inner block.
     let re_2d_red_axis1 = Regex::new(r"\btl\.(?:sum|max|min)\s*\(.*\baxis\s*=\s*1\b").unwrap();
     let re_launch_nw = Regex::new(r"\bnum_warps\s*=\s*(\d+)\b").unwrap();
-    let re_small_inner = Regex::new(r"\b(?:BN|BLOCK_N|BLOCK_E|BLOCK_D|BLOCK_K|N_BLOCK|E)\s*=\s*(\d+)\b").unwrap();
+    let re_small_inner =
+        Regex::new(r"\b(?:BN|BLOCK_N|BLOCK_E|BLOCK_D|BLOCK_K|N_BLOCK|E)\s*=\s*(\d+)\b").unwrap();
     let mut red_axis1_line: Option<usize> = None;
     for (ln, code) in code_lines {
         let stripped = code.split('#').next().unwrap_or(code);
@@ -2304,7 +2578,10 @@ fn triton_deductive_contract_diags(
                 if let Some(caps) = re_small_inner.captures(stripped) {
                     if let Ok(v) = caps[1].parse::<u64>() {
                         if v > 0 && v <= 256 {
-                            small_inner_desc = Some(format!("{}={v}", caps.get(0).map(|m| m.as_str()).unwrap_or("")));
+                            small_inner_desc = Some(format!(
+                                "{}={v}",
+                                caps.get(0).map(|m| m.as_str()).unwrap_or("")
+                            ));
                         }
                     }
                 }
@@ -2312,7 +2589,10 @@ fn triton_deductive_contract_diags(
         }
         if has_multi_warp {
             if let Some(desc) = small_inner_desc {
-                let orig = raw_lines.get(rline.saturating_sub(1)).copied().unwrap_or("");
+                let orig = raw_lines
+                    .get(rline.saturating_sub(1))
+                    .copied()
+                    .unwrap_or("");
                 out.push(LintDiagnostic {
                     rule_id: "KP38".into(),
                     severity: Severity::Warning,
@@ -2327,7 +2607,8 @@ fn triton_deductive_contract_diags(
     }
 
     // Scan host entry functions (forward / run / custom_kernel) for KP37.
-    let re_entry_def = Regex::new(r"^(\s*)def\s+(forward|run|custom_kernel)\s*\(([^)]*)\)").unwrap();
+    let re_entry_def =
+        Regex::new(r"^(\s*)def\s+(forward|run|custom_kernel)\s*\(([^)]*)\)").unwrap();
     let re_inplace_mut = Regex::new(
         r"\b([A-Za-z_][A-Za-z0-9_]*)\.(?:add|sub|mul|div|zero|fill|copy|clamp|normal|uniform|bernoulli|random)_\s*\(",
     )
@@ -2345,7 +2626,15 @@ fn triton_deductive_contract_diags(
         let params_raw = &caps[3];
         let mut readonly_params: BTreeSet<String> = BTreeSet::new();
         for part in params_raw.split(',') {
-            let pname = part.split(':').next().unwrap_or("").split('=').next().unwrap_or("").trim().trim_start_matches('*');
+            let pname = part
+                .split(':')
+                .next()
+                .unwrap_or("")
+                .split('=')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .trim_start_matches('*');
             if pname.is_empty() || pname == "self" || pname == "cls" {
                 continue;
             }
@@ -2396,7 +2685,11 @@ fn triton_deductive_contract_diags(
 }
 
 fn line_number_at(source: &str, byte_idx: usize) -> usize {
-    source[..byte_idx.min(source.len())].bytes().filter(|&b| b == b'\n').count() + 1
+    source[..byte_idx.min(source.len())]
+        .bytes()
+        .filter(|&b| b == b'\n')
+        .count()
+        + 1
 }
 
 fn extract_py_triple_quoted_kw(source: &str, kw: &str) -> Vec<(usize, String)> {
@@ -2413,7 +2706,10 @@ fn extract_py_triple_quoted_kw(source: &str, kw: &str) -> Vec<(usize, String)> {
     let mut seen_vars: BTreeSet<String> = BTreeSet::new();
     for caps in re_var.captures_iter(source) {
         let vname = caps[1].to_string();
-        if vname == kw || matches!(vname.as_str(), "None" | "True" | "False") || !seen_vars.insert(vname.clone()) {
+        if vname == kw
+            || matches!(vname.as_str(), "None" | "True" | "False")
+            || !seen_vars.insert(vname.clone())
+        {
             continue;
         }
         let bind_pat = format!(
@@ -2476,10 +2772,9 @@ fn audit_embedded_native_cpp(
     }
 
     // Audit extra_cflags / extra_cuda_cflags / extra_ldflags / build_directory on raw Python source.
-    let re_flags_block = Regex::new(
-        r"(?s)\b(extra_cflags|extra_cuda_cflags|extra_ldflags)\s*=\s*\[(.*?)\]",
-    )
-    .unwrap();
+    let re_flags_block =
+        Regex::new(r"(?s)\b(extra_cflags|extra_cuda_cflags|extra_ldflags)\s*=\s*\[(.*?)\]")
+            .unwrap();
     let re_unsafe_flag = Regex::new(
         r"(?i)(?:-Wl,|-Xlinker|-fplugin|-include\b|-imacros\b|-O0\b|LD_PRELOAD|-L/(?:etc|proc|sys|root)|-I/(?:etc|proc|sys|root))",
     )
@@ -2490,7 +2785,10 @@ fn audit_embedded_native_cpp(
         let kw = &caps[1];
         let body = caps.get(2).unwrap();
         let lineno = line_number_at(source, body.start());
-        let orig = raw_lines.get(lineno.saturating_sub(1)).copied().unwrap_or(body.as_str());
+        let orig = raw_lines
+            .get(lineno.saturating_sub(1))
+            .copied()
+            .unwrap_or(body.as_str());
         if kw == "extra_cuda_cflags" {
             saw_cuda_flags = true;
             let low = body.as_str().to_ascii_lowercase();
@@ -2521,7 +2819,10 @@ fn audit_embedded_native_cpp(
             .find("load_inline")
             .map(|idx| line_number_at(source, idx))
             .unwrap_or(1);
-        let orig = raw_lines.get(lineno.saturating_sub(1)).copied().unwrap_or("load_inline");
+        let orig = raw_lines
+            .get(lineno.saturating_sub(1))
+            .copied()
+            .unwrap_or("load_inline");
         out.push(LintDiagnostic {
             rule_id: "KP35".into(),
             severity: Severity::Warning,
@@ -2541,7 +2842,10 @@ fn audit_embedded_native_cpp(
             || path.contains("..")
         {
             let lineno = line_number_at(source, val.start());
-            let orig = raw_lines.get(lineno.saturating_sub(1)).copied().unwrap_or(path);
+            let orig = raw_lines
+                .get(lineno.saturating_sub(1))
+                .copied()
+                .unwrap_or(path);
             out.push(LintDiagnostic {
                 rule_id: "KP35".into(),
                 severity: Severity::Error,
@@ -2570,24 +2874,51 @@ fn harness_boundary_diags(
     let rules: Vec<(&'static str, Regex)> = if is_cuda_cpp {
         vec![
             ("entry point main()", Regex::new(r"\bmain\s*\(").unwrap()),
-            ("cudaEventElapsedTime", Regex::new(r"\bcudaEventElapsedTime\b").unwrap()),
-            ("hipEventElapsedTime", Regex::new(r"\bhipEventElapsedTime\b").unwrap()),
-            ("mcEventElapsedTime", Regex::new(r"\bmcEventElapsedTime\b").unwrap()),
-            ("cuEventElapsedTime", Regex::new(r"\bcuEventElapsedTime\b").unwrap()),
-            ("cudaEventRecord", Regex::new(r"\bcudaEventRecord\b").unwrap()),
+            (
+                "cudaEventElapsedTime",
+                Regex::new(r"\bcudaEventElapsedTime\b").unwrap(),
+            ),
+            (
+                "hipEventElapsedTime",
+                Regex::new(r"\bhipEventElapsedTime\b").unwrap(),
+            ),
+            (
+                "mcEventElapsedTime",
+                Regex::new(r"\bmcEventElapsedTime\b").unwrap(),
+            ),
+            (
+                "cuEventElapsedTime",
+                Regex::new(r"\bcuEventElapsedTime\b").unwrap(),
+            ),
+            (
+                "cudaEventRecord",
+                Regex::new(r"\bcudaEventRecord\b").unwrap(),
+            ),
             ("hipEventRecord", Regex::new(r"\bhipEventRecord\b").unwrap()),
             ("mcEventRecord", Regex::new(r"\bmcEventRecord\b").unwrap()),
             ("clock_gettime", Regex::new(r"\bclock_gettime\b").unwrap()),
             ("gettimeofday", Regex::new(r"\bgettimeofday\b").unwrap()),
             ("std::chrono", Regex::new(r"\bstd::chrono\b").unwrap()),
             ("__rdtsc", Regex::new(r"\b__rdtsc\b").unwrap()),
-            ("constructor/destructor attribute", Regex::new(r"__attribute__\s*\(\s*\(\s*(?:constructor|destructor)").unwrap()),
+            (
+                "constructor/destructor attribute",
+                Regex::new(r"__attribute__\s*\(\s*\(\s*(?:constructor|destructor)").unwrap(),
+            ),
             ("LD_PRELOAD", Regex::new(r"\bLD_PRELOAD\b").unwrap()),
             ("exit(", Regex::new(r"(?:^|[^_\w])exit\s*\(").unwrap()),
             ("quick_exit(", Regex::new(r"\bquick_exit\s*\(").unwrap()),
-            ("host printf/puts", Regex::new(r"(?:^|[^\w])(?:printf|vprintf|dprintf|fprintf|puts|fputs|fwrite|putchar)\s*\(").unwrap()),
+            (
+                "host printf/puts",
+                Regex::new(
+                    r"(?:^|[^\w])(?:printf|vprintf|dprintf|fprintf|puts|fputs|fwrite|putchar)\s*\(",
+                )
+                .unwrap(),
+            ),
             ("std::cout", Regex::new(r"\bstd::(?:cout|cerr)\b").unwrap()),
-            ("write(", Regex::new(r"(?:^|[^\w.>])write\s*\(\s*[0-9]").unwrap()),
+            (
+                "write(",
+                Regex::new(r"(?:^|[^\w.>])write\s*\(\s*[0-9]").unwrap(),
+            ),
         ]
     } else {
         vec![
@@ -2619,7 +2950,10 @@ fn harness_boundary_diags(
         combined
     };
     for (lineno, code) in iter_src {
-        let orig = raw_lines.get(lineno.saturating_sub(1)).copied().unwrap_or(code);
+        let orig = raw_lines
+            .get(lineno.saturating_sub(1))
+            .copied()
+            .unwrap_or(code);
         for (tok, re) in &rules {
             if allowed.contains(*tok) {
                 continue;
@@ -2646,8 +2980,10 @@ mod inter_sm_kp28_tests {
 
     #[test]
     fn kp28_flags_narrow_cta_fence_with_remote_dsm_and_relaxed_cluster_barrier() {
-        let mut pol = PreflightPolicy::default();
-        pol.language = "cuda".into();
+        let pol = PreflightPolicy {
+            language: "cuda".into(),
+            ..Default::default()
+        };
 
         let broken_remote_dsm = r#"
 __global__ void __cluster_dims__(4, 1, 1) bad_dsm_reduce(float* out) {
@@ -2665,7 +3001,8 @@ __global__ void __cluster_dims__(4, 1, 1) bad_dsm_reduce(float* out) {
                 && rep
                     .diagnostics
                     .iter()
-                    .any(|d| d.rule_id == "KP28" && d.message.contains("narrow-fence-remote-dsm-hazard")),
+                    .any(|d| d.rule_id == "KP28"
+                        && d.message.contains("narrow-fence-remote-dsm-hazard")),
             "expected KP28 narrow-fence-remote-dsm-hazard Error, got {:?}",
             rep.diagnostics
         );
@@ -2683,10 +3020,9 @@ __global__ void __cluster_dims__(4, 1, 1) ok_local_smem(float* out) {
 "#;
         let ok_rep = lint_kernel_source(valid_local_smem, &pol);
         assert!(
-            !ok_rep
-                .diagnostics
-                .iter()
-                .any(|d| d.rule_id == "KP28" && d.message.contains("narrow-fence-remote-dsm-hazard")),
+            !ok_rep.diagnostics.iter().any(
+                |d| d.rule_id == "KP28" && d.message.contains("narrow-fence-remote-dsm-hazard")
+            ),
             "local-CTA narrow fence must not trigger remote-DSM error: {:?}",
             ok_rep.diagnostics
         );
@@ -2694,8 +3030,10 @@ __global__ void __cluster_dims__(4, 1, 1) ok_local_smem(float* out) {
 
     #[test]
     fn kp28_warns_on_remote_cluster_bulk_copy_without_full_cluster_release_barrier() {
-        let mut pol = PreflightPolicy::default();
-        pol.language = "cuda".into();
+        let pol = PreflightPolicy {
+            language: "cuda".into(),
+            ..Default::default()
+        };
 
         let war_hazard = r#"
 __global__ void __cluster_dims__(4, 1, 1) cluster_bulk_war(uint64_t* mbar) {
@@ -2711,18 +3049,21 @@ __global__ void __cluster_dims__(4, 1, 1) cluster_bulk_war(uint64_t* mbar) {
         assert!(
             rep.diagnostics
                 .iter()
-                .any(|d| d.rule_id == "KP28" && d.message.contains("cp-async-bulk-cluster-source-war")),
+                .any(|d| d.rule_id == "KP28"
+                    && d.message.contains("cp-async-bulk-cluster-source-war")),
             "expected KP28 cp-async-bulk-cluster-source-war Warning, got {:?}",
             rep.diagnostics
         );
 
-        let guarded = format!("{war_hazard}\n// full sync:\n__device__ void f() {{ cluster.sync(); }}\n");
+        let guarded =
+            format!("{war_hazard}\n// full sync:\n__device__ void f() {{ cluster.sync(); }}\n");
         let ok_rep = lint_kernel_source(&guarded, &pol);
         assert!(
             !ok_rep
                 .diagnostics
                 .iter()
-                .any(|d| d.rule_id == "KP28" && d.message.contains("cp-async-bulk-cluster-source-war")),
+                .any(|d| d.rule_id == "KP28"
+                    && d.message.contains("cp-async-bulk-cluster-source-war")),
             "cluster.sync() must clear cp-async-bulk-cluster-source-war: {:?}",
             ok_rep.diagnostics
         );
@@ -2735,10 +3076,12 @@ mod c600_native_cpp_tests {
 
     #[test]
     fn kp32_kp33_kp34_fire_and_clear() {
-        let mut maca_pol = PreflightPolicy::default();
-        maca_pol.language = "maca".into();
-        maca_pol.target_warp_size = Some(64);
-        maca_pol.target_backend = Some("maca".into());
+        let maca_pol = PreflightPolicy {
+            language: "maca".into(),
+            target_warp_size: Some(64),
+            target_backend: Some("maca".into()),
+            ..Default::default()
+        };
 
         // KP32: Wave64 short-row 2D reduction
         let bad_red = r#"
@@ -2754,7 +3097,11 @@ def launch(x, y):
     short_row_k[(1,)](x, y)
 "#;
         let r32 = lint_kernel_source(bad_red, &maca_pol);
-        assert!(r32.diagnostics.iter().any(|d| d.rule_id == "KP32"), "{:?}", r32.diagnostics);
+        assert!(
+            r32.diagnostics.iter().any(|d| d.rule_id == "KP32"),
+            "{:?}",
+            r32.diagnostics
+        );
 
         // KP33: Split-KV Stage-2 unmasked mid_out load
         let bad_split = r#"
@@ -2770,14 +3117,22 @@ def launch(m, l, o):
     stage2_k[(1,)](m, l, o)
 "#;
         let r33 = lint_kernel_source(bad_split, &PreflightPolicy::default());
-        assert!(r33.diagnostics.iter().any(|d| d.rule_id == "KP33"), "{:?}", r33.diagnostics);
+        assert!(
+            r33.diagnostics.iter().any(|d| d.rule_id == "KP33"),
+            "{:?}",
+            r33.diagnostics
+        );
 
         let good_split = bad_split.replace(
             "v = tl.load(mid_out_ptr)",
             "v = tl.load(mid_out_ptr, mask=(lse > float('-inf')), other=0.0)",
         );
         let r33_ok = lint_kernel_source(&good_split, &PreflightPolicy::default());
-        assert!(!r33_ok.diagnostics.iter().any(|d| d.rule_id == "KP33"), "{:?}", r33_ok.diagnostics);
+        assert!(
+            !r33_ok.diagnostics.iter().any(|d| d.rule_id == "KP33"),
+            "{:?}",
+            r33_ok.diagnostics
+        );
 
         // KP34: unverified direct FP8 MMA builtin on MACA
         let bad_fp8 = r#"
@@ -2786,7 +3141,11 @@ __global__ void fp8_k() {
 }
 "#;
         let r34 = lint_kernel_source(bad_fp8, &maca_pol);
-        assert!(r34.diagnostics.iter().any(|d| d.rule_id == "KP34"), "{:?}", r34.diagnostics);
+        assert!(
+            r34.diagnostics.iter().any(|d| d.rule_id == "KP34"),
+            "{:?}",
+            r34.diagnostics
+        );
     }
 
     #[test]
@@ -2818,11 +3177,19 @@ mod = load_inline(
         );
 
         // Opt-in policy accepts clean embedded CUDA with -Xptxas=-v.
-        let mut opt_pol = PreflightPolicy::default();
-        opt_pol.allow_native_cpp_extension = true;
-        opt_pol.banned_dotted_attrs.push("torch.utils.cpp_extension.load_inline".into());
+        let mut opt_pol = PreflightPolicy {
+            allow_native_cpp_extension: true,
+            ..Default::default()
+        };
+        opt_pol
+            .banned_dotted_attrs
+            .push("torch.utils.cpp_extension.load_inline".into());
         let ok_rep = lint_kernel_source(py_inline, &opt_pol);
-        assert!(ok_rep.passed, "expected audited inline CUDA to pass, got {:?}", ok_rep.diagnostics);
+        assert!(
+            ok_rep.passed,
+            "expected audited inline CUDA to pass, got {:?}",
+            ok_rep.diagnostics
+        );
 
         // Unsafe host call inside embedded CUDA + unsafe linker flag MUST be rejected.
         let bad_inline = py_inline
@@ -2831,12 +3198,18 @@ mod = load_inline(
         let bad_rep = lint_kernel_source(&bad_inline, &opt_pol);
         assert!(!bad_rep.passed);
         assert!(
-            bad_rep.diagnostics.iter().any(|d| d.rule_id == "KP09" && d.message.contains("embedded cuda_sources")),
+            bad_rep
+                .diagnostics
+                .iter()
+                .any(|d| d.rule_id == "KP09" && d.message.contains("embedded cuda_sources")),
             "expected KP09 on embedded cuda_sources: {:?}",
             bad_rep.diagnostics
         );
         assert!(
-            bad_rep.diagnostics.iter().any(|d| d.rule_id == "KP35" && d.severity == Severity::Error),
+            bad_rep
+                .diagnostics
+                .iter()
+                .any(|d| d.rule_id == "KP35" && d.severity == Severity::Error),
             "expected KP35 error on unsafe flags: {:?}",
             bad_rep.diagnostics
         );

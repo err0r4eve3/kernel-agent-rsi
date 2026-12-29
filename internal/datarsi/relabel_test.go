@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
@@ -203,4 +204,6 @@ func TestCardsNeedMeasuredEvidenceFromTheirHardware(t *testing.T) {
 	}
 }
 
-func contains(s, sub string) bool { return containsFold(s, sub) }
+func contains(s, sub string) bool {
+	return strings.Contains(strings.ToLower(s), strings.ToLower(sub))
+}

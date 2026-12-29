@@ -177,12 +177,10 @@ pub fn parse_sanitizer_output(output: &str) -> SanitizerReport {
         }
     }
 
-    let inferred = summary_count.unwrap_or_else(|| {
-        if cats.is_empty() {
-            0
-        } else {
-            cats.len() as u64
-        }
+    let inferred = summary_count.unwrap_or(if cats.is_empty() {
+        0
+    } else {
+        cats.len() as u64
     });
     let passed = inferred == 0 && cats.is_empty();
     SanitizerReport {
@@ -339,7 +337,8 @@ pub fn parse_compiler_diag(stderr: &str, max_errors: usize) -> CompilerDiagRepor
     let ptxas = parse_ptxas_output(stderr);
 
     let re_diag =
-        Regex::new(r"^(?:([^:\s][^:]*):(\d+):(?:(\d+):)?\s*)?(fatal error|error):\s*(.+)$").unwrap();
+        Regex::new(r"^(?:([^:\s][^:]*):(\d+):(?:(\d+):)?\s*)?(fatal error|error):\s*(.+)$")
+            .unwrap();
     let re_fn_props =
         Regex::new(r"(?i)function\s+properties\s+for\s+['`]?([A-Za-z0-9_:$<>]+)['`]?").unwrap();
     let re_fn_hdr =
@@ -348,9 +347,12 @@ pub fn parse_compiler_diag(stderr: &str, max_errors: usize) -> CompilerDiagRepor
     let re_ptxas_used = Regex::new(r"\bUsed\s+\d+\s+registers\b").unwrap();
     let re_used_mt = Regex::new(r"(?i)\bUsed\s+(\d+)\s+MTregisters?\b").unwrap();
     let re_used_st = Regex::new(r"(?i)\b(\d+)\s+STregisters?\b").unwrap();
-    let re_vgpr = Regex::new(r"(?i)\b(?:vgpr[s]?|mt(?:reg(?:isters?)?)?|registers?)\s*[:=]?\s*(\d+)\b").unwrap();
+    let re_vgpr =
+        Regex::new(r"(?i)\b(?:vgpr[s]?|mt(?:reg(?:isters?)?)?|registers?)\s*[:=]?\s*(\d+)\b")
+            .unwrap();
     let re_mt_short = Regex::new(r"\b(\d+)\s+MT\b").unwrap();
-    let re_sgpr = Regex::new(r"(?i)\b(?:sgpr[s]?|st(?:reg(?:isters?)?)?)\s*[:=]?\s*(\d+)\b").unwrap();
+    let re_sgpr =
+        Regex::new(r"(?i)\b(?:sgpr[s]?|st(?:reg(?:isters?)?)?)\s*[:=]?\s*(\d+)\b").unwrap();
     let re_st_short = Regex::new(r"\b(\d+)\s+ST\b").unwrap();
     let re_agpr = Regex::new(r"(?i)\bagpr[s]?\s*[:=]?\s*(\d+)\b").unwrap();
     let re_lds = Regex::new(
@@ -365,7 +367,10 @@ pub fn parse_compiler_diag(stderr: &str, max_errors: usize) -> CompilerDiagRepor
     let re_spill_stores = Regex::new(r"(?i)(\d+)\s+bytes?\s+spill\s+stores?").unwrap();
     let re_spill_loads = Regex::new(r"(?i)(\d+)\s+bytes?\s+spill\s+loads?").unwrap();
     let re_stack_frame = Regex::new(r"(?i)(\d+)\s+bytes?\s+stack\s+frame").unwrap();
-    let re_scratch = Regex::new(r"(?i)\b(?:scratch|lmem|spill(?:\s+(?:stores?|loads?|bytes?))?)\s*[:=]?\s*(\d+)\b").unwrap();
+    let re_scratch = Regex::new(
+        r"(?i)\b(?:scratch|lmem|spill(?:\s+(?:stores?|loads?|bytes?))?)\s*[:=]?\s*(\d+)\b",
+    )
+    .unwrap();
     // ROCm .amdgpu_metadata YAML / llvm-readelf --notes fields.
     let re_amd_name = Regex::new(r"^\.?name\s*:\s*'?([^'\s]+)'?$").unwrap();
     let re_amd_vgpr = Regex::new(r"^\.?vgpr_count\s*:\s*(\d+)").unwrap();
@@ -458,9 +463,13 @@ pub fn parse_compiler_diag(stderr: &str, max_errors: usize) -> CompilerDiagRepor
             cur_name = Some(c[1].to_string());
             continue;
         }
-        if amd_line.starts_with('.') || amd_low.starts_with("vgpr_count:") || amd_low.starts_with("sgpr_count:")
-            || amd_low.starts_with("agpr_count:") || amd_low.starts_with("vgpr_spill_count:")
-            || amd_low.starts_with("group_segment_fixed_size:") || amd_low.starts_with("private_segment_fixed_size:")
+        if amd_line.starts_with('.')
+            || amd_low.starts_with("vgpr_count:")
+            || amd_low.starts_with("sgpr_count:")
+            || amd_low.starts_with("agpr_count:")
+            || amd_low.starts_with("vgpr_spill_count:")
+            || amd_low.starts_with("group_segment_fixed_size:")
+            || amd_low.starts_with("private_segment_fixed_size:")
         {
             let mut matched_amd = false;
             fn ensure_amd<'a>(
@@ -480,7 +489,8 @@ pub fn parse_compiler_diag(stderr: &str, max_errors: usize) -> CompilerDiagRepor
             }
             if let Some(c) = re_amd_vgpr.captures(amd_line) {
                 if let Ok(v) = c[1].parse::<u64>() {
-                    ensure_amd(&mut amd_cur, &cur_name, generic_resources.len()).registers_per_thread = Some(v);
+                    ensure_amd(&mut amd_cur, &cur_name, generic_resources.len())
+                        .registers_per_thread = Some(v);
                     matched_amd = true;
                 }
             } else if let Some(c) = re_amd_sgpr.captures(amd_line) {
@@ -553,13 +563,18 @@ pub fn parse_compiler_diag(stderr: &str, max_errors: usize) -> CompilerDiagRepor
                 .or_else(|| re_sgpr.captures(line))
                 .or_else(|| re_st_short.captures(line))
                 .and_then(|c| c[1].parse::<u64>().ok());
-            let agprs = re_agpr.captures(line).and_then(|c| c[1].parse::<u64>().ok());
+            let agprs = re_agpr
+                .captures(line)
+                .and_then(|c| c[1].parse::<u64>().ok());
             let smem = re_lds
                 .captures(line)
                 .or_else(|| re_shared_after_num.captures(line))
                 .and_then(|c| {
                     let v = c[1].parse::<u64>().ok()?;
-                    let unit = c.get(2).map(|m| m.as_str().to_ascii_lowercase()).unwrap_or_default();
+                    let unit = c
+                        .get(2)
+                        .map(|m| m.as_str().to_ascii_lowercase())
+                        .unwrap_or_default();
                     if unit == "kb" || unit == "kib" {
                         Some(v.saturating_mul(1024))
                     } else {
@@ -644,7 +659,10 @@ pub fn parse_compiler_diag(stderr: &str, max_errors: usize) -> CompilerDiagRepor
             }
         }
         if let Some(caps) = re_diag.captures(line) {
-            let file = caps.get(1).map(|m| m.as_str().to_string()).unwrap_or_default();
+            let file = caps
+                .get(1)
+                .map(|m| m.as_str().to_string())
+                .unwrap_or_default();
             let lineno = caps
                 .get(2)
                 .and_then(|m| m.as_str().parse::<usize>().ok())
@@ -703,7 +721,10 @@ pub fn parse_compiler_diag(stderr: &str, max_errors: usize) -> CompilerDiagRepor
         digest_lines.push(format!(
             "resource_warning: register spill detected (ptxas_spill={}B, generic_spills={})",
             ptxas.total_spill_bytes,
-            generic_resources.iter().filter(|r| r.spill_bytes > 0).count()
+            generic_resources
+                .iter()
+                .filter(|r| r.spill_bytes > 0)
+                .count()
         ));
     }
     if let Some(mr) = max_regs {
@@ -762,12 +783,22 @@ pub struct ResourceDiffReport {
 
 fn summarize_resources(rep: &CompilerDiagReport) -> (Option<u64>, u64, u64) {
     let regs = rep.max_registers_per_thread;
-    let mut smem = rep.ptxas.kernels.iter().map(|k| k.smem_bytes).max().unwrap_or(0);
+    let mut smem = rep
+        .ptxas
+        .kernels
+        .iter()
+        .map(|k| k.smem_bytes)
+        .max()
+        .unwrap_or(0);
     for g in &rep.generic_resources {
         smem = smem.max(g.smem_bytes);
     }
     let spill = rep.ptxas.total_spill_bytes
-        + rep.generic_resources.iter().map(|g| g.spill_bytes).sum::<u64>();
+        + rep
+            .generic_resources
+            .iter()
+            .map(|g| g.spill_bytes)
+            .sum::<u64>();
     (regs, smem, spill)
 }
 
@@ -988,7 +1019,9 @@ pub fn diagnose_numerical_failure(req: &NumericalDiagRequest) -> NumericalDiagRe
                     .map(|(_, e)| *e)
                     .sum::<f64>()
                     / 31.0;
-                if warp64_skew || half_skew || (stride32_err > 1e-2 && stride32_err > other_err * 5.0)
+                if warp64_skew
+                    || half_skew
+                    || (stride32_err > 1e-2 && stride32_err > other_err * 5.0)
                 {
                     return NumericalDiagReport {
                         category: "WARP_OR_SPLIT_REDUCTION_ERROR".into(),
@@ -1025,7 +1058,8 @@ pub fn diagnose_numerical_failure(req: &NumericalDiagRequest) -> NumericalDiagRe
                     ),
                     hints: vec![
                         "Keep online-softmax running max/sum and MMA accumulators in FP32".into(),
-                        "Verify FP8/BF16 dequantization block-scale alignment and rounding mode".into(),
+                        "Verify FP8/BF16 dequantization block-scale alignment and rounding mode"
+                            .into(),
                     ],
                 };
             }
@@ -1050,9 +1084,7 @@ pub fn diagnose_numerical_failure(req: &NumericalDiagRequest) -> NumericalDiagRe
             category: "ALL_ZERO_OUTPUT".into(),
             confidence: "medium".into(),
             summary: "check stderr reports all-zero output".into(),
-            hints: vec![
-                "Verify launch grid bounds and output writeback index".into(),
-            ],
+            hints: vec!["Verify launch grid bounds and output writeback index".into()],
         };
     }
     if low.contains("norm_ratio") || low.contains("scale") {
@@ -1061,21 +1093,32 @@ pub fn diagnose_numerical_failure(req: &NumericalDiagRequest) -> NumericalDiagRe
             confidence: "medium".into(),
             summary: "check stderr reports scale/norm ratio drift".into(),
             hints: vec![
-                "Check 1/sqrt(d) scaling, LOG2E factor for exp2f, and Split-KV LSE rescaling".into(),
+                "Check 1/sqrt(d) scaling, LOG2E factor for exp2f, and Split-KV LSE rescaling"
+                    .into(),
             ],
         };
     }
-    if low.contains("tail") || low.contains("boundary") || low.contains("oob") || low.contains("out of range") {
+    if low.contains("tail")
+        || low.contains("boundary")
+        || low.contains("oob")
+        || low.contains("out of range")
+    {
         return NumericalDiagReport {
             category: "BOUNDARY_TAIL_ERROR".into(),
             confidence: "medium".into(),
             summary: "check stderr indicates boundary/tail indexing mismatch".into(),
             hints: vec![
-                "Check non-multiple-of-BLOCK_N tail guard and causal/sparse -1 sentinel mask".into(),
+                "Check non-multiple-of-BLOCK_N tail guard and causal/sparse -1 sentinel mask"
+                    .into(),
             ],
         };
     }
-    if low.contains("lse") || low.contains("split") || low.contains("warp") || low.contains("shuffle") || low.contains("reduction") {
+    if low.contains("lse")
+        || low.contains("split")
+        || low.contains("warp")
+        || low.contains("shuffle")
+        || low.contains("reduction")
+    {
         return NumericalDiagReport {
             category: "WARP_OR_SPLIT_REDUCTION_ERROR".into(),
             confidence: "medium".into(),
@@ -1191,7 +1234,8 @@ fn detect_ir_format(ir_text: &str, hint: Option<&str>) -> String {
     let low = ir_text.to_ascii_lowercase();
     let re_sass = Regex::new(r"\b(?:FFMA|HMMA|IMAD|LDG\.|LDS\.|STG\.|BAR\.SYNC)\b").unwrap();
     let re_amd_pure = Regex::new(r"\b(?:v_(?:add|sub|mul|fma|xor|and|or|min|max|mov|lshl|lshr)_|s_(?:add|mul|mov|and|or|endpgm))").unwrap();
-    let re_rvv = Regex::new(r"\b(?:vsetvli|vle\d+\.v|vse\d+\.v|vmin\.vv|vxor\.vv|vns\d+)\b").unwrap();
+    let re_rvv =
+        Regex::new(r"\b(?:vsetvli|vle\d+\.v|vse\d+\.v|vmin\.vv|vxor\.vv|vns\d+)\b").unwrap();
     if low.contains("__builtin_mxc_")
         || low.contains("mxc_mma")
         || low.contains("arrive_gvmcnt")
@@ -1207,9 +1251,15 @@ fn detect_ir_format(ir_text: &str, hint: Option<&str>) -> String {
         || (low.contains("snop 0") && low.contains("wsm"))
     {
         "maca_asm".into()
-    } else if ir_text.contains(".visible .entry") || ir_text.contains("ld.global") || ir_text.contains("bar.sync") {
+    } else if ir_text.contains(".visible .entry")
+        || ir_text.contains("ld.global")
+        || ir_text.contains("bar.sync")
+    {
         "ptx".into()
-    } else if ir_text.contains("tt.load") || ir_text.contains("tt.store") || ir_text.contains("triton_gpu") {
+    } else if ir_text.contains("tt.load")
+        || ir_text.contains("tt.store")
+        || ir_text.contains("triton_gpu")
+    {
         "ttgir".into()
     } else if ir_text.contains("v_mfma_")
         || ir_text.contains("global_load_")
@@ -1304,26 +1354,54 @@ fn classify_ir_unit(low: &str, format: &str) -> IrUnit {
         return IrUnit::Sync;
     }
     if format == "ptx" {
-        if low.starts_with("ld.global") || low.starts_with("ld.shared") || low.starts_with("ld.local") || low.starts_with("cp.async") {
+        if low.starts_with("ld.global")
+            || low.starts_with("ld.shared")
+            || low.starts_with("ld.local")
+            || low.starts_with("cp.async")
+        {
             return IrUnit::MemLoad;
         }
-        if low.starts_with("st.global") || low.starts_with("st.shared") || low.starts_with("st.local") {
+        if low.starts_with("st.global")
+            || low.starts_with("st.shared")
+            || low.starts_with("st.local")
+        {
             return IrUnit::MemStore;
         }
         if low.starts_with("mma.") || low.starts_with("wmma.") || low.starts_with("wgmma.") {
             return IrUnit::ComputeMma;
         }
-        if low.starts_with("xor.") || low.starts_with("and.") || low.starts_with("or.") || low.starts_with("not.")
-            || low.starts_with("ex2.") || low.starts_with("rcp.") || low.starts_with("rsqrt.") || low.starts_with("sin.") || low.starts_with("cos.")
+        if low.starts_with("xor.")
+            || low.starts_with("and.")
+            || low.starts_with("or.")
+            || low.starts_with("not.")
+            || low.starts_with("ex2.")
+            || low.starts_with("rcp.")
+            || low.starts_with("rsqrt.")
+            || low.starts_with("sin.")
+            || low.starts_with("cos.")
         {
             return IrUnit::ComputeBitSfu;
         }
-        if low.starts_with("fma.") || low.starts_with("add.f") || low.starts_with("mul.f") || low.starts_with("min.") || low.starts_with("max.") {
+        if low.starts_with("fma.")
+            || low.starts_with("add.f")
+            || low.starts_with("mul.f")
+            || low.starts_with("min.")
+            || low.starts_with("max.")
+        {
             return IrUnit::ComputeValu;
         }
-        if low.starts_with("add.s") || low.starts_with("add.u") || low.starts_with("mad.lo") || low.starts_with("mul.lo")
-            || low.starts_with("shl.") || low.starts_with("shr.") || low.starts_with("setp.") || low.starts_with("selp.")
-            || low.starts_with("mov.u") || low.starts_with("mov.s") || low.starts_with("lea") || low.starts_with("bra ")
+        if low.starts_with("add.s")
+            || low.starts_with("add.u")
+            || low.starts_with("mad.lo")
+            || low.starts_with("mul.lo")
+            || low.starts_with("shl.")
+            || low.starts_with("shr.")
+            || low.starts_with("setp.")
+            || low.starts_with("selp.")
+            || low.starts_with("mov.u")
+            || low.starts_with("mov.s")
+            || low.starts_with("lea")
+            || low.starts_with("bra ")
         {
             return IrUnit::ScalarAddr;
         }
@@ -1374,26 +1452,50 @@ fn classify_ir_unit(low: &str, format: &str) -> IrUnit {
         {
             return IrUnit::ComputeBitSfu;
         }
-        if low.starts_with("v_") || low.contains("fadd") || low.contains("fmul") || low.contains("fma") || low.contains("cvt") {
+        if low.starts_with("v_")
+            || low.contains("fadd")
+            || low.contains("fmul")
+            || low.contains("fma")
+            || low.contains("cvt")
+        {
             return IrUnit::ComputeValu;
         }
-        if low.starts_with("s_") || low.starts_with("mov") || low.starts_with("add") || low.starts_with("mad") || low.starts_with("shl") || low.starts_with("shr") {
+        if low.starts_with("s_")
+            || low.starts_with("mov")
+            || low.starts_with("add")
+            || low.starts_with("mad")
+            || low.starts_with("shl")
+            || low.starts_with("shr")
+        {
             return IrUnit::ScalarAddr;
         }
         return IrUnit::Other;
     }
     if format == "amdgcn" {
-        if low.starts_with("global_load") || low.starts_with("buffer_load") || low.starts_with("ds_read") || low.starts_with("flat_load") {
+        if low.starts_with("global_load")
+            || low.starts_with("buffer_load")
+            || low.starts_with("ds_read")
+            || low.starts_with("flat_load")
+        {
             return IrUnit::MemLoad;
         }
-        if low.starts_with("global_store") || low.starts_with("buffer_store") || low.starts_with("ds_write") || low.starts_with("flat_store") {
+        if low.starts_with("global_store")
+            || low.starts_with("buffer_store")
+            || low.starts_with("ds_write")
+            || low.starts_with("flat_store")
+        {
             return IrUnit::MemStore;
         }
         if low.starts_with("v_mfma") || low.starts_with("v_wmma") {
             return IrUnit::ComputeMma;
         }
-        if low.starts_with("v_xor") || low.starts_with("v_and") || low.starts_with("v_or") || low.starts_with("v_exp")
-            || low.starts_with("v_rcp") || low.starts_with("v_rsq") || low.starts_with("v_log")
+        if low.starts_with("v_xor")
+            || low.starts_with("v_and")
+            || low.starts_with("v_or")
+            || low.starts_with("v_exp")
+            || low.starts_with("v_rcp")
+            || low.starts_with("v_rsq")
+            || low.starts_with("v_log")
         {
             return IrUnit::ComputeBitSfu;
         }
@@ -1415,31 +1517,63 @@ fn classify_ir_unit(low: &str, format: &str) -> IrUnit {
         if low.starts_with("hmma") || low.starts_with("mma") || low.starts_with("imma") {
             return IrUnit::ComputeMma;
         }
-        if low.starts_with("lop3") || low.starts_with("mufu") || low.starts_with("shfl") || low.starts_with("xor") {
+        if low.starts_with("lop3")
+            || low.starts_with("mufu")
+            || low.starts_with("shfl")
+            || low.starts_with("xor")
+        {
             return IrUnit::ComputeBitSfu;
         }
-        if low.starts_with("ffma") || low.starts_with("fadd") || low.starts_with("fmul") || low.starts_with("fmnmx") {
+        if low.starts_with("ffma")
+            || low.starts_with("fadd")
+            || low.starts_with("fmul")
+            || low.starts_with("fmnmx")
+        {
             return IrUnit::ComputeValu;
         }
-        if low.starts_with("imad") || low.starts_with("iadd") || low.starts_with("lea") || low.starts_with("mov") || low.starts_with("bra") {
+        if low.starts_with("imad")
+            || low.starts_with("iadd")
+            || low.starts_with("lea")
+            || low.starts_with("mov")
+            || low.starts_with("bra")
+        {
             return IrUnit::ScalarAddr;
         }
         return IrUnit::Other;
     }
     if format == "riscv-v" {
-        if low.starts_with("vle") || low.starts_with("vlse") || low.starts_with("vluxei") || low.starts_with("vload") {
+        if low.starts_with("vle")
+            || low.starts_with("vlse")
+            || low.starts_with("vluxei")
+            || low.starts_with("vload")
+        {
             return IrUnit::MemLoad;
         }
-        if low.starts_with("vse") || low.starts_with("vsse") || low.starts_with("vsuxei") || low.starts_with("vstore") {
+        if low.starts_with("vse")
+            || low.starts_with("vsse")
+            || low.starts_with("vsuxei")
+            || low.starts_with("vstore")
+        {
             return IrUnit::MemStore;
         }
-        if low.starts_with("vxor") || low.starts_with("vand") || low.starts_with("vor") || low.starts_with("vnot") || low.starts_with("vsrl") || low.starts_with("vsll") {
+        if low.starts_with("vxor")
+            || low.starts_with("vand")
+            || low.starts_with("vor")
+            || low.starts_with("vnot")
+            || low.starts_with("vsrl")
+            || low.starts_with("vsll")
+        {
             return IrUnit::ComputeBitSfu;
         }
         if low.starts_with("v") && !low.starts_with("vset") {
             return IrUnit::ComputeValu;
         }
-        if low.starts_with("add") || low.starts_with("addi") || low.starts_with("slli") || low.starts_with("mul") || low.starts_with("vset") {
+        if low.starts_with("add")
+            || low.starts_with("addi")
+            || low.starts_with("slli")
+            || low.starts_with("mul")
+            || low.starts_with("vset")
+        {
             return IrUnit::ScalarAddr;
         }
         return IrUnit::Other;
@@ -1451,11 +1585,27 @@ fn classify_ir_unit(low: &str, format: &str) -> IrUnit {
         IrUnit::MemStore
     } else if low.contains("mfma") || low.contains("mma") || low.contains("tt.dot") {
         IrUnit::ComputeMma
-    } else if low.contains(" xor ") || low.contains(" and ") || low.contains(" or ") || low.contains("exp2") || low.contains("rcp") {
+    } else if low.contains(" xor ")
+        || low.contains(" and ")
+        || low.contains(" or ")
+        || low.contains("exp2")
+        || low.contains("rcp")
+    {
         IrUnit::ComputeBitSfu
-    } else if low.contains("fadd") || low.contains("fmul") || low.contains("fma") || low.contains("fsub") || low.contains("arith.addf") || low.contains("arith.mulf") {
+    } else if low.contains("fadd")
+        || low.contains("fmul")
+        || low.contains("fma")
+        || low.contains("fsub")
+        || low.contains("arith.addf")
+        || low.contains("arith.mulf")
+    {
         IrUnit::ComputeValu
-    } else if low.contains("getelementptr") || low.contains(" add i") || low.contains(" mul i") || low.contains(" icmp ") || low.contains("arith.addi") {
+    } else if low.contains("getelementptr")
+        || low.contains(" add i")
+        || low.contains(" mul i")
+        || low.contains(" icmp ")
+        || low.contains("arith.addi")
+    {
         IrUnit::ScalarAddr
     } else {
         IrUnit::Other
@@ -1463,7 +1613,9 @@ fn classify_ir_unit(low: &str, format: &str) -> IrUnit {
 }
 
 fn expand_reg_token(tok: &str, format: &str) -> Vec<String> {
-    let t = tok.trim().trim_matches(|c: char| matches!(c, ',' | ';' | '(' | ')' | '{' | '}' | '[' | ']'));
+    let t = tok
+        .trim()
+        .trim_matches(|c: char| matches!(c, ',' | ';' | '(' | ')' | '{' | '}' | '[' | ']'));
     if t.is_empty() {
         return Vec::new();
     }
@@ -1471,7 +1623,12 @@ fn expand_reg_token(tok: &str, format: &str) -> Vec<String> {
     match format {
         "ptx" => {
             if let Some(rest) = low.strip_prefix('%') {
-                if rest.starts_with("rd") || rest.starts_with('r') || rest.starts_with('f') || rest.starts_with('h') || rest.starts_with('p') {
+                if rest.starts_with("rd")
+                    || rest.starts_with('r')
+                    || rest.starts_with('f')
+                    || rest.starts_with('h')
+                    || rest.starts_with('p')
+                {
                     return vec![low];
                 }
             }
@@ -1524,7 +1681,10 @@ fn expand_reg_token(tok: &str, format: &str) -> Vec<String> {
                     return vec![low];
                 }
             }
-            if low.starts_with('r') && low.len() >= 2 && low[1..].chars().all(|ch| ch.is_ascii_digit()) {
+            if low.starts_with('r')
+                && low.len() >= 2
+                && low[1..].chars().all(|ch| ch.is_ascii_digit())
+            {
                 return vec![low];
             }
             Vec::new()
@@ -1535,10 +1695,16 @@ fn expand_reg_token(tok: &str, format: &str) -> Vec<String> {
                     return vec![low];
                 }
             }
-            if low.starts_with('v') && low.len() >= 2 && low[1..].chars().all(|ch| ch.is_ascii_digit()) {
+            if low.starts_with('v')
+                && low.len() >= 2
+                && low[1..].chars().all(|ch| ch.is_ascii_digit())
+            {
                 return vec![low];
             }
-            if (low.starts_with('a') || low.starts_with('t') || low.starts_with('s') || low.starts_with('x'))
+            if (low.starts_with('a')
+                || low.starts_with('t')
+                || low.starts_with('s')
+                || low.starts_with('x'))
                 && low.len() >= 2
                 && low[1..].chars().all(|ch| ch.is_ascii_digit())
             {
@@ -1594,7 +1760,8 @@ fn canonical_assoc_stem(op: &str) -> String {
 }
 
 fn extract_regs_from_segment(seg: &str, format: &str, out: &mut Vec<String>) {
-    let re_tok = Regex::new(r"(?:%[a-zA-Z][a-zA-Z0-9_]*|[vas]\[\d+:\d+\]|\b[a-zA-Z]+\d+\b)").unwrap();
+    let re_tok =
+        Regex::new(r"(?:%[a-zA-Z][a-zA-Z0-9_]*|[vas]\[\d+:\d+\]|\b[a-zA-Z]+\d+\b)").unwrap();
     for m in re_tok.find_iter(seg) {
         for r in expand_reg_token(m.as_str(), format) {
             if !out.contains(&r) {
@@ -1604,7 +1771,11 @@ fn extract_regs_from_segment(seg: &str, format: &str, out: &mut Vec<String>) {
     }
 }
 
-fn parse_inst_regs(line: &str, format: &str, unit: IrUnit) -> (String, Vec<String>, Vec<String>, Vec<String>) {
+fn parse_inst_regs(
+    line: &str,
+    format: &str,
+    unit: IrUnit,
+) -> (String, Vec<String>, Vec<String>, Vec<String>) {
     // Returns (opcode_lower, defs, data_reads, addr_reads)
     if format == "llvm" || format == "ttgir" {
         let mut defs = Vec::new();
@@ -1627,7 +1798,10 @@ fn parse_inst_regs(line: &str, format: &str, unit: IrUnit) -> (String, Vec<Strin
     let trimmed = line.trim();
     // Strip optional PTX predicate guard `@%p1` / `@!%p1`.
     let after_pred = if trimmed.starts_with('@') {
-        trimmed.split_once(char::is_whitespace).map(|(_, r)| r.trim()).unwrap_or(trimmed)
+        trimmed
+            .split_once(char::is_whitespace)
+            .map(|(_, r)| r.trim())
+            .unwrap_or(trimmed)
     } else {
         trimmed
     };
@@ -1636,7 +1810,13 @@ fn parse_inst_regs(line: &str, format: &str, unit: IrUnit) -> (String, Vec<Strin
         None => (after_pred, ""),
     };
     let op = op_raw.to_ascii_lowercase();
-    if rest.is_empty() || matches!(unit, IrUnit::Sync) || op == "ret" || op == "exit" || op == "bra" || op == "s_endpgm" {
+    if rest.is_empty()
+        || matches!(unit, IrUnit::Sync)
+        || op == "ret"
+        || op == "exit"
+        || op == "bra"
+        || op == "s_endpgm"
+    {
         return (op, Vec::new(), Vec::new(), Vec::new());
     }
 
@@ -1686,7 +1866,9 @@ fn parse_inst_regs(line: &str, format: &str, unit: IrUnit) -> (String, Vec<Strin
             if matched_addr {
                 let outside = re_bracket.replace_all(operand, " ");
                 extract_regs_from_segment(&outside, format, &mut data_reads);
-            } else if format == "amdgcn" && operand.trim_start().to_ascii_lowercase().starts_with("s[") {
+            } else if format == "amdgcn"
+                && operand.trim_start().to_ascii_lowercase().starts_with("s[")
+            {
                 extract_regs_from_segment(operand, format, &mut addr_reads);
             } else if format == "riscv-v" {
                 let mut tmp = Vec::new();
@@ -1763,17 +1945,28 @@ fn analyze_ir_flow(ir_text: &str, format: &str, spill_op_count: usize) -> IrFlow
         let is_post_ra_fmt = matches!(format, "ptx" | "amdgcn" | "maca_asm" | "sass" | "riscv-v");
         if is_post_ra_fmt {
             for d in &defs {
-                if is_scalar_addr_reg(d, format) && matches!(unit, IrUnit::ScalarAddr | IrUnit::MemLoad | IrUnit::MemStore) {
+                if is_scalar_addr_reg(d, format)
+                    && matches!(
+                        unit,
+                        IrUnit::ScalarAddr | IrUnit::MemLoad | IrUnit::MemStore
+                    )
+                {
                     continue;
                 }
                 if let Some(rlist) = readers_since_def.get(d) {
-                    if rlist.iter().any(|&r_idx| r_idx < idx && !anc.contains(&r_idx)) {
+                    if rlist
+                        .iter()
+                        .any(|&r_idx| r_idx < idx && !anc.contains(&r_idx))
+                    {
                         false_war_count += 1;
                     }
                 }
                 if let Some(&w_idx) = last_def.get(d) {
-                    let has_readers = readers_since_def.get(d).map(|v| !v.is_empty()).unwrap_or(false);
-                    if (!has_readers && w_idx < idx) || (w_idx < idx && !anc.contains(&w_idx)) {
+                    let has_readers = readers_since_def
+                        .get(d)
+                        .map(|v| !v.is_empty())
+                        .unwrap_or(false);
+                    if (!anc.contains(&w_idx) || !has_readers) && w_idx < idx {
                         false_waw_count += 1;
                     }
                 }
@@ -1853,7 +2046,10 @@ fn analyze_ir_flow(ir_text: &str, format: &str, spill_op_count: usize) -> IrFlow
     if max_dep_chain_depth >= 4 {
         for (idx, ins) in insts.iter().enumerate() {
             if ins.depth >= 4
-                && matches!(ins.op_stem.as_str(), "add" | "xor" | "min" | "max" | "or" | "fma")
+                && matches!(
+                    ins.op_stem.as_str(),
+                    "add" | "xor" | "min" | "max" | "or" | "fma"
+                )
             {
                 let same_stem_anc = ancestors[idx]
                     .iter()
@@ -1878,10 +2074,16 @@ fn analyze_ir_flow(ir_text: &str, format: &str, spill_op_count: usize) -> IrFlow
     // F3: Critical chain first.
     if max_dep_chain_depth >= 4 {
         if let Some((crit_idx, _)) = insts.iter().enumerate().max_by_key(|(_, i)| i.depth) {
-            let crit_root = ancestors[crit_idx].iter().copied().min().unwrap_or(crit_idx);
+            let crit_root = ancestors[crit_idx]
+                .iter()
+                .copied()
+                .min()
+                .unwrap_or(crit_idx);
             let has_short_before = (0..crit_root).any(|i| {
-                !matches!(insts[i].unit, IrUnit::Sync | IrUnit::ScalarAddr | IrUnit::Other)
-                    && insts[i].depth <= 2
+                !matches!(
+                    insts[i].unit,
+                    IrUnit::Sync | IrUnit::ScalarAddr | IrUnit::Other
+                ) && insts[i].depth <= 2
                     && !ancestors[crit_idx].contains(&i)
             });
             if has_short_before {
@@ -1908,9 +2110,15 @@ fn analyze_ir_flow(ir_text: &str, format: &str, spill_op_count: usize) -> IrFlow
         if consumed_soon {
             let has_indep_compute = insts.iter().enumerate().any(|(k, other)| {
                 k != idx
-                    && matches!(other.unit, IrUnit::ComputeMma | IrUnit::ComputeValu | IrUnit::ComputeBitSfu)
+                    && matches!(
+                        other.unit,
+                        IrUnit::ComputeMma | IrUnit::ComputeValu | IrUnit::ComputeBitSfu
+                    )
                     && !ancestors[k].contains(&idx)
-                    && !other.defs.iter().any(|d| ins.data_reads.contains(d) || ins.addr_reads.contains(d))
+                    && !other
+                        .defs
+                        .iter()
+                        .any(|d| ins.data_reads.contains(d) || ins.addr_reads.contains(d))
             });
             if has_indep_compute {
                 opps.push("F5_LOAD_COMPUTE_OVERLAP".into());
@@ -1968,7 +2176,14 @@ pub fn diff_lowered_ir(
     } else {
         ""
     };
-    let control = diagnose_lowered_ir(control_ir, if ctrl_fmt.is_empty() { None } else { Some(ctrl_fmt) });
+    let control = diagnose_lowered_ir(
+        control_ir,
+        if ctrl_fmt.is_empty() {
+            None
+        } else {
+            Some(ctrl_fmt)
+        },
+    );
     let candidate = diagnose_lowered_ir(candidate_ir, Some(&format));
 
     let fam = intended_family
@@ -1981,7 +2196,8 @@ pub fn diff_lowered_ir(
     let ctrl_masked = normalized_ir_skeleton(control_ir, true);
     let cand_masked = normalized_ir_skeleton(candidate_ir, true);
 
-    let is_recolor = fam.contains("recolor") || fam.contains("false-dep") || fam.contains("false_dep");
+    let is_recolor =
+        fam.contains("recolor") || fam.contains("false-dep") || fam.contains("false_dep");
     let ir_noop = if is_recolor {
         ctrl_exact == cand_exact
     } else {
@@ -1991,8 +2207,10 @@ pub fn diff_lowered_ir(
     let delta_false_war = candidate.false_war_count as i64 - control.false_war_count as i64;
     let delta_false_waw = candidate.false_waw_count as i64 - control.false_waw_count as i64;
     let delta_dep_depth = candidate.max_dep_chain_depth as i64 - control.max_dep_chain_depth as i64;
-    let delta_interleave_ratio = candidate.cross_unit_interleave_ratio - control.cross_unit_interleave_ratio;
-    let delta_live_range_span = candidate.max_live_range_span as i64 - control.max_live_range_span as i64;
+    let delta_interleave_ratio =
+        candidate.cross_unit_interleave_ratio - control.cross_unit_interleave_ratio;
+    let delta_live_range_span =
+        candidate.max_live_range_span as i64 - control.max_live_range_span as i64;
     let delta_spill_ops = candidate.spill_op_count as i64 - control.spill_op_count as i64;
     let delta_mtregs = match (control.mtregs, candidate.mtregs) {
         (Some(c), Some(n)) => Some(n as i64 - c as i64),
@@ -2010,45 +2228,66 @@ pub fn diff_lowered_ir(
         (Some(c), Some(n)) => Some(n as i64 - c as i64),
         _ => None,
     };
-    let delta_min_gvmcnt_wait_distance = match (control.min_gvmcnt_wait_distance, candidate.min_gvmcnt_wait_distance) {
+    let delta_min_gvmcnt_wait_distance = match (
+        control.min_gvmcnt_wait_distance,
+        candidate.min_gvmcnt_wait_distance,
+    ) {
         (Some(c), Some(n)) => Some(n as i64 - c as i64),
         _ => None,
     };
 
     let ctrl_false_total = control.false_war_count + control.false_waw_count;
     let cand_false_total = candidate.false_war_count + candidate.false_waw_count;
-    let false_dep_blocking = (delta_interleave_ratio > 0.05 && cand_false_total >= 2)
-        || (cand_false_total > ctrl_false_total && cand_false_total >= 2)
+    let false_dep_blocking = ((cand_false_total > ctrl_false_total
+        || delta_interleave_ratio > 0.05)
+        && cand_false_total >= 2)
         || (!is_recolor && fam.contains("interleave") && cand_false_total >= 2);
 
     let mut unrealized_reason: Option<String> = None;
     let transformation_realized = if ir_noop {
-        unrealized_reason = Some("compiler eliminated or normalized the source edit (ir_noop)".into());
+        unrealized_reason =
+            Some("compiler eliminated or normalized the source edit (ir_noop)".into());
         false
     } else if fam.contains("tree-reduce") || fam == "f1" {
         if delta_dep_depth < 0 {
             true
         } else {
-            unrealized_reason = Some(format!("dependence chain depth did not decrease (delta={delta_dep_depth:+})"));
+            unrealized_reason = Some(format!(
+                "dependence chain depth did not decrease (delta={delta_dep_depth:+})"
+            ));
             false
         }
     } else if fam.contains("interleave") || fam == "f2" {
         if delta_interleave_ratio > 0.05 {
             true
         } else {
-            unrealized_reason = Some(format!("cross-unit interleave ratio did not improve (delta={delta_interleave_ratio:+.2})"));
+            unrealized_reason = Some(format!(
+                "cross-unit interleave ratio did not improve (delta={delta_interleave_ratio:+.2})"
+            ));
             false
         }
     } else if fam.contains("critical-chain") || fam == "f3" {
-        let ctrl_f3 = control.probe_opportunities.iter().any(|o| o == "F3_CRITICAL_CHAIN_FIRST");
-        let cand_f3 = candidate.probe_opportunities.iter().any(|o| o == "F3_CRITICAL_CHAIN_FIRST");
+        let ctrl_f3 = control
+            .probe_opportunities
+            .iter()
+            .any(|o| o == "F3_CRITICAL_CHAIN_FIRST");
+        let cand_f3 = candidate
+            .probe_opportunities
+            .iter()
+            .any(|o| o == "F3_CRITICAL_CHAIN_FIRST");
         if (ctrl_f3 && !cand_f3) || delta_dep_depth < 0 || delta_interleave_ratio > 0.05 {
             true
         } else {
-            unrealized_reason = Some("critical long chain was not hoisted ahead of independent short chains".into());
+            unrealized_reason = Some(
+                "critical long chain was not hoisted ahead of independent short chains".into(),
+            );
             false
         }
-    } else if fam.contains("remat") || fam.contains("register") || fam.contains("spill") || fam == "f4" {
+    } else if fam.contains("remat")
+        || fam.contains("register")
+        || fam.contains("spill")
+        || fam == "f4"
+    {
         if delta_live_range_span < 0
             || delta_spill_ops < 0
             || delta_spill_bytes.unwrap_or(0) < 0
@@ -2057,12 +2296,24 @@ pub fn diff_lowered_ir(
         {
             true
         } else {
-            unrealized_reason = Some("live range, spill ops, and register count did not decrease".into());
+            unrealized_reason =
+                Some("live range, spill ops, and register count did not decrease".into());
             false
         }
-    } else if fam.contains("pipeline") || fam.contains("prefetch") || fam.contains("overlap") || fam.contains("async") || fam == "f5" {
-        let ctrl_f5 = control.probe_opportunities.iter().any(|o| o == "F5_LOAD_COMPUTE_OVERLAP");
-        let cand_f5 = candidate.probe_opportunities.iter().any(|o| o == "F5_LOAD_COMPUTE_OVERLAP");
+    } else if fam.contains("pipeline")
+        || fam.contains("prefetch")
+        || fam.contains("overlap")
+        || fam.contains("async")
+        || fam == "f5"
+    {
+        let ctrl_f5 = control
+            .probe_opportunities
+            .iter()
+            .any(|o| o == "F5_LOAD_COMPUTE_OVERLAP");
+        let cand_f5 = candidate
+            .probe_opportunities
+            .iter()
+            .any(|o| o == "F5_LOAD_COMPUTE_OVERLAP");
         if (ctrl_f5 && !cand_f5)
             || delta_interleave_ratio > 0.05
             || delta_min_gvmcnt_wait_distance.unwrap_or(0) > 0
@@ -2070,7 +2321,9 @@ pub fn diff_lowered_ir(
         {
             true
         } else {
-            unrealized_reason = Some("load-to-use overlap or barrier reduction was not realized in lowered IR".into());
+            unrealized_reason = Some(
+                "load-to-use overlap or barrier reduction was not realized in lowered IR".into(),
+            );
             false
         }
     } else if fam.contains("mma") || fam.contains("tensor") {
@@ -2151,7 +2404,8 @@ pub fn diff_lowered_ir(
 
 pub fn diagnose_lowered_ir(ir_text: &str, format_hint: Option<&str>) -> IrDiagReport {
     let format = detect_ir_format(ir_text, format_hint);
-    let re_llvm_vec = Regex::new(r"<\s*(\d+)\s*x\s*(float|double|half|bfloat|i8|i16|i32|i64)\s*>").unwrap();
+    let re_llvm_vec =
+        Regex::new(r"<\s*(\d+)\s*x\s*(float|double|half|bfloat|i8|i16|i32|i64)\s*>").unwrap();
     let re_ptx_ld = Regex::new(r"\bld\.global(?:\.[a-z0-9]+)*").unwrap();
     let re_spill_bytes = Regex::new(r"(\d+)\s+bytes?\s+spill\s+(?:stores?|loads?)").unwrap();
     let re_maca_mt = Regex::new(r"(?i)(?:\bused\s+(\d+)\s+mtregisters?\b|\bmt(?:reg(?:isters?)?)?\s*[:=]\s*(\d+)\b|\b(\d+)\s+mt\b)").unwrap();
@@ -2159,8 +2413,10 @@ pub fn diagnose_lowered_ir(ir_text: &str, format_hint: Option<&str>) -> IrDiagRe
     let re_maca_wsm = Regex::new(r"(?i)(?:\bwsm\s*[:=]?\s*(\d+)\s*(kib|kb|bytes?|b)?\b|\b(\d+)\s*(kib|kb|bytes?|b)\s+(?:shared(?:\s+mem(?:ory)?)?|wsm|bsm)\b|\bgroup_segment_fixed_size\s*[:=]\s*(\d+)\b)").unwrap();
     let re_maca_stack = Regex::new(r"(?i)(\d+)\s+bytes?\s+stack\s+frame").unwrap();
     let re_maca_mma = Regex::new(r"(?:__builtin_mxc_mma_[A-Za-z0-9_]*|@llvm\.mxc\.mma[A-Za-z0-9_.]*|\bmma_16x16[A-Za-z0-9_]*|\bv_mfma_[A-Za-z0-9_]*|\bv_wmma_[A-Za-z0-9_]*|\bmma\.sync\b)").unwrap();
-    let re_maca_async_ld = Regex::new(r"(?i)(?:__builtin_mxc_load_global_async(\d*)|\bldg_b(\d+)\b)").unwrap();
-    let re_maca_wait = Regex::new(r"(?i)(?:__builtin_mxc_arrive_gvmcnt|arrive_gvmcnt|wait_gvmcnt)").unwrap();
+    let re_maca_async_ld =
+        Regex::new(r"(?i)(?:__builtin_mxc_load_global_async(\d*)|\bldg_b(\d+)\b)").unwrap();
+    let re_maca_wait =
+        Regex::new(r"(?i)(?:__builtin_mxc_arrive_gvmcnt|arrive_gvmcnt|wait_gvmcnt)").unwrap();
 
     let mut total_ops = 0usize;
     let mut sync_barrier_count = 0usize;
@@ -2216,22 +2472,49 @@ pub fn diagnose_lowered_ir(ir_text: &str, format_hint: Option<&str>) -> IrDiagRe
                 }
             }
         }
-        if format == "maca_asm" || low.starts_with("maca info") || low.contains("mtreg") || low.contains("streg") || low.contains("wsm") {
+        if format == "maca_asm"
+            || low.starts_with("maca info")
+            || low.contains("mtreg")
+            || low.contains("streg")
+            || low.contains("wsm")
+        {
             if let Some(c) = re_maca_mt.captures(&low) {
-                if let Some(v) = c.get(1).or_else(|| c.get(2)).or_else(|| c.get(3)).and_then(|m| m.as_str().parse::<u64>().ok()) {
+                if let Some(v) = c
+                    .get(1)
+                    .or_else(|| c.get(2))
+                    .or_else(|| c.get(3))
+                    .and_then(|m| m.as_str().parse::<u64>().ok())
+                {
                     mtregs = Some(mtregs.map_or(v, |m| m.max(v)));
                 }
             }
             if let Some(c) = re_maca_st.captures(&low) {
-                if let Some(v) = c.get(1).or_else(|| c.get(2)).or_else(|| c.get(3)).and_then(|m| m.as_str().parse::<u64>().ok()) {
+                if let Some(v) = c
+                    .get(1)
+                    .or_else(|| c.get(2))
+                    .or_else(|| c.get(3))
+                    .and_then(|m| m.as_str().parse::<u64>().ok())
+                {
                     stregs = Some(stregs.map_or(v, |m| m.max(v)));
                 }
             }
             if let Some(c) = re_maca_wsm.captures(&low) {
-                let raw_val = c.get(1).or_else(|| c.get(3)).or_else(|| c.get(5)).and_then(|m| m.as_str().parse::<u64>().ok());
-                let unit = c.get(2).or_else(|| c.get(4)).map(|m| m.as_str()).unwrap_or("");
+                let raw_val = c
+                    .get(1)
+                    .or_else(|| c.get(3))
+                    .or_else(|| c.get(5))
+                    .and_then(|m| m.as_str().parse::<u64>().ok());
+                let unit = c
+                    .get(2)
+                    .or_else(|| c.get(4))
+                    .map(|m| m.as_str())
+                    .unwrap_or("");
                 if let Some(v) = raw_val {
-                    let bytes = if unit == "kb" || unit == "kib" { v.saturating_mul(1024) } else { v };
+                    let bytes = if unit == "kb" || unit == "kib" {
+                        v.saturating_mul(1024)
+                    } else {
+                        v
+                    };
                     wsm_bytes = Some(wsm_bytes.map_or(bytes, |m| m.max(bytes)));
                 }
             }
@@ -2248,7 +2531,11 @@ pub fn diagnose_lowered_ir(ir_text: &str, format_hint: Option<&str>) -> IrDiagRe
 
         if format == "maca_asm" {
             if let Some(caps) = re_maca_async_ld.captures(&low) {
-                if let Some(bits) = caps.get(1).or_else(|| caps.get(2)).and_then(|m| m.as_str().parse::<u32>().ok()) {
+                if let Some(bits) = caps
+                    .get(1)
+                    .or_else(|| caps.get(2))
+                    .and_then(|m| m.as_str().parse::<u32>().ok())
+                {
                     if bits > 0 {
                         record_bits(bits);
                     }
@@ -2270,10 +2557,18 @@ pub fn diagnose_lowered_ir(ir_text: &str, format_hint: Option<&str>) -> IrDiagRe
             {
                 sync_barrier_count += 1;
             }
-            if low.contains("ld_local") || low.contains("st_local") || low.starts_with("scratch_load") || low.starts_with("scratch_store") {
+            if low.contains("ld_local")
+                || low.contains("st_local")
+                || low.starts_with("scratch_load")
+                || low.starts_with("scratch_store")
+            {
                 spill_op_count += 1;
             }
-            if low.starts_with("s_") || low.starts_with("mov ") || low.starts_with("add ") || low.starts_with("mad ") {
+            if low.starts_with("s_")
+                || low.starts_with("mov ")
+                || low.starts_with("add ")
+                || low.starts_with("mad ")
+            {
                 scalar_op_count += 1;
             }
         } else if format == "ptx" {
@@ -2502,8 +2797,12 @@ ptxas info    : Used 32 registers, 4096 bytes smem, 320 bytes cmem[0]
         let r_bad = parse_sanitizer_output(bad);
         assert!(!r_bad.passed);
         assert_eq!(r_bad.error_count, 2);
-        assert!(r_bad.hazard_categories.contains(&"memcheck_oob".to_string()));
-        assert!(r_bad.hazard_categories.contains(&"racecheck_hazard".to_string()));
+        assert!(r_bad
+            .hazard_categories
+            .contains(&"memcheck_oob".to_string()));
+        assert!(r_bad
+            .hazard_categories
+            .contains(&"racecheck_hazard".to_string()));
     }
 
     #[test]
@@ -2667,7 +2966,7 @@ amdhsa.kernels:
         assert_eq!(r_nan.category, "NAN_OR_INF");
 
         // 3. CONSTANT_SCALE_ERROR
-        let sc: Vec<f64> = base.iter().map(|v| v * 1.442695).collect();
+        let sc: Vec<f64> = base.iter().map(|v| v * std::f64::consts::LOG2_E).collect();
         let r_sc = diagnose_numerical_failure(&NumericalDiagRequest {
             actual: Some(sc),
             expected: Some(base.clone()),
@@ -2772,8 +3071,14 @@ vxor.vv vns2, vns0, v6
 "#;
         let rep = diagnose_lowered_ir(rvv_war, None);
         assert_eq!(rep.format, "riscv-v");
-        assert!(rep.false_war_count >= 1, "expected WAR false dep, got {rep:?}");
-        assert!(rep.cross_unit_interleave_ratio > 0.5, "expected interleaved ratio, got {rep:?}");
+        assert!(
+            rep.false_war_count >= 1,
+            "expected WAR false dep, got {rep:?}"
+        );
+        assert!(
+            rep.cross_unit_interleave_ratio > 0.5,
+            "expected interleaved ratio, got {rep:?}"
+        );
 
         // Renaming second write/read to vns9 removes WAR false dependence.
         let rvv_clean = r#"
@@ -2784,8 +3089,14 @@ vxor.vv vns2, vns9, v6
 "#;
         let diff = diff_lowered_ir(rvv_war, rvv_clean, Some("riscv-v"), Some("recolor"));
         assert!(!diff.ir_noop);
-        assert!(diff.transformation_realized, "expected recolor realized: {diff:?}");
-        assert!(diff.delta_false_war < 0, "expected delta_false_war < 0: {diff:?}");
+        assert!(
+            diff.transformation_realized,
+            "expected recolor realized: {diff:?}"
+        );
+        assert!(
+            diff.delta_false_war < 0,
+            "expected delta_false_war < 0: {diff:?}"
+        );
 
         // Scalar address base register in brackets must not trigger false vector WAR warnings.
         let amdgcn_addr = r#"
@@ -2795,8 +3106,14 @@ s_add_u32 s4, s4, 16
 "#;
         let addr_rep = diagnose_lowered_ir(amdgcn_addr, None);
         assert_eq!(addr_rep.format, "amdgcn");
-        assert_eq!(addr_rep.false_war_count, 0, "scalar base should not trigger WAR: {addr_rep:?}");
-        assert_eq!(addr_rep.false_waw_count, 0, "scalar base should not trigger WAW: {addr_rep:?}");
+        assert_eq!(
+            addr_rep.false_war_count, 0,
+            "scalar base should not trigger WAR: {addr_rep:?}"
+        );
+        assert_eq!(
+            addr_rep.false_waw_count, 0,
+            "scalar base should not trigger WAW: {addr_rep:?}"
+        );
     }
 
     #[test]
@@ -2872,8 +3189,17 @@ v_xor_b32 v9, v10, v11
 
         // Pure-compute AMDGCN auto-detection without explicit format hint.
         let auto_rep = diagnose_lowered_ir(grouped, None);
-        assert_eq!(auto_rep.format, "amdgcn", "expected auto-detected amdgcn: {auto_rep:?}");
-        assert!(auto_rep.probe_opportunities.iter().any(|o| o == "F2_CROSS_UNIT_INTERLEAVE"), "{auto_rep:?}");
+        assert_eq!(
+            auto_rep.format, "amdgcn",
+            "expected auto-detected amdgcn: {auto_rep:?}"
+        );
+        assert!(
+            auto_rep
+                .probe_opportunities
+                .iter()
+                .any(|o| o == "F2_CROSS_UNIT_INTERLEAVE"),
+            "{auto_rep:?}"
+        );
     }
 
     #[test]
@@ -2889,9 +3215,22 @@ s_barrier
 "#;
         let rep = diagnose_lowered_ir(amd_chain, None);
         assert_eq!(rep.format, "amdgcn");
-        assert_eq!(rep.sync_barrier_count, 1, "expected s_barrier counted: {rep:?}");
-        assert!(rep.probe_opportunities.iter().any(|o| o == "F1_DEPENDENCE_DEPTH_REDUCTION"), "{rep:?}");
-        assert!(rep.probe_opportunities.iter().any(|o| o == "F3_CRITICAL_CHAIN_FIRST"), "{rep:?}");
+        assert_eq!(
+            rep.sync_barrier_count, 1,
+            "expected s_barrier counted: {rep:?}"
+        );
+        assert!(
+            rep.probe_opportunities
+                .iter()
+                .any(|o| o == "F1_DEPENDENCE_DEPTH_REDUCTION"),
+            "{rep:?}"
+        );
+        assert!(
+            rep.probe_opportunities
+                .iter()
+                .any(|o| o == "F3_CRITICAL_CHAIN_FIRST"),
+            "{rep:?}"
+        );
 
         // F5 dual-load window + SASS format detection + BAR.SYNC counting.
         let sass_f5 = r#"
@@ -2904,8 +3243,16 @@ BAR.SYNC 0
 "#;
         let srep = diagnose_lowered_ir(sass_f5, None);
         assert_eq!(srep.format, "sass");
-        assert_eq!(srep.sync_barrier_count, 1, "expected BAR.SYNC counted: {srep:?}");
-        assert!(srep.probe_opportunities.iter().any(|o| o == "F5_LOAD_COMPUTE_OVERLAP"), "{srep:?}");
+        assert_eq!(
+            srep.sync_barrier_count, 1,
+            "expected BAR.SYNC counted: {srep:?}"
+        );
+        assert!(
+            srep.probe_opportunities
+                .iter()
+                .any(|o| o == "F5_LOAD_COMPUTE_OVERLAP"),
+            "{srep:?}"
+        );
 
         // F4 live range span >= 8 with spill.
         let ptx_f4 = r#"
@@ -2925,13 +3272,21 @@ BAR.SYNC 0
 "#;
         let frep = diagnose_lowered_ir(ptx_f4, None);
         assert!(frep.max_live_range_span >= 8, "{frep:?}");
-        assert!(frep.probe_opportunities.iter().any(|o| o == "F4_LIVE_RANGE_REMAT"), "{frep:?}");
+        assert!(
+            frep.probe_opportunities
+                .iter()
+                .any(|o| o == "F4_LIVE_RANGE_REMAT"),
+            "{frep:?}"
+        );
 
         // Multi-letter register masking for vns0 vs vns9 in non-recolor skeleton diff.
         let rvv_a = "vmin.vv vns0, v1, v2\n";
         let rvv_b = "vmin.vv vns9, v1, v2\n";
         let noop = diff_lowered_ir(rvv_a, rvv_b, Some("riscv-v"), Some("interleave"));
-        assert!(noop.ir_noop, "expected vns0 vs vns9 masked equal for non-recolor family: {noop:?}");
+        assert!(
+            noop.ir_noop,
+            "expected vns0 vs vns9 masked equal for non-recolor family: {noop:?}"
+        );
     }
 
     #[test]
@@ -2957,7 +3312,11 @@ Function properties for soft_fp8_moe_g1_kernel:
 maca info : Used 252 MTregisters, 28 STregisters, 66560 bytes shared mem, staticMaxWarps: 2
 "#;
         let crep = parse_compiler_diag(cubridge, 8);
-        assert!(crep.ptxas.kernels.is_empty(), "MACA MTregisters must not enter ptxas branch: {:?}", crep.ptxas);
+        assert!(
+            crep.ptxas.kernels.is_empty(),
+            "MACA MTregisters must not enter ptxas branch: {:?}",
+            crep.ptxas
+        );
         assert!(crep.has_spills, "{crep:?}");
         assert_eq!(crep.max_registers_per_thread, Some(252), "{crep:?}");
         assert_eq!(crep.generic_resources.len(), 1, "{crep:?}");

@@ -453,9 +453,6 @@ func TestIndependentTrialsDoNotMergeByControlFilename(t *testing.T) {
 	}
 
 	// Legacy DB rows merged via control filename are rebuilt cleanly on next ingest.
-	if err := EnsureSchema(ctx, db); err != nil {
-		t.Fatal(err)
-	}
 	if _, err := db.Raw().ExecContext(ctx, `
 		INSERT INTO datarsi_trajectories (episode_id, campaign_id, chain_id, turn_index, parent_id, verdict, original_verdict, compile_recovered, discounted_sol_return, created_at)
 		VALUES ('leg-a', 'c-leg', 'baseline.py', 1, 'baseline.py', 'COMPILE_ERROR', 'COMPILE_ERROR', 0, 0.77, '2026-12-27T00:00:00Z'),

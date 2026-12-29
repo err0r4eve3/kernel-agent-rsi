@@ -59,7 +59,11 @@ struct Rng64 {
 impl Rng64 {
     fn new(seed: u64) -> Self {
         Self {
-            state: if seed == 0 { 0x9E37_79B9_7F4A_7C15 } else { seed },
+            state: if seed == 0 {
+                0x9E37_79B9_7F4A_7C15
+            } else {
+                seed
+            },
         }
     }
 
@@ -191,7 +195,7 @@ impl ConformalRiskCalibrator {
         }
         let mut parsed = Vec::with_capacity(self.n_grid);
         for (idx, &raw) in loss_vec.iter().enumerate() {
-            if !raw.is_finite() || raw < -1e-12 || raw > 1.0 + 1e-12 {
+            if !raw.is_finite() || !(-1e-12..=1.0 + 1e-12).contains(&raw) {
                 return Err(format!("loss_vec[{idx}] must lie in [0, 1], got {raw}"));
             }
             parsed.push(raw.clamp(0.0, 1.0));
@@ -222,10 +226,12 @@ impl ConformalRiskCalibrator {
     }
 
     pub fn sample_threshold_index(&mut self) -> usize {
-        if self.use_mix && self.mix_prob > 0.0 && self.k + 1 < self.n_grid {
-            if self.rng.next_f64() < self.mix_prob {
-                return self.k + 1;
-            }
+        if self.use_mix
+            && self.mix_prob > 0.0
+            && self.k + 1 < self.n_grid
+            && self.rng.next_f64() < self.mix_prob
+        {
+            return self.k + 1;
         }
         self.k
     }
@@ -274,8 +280,7 @@ impl BettingEProcessMonitor {
         if !prior_weight.is_finite() || prior_weight <= 0.0 {
             return Err("prior_weight must be > 0".into());
         }
-        if !(max_bet_alarm > 0.0 && max_bet_alarm < 1.0)
-            || !(max_bet_cert > 0.0 && max_bet_cert < 1.0)
+        if !(max_bet_alarm > 0.0 && max_bet_alarm < 1.0 && max_bet_cert > 0.0 && max_bet_cert < 1.0)
         {
             return Err("max_bet values must be in (0, 1)".into());
         }
@@ -296,7 +301,7 @@ impl BettingEProcessMonitor {
     }
 
     pub fn update(&mut self, loss: f64) -> Result<MonitorState, String> {
-        if !loss.is_finite() || loss < -1e-12 || loss > 1.0 + 1e-12 {
+        if !loss.is_finite() || !(-1e-12..=1.0 + 1e-12).contains(&loss) {
             return Err(format!("loss must lie in [0, 1], got {loss}"));
         }
         let x = loss.clamp(0.0, 1.0);
@@ -360,7 +365,9 @@ impl ShapeEarlyStopper {
         incumbent_mean: Option<f64>,
     ) -> Result<Self, String> {
         if rule != "t" && rule != "bayes" {
-            return Err(format!("unsupported rule: {rule} (expected 't' or 'bayes')"));
+            return Err(format!(
+                "unsupported rule: {rule} (expected 't' or 'bayes')"
+            ));
         }
         if k_min < 2 {
             return Err("k_min must be >= 2".into());
@@ -532,7 +539,10 @@ pub fn fit_router<F>(
 where
     F: FnMut(usize, usize) -> f64,
 {
-    if !matches!(strategy, "interpolate" | "pair" | "full" | "project" | "midpoint") {
+    if !matches!(
+        strategy,
+        "interpolate" | "pair" | "full" | "project" | "midpoint"
+    ) {
         return Err(format!("unknown strategy: {strategy}"));
     }
     if candidates == 0 || fallback >= candidates || budget < candidates {
@@ -567,7 +577,14 @@ where
     let mut trace: Vec<[usize; 2]> = Vec::new();
     let mut pending: Vec<usize> = (0..x.len()).collect();
 
-    let mut probe = |i: usize, arms: &[usize], rows: &mut BTreeMap<usize, BTreeMap<usize, f64>>, win: &mut BTreeMap<usize, usize>, insert_order: &mut Vec<usize>, trace: &mut Vec<[usize; 2]>, pending: &mut Vec<usize>| -> Result<(), String> {
+    let mut probe = |i: usize,
+                     arms: &[usize],
+                     rows: &mut BTreeMap<usize, BTreeMap<usize, f64>>,
+                     win: &mut BTreeMap<usize, usize>,
+                     insert_order: &mut Vec<usize>,
+                     trace: &mut Vec<[usize; 2]>,
+                     pending: &mut Vec<usize>|
+     -> Result<(), String> {
         let mut costs = BTreeMap::new();
         for &a in arms {
             let t = measure(i, a);
@@ -577,11 +594,7 @@ where
             costs.insert(a, t.ln());
             trace.push([i, a]);
         }
-        let best_arm = *costs
-            .iter()
-            .min_by(|a, b| a.1.total_cmp(b.1))
-            .unwrap()
-            .0;
+        let best_arm = *costs.iter().min_by(|a, b| a.1.total_cmp(b.1)).unwrap().0;
         rows.insert(i, costs);
         win.insert(i, best_arm);
         insert_order.push(i);
@@ -598,7 +611,15 @@ where
                 .total_cmp(&x[b].iter().sum::<f64>())
         })
         .unwrap();
-    probe(first, &all_arms, &mut rows, &mut win, &mut insert_order, &mut trace, &mut pending)?;
+    probe(
+        first,
+        &all_arms,
+        &mut rows,
+        &mut win,
+        &mut insert_order,
+        &mut trace,
+        &mut pending,
+    )?;
 
     let anchors_limit = if strategy == "interpolate" {
         budget / candidates
@@ -609,12 +630,26 @@ where
         let next = *pending
             .iter()
             .max_by(|&&a, &&b| {
-                let da = rows.keys().map(|&j| euclid(&x[a], &x[j])).fold(f64::INFINITY, f64::min);
-                let db = rows.keys().map(|&j| euclid(&x[b], &x[j])).fold(f64::INFINITY, f64::min);
+                let da = rows
+                    .keys()
+                    .map(|&j| euclid(&x[a], &x[j]))
+                    .fold(f64::INFINITY, f64::min);
+                let db = rows
+                    .keys()
+                    .map(|&j| euclid(&x[b], &x[j]))
+                    .fold(f64::INFINITY, f64::min);
                 da.total_cmp(&db)
             })
             .unwrap();
-        probe(next, &all_arms, &mut rows, &mut win, &mut insert_order, &mut trace, &mut pending)?;
+        probe(
+            next,
+            &all_arms,
+            &mut rows,
+            &mut win,
+            &mut insert_order,
+            &mut trace,
+            &mut pending,
+        )?;
     }
 
     if strategy == "interpolate" {
@@ -643,15 +678,30 @@ where
             let next = *pending
                 .iter()
                 .max_by(|&&a, &&b| {
-                    let da = rows.keys().map(|&j| euclid(&x[a], &x[j])).fold(f64::INFINITY, f64::min);
-                    let db = rows.keys().map(|&j| euclid(&x[b], &x[j])).fold(f64::INFINITY, f64::min);
+                    let da = rows
+                        .keys()
+                        .map(|&j| euclid(&x[a], &x[j]))
+                        .fold(f64::INFINITY, f64::min);
+                    let db = rows
+                        .keys()
+                        .map(|&j| euclid(&x[b], &x[j]))
+                        .fold(f64::INFINITY, f64::min);
                     da.total_cmp(&db)
                 })
                 .unwrap();
-            probe(next, &all_arms, &mut rows, &mut win, &mut insert_order, &mut trace, &mut pending)?;
+            probe(
+                next,
+                &all_arms,
+                &mut rows,
+                &mut win,
+                &mut insert_order,
+                &mut trace,
+                &mut pending,
+            )?;
             continue;
         }
-        let mut cells: BTreeMap<usize, Vec<usize>> = rows.keys().map(|&j| (j, Vec::new())).collect();
+        let mut cells: BTreeMap<usize, Vec<usize>> =
+            rows.keys().map(|&j| (j, Vec::new())).collect();
         for &i in &pending {
             let nearest = *rows
                 .keys()
@@ -696,7 +746,15 @@ where
         }
         let pair_arms = [a, b];
         let arms: &[usize] = if full_rows { &all_arms } else { &pair_arms };
-        probe(i, arms, &mut rows, &mut win, &mut insert_order, &mut trace, &mut pending)?;
+        probe(
+            i,
+            arms,
+            &mut rows,
+            &mut win,
+            &mut insert_order,
+            &mut trace,
+            &mut pending,
+        )?;
     }
 
     let sites: Vec<Vec<f64>> = insert_order.iter().map(|&i| x[i].clone()).collect();
@@ -797,12 +855,14 @@ mod tests {
         assert!(!t_stop.update(Some(0.0), Some(0.5)));
         assert!(t_stop.update(Some(0.0), Some(0.5)));
 
-        let mut veto = ShapeEarlyStopper::new(Some(0.5), 3, 0.05, "bayes", 0.10, 0.30, Some(0.1)).unwrap();
+        let mut veto =
+            ShapeEarlyStopper::new(Some(0.5), 3, 0.05, "bayes", 0.10, 0.30, Some(0.1)).unwrap();
         assert!(!veto.update(Some(0.4), Some(0.9)));
         assert!(!veto.update(Some(0.4), Some(0.9)));
         assert!(!veto.update(Some(0.4), Some(0.9)));
 
-        let mut no_veto = ShapeEarlyStopper::new(Some(0.5), 3, 0.05, "bayes", 0.10, 0.30, None).unwrap();
+        let mut no_veto =
+            ShapeEarlyStopper::new(Some(0.5), 3, 0.05, "bayes", 0.10, 0.30, None).unwrap();
         assert!(!no_veto.update(Some(0.4), Some(0.9)));
         assert!(!no_veto.update(Some(0.4), Some(0.9)));
         assert!(no_veto.update(Some(0.4), Some(0.9)));
@@ -821,7 +881,13 @@ mod tests {
             let router = fit_router(
                 &feats,
                 2,
-                |i, a| if a == 0 { 10.0 + (i as f64) * 5.0 } else { 25.0 - (i as f64) * 4.0 },
+                |i, a| {
+                    if a == 0 {
+                        10.0 + (i as f64) * 5.0
+                    } else {
+                        25.0 - (i as f64) * 4.0
+                    }
+                },
                 8,
                 0,
                 strat,
@@ -839,7 +905,8 @@ mod tests {
         // Control mean=1.0, candidate varies wildly (mean=0.90, net faster by -0.10, sd ~0.35).
         // With UCB sign `mean_d + lam * sd / sqrt(k)`, the upper confidence bound stays well above -delta
         // so the noisy candidate MUST NOT be early-stopped.
-        let mut stopper = ShapeEarlyStopper::new(Some(1.0), 3, 0.05, "t", 0.10, 0.30, None).unwrap();
+        let mut stopper =
+            ShapeEarlyStopper::new(Some(1.0), 3, 0.05, "t", 0.10, 0.30, None).unwrap();
         assert!(!stopper.update(Some(1.0), Some(0.5)));
         assert!(!stopper.update(Some(1.0), Some(1.3)));
         assert!(!stopper.update(Some(1.0), Some(0.9)));

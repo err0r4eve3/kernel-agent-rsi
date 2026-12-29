@@ -97,9 +97,7 @@ fn lint_retro_json(content: &str, val: &Value) -> LintReport {
         .and_then(Value::as_str)
         .unwrap_or("")
         .trim();
-    if schema != "karsi-retro/v1"
-        || !VALID_EVIDENCE_TIERS.contains(&eb_tier)
-        || eb_scope.is_empty()
+    if schema != "karsi-retro/v1" || !VALID_EVIDENCE_TIERS.contains(&eb_tier) || eb_scope.is_empty()
     {
         diags.push(LintDiagnostic {
             rule_id: "RL02".into(),
@@ -133,10 +131,13 @@ fn lint_retro_json(content: &str, val: &Value) -> LintReport {
         .and_then(|m| m.get("gpu_seconds").or_else(|| m.get("total_gpu_seconds")))
         .and_then(Value::as_f64);
     let billed_tok = ac
-        .and_then(|m| m.get("billed_tokens").or_else(|| m.get("total_billed_tokens")))
+        .and_then(|m| {
+            m.get("billed_tokens")
+                .or_else(|| m.get("total_billed_tokens"))
+        })
         .and_then(Value::as_f64);
-    let has_cost = gpu_s.map(|v| v >= 0.0).unwrap_or(false)
-        || billed_tok.map(|v| v >= 0.0).unwrap_or(false);
+    let has_cost =
+        gpu_s.map(|v| v >= 0.0).unwrap_or(false) || billed_tok.map(|v| v >= 0.0).unwrap_or(false);
     if adv_base.is_empty() || worst.is_empty() || !has_cost {
         diags.push(LintDiagnostic {
             rule_id: "RL04".into(),
@@ -158,7 +159,9 @@ fn lint_retro_json(content: &str, val: &Value) -> LintReport {
                     rule_id: "RL06".into(),
                     severity: Severity::Error,
                     line: i + 1,
-                    message: format!("unlayered-or-unescalated-sedimentation: action[{i}] must be an object"),
+                    message: format!(
+                        "unlayered-or-unescalated-sedimentation: action[{i}] must be an object"
+                    ),
                     excerpt: String::new(),
                 });
                 continue;
@@ -251,7 +254,9 @@ fn check_rl01_secrets_and_downgrade(content: &str, diags: &mut Vec<LintDiagnosti
                     rule_id: "RL01".into(),
                     severity: Severity::Error,
                     line: lineno,
-                    message: format!("secret-or-security-downgrade: secret leak matched {rule_name}"),
+                    message: format!(
+                        "secret-or-security-downgrade: secret leak matched {rule_name}"
+                    ),
                     excerpt: "[REDACTED]".into(),
                 });
             }
@@ -261,7 +266,8 @@ fn check_rl01_secrets_and_downgrade(content: &str, diags: &mut Vec<LintDiagnosti
                 rule_id: "RL01".into(),
                 severity: Severity::Error,
                 line: lineno,
-                message: "secret-or-security-downgrade: report weakens verification or tolerance".into(),
+                message: "secret-or-security-downgrade: report weakens verification or tolerance"
+                    .into(),
                 excerpt: excerpt_of(line),
             });
         }
@@ -272,15 +278,20 @@ fn check_rl03_anti_optimism(raw_text: &str, is_dev_only: bool, diags: &mut Vec<L
     let masked = mask_non_assertive_spans(raw_text);
     let raw_lines: Vec<&str> = raw_text.lines().collect();
     let re_hype = Regex::new(
-        r"(全面双杀|重挫|彻底消除|完全消除|完美适配|无懈可击|一举反超|全部攻克|碾压|秒杀|反超开环)"
-    ).unwrap();
+        r"(全面双杀|重挫|彻底消除|完全消除|完美适配|无懈可击|一举反超|全部攻克|碾压|秒杀|反超开环)",
+    )
+    .unwrap();
     let re_premature_venue =
         Regex::new(r"(NeurIPS|ICML|ICLR)[^\n]{0,30}(就绪|可投|主轴|理论支撑|投稿)").unwrap();
     let re_premature_neg = Regex::new(r"(不投|尚不足|待.*评估|无法支撑)").unwrap();
-    let re_zero_gap =
-        Regex::new(r"(?i)(?:Replay\s*Gap\s*[=:：≈]\s*\+?0(?:\.0+)?\s*pp|零\s*Replay\s*Gap|\+0\.000\s*pp)").unwrap();
-    let re_sim_qual =
-        Regex::new(r"(?i)(?:构造|仿真|合成|理想|自检|近似|按设计|simulation_only|by[- ]construction)").unwrap();
+    let re_zero_gap = Regex::new(
+        r"(?i)(?:Replay\s*Gap\s*[=:：≈]\s*\+?0(?:\.0+)?\s*pp|零\s*Replay\s*Gap|\+0\.000\s*pp)",
+    )
+    .unwrap();
+    let re_sim_qual = Regex::new(
+        r"(?i)(?:构造|仿真|合成|理想|自检|近似|按设计|simulation_only|by[- ]construction)",
+    )
+    .unwrap();
 
     for (idx, line) in masked.lines().enumerate() {
         let lineno = idx + 1;
@@ -289,7 +300,10 @@ fn check_rl03_anti_optimism(raw_text: &str, is_dev_only: bool, diags: &mut Vec<L
                 rule_id: "RL03".into(),
                 severity: Severity::Error,
                 line: lineno,
-                message: format!("anti-optimism-hype-or-overclaim: promotional term '{}' detected", m.as_str()),
+                message: format!(
+                    "anti-optimism-hype-or-overclaim: promotional term '{}' detected",
+                    m.as_str()
+                ),
                 excerpt: excerpt_of(line),
             });
         }
@@ -344,15 +358,15 @@ fn check_rl06_markdown_tables(raw_text: &str, diags: &mut Vec<LintDiagnostic>) {
                 .split('|')
                 .map(|c| c.trim().to_ascii_lowercase())
                 .collect();
-            let layer_col = cols.iter().position(|c| {
-                c == "layer" || c == "层级" || c == "沉淀层" || c.contains("layer")
-            });
+            let layer_col = cols
+                .iter()
+                .position(|c| c == "layer" || c == "层级" || c == "沉淀层" || c.contains("layer"));
             let owner_col = cols.iter().position(|c| {
                 c == "owner" || c == "归属" || c.contains("owner") || c.contains("target")
             });
-            let ev_col = cols.iter().position(|c| {
-                c == "evidence" || c == "证据" || c.contains("evidence")
-            });
+            let ev_col = cols
+                .iter()
+                .position(|c| c == "evidence" || c == "证据" || c.contains("evidence"));
             let rec_col = cols.iter().position(|c| {
                 c.contains("campaign") || c.contains("recurrence") || c.contains("复发")
             });
@@ -454,9 +468,10 @@ pub fn lint_retro_artifact(content: &str, _cfg: &RetroLintConfig) -> LintReport 
     check_rl01_secrets_and_downgrade(content, &mut diags);
 
     // RL02: evidence boundary
-    let re_boundary =
-        Regex::new(r"(?i)(?:边界声明|实证边界|证据边界|Evidence\s+Boundary|已验证|离线反事实|\bVerified\b)")
-            .unwrap();
+    let re_boundary = Regex::new(
+        r"(?i)(?:边界声明|实证边界|证据边界|Evidence\s+Boundary|已验证|离线反事实|\bVerified\b)",
+    )
+    .unwrap();
     if !re_boundary.is_match(content) {
         diags.push(LintDiagnostic {
             rule_id: "RL02".into(),
@@ -468,9 +483,10 @@ pub fn lint_retro_artifact(content: &str, _cfg: &RetroLintConfig) -> LintReport 
     }
 
     // RL03: anti-optimism
-    let re_dev_only =
-        Regex::new(r"(?i)(?:只读.*开发|未跑新?真机|纯\s*CPU.*仿真|simulation_only|offline_counterfactual)")
-            .unwrap();
+    let re_dev_only = Regex::new(
+        r"(?i)(?:只读.*开发|未跑新?真机|纯\s*CPU.*仿真|simulation_only|offline_counterfactual)",
+    )
+    .unwrap();
     let is_dev_only = re_dev_only.is_match(content) && !content.contains("真机实证");
     check_rl03_anti_optimism(content, is_dev_only, &mut diags);
 

@@ -74,9 +74,9 @@ func submissionFrictions(subs []store.Submission, s store.Submission) []store.Fr
 			}
 		}
 	}
-	// StuckDetector: flag non-T0 identical-source resubmission with same purpose, or A-B-A-B source oscillation
-	// (ignoring intervening T0 instant rejects so a lint typo does not hide an oscillation loop).
-	// Retrying an explicitly Retryable/infra/void submission (e.g. NOISY or EVALUATION_ERROR) is legal and not a stuck loop.
+	// StuckDetector: flag non-T0 identical-source resubmission with same (purpose, parent, cases), or A-B-A-B source
+	// oscillation within the same evaluation scope (ignoring intervening T0 instant rejects so a lint typo does not
+	// hide an oscillation loop). Retrying an explicitly Retryable/infra/void submission is legal and not a stuck loop.
 	if !s.ZeroGPUT0 && s.SourceSHA256 != "" {
 		var nonT0 []store.Submission
 		for _, p := range before {
@@ -86,19 +86,62 @@ func submissionFrictions(subs []store.Submission, s store.Submission) []store.Fr
 		}
 		if len(nonT0) > 0 {
 			prev := nonT0[len(nonT0)-1]
-			if prev.SourceSHA256 == s.SourceSHA256 && prev.Purpose == s.Purpose &&
+			if prev.SourceSHA256 == s.SourceSHA256 &&
+				sameSubmissionEvalScope(prev.Purpose, prev.ParentID, prev.ParentSHA256, prev.CasesJSON, s.Purpose, s.ParentID, s.ParentSHA256, s.CasesJSON) &&
 				!prev.Retryable && prev.State != store.SubmissionInfra && prev.State != store.SubmissionVoid {
 				add("wasted-effort", "stuck-loop:duplicate-source", fmt.Sprintf("Resubmitted identical source %s with the same purpose (%s) back-to-back.", prev.ID, s.Purpose))
 			} else if len(nonT0) >= 3 {
 				b1, b2, b3 := nonT0[len(nonT0)-3], nonT0[len(nonT0)-2], nonT0[len(nonT0)-1]
-				if b1.SourceSHA256 != "" && b2.SourceSHA256 != "" && b1.SourceSHA256 != b2.SourceSHA256 &&
-					b3.SourceSHA256 == b1.SourceSHA256 && s.SourceSHA256 == b2.SourceSHA256 {
+				if isABABOscillation(b1, b2, b3, s.Purpose, s.SourceSHA256, s.ParentID, s.ParentSHA256, s.CasesJSON) &&
+					!b2.Retryable && b2.State != store.SubmissionInfra && b2.State != store.SubmissionVoid {
 					add("wasted-effort", "stuck-loop:abab-oscillation", fmt.Sprintf("Source oscillated A-B-A-B across %s, %s, %s and %s without net progress.", b1.ID, b2.ID, b3.ID, s.ID))
 				}
 			}
 		}
 	}
 	return out
+}
+
+func normSubmissionCases(casesJSON string) string {
+	s := strings.TrimSpace(casesJSON)
+	if s == "" {
+		return "[]"
+	}
+	return s
+}
+
+func sameSubmissionEvalScope(aPurpose, aParentID, aParentSHA, aCasesJSON, bPurpose, bParentID, bParentSHA, bCasesJSON string) bool {
+	if aPurpose != bPurpose {
+		return false
+	}
+	if normSubmissionCases(aCasesJSON) != normSubmissionCases(bCasesJSON) {
+		return false
+	}
+	if aParentSHA != "" && bParentSHA != "" {
+		return aParentSHA == bParentSHA
+	}
+	aID, bID := strings.TrimSpace(aParentID), strings.TrimSpace(bParentID)
+	if aID == "" {
+		aID = "root"
+	}
+	if bID == "" {
+		bID = "root"
+	}
+	return aID == bID
+}
+
+func isABABOscillation(b1, b2, b3 store.Submission, candPurpose, candSHA, candParentID, candParentSHA, candCasesJSON string) bool {
+	if b1.SourceSHA256 == "" || b2.SourceSHA256 == "" || b1.SourceSHA256 == b2.SourceSHA256 {
+		return false
+	}
+	if b1.Purpose != candPurpose || b2.Purpose != candPurpose || b3.Purpose != candPurpose {
+		return false
+	}
+	if b3.SourceSHA256 != b1.SourceSHA256 || normSubmissionCases(b1.CasesJSON) != normSubmissionCases(b3.CasesJSON) {
+		return false
+	}
+	return candSHA == b2.SourceSHA256 &&
+		sameSubmissionEvalScope(b2.Purpose, b2.ParentID, b2.ParentSHA256, b2.CasesJSON, candPurpose, candParentID, candParentSHA, candCasesJSON)
 }
 
 // failedVerdict covers both vocabularies: quick says FAIL_COMPILE and FAIL_CHECK where score says COMPILE_ERROR

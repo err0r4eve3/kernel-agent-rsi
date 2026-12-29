@@ -1,7 +1,9 @@
 package search
 
 import (
+	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +16,7 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/gateway"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/harness"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 )
 
@@ -293,7 +296,10 @@ func (s *CampaignService) EnsureCampaignContract(ctx context.Context, campaignID
 	if _, serr := os.Stat(ctrlPath); serr != nil {
 		ctrlPath = o.baseline
 	}
-	champs := s.collectConfirmedChampionSources(ctx, o.DB, task, filepath.Ext(o.baseline))
+	champs, cerr := s.collectConfirmedChampionSources(ctx, o.DB, task, filepath.Ext(o.baseline))
+	if cerr != nil {
+		return nil, "", cerr
+	}
 
 	// 1. A contract of an earlier campaign is used as it is, and stamped once its checks have run on this control.
 	if existing, lerr := harness.LoadOperatorContract(runtimePath); lerr == nil && existing != nil {
@@ -364,68 +370,112 @@ func (s *CampaignService) EnsureCampaignContract(ctx context.Context, campaignID
 	return &saved, path, nil
 }
 
-func (s *CampaignService) collectConfirmedChampionSources(ctx context.Context, db *store.DB, task, ext string) []string {
+func resolveCampaignTaskFromLedger(ctx context.Context, db *store.DB, cid string) (string, error) {
+	if contract, cerr := db.GetCampaignContract(ctx, cid); cerr == nil {
+		raw := strings.TrimSpace(contract.ConfigJSON)
+		if raw != "" && raw != "{}" {
+			var cSpec CampaignSpec
+			if err := json.Unmarshal([]byte(raw), &cSpec); err != nil {
+				return "", fmt.Errorf("decode contract config for campaign %s: %w", cid, err)
+			}
+			if t := holdoutTask(cSpec.Optimize); t != "" {
+				return t, nil
+			}
+			if t := memory.CanonicalTaskName(cSpec.Optimize.ControlPath); t != "" {
+				return t, nil
+			}
+		}
+	} else if !errors.Is(cerr, sql.ErrNoRows) && !strings.Contains(cerr.Error(), "has no contract") {
+		return "", fmt.Errorf("read campaign contract %s: %w", cid, cerr)
+	}
+	cRow, err := db.GetCampaign(ctx, cid)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", nil
+		}
+		return "", fmt.Errorf("read campaign %s: %w", cid, err)
+	}
+	rawMeta := strings.TrimSpace(cRow.MetadataJSON)
+	if rawMeta == "" || rawMeta == "{}" {
+		return "", nil
+	}
+	var cSpec CampaignSpec
+	if err := json.Unmarshal([]byte(rawMeta), &cSpec); err != nil {
+		return "", nil
+	}
+	if t := holdoutTask(cSpec.Optimize); t != "" {
+		return t, nil
+	}
+	return memory.CanonicalTaskName(cSpec.Optimize.ControlPath), nil
+}
+
+func (s *CampaignService) collectConfirmedChampionSources(ctx context.Context, db *store.DB, task, ext string) ([]string, error) {
 	if db == nil || task == "" {
-		return nil
+		return nil, nil
 	}
 	ids, err := db.ListCampaignIDs(ctx)
 	if err != nil {
-		return nil
+		return nil, fmt.Errorf("list campaign IDs for champion collection: %w", err)
 	}
 	var paths []string
+	seenSHA := make(map[string]bool)
 	tmpDir := filepath.Join(store.ContractsDir(s.Root), ".champ-cache")
 	for _, cid := range ids {
-		cRow, cerr := db.GetCampaign(ctx, cid)
-		if cerr != nil {
-			continue
-		}
-		var cSpec CampaignSpec
-		if json.Unmarshal([]byte(cRow.MetadataJSON), &cSpec) != nil {
-			continue
-		}
-		candTask := holdoutTask(cSpec.Optimize)
-		if candTask == "" {
-			candTask = memory.CanonicalTaskName(cSpec.Optimize.ControlPath)
+		candTask, terr := resolveCampaignTaskFromLedger(ctx, db, cid)
+		if terr != nil {
+			return nil, terr
 		}
 		if candTask != task {
 			continue
 		}
 		subs, lerr := db.ListSubmissions(ctx, cid, store.SubmissionDone)
 		if lerr != nil {
-			continue
+			return nil, fmt.Errorf("list submissions for campaign %s: %w", cid, lerr)
 		}
 		for _, sub := range subs {
 			if sub.Purpose != store.PurposeConfirm {
 				continue
 			}
 			var co ConfirmOutcome
-			if json.Unmarshal([]byte(sub.ResultJSON), &co) != nil || co.Verdict != "CONFIRMED" || co.SourceSHA == "" {
+			if err := json.Unmarshal([]byte(sub.ResultJSON), &co); err != nil {
+				return nil, fmt.Errorf("decode confirm result %s/%s: %w", cid, sub.ID, err)
+			}
+			if co.Verdict != "CONFIRMED" || co.SourceSHA == "" || seenSHA[co.SourceSHA] {
 				continue
 			}
 			src, ok, gerr := db.GetCampaignSource(ctx, cid, co.SourceSHA)
-			if gerr != nil || !ok || strings.TrimSpace(src.Content) == "" {
-				continue
-			}
-			if err := os.MkdirAll(tmpDir, 0o755); err != nil {
-				continue
+			if gerr != nil {
+				return nil, fmt.Errorf("load confirmed champion source %s/%s: %w", cid, co.SourceSHA, gerr)
 			}
 			e := src.Ext
 			if e == "" {
+				e = sub.SourceExt
+			}
+			if e == "" {
 				e = ext
+			}
+			content := src.Content
+			if !ok || strings.TrimSpace(content) == "" {
+				diskBytes, rerr := os.ReadFile(filepath.Join(s.Root, cid, "sources", co.SourceSHA+e))
+				if rerr != nil || len(bytes.TrimSpace(diskBytes)) == 0 {
+					return nil, fmt.Errorf("confirmed champion source %s/%s missing from DB and disk", cid, co.SourceSHA)
+				}
+				content = string(diskBytes)
+			}
+			if err := os.MkdirAll(tmpDir, 0o755); err != nil {
+				return nil, fmt.Errorf("mkdir champion cache %s: %w", tmpDir, err)
 			}
 			p := filepath.Join(tmpDir, co.SourceSHA+e)
 			if _, serr := os.Stat(p); serr != nil {
-				if os.WriteFile(p, []byte(src.Content), 0o644) != nil {
-					continue
+				if werr := proc.WriteFileAtomic(p, []byte(content), 0o644); werr != nil {
+					return nil, fmt.Errorf("stage champion %s: %w", p, werr)
 				}
 			}
+			seenSHA[co.SourceSHA] = true
 			paths = append(paths, p)
-			if len(paths) >= 8 {
-				return paths
-			}
 		}
 	}
-	return paths
+	return paths, nil
 }
 
 func (s *CampaignService) settleCampaignContractOnClose(ctx context.Context, o *openCampaign) error {
@@ -507,7 +557,11 @@ func (s *CampaignService) settleCampaignContractOnClose(ctx context.Context, o *
 	if len(escapedSeeds) == 0 {
 		return nil
 	}
-	champs := s.collectConfirmedChampionSources(ctx, o.DB, task, filepath.Ext(o.baseline))
+	champs, cerr := s.collectConfirmedChampionSources(ctx, o.DB, task, filepath.Ext(o.baseline))
+	if cerr != nil {
+		recordEngineRSIFailure(ctx, o.DB, o.ID, "contract:s1_collect_champions_failed", cerr)
+		return nil
+	}
 	if champPath != "" {
 		champs = append(champs, champPath)
 	}

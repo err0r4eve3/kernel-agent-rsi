@@ -135,3 +135,62 @@ func TestPruneTelemetryKeepsAuditReceipts(t *testing.T) {
 		}
 	}
 }
+
+func TestPruneTelemetryPreservesAllBudgetMeterSlots(t *testing.T) {
+	ctx := context.Background()
+	db, err := Open(filepath.Join(t.TempDir(), "gc-meters.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	if err := db.CreateCampaign(ctx, Campaign{ID: "c-meter", State: "active"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CreateCampaignContract(ctx, CampaignContract{
+		CampaignID:     "c-meter",
+		BaselineSHA256: strings.Repeat("a", 64),
+		StartedAt:      "2026-12-20T00:00:00Z",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, j := range []SchedulerJob{
+		{JobID: "m-sweep", CampaignID: "c-meter", Kind: "gpu", Slot: SweepGPUMeterSlot, State: "SUCCEEDED", DurationMs: 1200, CreatedAt: "2026-12-20T00:00:01Z", UpdatedAt: "2026-12-20T00:00:02Z"},
+		{JobID: "m-prof", CampaignID: "c-meter", Kind: "profile", Slot: ProfileGPUMeterSlot, State: "SUCCEEDED", DurationMs: 2300, CreatedAt: "2026-12-20T00:00:03Z", UpdatedAt: "2026-12-20T00:00:05Z"},
+		{JobID: "m-lock", CampaignID: "c-meter", Kind: "gpu", Slot: GPULockWaitMeterSlot, State: "SUCCEEDED", PreflightStatus: LockWaitSpanPreflight, DurationMs: 3000, CreatedAt: "2026-12-20T00:00:06Z", UpdatedAt: "2026-12-20T00:00:09Z"},
+		{JobID: "w-old", CampaignID: "c-meter", Kind: "gpu", Slot: "worker", State: "SUCCEEDED", PreflightStatus: "pass", DurationMs: 500, CreatedAt: "2026-12-20T00:00:10Z", UpdatedAt: "2026-12-20T00:00:11Z"},
+		{JobID: "w-last", CampaignID: "c-meter", Kind: "gpu", Slot: "worker", State: "SUCCEEDED", PreflightStatus: "pass", DurationMs: 600, CreatedAt: "2026-12-20T00:00:12Z", UpdatedAt: "2026-12-20T00:00:13Z"},
+	} {
+		if err := db.UpsertSchedulerJob(ctx, j); err != nil {
+			t.Fatal(err)
+		}
+	}
+	before, err := db.GetCampaignUsage(ctx, "c-meter")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if before.GPUMillis != 3500 || before.GPULockWaitMillis != 3000 {
+		t.Fatalf("unexpected usage before gc: %+v", before)
+	}
+	dry, err := db.VacuumAndPruneTelemetry(ctx, 0, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dry.DeletedSchedulerJobs != 1 {
+		t.Fatalf("expected dry-run to select only w-old (1 row), got %+v", dry)
+	}
+	rep, err := db.VacuumAndPruneTelemetry(ctx, 0, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.DeletedSchedulerJobs != 1 {
+		t.Fatalf("expected prune to delete only w-old (1 row), got %+v", rep)
+	}
+	after, err := db.GetCampaignUsage(ctx, "c-meter")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.GPUMillis != before.GPUMillis || after.GPULockWaitMillis != before.GPULockWaitMillis {
+		t.Fatalf("gc altered campaign usage: before=%+v after=%+v", before, after)
+	}
+}

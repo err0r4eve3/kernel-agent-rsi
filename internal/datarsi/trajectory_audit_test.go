@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -554,8 +555,15 @@ func TestWhiteBoxTrajectoryAuditAndHTMLRender(t *testing.T) {
 		t.Fatalf("HTML missing closing script tag")
 	}
 	payload := html[startIdx : startIdx+endIdx]
-	if strings.Contains(payload, "</script>") {
-		t.Fatalf("embedded JSON contains unescaped </script>")
+	var decoded TrajectoryAuditSuite
+	if err := json.Unmarshal([]byte(payload), &decoded); err != nil {
+		t.Fatalf("embedded audit-data JSON failed to unmarshal (likely truncated by unescaped </script>): %v\npayload=%s", err, payload)
+	}
+	if len(decoded.Campaigns) != 1 || decoded.Campaigns[0].WhiteBox == nil || len(decoded.Campaigns[0].WhiteBox.Steps) < 2 {
+		t.Fatalf("unexpected decoded HTML suite: %+v", decoded)
+	}
+	if gotHyp := decoded.Campaigns[0].WhiteBox.Steps[1].Hypothesis; gotHyp != "Dynamic D-chunk eliminates spills </script>" {
+		t.Fatalf("expected round-tripped </script> hypothesis, got %q", gotHyp)
 	}
 }
 

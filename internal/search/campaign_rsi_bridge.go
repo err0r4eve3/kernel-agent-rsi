@@ -605,7 +605,7 @@ func (s *CampaignService) checkStuckBreaker(
 	candSHA := hashContent(string(candBytes))
 	gateSig := activeGateSignature(o)
 	curFloorPct := activeFloorPct(o)
-	candDedupKey, _, kerr := campaign.SubmissionDedupKey(purpose, candSHA, parentSHA, cases, "")
+	candDedupKey, candCasesJSON, kerr := campaign.SubmissionDedupKey(purpose, candSHA, parentSHA, cases, "")
 	if kerr != nil {
 		return nil, false
 	}
@@ -629,7 +629,9 @@ func (s *CampaignService) checkStuckBreaker(
 	var matched store.Submission
 	var sig, text string
 	prev := nonT0[len(nonT0)-1]
-	if prev.SourceSHA256 == candSHA && prev.Purpose == purpose && !isRetryableMeasurementSub(prev) {
+	if prev.SourceSHA256 == candSHA &&
+		sameSubmissionEvalScope(prev.Purpose, prev.ParentID, prev.ParentSHA256, prev.CasesJSON, purpose, parentID, parentSHA, candCasesJSON) &&
+		!isRetryableMeasurementSub(prev) {
 		if eligibleForGateRetest(prev, gateSig, curFloorPct) {
 			return nil, false
 		}
@@ -676,8 +678,8 @@ func (s *CampaignService) checkStuckBreaker(
 		}
 	} else if len(nonT0) >= 3 {
 		b1, b2, b3 := nonT0[len(nonT0)-3], nonT0[len(nonT0)-2], nonT0[len(nonT0)-1]
-		if b1.SourceSHA256 != "" && b2.SourceSHA256 != "" && b1.SourceSHA256 != b2.SourceSHA256 &&
-			b3.SourceSHA256 == b1.SourceSHA256 && candSHA == b2.SourceSHA256 && !isRetryableMeasurementSub(b2) {
+		if isABABOscillation(b1, b2, b3, purpose, candSHA, parentID, parentSHA, candCasesJSON) &&
+			!isRetryableMeasurementSub(b2) && !eligibleForGateRetest(b2, gateSig, curFloorPct) {
 			matched = b2
 			sig = "stuck-loop:abab-oscillation"
 			text = fmt.Sprintf("Source oscillated A-B-A-B across %s, %s and %s without net progress.", b1.ID, b2.ID, b3.ID)

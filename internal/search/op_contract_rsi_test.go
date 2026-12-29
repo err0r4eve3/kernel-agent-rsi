@@ -3,6 +3,7 @@ package search
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -247,9 +248,62 @@ for cname, x, mask, sc in cases:
 	}
 
 	svc := &CampaignService{Root: runtimeRoot}
-	gotChamps := svc.collectConfirmedChampionSources(ctx, db, "vec_scale_op", ".py")
+	gotChamps, cerr := svc.collectConfirmedChampionSources(ctx, db, "vec_scale_op", ".py")
+	if cerr != nil {
+		t.Fatalf("collectConfirmedChampionSources: %v", cerr)
+	}
 	if len(gotChamps) != 1 || !strings.Contains(filepath.Base(gotChamps[0]), sameSHA) {
 		t.Fatalf("expected strictly 1 same-operator champion (%s) and 0 cross-operator leakage, got %v", sameSHA, gotChamps)
+	}
+
+	// Real StartLedger campaigns leave MetadataJSON as "{}" and store Optimize.ControlPath in CampaignContract.ConfigJSON;
+	// verify >8 distinct champions are all collected without truncation and duplicate SHAs are deduplicated.
+	contractCfg, _ := json.Marshal(CampaignSpec{Optimize: OptimizeConfig{ControlPath: "/work/vec_scale_op.py"}})
+	for i := range 10 {
+		cid := fmt.Sprintf("contract-only-camp-%02d", i)
+		shaHex := fmt.Sprintf("%064x", i+100)
+		if i == 9 {
+			shaHex = sameSHA // duplicate of same-camp champion must deduplicate
+		}
+		if err := db.CreateCampaign(ctx, store.Campaign{ID: cid, Name: cid, State: "active"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.CreateCampaignContract(ctx, store.CampaignContract{
+			CampaignID:     cid,
+			ConfigJSON:     string(contractCfg),
+			BaselineSHA256: shaHex,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.PutCampaignSource(ctx, store.CampaignSource{
+			CampaignID: cid, SHA256: shaHex, Ext: ".py", Role: "submission",
+			Content: fmt.Sprintf("# champ %d\ndef run(x, mask, scale): return [0.0 if m < 0 else float(v) * float(scale) for v, m in zip(x, mask)]\n", i),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		cSub, _, err := db.ReserveSubmission(ctx, store.Submission{
+			ID: "sub-" + cid, CampaignID: cid, DedupKey: "confirm-" + cid, Purpose: store.PurposeConfirm, SourceSHA256: shaHex, SourceExt: ".py",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.FinishSubmission(ctx, cSub.ID, store.SubmissionOutcome{
+			State:      store.SubmissionDone,
+			ResultJSON: `{"verdict":"CONFIRMED","source_sha256":"` + shaHex + `"}`,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		reason := "finished"
+		if err := db.UpdateCampaignProgress(ctx, cid, nil, 0, "closed", &reason); err != nil {
+			t.Fatal(err)
+		}
+	}
+	allChamps, cerr := svc.collectConfirmedChampionSources(ctx, db, "vec_scale_op", ".py")
+	if cerr != nil {
+		t.Fatalf("collectConfirmedChampionSources(>8 contract-only): %v", cerr)
+	}
+	if len(allChamps) != 10 {
+		t.Fatalf("expected 10 unique confirmed champions across MetadataJSON + ConfigJSON without 8-item cap, got %d: %v", len(allChamps), allChamps)
 	}
 
 	// 3. Different correct rewrites pass with every probe run, and each defect is charged to the rule that it breaks.

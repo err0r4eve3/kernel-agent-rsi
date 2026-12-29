@@ -222,6 +222,10 @@ func writeMCPClientConfig(fs *flag.FlagSet, cfgPath, kbDir, adapterSpec, adapter
 	serverArgs := []string{"mcp"}
 	for _, name := range []string{"root", "campaign-root", "kb-dir", "hw-dir"} {
 		if v, ok := setFlags[name]; ok && v != "" {
+			if store.IsDisabledPath(v) {
+				serverArgs = append(serverArgs, "--"+name, strings.TrimSpace(v))
+				continue
+			}
 			abs, aerr := filepath.Abs(v)
 			if aerr != nil {
 				return aerr
@@ -259,7 +263,9 @@ func writeMCPClientConfig(fs *flag.FlagSet, cfgPath, kbDir, adapterSpec, adapter
 
 	envMap := map[string]string{}
 	if home := strings.TrimSpace(os.Getenv("KARSI_HOME")); home != "" {
-		if abs, aerr := filepath.Abs(home); aerr == nil {
+		if store.IsDisabledPath(home) {
+			envMap["KARSI_HOME"] = home
+		} else if abs, aerr := filepath.Abs(home); aerr == nil {
 			envMap["KARSI_HOME"] = abs
 		}
 	}
@@ -311,6 +317,9 @@ func upsertMCPServersJSON(cfgPath, serverName string, entry map[string]any) (str
 		if len(bytes.TrimSpace(raw)) > 0 {
 			if err := json.Unmarshal(raw, &doc); err != nil {
 				return "", fmt.Errorf("invalid JSON in %s: %w", absCfg, err)
+			}
+			if doc == nil {
+				return "", fmt.Errorf("invalid JSON in %s: top-level JSON value must be an object", absCfg)
 			}
 			if berr := os.WriteFile(absCfg+".bak.karsi", raw, 0o600); berr != nil {
 				return "", berr

@@ -26,30 +26,40 @@ func TestSubmissionFrictions(t *testing.T) {
 	infra.State, infra.Reason = store.SubmissionInfra, "GPU lock: timeout"
 	running := sub(1, "score", "a", "INCORRECT", slow)
 	running.State = store.SubmissionRunning
+	subScoped := func(seq int64, purpose, sha, parentSHA, casesJSON string) store.Submission {
+		s := sub(seq, purpose, sha, "PASS_SLOWER", fast)
+		s.ParentSHA256 = parentSHA
+		s.CasesJSON = casesJSON
+		return s
+	}
 	for name, c := range map[string]struct {
 		subs []store.Submission // the last one is judged
 		want string
 	}{
-		"gain":              {[]store.Submission{sub(1, "score", "a", "GAIN", slow)}, ""},
-		"plain loss":        {[]store.Submission{sub(1, "score", "a", "REGRESSION_VS_PARENT", slow)}, ""},
-		"noisy":             {[]store.Submission{sub(1, "score", "a", "NOISY", fast)}, "noisy-timing"},
-		"fast failure":      {[]store.Submission{sub(1, "quick", "a", "INCORRECT", fast)}, ""},
-		"slow failure":      {[]store.Submission{sub(1, "quick", "a", "INCORRECT", slow)}, "slow-failure:incorrect"},
-		"slow compile":      {[]store.Submission{sub(1, "quick", "a", "FAIL_COMPILE", slow)}, "slow-failure:fail_compile"},
-		"slow oracle":       {[]store.Submission{sub(1, "score", "a", "INCORRECT_ORACLE", slow)}, "slow-failure:incorrect_oracle"},
-		"slow but passed":   {[]store.Submission{sub(1, "quick", "a", "PASS_SLOWER_THAN_PARENT", slow)}, ""},
-		"one T0":            {[]store.Submission{t0(1)}, ""},
-		"two T0":            {[]store.Submission{t0(1), t0(2)}, "t0-repeat"},
-		"T0 with a gap":     {[]store.Submission{t0(1), sub(2, "quick", "a", "PASS_SLOWER", fast), t0(3)}, ""},
-		"flip":              {[]store.Submission{sub(1, "quick", "a", "PASS_FASTER", fast), sub(2, "score", "a", "REGRESSION", fast)}, "quick-score-flip"},
-		"other source":      {[]store.Submission{sub(1, "quick", "a", "PASS_FASTER", fast), sub(2, "score", "b", "REGRESSION", fast)}, ""},
-		"flip into a gain":  {[]store.Submission{sub(1, "quick", "a", "PASS_FASTER", fast), sub(2, "score", "a", "GAIN", fast)}, ""},
-		"environment":       {[]store.Submission{infra}, "infra:gpu lock: timeout"},
-		"not finished":      {[]store.Submission{running}, ""},
-		"confirm is silent": {[]store.Submission{sub(1, "confirm", "a", "NOT_CONFIRMED", slow)}, ""},
-		"duplicate source":  {[]store.Submission{sub(1, "quick", "shaA", "PASS_SLOWER", fast), sub(2, "quick", "shaA", "PASS_SLOWER", fast)}, "stuck-loop:duplicate-source"},
-		"abab oscillation":  {[]store.Submission{sub(1, "quick", "shaA", "PASS_SLOWER", fast), sub(2, "quick", "shaB", "PASS_SLOWER", fast), sub(3, "quick", "shaA", "PASS_SLOWER", fast), sub(4, "quick", "shaB", "PASS_SLOWER", fast)}, "stuck-loop:abab-oscillation"},
-		"abab across t0":    {[]store.Submission{sub(1, "quick", "shaA", "PASS_SLOWER", fast), sub(2, "quick", "shaB", "PASS_SLOWER", fast), t0(3), sub(4, "quick", "shaA", "PASS_SLOWER", fast), sub(5, "quick", "shaB", "PASS_SLOWER", fast)}, "stuck-loop:abab-oscillation"},
+		"gain":                {[]store.Submission{sub(1, "score", "a", "GAIN", slow)}, ""},
+		"plain loss":          {[]store.Submission{sub(1, "score", "a", "REGRESSION_VS_PARENT", slow)}, ""},
+		"noisy":               {[]store.Submission{sub(1, "score", "a", "NOISY", fast)}, "noisy-timing"},
+		"fast failure":        {[]store.Submission{sub(1, "quick", "a", "INCORRECT", fast)}, ""},
+		"slow failure":        {[]store.Submission{sub(1, "quick", "a", "INCORRECT", slow)}, "slow-failure:incorrect"},
+		"slow compile":        {[]store.Submission{sub(1, "quick", "a", "FAIL_COMPILE", slow)}, "slow-failure:fail_compile"},
+		"slow oracle":         {[]store.Submission{sub(1, "score", "a", "INCORRECT_ORACLE", slow)}, "slow-failure:incorrect_oracle"},
+		"slow but passed":     {[]store.Submission{sub(1, "quick", "a", "PASS_SLOWER_THAN_PARENT", slow)}, ""},
+		"one T0":              {[]store.Submission{t0(1)}, ""},
+		"two T0":              {[]store.Submission{t0(1), t0(2)}, "t0-repeat"},
+		"T0 with a gap":       {[]store.Submission{t0(1), sub(2, "quick", "a", "PASS_SLOWER", fast), t0(3)}, ""},
+		"flip":                {[]store.Submission{sub(1, "quick", "a", "PASS_FASTER", fast), sub(2, "score", "a", "REGRESSION", fast)}, "quick-score-flip"},
+		"other source":        {[]store.Submission{sub(1, "quick", "a", "PASS_FASTER", fast), sub(2, "score", "b", "REGRESSION", fast)}, ""},
+		"flip into a gain":    {[]store.Submission{sub(1, "quick", "a", "PASS_FASTER", fast), sub(2, "score", "a", "GAIN", fast)}, ""},
+		"environment":         {[]store.Submission{infra}, "infra:gpu lock: timeout"},
+		"not finished":        {[]store.Submission{running}, ""},
+		"confirm is silent":   {[]store.Submission{sub(1, "confirm", "a", "NOT_CONFIRMED", slow)}, ""},
+		"duplicate source":    {[]store.Submission{sub(1, "quick", "shaA", "PASS_SLOWER", fast), sub(2, "quick", "shaA", "PASS_SLOWER", fast)}, "stuck-loop:duplicate-source"},
+		"different cases":     {[]store.Submission{subScoped(1, "quick", "shaA", "p0", "[1]"), subScoped(2, "quick", "shaA", "p0", "[2]")}, ""},
+		"different parent":    {[]store.Submission{subScoped(1, "quick", "shaA", "p1", "[1]"), subScoped(2, "quick", "shaA", "p2", "[1]")}, ""},
+		"abab oscillation":    {[]store.Submission{sub(1, "quick", "shaA", "PASS_SLOWER", fast), sub(2, "quick", "shaB", "PASS_SLOWER", fast), sub(3, "quick", "shaA", "PASS_SLOWER", fast), sub(4, "quick", "shaB", "PASS_SLOWER", fast)}, "stuck-loop:abab-oscillation"},
+		"abab across t0":      {[]store.Submission{sub(1, "quick", "shaA", "PASS_SLOWER", fast), sub(2, "quick", "shaB", "PASS_SLOWER", fast), t0(3), sub(4, "quick", "shaA", "PASS_SLOWER", fast), sub(5, "quick", "shaB", "PASS_SLOWER", fast)}, "stuck-loop:abab-oscillation"},
+		"quick ab score ab":   {[]store.Submission{sub(1, "quick", "shaA", "PASS_FASTER", fast), sub(2, "quick", "shaB", "PASS_FASTER", fast), sub(3, "score", "shaA", "GAIN", fast), sub(4, "score", "shaB", "GAIN", fast)}, ""},
+		"abab different case": {[]store.Submission{subScoped(1, "quick", "shaA", "p0", "[1]"), subScoped(2, "quick", "shaB", "p0", "[1]"), subScoped(3, "quick", "shaA", "p0", "[2]"), subScoped(4, "quick", "shaB", "p0", "[2]")}, ""},
 	} {
 		var got []string
 		for _, f := range submissionFrictions(c.subs, c.subs[len(c.subs)-1]) {

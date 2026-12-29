@@ -243,3 +243,55 @@ func TestGCPreservesSealedEvalEvidenceAndCleansSharedCaches(t *testing.T) {
 	}
 	t.Fatalf("sealed_manifests check not found in audit: %+v", audit.Checks)
 }
+
+func TestMCPWriteConfigNullJSONAndDisabledSentinel(t *testing.T) {
+	dir := t.TempDir()
+	nullCfg := filepath.Join(dir, "null.json")
+	if err := os.WriteFile(nullCfg, []byte("null\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := dispatch([]string{"mcp", "--write-config", nullCfg}); err == nil || !strings.Contains(err.Error(), "top-level JSON value must be an object") {
+		t.Fatalf("expected clean error on JSON null config, got %v", err)
+	}
+
+	noneCfg := filepath.Join(dir, "none.json")
+	t.Setenv("KARSI_HOME", "disabled")
+	if err := dispatch([]string{"mcp", "--root", "none", "--kb-dir", "off", "--write-config", noneCfg}); err != nil {
+		t.Fatalf("mcp --write-config with disabled sentinels: %v", err)
+	}
+	raw, err := os.ReadFile(noneCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		MCPServers map[string]struct {
+			Args []string          `json:"args"`
+			Env  map[string]string `json:"env"`
+		} `json:"mcpServers"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	srv := doc.MCPServers["kernel-agent-rsi"]
+	argsJoined := strings.Join(srv.Args, " ")
+	if !strings.Contains(argsJoined, "--root none") || !strings.Contains(argsJoined, "--kb-dir off") {
+		t.Fatalf("expected disabled sentinels preserved verbatim in args, got %v", srv.Args)
+	}
+	if srv.Env["KARSI_HOME"] != "disabled" {
+		t.Fatalf("expected KARSI_HOME=disabled preserved verbatim, got %v", srv.Env)
+	}
+}
+
+func TestReleaseWorkflowGuardsManualTagDispatch(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", ".github", "workflows", "release.yml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(raw)
+	if !strings.Contains(s, `if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')`) {
+		t.Fatalf("release.yml publish job must require github.event_name == 'push' alongside v-tag ref")
+	}
+	if !strings.Contains(s, `"${{ github.event_name }}" == "push" && "${{ github.ref }}" == refs/tags/v*`) {
+		t.Fatalf("release.yml Determine version step must only take tag ref version on push events")
+	}
+}

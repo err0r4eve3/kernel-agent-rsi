@@ -34,22 +34,55 @@ pub struct PtxasReport {
 /// Parses `nvcc --ptxas-options=-v` output into structured per-kernel resource usage.
 pub fn parse_ptxas_output(stderr: &str) -> PtxasReport {
     let re_compile = Regex::new(r"Compiling entry function '([^']+)'").unwrap();
+    let re_fn_props =
+        Regex::new(r"(?i)Function\s+properties\s+for\s+['`]?([A-Za-z0-9_:$<>]+)['`]?").unwrap();
     let re_regs = Regex::new(r"\bUsed\s+(\d+)\s+registers\b").unwrap();
     let re_smem = Regex::new(r"(\d+)\s+bytes\s+smem").unwrap();
     let re_lmem = Regex::new(r"(\d+)\s+bytes\s+lmem").unwrap();
-    let re_spill_store = Regex::new(r"(\d+)\s+bytes\s+spill\s+stores").unwrap();
-    let re_spill_load = Regex::new(r"(\d+)\s+bytes\s+spill\s+loads").unwrap();
+    let re_stack_frame = Regex::new(r"(?i)(\d+)\s+bytes?\s+stack\s+frame").unwrap();
+    let re_spill_store = Regex::new(r"(?i)(\d+)\s+bytes?\s+spill\s+stores?").unwrap();
+    let re_spill_load = Regex::new(r"(?i)(\d+)\s+bytes?\s+spill\s+loads?").unwrap();
     let re_cmem = Regex::new(r"(\d+)\s+bytes\s+cmem\[0\]").unwrap();
 
     let mut kernels: Vec<PtxasKernelInfo> = Vec::new();
     let mut current_name: Option<String> = None;
+    let mut pending_stack = 0u64;
+    let mut pending_spill_s = 0u64;
+    let mut pending_spill_l = 0u64;
 
     for line in stderr.lines() {
         if let Some(caps) = re_compile.captures(line) {
             current_name = Some(caps[1].to_string());
+            pending_stack = 0;
+            pending_spill_s = 0;
+            pending_spill_l = 0;
+            continue;
+        }
+        if let Some(caps) = re_fn_props.captures(line) {
+            if current_name.is_none() {
+                current_name = Some(caps[1].to_string());
+            }
             continue;
         }
         if !re_regs.is_match(line) {
+            if let Some(sf) = re_stack_frame
+                .captures(line)
+                .and_then(|c| c[1].parse::<u64>().ok())
+            {
+                pending_stack = pending_stack.max(sf);
+            }
+            if let Some(ss) = re_spill_store
+                .captures(line)
+                .and_then(|c| c[1].parse::<u64>().ok())
+            {
+                pending_spill_s = pending_spill_s.max(ss);
+            }
+            if let Some(sl) = re_spill_load
+                .captures(line)
+                .and_then(|c| c[1].parse::<u64>().ok())
+            {
+                pending_spill_l = pending_spill_l.max(sl);
+            }
             continue;
         }
         let regs = re_regs
@@ -59,26 +92,37 @@ pub fn parse_ptxas_output(stderr: &str) -> PtxasReport {
             .captures(line)
             .and_then(|c| c[1].parse::<u64>().ok())
             .unwrap_or(0);
+        let stack = re_stack_frame
+            .captures(line)
+            .and_then(|c| c[1].parse::<u64>().ok())
+            .unwrap_or(0)
+            .max(pending_stack);
         let lmem = re_lmem
             .captures(line)
             .and_then(|c| c[1].parse::<u64>().ok())
-            .unwrap_or(0);
+            .unwrap_or(0)
+            .max(stack);
         let spill_s = re_spill_store
             .captures(line)
             .and_then(|c| c[1].parse::<u64>().ok())
-            .unwrap_or(0);
+            .unwrap_or(0)
+            .max(pending_spill_s);
         let spill_l = re_spill_load
             .captures(line)
             .and_then(|c| c[1].parse::<u64>().ok())
-            .unwrap_or(0);
+            .unwrap_or(0)
+            .max(pending_spill_l);
         let cmem = re_cmem
             .captures(line)
             .and_then(|c| c[1].parse::<u64>().ok())
             .unwrap_or(0);
-        let has_spills = spill_s > 0 || spill_l > 0 || lmem > 0;
+        let has_spills = spill_s > 0 || spill_l > 0 || lmem > 0 || stack > 0;
         let name = current_name
             .take()
             .unwrap_or_else(|| format!("kernel_{}", kernels.len()));
+        pending_stack = 0;
+        pending_spill_s = 0;
+        pending_spill_l = 0;
         kernels.push(PtxasKernelInfo {
             name,
             registers_per_thread: regs,
@@ -132,18 +176,49 @@ pub struct SanitizerReport {
 }
 
 /// Parses NVIDIA `compute-sanitizer` (`memcheck` / `racecheck` / `initcheck` / `synccheck`) output.
+/// Fails closed (`passed = false`, category `missing_summary`) when no `ERROR SUMMARY` / `RACECHECK SUMMARY`
+/// line is present so empty or truncated logs cannot silently pass.
 pub fn parse_sanitizer_output(output: &str) -> SanitizerReport {
-    let re_summary = Regex::new(r"ERROR SUMMARY:\s*(\d+)\s+error").unwrap();
+    let re_summary = Regex::new(r"(?i)ERROR\s+SUMMARY:\s*(\d+)\s+errors?").unwrap();
+    let re_race_summary = Regex::new(
+        r"(?i)RACECHECK\s+SUMMARY:\s*(\d+)\s+hazards?\s+displayed(?:\s*\((\d+)\s+errors?)?",
+    )
+    .unwrap();
     let mut summary_count: Option<u64> = None;
+    let mut saw_summary = false;
     let mut cats = BTreeSet::new();
     let mut excerpts = Vec::new();
 
     for raw in output.lines() {
         let line = raw.trim();
-        let low = line.to_ascii_lowercase();
-        if let Some(caps) = re_summary.captures(line) {
-            summary_count = caps[1].parse::<u64>().ok();
+        if line.is_empty() {
+            continue;
         }
+        if let Some(caps) = re_race_summary.captures(line) {
+            saw_summary = true;
+            let hazards = caps[1].parse::<u64>().unwrap_or(0);
+            let errs = caps
+                .get(2)
+                .and_then(|m| m.as_str().parse::<u64>().ok())
+                .unwrap_or(0);
+            let rc_total = hazards.max(errs);
+            summary_count = Some(summary_count.map_or(rc_total, |prev| prev.max(rc_total)));
+            if rc_total > 0 {
+                cats.insert("racecheck_hazard".to_string());
+                if excerpts.len() < 12 {
+                    excerpts.push(line.chars().take(160).collect());
+                }
+            }
+            continue;
+        }
+        if let Some(caps) = re_summary.captures(line) {
+            saw_summary = true;
+            if let Ok(ec) = caps[1].parse::<u64>() {
+                summary_count = Some(summary_count.map_or(ec, |prev| prev.max(ec)));
+            }
+            continue;
+        }
+        let low = line.to_ascii_lowercase();
         let mut matched = false;
         if low.contains("invalid __global__")
             || low.contains("invalid __shared__")
@@ -177,12 +252,15 @@ pub fn parse_sanitizer_output(output: &str) -> SanitizerReport {
         }
     }
 
-    let inferred = summary_count.unwrap_or(if cats.is_empty() {
-        0
-    } else {
-        cats.len() as u64
-    });
-    let passed = inferred == 0 && cats.is_empty();
+    if !saw_summary && cats.is_empty() {
+        cats.insert("missing_summary".to_string());
+    }
+    let cat_floor = cats.len() as u64;
+    let inferred = match summary_count {
+        Some(n) => n.max(cat_floor),
+        None => cat_floor.max(1),
+    };
+    let passed = saw_summary && inferred == 0 && cats.is_empty();
     SanitizerReport {
         passed,
         error_count: inferred,
@@ -2860,10 +2938,46 @@ ptxas info    : Used 32 registers, 4096 bytes smem, 320 bytes cmem[0]
         assert!(rep.kernels[0].has_spills);
         assert!(!rep.kernels[1].has_spills);
         assert!(rep.warnings.len() >= 2);
+
+        let split_spill_log = r#"
+ptxas info    : Compiling entry function 'k' for 'sm_89'
+ptxas info    : Function properties for k
+    16 bytes stack frame, 8 bytes spill stores, 4 bytes spill loads
+ptxas info    : Used 32 registers, 0 bytes smem, 320 bytes cmem[0]
+"#;
+        let rep_split = parse_ptxas_output(split_spill_log);
+        assert_eq!(rep_split.kernels.len(), 1);
+        assert!(rep_split.has_spills);
+        assert_eq!(rep_split.total_spill_bytes, 12);
+        assert_eq!(rep_split.kernels[0].spill_stores_bytes, 8);
+        assert_eq!(rep_split.kernels[0].spill_loads_bytes, 4);
+        assert_eq!(rep_split.kernels[0].lmem_bytes, 16);
     }
 
     #[test]
     fn test_parse_sanitizer_output_clean_and_errors() {
+        let r_empty = parse_sanitizer_output("");
+        assert!(!r_empty.passed);
+        assert_eq!(r_empty.error_count, 1);
+        assert!(r_empty
+            .hazard_categories
+            .contains(&"missing_summary".to_string()));
+
+        let rc_zero = "========= RACECHECK SUMMARY: 0 hazards displayed (0 errors, 0 warnings)\n";
+        let r_rc_zero = parse_sanitizer_output(rc_zero);
+        assert!(
+            r_rc_zero.passed
+                && r_rc_zero.error_count == 0
+                && r_rc_zero.hazard_categories.is_empty()
+        );
+
+        let rc_one = "========= RACECHECK SUMMARY: 1 hazard displayed (1 error, 0 warnings)\n";
+        let r_rc_one = parse_sanitizer_output(rc_one);
+        assert!(!r_rc_one.passed && r_rc_one.error_count == 1);
+        assert!(r_rc_one
+            .hazard_categories
+            .contains(&"racecheck_hazard".to_string()));
+
         let clean = "========= COMPUTE-SANITIZER\n========= ERROR SUMMARY: 0 errors\n";
         let r_ok = parse_sanitizer_output(clean);
         assert!(r_ok.passed && r_ok.error_count == 0);

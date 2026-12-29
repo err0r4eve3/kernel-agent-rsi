@@ -102,6 +102,29 @@ class Model(nn.Module):
         self.assertFalse(res["passed"])
         self.assertTrue(any(d["rule_id"] == "AKA-KP21B" for d in res["diagnostics"]))
 
+        fake_with_unused_jit = """
+import triton
+import torch.nn as nn
+import torch.nn.functional as F
+
+@triton.jit
+def unused_kernel(x_ptr):
+    pass
+
+class Model(nn.Module):
+    def forward(self, q, k, v):
+        return F.scaled_dot_product_attention(q, k, v)
+"""
+        res_delegated = lint.lint_kernel_source(fake_with_unused_jit, arch="gfx1100", require_triton=True)
+        self.assertFalse(res_delegated["passed"])
+        self.assertTrue(
+            any(
+                d["rule_id"] == "AKA-KP21B" and "delegates to" in d["message"]
+                for d in res_delegated["diagnostics"]
+            ),
+            f"expected AKA-KP21B delegation rejection even when @triton.jit exists, got {res_delegated['diagnostics']}",
+        )
+
         with tempfile.TemporaryDirectory() as td:
             hist = Path(td) / "hist.jsonl"
             s1 = "import triton\nimport triton.language as tl\n@triton.jit\ndef k1(p): pass\n"
@@ -117,9 +140,10 @@ class Model(nn.Module):
 
     def test_zero_false_positives_on_repo_candidates(self) -> None:
         cand_dir = REPO_ROOT / "examples" / "flashinfer_trace_adapter" / "candidates"
-        if not cand_dir.is_dir():
-            return
-        for py in sorted(cand_dir.glob("*.py")):
+        self.assertTrue(cand_dir.is_dir(), f"missing candidate fixtures dir: {cand_dir}")
+        candidates = sorted(cand_dir.glob("*.py"))
+        self.assertGreaterEqual(len(candidates), 5, f"expected >=5 candidate fixtures in {cand_dir}, got {len(candidates)}")
+        for py in candidates:
             res = lint.lint_kernel_source(py.read_text(encoding="utf-8"), arch="sm_80")
             self.assertTrue(res["passed"], f"false positive on {py.name}: {res['diagnostics']}")
 

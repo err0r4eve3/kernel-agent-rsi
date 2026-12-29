@@ -479,17 +479,22 @@ func (c *corpusCollector) classifyExternalRef(slashed string) string {
 	return ""
 }
 
-func shouldSkipWalkDir(slashed, base, datasetAbs string) bool {
+func shouldSkipWalkDir(slashed, rootSlashed, base, datasetAbs string) bool {
 	if filepath.Clean(slashed) == filepath.Clean(datasetAbs) {
 		return true
+	}
+	if slashed == rootSlashed {
+		return false
 	}
 	switch base {
 	case ".git", "node_modules", ".venv", "__pycache__", "target", "bin", "dist", "cache", "staging":
 		return true
 	}
-	// Skip embedded full repo worktree clones and codex agent $HOME state sandboxes inside scratch/.
+	// Skip embedded full repo worktree clones and codex agent $HOME state sandboxes inside the scanned root,
+	// without matching ancestor segments of absRoot itself (e.g. /home/<user>/...).
+	rel := strings.TrimPrefix(slashed, strings.TrimSuffix(rootSlashed, "/"))
 	for _, sub := range []string{"/home/", "/tree/", "/src_pre5l/", "/ab-tree/"} {
-		if strings.Contains(slashed+"/", sub) {
+		if strings.Contains(rel+"/", sub) {
 			return true
 		}
 	}
@@ -511,6 +516,7 @@ func (c *corpusCollector) walkRoot(ctx context.Context, root string, pass int) e
 	if !info.IsDir() {
 		return c.handleFile(ctx, absRoot, pass)
 	}
+	rootSlashed := filepath.ToSlash(absRoot)
 	return filepath.WalkDir(absRoot, func(p string, d fs.DirEntry, werr error) error {
 		if werr != nil {
 			return nil
@@ -520,7 +526,7 @@ func (c *corpusCollector) walkRoot(ctx context.Context, root string, pass int) e
 		}
 		slashed := filepath.ToSlash(p)
 		if d.IsDir() {
-			if shouldSkipWalkDir(slashed, d.Name(), c.datasetAbs) {
+			if shouldSkipWalkDir(slashed, rootSlashed, d.Name(), c.datasetAbs) {
 				return filepath.SkipDir
 			}
 			return nil

@@ -343,6 +343,34 @@ func TestHarvestScansTheGivenRuntimeRoot(t *testing.T) {
 	}
 }
 
+func TestHarvestDoesNotSkipScanRootUnderHomeSegment(t *testing.T) {
+	tmp := t.TempDir()
+	scanIn := filepath.Join(tmp, "home", "alice", "runs")
+	nestedSandboxHome := filepath.Join(scanIn, "scratch", "home")
+	if err := os.MkdirAll(nestedSandboxHome, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	line := `{"lesson":"coalesce","arch":["gfx1100"],"operators":"wanted_op","evidence":"ok"}` + "\n"
+	if err := os.WriteFile(filepath.Join(scanIn, "lessons.jsonl"), []byte(line), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(nestedSandboxHome, "ignored.jsonl"), []byte(line), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	outDir := filepath.Join(tmp, "out")
+	cat, err := HarvestCorpus(context.Background(), HarvestOptions{
+		WorkspaceRoot: scanIn,
+		DatasetDir:    outDir,
+		ScanRoots:     []string{scanIn},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cat.TotalFilesInspected != 1 {
+		t.Fatalf("expected 1 inspected file under /home/ ancestor root (with nested /home/ sandbox skipped), got %d", cat.TotalFilesInspected)
+	}
+}
+
 func TestParseCampaignConfigHintsAndN260OperatorInference(t *testing.T) {
 	cfg := `{"control_path":"/opt/llm/karsi-n260/ops_corpus/block_scaled_mm/baseline.cu","_model":"glm-5.3","kb_holdout_same_task":true,"arch_spec":{"name":"xcore1020"}}`
 	arch, op, model, holdout := parseCampaignConfigHints(cfg)

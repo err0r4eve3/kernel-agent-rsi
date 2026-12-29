@@ -40,7 +40,7 @@ const (
 	prunableProbeEvents = `FROM probe_events WHERE created_at < ?
 	AND id NOT IN (SELECT MAX(id) FROM probe_events GROUP BY campaign_id)`
 	prunableSchedulerJobs = `FROM scheduler_jobs WHERE state IN ('SUCCEEDED', 'FAILED', 'CANCELED') AND updated_at < ?
-	AND (campaign_id = '' OR (preflight_status <> 'skipped' AND slot <> 'sweep-gpu-meter' AND rowid NOT IN (
+	AND (campaign_id = '' OR (preflight_status <> 'skipped' AND slot NOT IN ('sweep-gpu-meter', 'profile-gpu-meter', 'gpu-lock-wait-meter') AND rowid NOT IN (
 		SELECT MAX(rowid) FROM scheduler_jobs WHERE state IN ('SUCCEEDED', 'FAILED', 'CANCELED') GROUP BY campaign_id)))`
 )
 

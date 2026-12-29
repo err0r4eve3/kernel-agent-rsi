@@ -1,0 +1,292 @@
+{
+  "schema": "karsi-defect-classes/v1",
+  "reviews": [
+    {
+      "id": "2026-12-27-sibling-audit",
+      "date": "2026-12-27",
+      "commit": "5348676",
+      "findings": 11
+    },
+    {
+      "id": "2026-12-27-full-review",
+      "date": "2026-12-27",
+      "commit": "c805f33",
+      "findings": 20
+    },
+    {
+      "id": "2026-12-27-rsi-rereview",
+      "date": "2026-12-27",
+      "commit": "cec1bd4",
+      "findings": 26
+    },
+    {
+      "id": "2026-12-29-chain-review",
+      "date": "2026-12-29",
+      "commit": "63f9974",
+      "findings": 18,
+      "complete": true,
+      "one_offs": [
+        "6",
+        "11",
+        "14",
+        "18"
+      ]
+    }
+  ],
+  "classes": [
+    {
+      "id": "unwired-input",
+      "property": "Every input that production code reads is set by every production entry, or the entry has a stated reason to leave it out.",
+      "layer": "check",
+      "since": "2026-12-29",
+      "enforcers": [
+        "scripts/defect_class_check.go#scanUnwiredFields",
+        "scripts/defect_class_check.go#scanEntryParity"
+      ],
+      "occurrences": [
+        {
+          "review": "2026-12-27-sibling-audit",
+          "finding": "3",
+          "what": "screen passes no EvolvedRules or ArchSpec; autotune passes no EvolvedRules or Policy",
+          "missed_by": "C6 checks five named OptimizeConfig fields, and only that they are read",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-27-full-review",
+          "finding": "16",
+          "what": "the same screen gap, seen from the CLI: lint kernel rejects a file that screen accepts",
+          "missed_by": "C6 checks five named OptimizeConfig fields, and only that they are read",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-29-chain-review",
+          "finding": "2",
+          "what": "no production entry sets ScreenConfig.CaseSpecs, so the T2 physics check never runs",
+          "missed_by": "C6 does not cover ScreenConfig, and tests set the field themselves",
+          "status": "open"
+        }
+      ]
+    },
+    {
+      "id": "lost-error",
+      "property": "When a call that changes stored state fails, the failure reaches the caller, a log, or the friction ledger.",
+      "layer": "check",
+      "since": "2026-12-29",
+      "enforcers": [
+        "scripts/defect_class_check.go#scanLostErrors"
+      ],
+      "occurrences": [
+        {
+          "review": "2026-12-27-full-review",
+          "finding": "1",
+          "what": "persistReview drops the InsertReview error, and close-out still confirms",
+          "missed_by": "C15 lists function names and matches only assignments to _",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-27-rsi-rereview",
+          "finding": "22",
+          "what": "saveSearchStateLocked drops both Save errors, and an accepted candidate is lost",
+          "missed_by": "Save is not in the C15 list",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-29-chain-review",
+          "finding": "16",
+          "what": "campaign sweep --promote --wait returns success when Result fails",
+          "missed_by": "C15 does not scan cmd/ and does not match an if err == nil without else",
+          "status": "open"
+        }
+      ]
+    },
+    {
+      "id": "incomplete-identity",
+      "property": "A cache key, dedup key, or lookup uses every input that decides the result, taken from the same snapshot that is evaluated.",
+      "layer": "property-test",
+      "since": "2026-12-29",
+      "enforcers": [
+        "internal/funnel/reuse_key_fields_test.go#TestReuseKeyCoversEveryScreenConfigField"
+      ],
+      "occurrences": [
+        {
+          "review": "2026-12-27-sibling-audit",
+          "finding": "6",
+          "what": "the Eagle study ID of a sweep leaves out the parameter space and the source",
+          "missed_by": "no check; the fix has a test for this key only",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-27-rsi-rereview",
+          "finding": "3",
+          "what": "a new batch reference implementation reuses old answers and check stamps",
+          "missed_by": "no check; the fix has a test for this key only",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-29-chain-review",
+          "finding": "4",
+          "what": "auto-promote reads the workspace file again, so score can measure another source than quick",
+          "missed_by": "no check compares the two hashes",
+          "status": "open"
+        },
+        {
+          "review": "2026-12-29-chain-review",
+          "finding": "5",
+          "what": "an inline ablation looks up the workspace source and returns an old result",
+          "missed_by": "no check compares the lookup source with the submitted source",
+          "status": "open"
+        },
+        {
+          "review": "2026-12-29-chain-review",
+          "finding": "12",
+          "what": "the T2 reuse key leaves out ArchSpec, which the physics check reads",
+          "missed_by": "the tests named the fields that they checked",
+          "status": "open"
+        },
+        {
+          "review": "2026-12-29-chain-review",
+          "finding": "15",
+          "what": "the score reserve uses only the source hash, while the ledger key also has parent, cases, and gate",
+          "missed_by": "two places build the key",
+          "status": "open"
+        }
+      ]
+    },
+    {
+      "id": "budget-accounting",
+      "property": "GPU time and lock wait are charged once, before any decision that reads the budget.",
+      "layer": "manual",
+      "why_manual": "A check needs a counter of the wait that is in progress. internal/proc/flock.go gets one in a change that is not merged. Add the property test when it lands.",
+      "occurrences": [
+        {
+          "review": "2026-12-27-full-review",
+          "finding": "5",
+          "what": "a sweep measures on the GPU and does not charge the GPU budget",
+          "missed_by": "no check",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-27-rsi-rereview",
+          "finding": "15",
+          "what": "void work is not charged, so an exhausted campaign can still submit",
+          "missed_by": "no check",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-29-chain-review",
+          "finding": "3",
+          "what": "the time limit reads the lock wait only after the lock is taken, so waiting voids a submission",
+          "missed_by": "the regression test holds the lock for less than the limit",
+          "status": "open"
+        },
+        {
+          "review": "2026-12-29-chain-review",
+          "finding": "17",
+          "what": "the offline ledger check leaves out sweep and lock-wait rows, and passes on no input",
+          "missed_by": "the script is in scratch/ and has no gate",
+          "status": "open"
+        }
+      ]
+    },
+    {
+      "id": "absence-as-pass",
+      "property": "Missing, partial, or sampled evidence gives an unknown or failed result, never a pass.",
+      "layer": "manual",
+      "why_manual": "Whether data is complete depends on the meaning of each gate. Review must ask what each gate returns for empty and partial input.",
+      "occurrences": [
+        {
+          "review": "2026-12-27-full-review",
+          "finding": "4",
+          "what": "an oracle that cannot be read counts as correct",
+          "missed_by": "no check",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-27-full-review",
+          "finding": "7",
+          "what": "a missing token bill counts as saved cost",
+          "missed_by": "no check",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-27-rsi-rereview",
+          "finding": "10",
+          "what": "a knowledge card treats missing error and spread as measured",
+          "missed_by": "no check",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-27-rsi-rereview",
+          "finding": "14",
+          "what": "Dream writes to live after a replay of zero cases",
+          "missed_by": "no check",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-29-chain-review",
+          "finding": "1",
+          "what": "a resident replay compares a sampled sum and misses a wrong value between samples",
+          "missed_by": "the tests have no output that is wrong only on the second call",
+          "status": "open"
+        },
+        {
+          "review": "2026-12-29-chain-review",
+          "finding": "9",
+          "what": "a partial byte count replaces the total, and the physics bound drops from 1311 to 5 us",
+          "missed_by": "no test compares the parts with the total",
+          "status": "open"
+        }
+      ]
+    },
+    {
+      "id": "divergent-copies",
+      "property": "One rule has one implementation, and all entries call it.",
+      "layer": "manual",
+      "why_manual": "Two copies of a rule rarely look alike in code. When a class member is found, merge the copies; that removes the defect by structure.",
+      "occurrences": [
+        {
+          "review": "2026-12-27-sibling-audit",
+          "finding": "7",
+          "what": "three functions decide in different ways if memory is disabled",
+          "missed_by": "no check",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-27-full-review",
+          "finding": "14",
+          "what": "MCP and CLI read the value disabled in different ways",
+          "missed_by": "no check",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-29-chain-review",
+          "finding": "7",
+          "what": "same-task holdout filters knowledge cards, but warm start still submits the old champion",
+          "missed_by": "each entry has its own filter",
+          "status": "open"
+        },
+        {
+          "review": "2026-12-29-chain-review",
+          "finding": "8",
+          "what": "the failure receipt filters same-task episodes by MetaTask only, while recall also uses Parent",
+          "missed_by": "each entry has its own filter",
+          "status": "open"
+        },
+        {
+          "review": "2026-12-29-chain-review",
+          "finding": "10",
+          "what": "the byte floor and the ceiling warning choose different bandwidths",
+          "missed_by": "each function chooses the bandwidth itself",
+          "status": "open"
+        },
+        {
+          "review": "2026-12-29-chain-review",
+          "finding": "13",
+          "what": "a note excerpt shows sources that the recall filter rejects",
+          "missed_by": "each entry has its own filter",
+          "status": "open"
+        }
+      ]
+    }
+  ]
+}

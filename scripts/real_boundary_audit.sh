@@ -30,6 +30,22 @@ has_go_mod_dep() {
   ' "$gm"
 }
 
+# run_go_gate runs ./scripts with the given flags and adds its FAIL lines to $fails. A gate that stops without
+# a FAIL line (compile error, panic) counts as one failure.
+run_go_gate() {
+  gate_name="$1"
+  shift
+  gate_rc=0
+  gate_out=$(cd "$DEFAULT_ROOT" && go run ./scripts "$@" 2>&1) || gate_rc=$?
+  printf '%s\n' "$gate_out"
+  gate_fails=$(printf '%s\n' "$gate_out" | grep -c '^FAIL ' || true)
+  if [ "$gate_rc" -ne 0 ] && [ "$gate_fails" -eq 0 ]; then
+    echo "FAIL [$gate_name] the gate stopped with exit code $gate_rc before it reported a result"
+    gate_fails=1
+  fi
+  fails=$((fails + gate_fails))
+}
+
 run_audit() {
   root="$1"
   verify_bin="${VERIFY_BIN_OVERRIDE:-$root/target/release/karsi-verify}"
@@ -226,11 +242,11 @@ run_audit() {
 
   # Checks 8-10, 12-17: Go AST/go-types boundary gates.
   if [ -f "$DEFAULT_ROOT/scripts/ast_boundary_check.go" ] && command -v go >/dev/null 2>&1; then
-    ast_out=$(cd "$DEFAULT_ROOT" && go run ./scripts/ast_boundary_check.go --root "$root" 2>&1) || true
-    printf '%s\n' "$ast_out"
-    ast_fails=$(printf '%s\n' "$ast_out" | grep -c '^FAIL ' || true)
-    if [ "$ast_fails" -gt 0 ]; then
-      fails=$((fails + ast_fails))
+    run_go_gate "ast-check" --root "$root"
+    # Check 20: defect ledger and defect-class checks. The selftest fixtures of C1-C19 have no ledger;
+    # C20 has its own selftest. This repository must have one.
+    if [ -f "$root/docs/defect-classes.json" ] || [ "$root" = "$DEFAULT_ROOT" ]; then
+      run_go_gate "C20 defect-classes" --root "$root" --classes
     fi
   fi
 
@@ -517,6 +533,15 @@ EOF_BAD_BRIDGE
   if ! printf '%s\n' "$good_out" | grep -qF "SUMMARY: fails=0 warns=0"; then
     echo "SELFTEST FAIL: good fixture expected fails=0 warns=0"
     echo "$good_out"
+    st_fail=1
+  fi
+
+  # C20 has Go fixtures. A gate that cannot start must also count as a failure.
+  (cd "$DEFAULT_ROOT" && go run ./scripts --class-selftest) || st_fail=1
+  fails=0
+  run_go_gate "broken-gate" --no-such-flag > /dev/null
+  if [ "$fails" -ne 1 ]; then
+    echo "SELFTEST FAIL: a gate that cannot start was accepted"
     st_fail=1
   fi
 

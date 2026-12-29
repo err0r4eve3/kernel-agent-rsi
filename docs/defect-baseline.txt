@@ -1,0 +1,223 @@
+# Violations of the defect-class checks (C20) that were in the code on 2026-12-29. They are not all defects:
+# many D1 lines are options with a default, and many D2 lines are best-effort records.
+# This list only gets shorter. When you fix a line, run: go run ./scripts --classes --prune-baseline
+# To accept a new D1 or D3 violation, add its line under a comment with the reason. For D2, put a
+# "// best-effort: <reason>" comment in the code.
+D1 adapter.MultiMeasureRequest.Timeout
+D1 adapter.ResidentWorker.Timeout
+D1 adapter.Runner.AdapterPath
+D1 bench.SWEKernelImportConfig.SourceType
+D1 bench.SWEKernelImportConfig.TargetType
+D1 datarsi.DistillConfig.AdoptedBulletIDs
+D1 datarsi.DistillConfig.MaxTrajectories
+D1 datarsi.ExportArmOptions.RegradeOverrides
+D1 datarsi.RegradeRebuildConfig.Verifier
+D1 datarsi.RetroPipelineConfig.EmitKBCardsDir
+D1 funnel.ScreenConfig.AuditAllRejected
+D1 funnel.ScreenConfig.AuditLosses
+D1 funnel.ScreenConfig.CaseSpecs
+D1 funnel.ScreenConfig.DisableISAGate
+D1 funnel.ScreenConfig.DisableIdenticalBinaryShortCircuit
+D1 funnel.ScreenConfig.DriftAlpha
+D1 funnel.ScreenConfig.DriftDelta
+D1 funnel.ScreenConfig.EnvFingerprint
+D1 funnel.ScreenConfig.UQStateFile
+D1 gateway.Config.Client
+D1 gateway.Config.ResponseHeaderTimeout
+D1 gateway.Config.SSEHeartbeatInterval
+D1 gateway.Config.SessionID
+D1 gateway.Config.StreamIdleTimeout
+D1 gateway.LLMClient.TracePath
+D1 gateway.LLMClient.sleep
+D1 harness.FlywheelConfig.BaseTree
+D1 harness.FlywheelConfig.ExtraCandidates
+D1 harness.FlywheelConfig.ExtraReplayCases
+D1 harness.FlywheelConfig.HarnessTasks
+D1 harness.FlywheelConfig.RegradeOverrides
+D1 harness.HarnessRSIConfig.DisableAblationPrune
+D1 harness.HarnessRSIConfig.EvaluateArm
+D1 harness.HarnessRSIConfig.ExpansionTasks
+D1 harness.HarnessRSIConfig.ImproverTokens
+D1 harness.HarnessRSIConfig.MaxBreakEvenTasks
+D1 harness.HarnessRSIConfig.MaxCostRatio
+D1 harness.HarnessRSIConfig.ParentVersionID
+D1 harness.HarnessRSIConfig.RequireJointSolvedSavings
+D1 harness.HarnessRSIConfig.ScoreAllowance
+D1 harness.HarnessRSIConfig.ScreenCostCeilingRatio
+D1 harness.HarnessRSIConfig.SelectionTasks
+D1 harness.RuleEvolutionConfig.ProposedOverrides
+D1 kb.SearchOptions.CardTypes
+D1 main.TopOptions.IsTTYFunc
+D1 memory.EpisodeInput.PolicySHA256
+D1 memory.RLVRExportOptions.BestStepOnly
+D1 memory.RLVRExportOptions.CompileMarginPct
+D1 memory.RLVRExportOptions.DropZeroVarianceGroup
+D1 memory.RLVRExportOptions.IncludeInitialCorrectness
+D1 memory.RLVRExportOptions.KeepAntiHackNegatives
+D1 memory.RLVRExportOptions.SplitLeakageSafe
+D1 memory.RLVRExportOptions.StepDiscount
+D1 memory.RLVRExportOptions.ValRatio
+D1 proc.RunOptions.MaxOutputBytes
+D1 proc.RunOptions.Stdin
+D1 profiler.RunConfig.EpisodeID
+D1 profiler.RunConfig.HostGuard
+D1 profiler.RunConfig.LaunchCount
+D1 profiler.RunConfig.LaunchSkip
+D1 profiler.RunConfig.StageTracePath
+D1 profiler.RunConfig.WorkDir
+D1 queue.EnqueueRequest.ExpectedOutputs
+D1 queue.EnqueueRequest.Files
+D1 queue.EnqueueRequest.WaitIdleCmd
+D1 queue.Queue.HostGuard
+D1 rsi.GateConfig.JudgeFalsePositiveRate
+D1 rsi.GateConfig.RatchetItems
+D1 rsi.GateConfig.RequireImprovement
+D1 search.CampaignService.FastWait
+D1 search.SchedulePlanConfig.EvaluateQueues
+D1 search.TuneConfig.CacheFile
+D1 search.TuneConfig.CaseWeights
+D1 search.TuneConfig.EpisodeParent
+D1 search.TuneConfig.GuardrailMaxPairs
+D1 search.TuneConfig.GuardrailPct
+D1 search.TuneConfig.Monitor
+D1 search.TuneConfig.ObjectiveMode
+D1 search.TuneConfig.PairedProcs
+D1 search.TuneConfig.PairedSample
+D1 search.TuneConfig.PromotionRule
+D1 search.TuneConfig.ResultCacheFile
+D1 search.TuneConfig.Seed
+D1 search.TuneConfig.Store
+D1 search.TuneConfig.StudyID
+D1 search.TuneConfig.T1Resident
+D1 search.candidateEval.expectRes
+D1 search.candidateEval.stagingTTL
+D1 store.ActiveContextRequest.MaxImportedBullets
+D1 store.Protocol.MaxCellRegressionPct
+D1 tools.BuiltinConfig.DefaultAutoFix
+D1 verify.Client.CallTimeout
+D2 campaign.Ledger.Pump -> CloseStaleSchedulerJobs
+D2 campaign.Ledger.Pump -> LockFile
+D2 campaign.Ledger.Pump -> Status
+D2 campaign.Ledger.Stop -> CloseStaleSchedulerJobs
+D2 campaign.Ledger.Submit -> SealFiles
+D2 campaign.Ledger.isSettling -> Status
+D2 campaign.Ledger.markSettling -> WriteFileAtomic
+D2 datarsi.CurateOnline -> PrunePlaybook
+D2 datarsi.ExportDatasetArm -> WriteFileDurable
+D2 funnel.recordEpisodeIfEnabled -> AppendEpisode
+D2 funnel.saveUQState -> atomicLockedWrite
+D2 funnel.screenRun.storeResult -> atomicLockedWrite
+D2 gateway.LLMClient.Chat -> chatWithProfile
+D2 gateway.LLMClient.chatWithProfile -> executeOnceWithStrip
+D2 harness.EvolveVerifierRules -> Save
+D2 main.agentLauncher.runMultiStart -> status
+D2 main.agentLauncher.runMultiStart -> status #2
+D2 main.agentLauncher.runSingleWorker -> CheckEarlyWin
+D2 main.agentLauncher.runSingleWorker -> WriteFileAtomic
+D2 main.agentLauncher.runSingleWorker -> status
+D2 main.agentLauncher.sessionWithExtraEnv -> Open
+D2 main.agentLauncher.sessionWithExtraEnv -> RecordFriction
+D2 main.cmdCampaign -> Result
+D2 main.cmdCampaignHookWithOpts -> WriteFileAtomic
+D2 main.cmdCampaignRun -> CheckEarlyWin
+D2 main.cmdRSIEnforcers -> Save
+D2 main.memoryEpisodeCmd -> ActiveKBScope
+D2 main.memoryEpisodeCmd -> RecordLookup
+D2 main.memoryEpisodeCmd -> RecordLookup #2
+D2 main.memoryEpisodeCmd -> RecordLookup #3
+D2 main.setStopHookRollover -> WriteFileAtomic
+D2 mcp.Server.toolRecall -> RecordLookup
+D2 mcp.Server.toolRecall -> RecordLookup #2
+D2 mcp.Server.toolRecall -> RecordLookup #3
+D2 profiler.runWithRaw -> AppendEpisode
+D2 rsi.Apply -> Rollback
+D2 rsi.Apply -> Rollback #2
+D2 rsi.Apply -> Rollback #3
+D2 rsi.Apply -> Rollback #4
+D2 runner.Collect -> copyFile
+D2 scheduler.Scheduler.saveJob -> RecordFriction
+D2 search.CampaignService.Finish -> RecordFriction
+D2 search.CampaignService.SettleStage1AndExtendWinner -> awaitConfirm
+D2 search.CampaignService.Start -> open
+D2 search.CampaignService.captureHotspotIfNeeded -> RecordFriction
+D2 search.CampaignService.checkStuckBreaker -> RecordFriction
+D2 search.CampaignService.close -> CloseStaleSchedulerJobs
+D2 search.CampaignService.submitWithOpts -> RecordFriction
+D2 search.CampaignService.submitWithOpts -> RecordFriction #2
+D2 search.CampaignService.submitWithOpts -> RecordFriction #3
+D2 search.CampaignService.submitWithOpts -> Wait
+D2 search.CampaignService.submitWithOpts -> submitWithOpts
+D2 search.CampaignService.sweepWithOpts -> SaveToStore
+D2 search.CampaignService.sweepWithOpts -> SealFiles
+D2 search.CampaignService.sweepWithOpts -> SealFiles #2
+D2 search.CampaignService.sweepWithOpts -> StoreSourceRole
+D2 search.CampaignService.sweepWithOpts -> StoreSourceRole #2
+D2 search.CampaignService.tryPreFinishAutoSynthesize -> Wait
+D2 search.CampaignService.tryPreFinishBestQuickPromote -> Wait
+D2 search.claimAutoSynth -> saveBucketShardsLocked
+D2 search.inspectOnce -> RecordGPULockWaitMillis
+D2 search.inspectOnce -> RecordSealedManifest
+D2 search.longHorizonEngine.Observe -> AddExperienceEdge
+D2 search.longHorizonEngine.Observe -> ApplyPlaybookDeltas
+D2 search.newRunState -> RecordFriction
+D2 search.optimizeRun.evalConfirm -> PutCampaignSource
+D2 search.optimizeRun.evalConfirm -> RecordSealedManifest
+D2 search.optimizeRun.evalConfirm -> SetSubmissionPrunedSource
+D2 search.optimizeRun.isolateFailure -> withDevice
+D2 search.optimizeRun.maybeDream -> AppendRSIEvents
+D2 search.optimizeRun.maybeDream -> Dream
+D2 search.optimizeRun.maybeDream -> RunGate
+D2 search.optimizeRun.measureDraft -> measureVia
+D2 search.optimizeRun.parentBaselineFor -> measureVia
+D2 search.optimizeRun.parentBaselineFor -> writeToolDraft
+D2 search.optimizeRun.recordRetestEpisode -> AppendEpisode
+D2 search.optimizeRun.runProfile -> Submit
+D2 search.optimizeRun.screen -> RecordFriction
+D2 search.optimizeRun.storeNodeLocked -> RecordFriction
+D2 search.recordEngineRSIFailure -> RecordFriction
+D2 search.recordShardBestAndCheckSynthReady -> saveBucketShardsLocked
+D2 search.tuner.sweepEagle -> SaveToStore
+D3 adapter.residentRequest.Cases @ adapter.ResidentWorker.Measure
+D3 funnel.ScreenConfig.ArchSpec @ main.demoFunnel
+D3 funnel.ScreenConfig.CaseWeights @ main.demoFunnel
+D3 funnel.ScreenConfig.CaseWeights @ mcp.Server.toolScreen
+D3 funnel.ScreenConfig.Ctx @ mcp.Server.toolScreen
+D3 funnel.ScreenConfig.Ctx @ search.optimizeRun.screenConfig
+D3 funnel.ScreenConfig.EarlyStopLambda @ main.cmdScreen
+D3 funnel.ScreenConfig.EarlyStopLambda @ search.optimizeRun.screenConfig
+D3 funnel.ScreenConfig.EvolvedRules @ main.demoFunnel
+D3 funnel.ScreenConfig.Policy @ main.demoFunnel
+D3 funnel.ScreenConfig.T1Resident @ main.cmdScreen
+D3 funnel.ScreenConfig.T1Resident @ main.demoFunnel
+D3 funnel.ScreenConfig.T1Resident @ mcp.Server.toolScreen
+D3 kb.SearchOptions.ActiveSignals @ kb.Store.Search
+D3 kb.SearchOptions.ActiveSignals @ search.firstScreenKBIndex
+D3 kb.SearchOptions.ExcludeBackends @ kb.Store.Search
+D3 kb.SearchOptions.ExcludeCardIDs @ kb.Store.Search
+D3 kb.SearchOptions.PreferBackends @ kb.Store.Search
+D3 kb.SearchOptions.RatchetMultipliers @ kb.Store.Search
+D3 memory.RecallOptions.ExcludedIDs @ memory.Store.RecallForArch
+D3 proc.RunOptions.Env @ funnel.runDisasm
+D3 proc.RunOptions.Env @ harness.NewCommandArmEvaluator
+D3 proc.RunOptions.Env @ main.cmdDoctor
+D3 proc.RunOptions.Env @ probe.CheckAgentCLIReadiness
+D3 proc.RunOptions.Env @ probe.GPUProbe.CheckMxSmiExclusive
+D3 proc.RunOptions.Env @ probe.GPUProbe.ForeignComputeProcs
+D3 proc.RunOptions.Env @ probe.GPUProbe.ReadTelemetryBestEffort
+D3 proc.RunOptions.Env @ probe.GPUProbe.ReadUsage
+D3 proc.RunOptions.Env @ probe.LivenessProbe.Inspect
+D3 proc.RunOptions.Env @ probe.LivenessProbe.heartbeatExpired
+D3 proc.RunOptions.Env @ probe.ReadFreeMemMB
+D3 proc.RunOptions.Env @ probe.probeCompilerVersion
+D3 proc.RunOptions.Env @ probe.probeGPUIdentity
+D3 profiler.RunConfig.ArchSpec @ main.demoProfiler
+D3 profiler.RunConfig.Cases @ main.cmdProfile
+D3 profiler.RunConfig.Cases @ main.demoProfiler
+D3 profiler.RunConfig.Command @ main.demoProfiler
+D3 profiler.RunConfig.Command @ mcp.Server.toolProfileAnalyze
+D3 profiler.RunConfig.MemoryStore @ main.demoProfiler
+D3 verify.MemoryLintConfig.KnownEpisodeIDs @ main.memoryEpisodeCmd
+D3 verify.MemoryLintConfig.KnownEpisodeIDs @ memory.Store.AppendAdHocNote
+D3 verify.MemoryLintConfig.KnownEpisodeIDs @ memory.Store.WriteL0Index
+D3 verify.MemoryLintConfig.KnownEpisodeIDs @ rsi.Apply
+D3 verify.VerdictOptions.AllowIdenticalCases @ main.memoryAnalysisCmd

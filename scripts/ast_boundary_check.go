@@ -44,6 +44,7 @@ type hybridImporter struct {
 	modPath string
 	pkgs    map[string]*types.Package
 	std     types.Importer
+	stubs   map[string]bool // names of third-party packages that are stubbed
 }
 
 func (h *hybridImporter) Import(path string) (*types.Package, error) {
@@ -58,6 +59,7 @@ func (h *hybridImporter) Import(path string) (*types.Package, error) {
 	if strings.Contains(path, ".") {
 		stub := types.NewPackage(path, filepath.Base(path))
 		stub.MarkComplete()
+		h.stubs[stub.Name()] = true
 		h.pkgs[path] = stub
 		return stub, nil
 	}
@@ -120,6 +122,7 @@ func loadRepoTypes(root string) *repoTypes {
 		modPath: modPath,
 		pkgs:    map[string]*types.Package{},
 		std:     importer.Default(),
+		stubs:   map[string]bool{},
 	}
 	done := map[string]bool{}
 	var check func(string)
@@ -151,7 +154,15 @@ func loadRepoTypes(root string) *repoTypes {
 		cfg := types.Config{
 			Importer:                 imp,
 			DisableUnusedImportCheck: true,
-			Error:                    func(err error) { rt.errs = append(rt.errs, err.Error()) },
+			Error: func(err error) {
+				// A stub has no members, so "undefined: unix.X" is expected.
+				if _, name, ok := strings.Cut(err.Error(), "undefined: "); ok {
+					if pkg, _, _ := strings.Cut(name, "."); imp.stubs[pkg] {
+						return
+					}
+				}
+				rt.errs = append(rt.errs, err.Error())
+			},
 		}
 		pkgName := pi.files[0].Name.Name
 		tp, _ := cfg.Check(pi.importPath, rt.fset, pi.files, info)

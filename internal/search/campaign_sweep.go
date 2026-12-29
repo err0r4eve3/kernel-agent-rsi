@@ -273,12 +273,8 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 			return tr, nil, "", false
 		}
 		trialDeadline := effDeadline
-		trialCap := time.Duration(0)
-		if id != "seed" {
-			trialCap = 25 * time.Second
-			if seedDur > 0 {
-				trialCap = max(18*time.Second, min(35*time.Second, 4*seedDur))
-			}
+		trialCap := sweepTrialCap(id, seedDur)
+		if trialCap > 0 {
 			if capEnd := time.Now().Add(trialCap); capEnd.Before(trialDeadline) {
 				trialDeadline = capEnd
 			}
@@ -291,19 +287,9 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 			seedDur = time.Since(tEvalStart)
 		}
 		if merr != nil {
-			if errors.Is(merr, context.DeadlineExceeded) || errors.Is(callCtx.Err(), context.DeadlineExceeded) {
-				if !time.Now().Before(effectiveSweepDeadline()) {
-					reply.TimedOutPartial = true
-					tr.Reason = "sweep wait_seconds budget reached during trial evaluation"
-				} else if trialCap > 0 {
-					tr.Reason = fmt.Sprintf("trial exceeded %.0fs compile/eval cap (likely register spill)", trialCap.Seconds())
-				} else {
-					reply.TimedOutPartial = true
-					tr.Reason = "sweep wait_seconds budget reached during trial evaluation"
-				}
-				return tr, nil, "", false
-			}
-			tr.Reason = trimMax(merr.Error(), 300)
+			reason, partial := classifySweepTrialError(merr, callCtx.Err(), time.Now().Before(effectiveSweepDeadline()), trialCap)
+			tr.Reason = reason
+			reply.TimedOutPartial = reply.TimedOutPartial || partial
 			return tr, nil, "", false
 		}
 		r.storeSourceTimings(src, m)

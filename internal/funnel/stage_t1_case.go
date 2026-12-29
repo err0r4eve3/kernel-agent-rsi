@@ -138,24 +138,9 @@ func (s *screenRun) t1Candidate(caseID int, candBatch map[int]adapter.MeasureRes
 
 func (s *screenRun) t1Diagnose(candRes adapter.MeasureResult, ctrlLog string) {
 	cfg, rep := &s.cfg, &s.rep
-	if candRes.NRegs != nil {
-		if rep.NRegs == nil || *candRes.NRegs > *rep.NRegs {
-			v := *candRes.NRegs
-			rep.NRegs = &v
-		}
-	}
-	if candRes.NSpills != nil {
-		if rep.NSpills == nil || *candRes.NSpills > *rep.NSpills {
-			v := *candRes.NSpills
-			rep.NSpills = &v
-		}
-	}
-	if candRes.SharedBytes != nil {
-		if rep.SharedBytes == nil || *candRes.SharedBytes > *rep.SharedBytes {
-			v := *candRes.SharedBytes
-			rep.SharedBytes = &v
-		}
-	}
+	raiseMaxIntPtr(&rep.NRegs, candRes.NRegs)
+	raiseMaxIntPtr(&rep.NSpills, candRes.NSpills)
+	raiseMaxInt64Ptr(&rep.SharedBytes, candRes.SharedBytes)
 	if cliff := FormatOccupancyCliff(cfg.ArchSpec, rep.NRegs, rep.SharedBytes, rep.NSpills); cliff != "" {
 		rep.OccupancyCliff = cliff
 	}
@@ -180,6 +165,7 @@ func (s *screenRun) t1Diagnose(candRes adapter.MeasureResult, ctrlLog string) {
 	if candCompileLog != "" && cfg.Verifier != nil {
 		if cd, derr := cfg.Verifier.ParseCompilerDiag(candCompileLog, 8); derr == nil {
 			rep.CompilerDiag = &cd
+			fillMissingScreenCompilerStats(rep, cfg.ArchSpec, cd)
 		}
 		if ctrlLog != "" {
 			tpb := InferThreadsPerBlock(string(s.candBytes), candCompileLog, cfg.ArchSpec, cfg.ISAGate.ThreadsPerBlock)

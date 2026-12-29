@@ -172,9 +172,9 @@ func (r *optimizeRun) measureVia(ctx context.Context, route measureRoute, src st
 				continue
 			}
 			out.results[cid] = mr
-			if mr.ErrorStage == "compile" { // the other cases compile the same source
+			if why := r.singleRouteEarlyStopReason(mr, ablate); why != "" {
 				for _, rest := range cases[i+1:] {
-					out.missing[rest] = "not run: the source does not compile"
+					out.missing[rest] = why
 				}
 				break
 			}
@@ -471,18 +471,9 @@ func (r *optimizeRun) quickEvalReport(draftPath string, cases []int, m caseMeasu
 			fail(cid, "not_measured", why)
 			continue
 		}
-		if mr.NRegs != nil && (maxRegs == nil || *mr.NRegs > *maxRegs) {
-			v := *mr.NRegs
-			maxRegs = &v
-		}
-		if mr.NSpills != nil && (maxSpills == nil || *mr.NSpills > *maxSpills) {
-			v := *mr.NSpills
-			maxSpills = &v
-		}
-		if mr.SharedBytes != nil && (maxShared == nil || *mr.SharedBytes > *maxShared) {
-			v := *mr.SharedBytes
-			maxShared = &v
-		}
+		raiseQuickMaxInt(&maxRegs, mr.NRegs)
+		raiseQuickMaxInt(&maxSpills, mr.NSpills)
+		raiseQuickMaxInt64(&maxShared, mr.SharedBytes)
 		if mr.CornerChecksPassed != nil {
 			if cornerPassed == nil {
 				v := *mr.CornerChecksPassed
@@ -543,6 +534,7 @@ func (r *optimizeRun) quickEvalReport(draftPath string, cases []int, m caseMeasu
 		receipts = append(receipts, rc)
 	}
 	passed := len(cases) > 0 && correct == len(cases)
+	r.fillQuickCompilerStats(cases, m, &maxRegs, &maxSpills, &maxShared)
 	covered := make(map[int]bool, len(summary))
 	for _, s := range summary {
 		covered[s.Case] = true
@@ -676,7 +668,7 @@ func (r *optimizeRun) quickEvalReport(draftPath string, cases []int, m caseMeasu
 		res["verdict"], res["diag_hint"] = "PASS_SLOWER", "Correct, but no faster than the baseline; profile it or try a structural change."
 	}
 	if passed && maxSpills != nil && *maxSpills > 0 {
-		spillMsg := fmt.Sprintf("Register spills detected (n_spills=%d): eliminate spills to 0 first by tiling reduction/K loops dynamically to shorten live ranges and avoiding full #pragma unroll across wide accumulators.", *maxSpills)
+		spillMsg := fmt.Sprintf("Register spills detected (n_spills=%d): eliminate spills to 0 first by tiling outer reduction/K loops dynamically or splitting wide D across waves while keeping full #pragma unroll on inner loops indexing register arrays (frag[i]).", *maxSpills)
 		if strings.EqualFold(filepath.Ext(draftPath), ".py") {
 			spillMsg = fmt.Sprintf("Register spills detected (n_spills=%d): eliminate spills to 0 first with dynamic K/reduction tiling (`for k0 in range(0, K, BLOCK_K):`, BLOCK_K=32 or 64, num_stages=1) or sequential phase splits; NEVER use `tl.static_range` (unrolls loop and worsens spills).", *maxSpills)
 		}

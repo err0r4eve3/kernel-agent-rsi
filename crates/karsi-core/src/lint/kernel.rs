@@ -1784,7 +1784,7 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
                         rule_id: "KP40".into(),
                         severity: Severity::Error,
                         line: idx + 1,
-                        message: "maca-incompatible-wmma-dp4a: <mma.h> / nvcuda::wmma fails on MACA cu-bridge / mxcc; use Wave64 __builtin_mxc_mma_16x16x16f16(b, a, c) / __builtin_mxc_mma_16x16x16bf16(b, a, c) / __builtin_mxc_mma_16x16x16i8(b, a, c) with inverted (b, a, c) operand order and (Thr=(16,4), Val=4) fragment layout".into(),
+                        message: "maca-incompatible-wmma-dp4a: <mma.h> / nvcuda::wmma fails on MACA cu-bridge / mxcc; use Wave64 __builtin_mxc_mma_16x16x16{f16,bf16,i8}(x, y, c) with (Thr=(16,4), Val=4) fragments x=X[lane&15,(lane>>4)*4+0..3], y=Y[lane&15,(lane>>4)*4+0..3] yielding out[v]=sum_k X[(lane>>4)*4+v,k]*Y[lane&15,k]+c[v] — pass (a, b, c) for row-major D[row=(lane>>4)*4+v, col=lane&15]=A*B^T, or (b, a, c) for column-major dst[col*M+row] with row=lane&15, col=(lane>>4)*4+v".into(),
                         excerpt: excerpt_of(raw),
                     });
                 }
@@ -1799,7 +1799,7 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
                         rule_id: "KP40".into(),
                         severity: Severity::Error,
                         line: *lineno,
-                        message: "maca-incompatible-wmma-dp4a: nvcuda::wmma fails on MACA cu-bridge / mxcc; use Wave64 __builtin_mxc_mma_16x16x16f16(b, a, c) / __builtin_mxc_mma_16x16x16bf16(b, a, c) / __builtin_mxc_mma_16x16x16i8(b, a, c) with inverted (b, a, c) operand order and (Thr=(16,4), Val=4) fragment layout".into(),
+                        message: "maca-incompatible-wmma-dp4a: nvcuda::wmma fails on MACA cu-bridge / mxcc; use Wave64 __builtin_mxc_mma_16x16x16{f16,bf16,i8}(x, y, c) with (Thr=(16,4), Val=4) fragments x=X[lane&15,(lane>>4)*4+0..3], y=Y[lane&15,(lane>>4)*4+0..3] yielding out[v]=sum_k X[(lane>>4)*4+v,k]*Y[lane&15,k]+c[v] — pass (a, b, c) for row-major D[row=(lane>>4)*4+v, col=lane&15]=A*B^T, or (b, a, c) for column-major dst[col*M+row] with row=lane&15, col=(lane>>4)*4+v".into(),
                         excerpt: excerpt_of(orig),
                     });
                 }

@@ -2046,8 +2046,8 @@ fn test_kp40_maca_wmma_dp4a_and_kp09_empty_compiler_fence() {
             && rep_wmma
                 .diagnostics
                 .iter()
-                .any(|d| d.rule_id == "KP40" && d.message.contains("__builtin_mxc_mma_")),
-        "expected KP40 error on <mma.h> / nvcuda::wmma under MACA: {rep_wmma:?}"
+                .any(|d| d.rule_id == "KP40" && d.message.contains("pass (a, b, c) for row-major")),
+        "expected KP40 error with row/column-major coordinate mapping on <mma.h> / nvcuda::wmma under MACA: {rep_wmma:?}"
     );
 
     let bad_dp4a = "__global__ void k(int a, int b, int* out) { *out = __dp4a(a, b, 0); }\n";

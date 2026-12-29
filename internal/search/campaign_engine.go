@@ -632,39 +632,6 @@ func (r *optimizeRun) scoredTwin(ctx context.Context, s store.Submission, path, 
 	return "", nil
 }
 
-// evalQuick is the short check. It leaves no trace in the archive or the memory.
-func (r *optimizeRun) evalQuick(ctx context.Context, src string, cases []int) (store.SubmissionOutcome, error) {
-	start := time.Now()
-	if rejected := r.rejectDraft(src); rejected != nil {
-		so, err := outcomeJSON(store.SubmissionDone, false, start, rejected)
-		so.ZeroGPUT0 = true
-		so.GPUMillis = 0
-		return so, err
-	}
-	r.loadBaselineProfile(ctx, true)
-	draft, err := r.writeToolDraft(src)
-	if err != nil {
-		return store.SubmissionOutcome{}, err
-	}
-	var rep map[string]any
-	err = r.withDevice(ctx, func(lctx context.Context) error {
-		rep, err = r.measureDraft(lctx, draft, src, cases)
-		return err
-	})
-	switch {
-	case stopsRun(ctx, err):
-		return store.SubmissionOutcome{}, err
-	case err != nil:
-		return outcomeJSON(store.SubmissionDone, true, start, map[string]any{
-			"passed": false, "verdict": "EVALUATION_ERROR", "errors": []string{clipMiddle(err.Error(), 2000)},
-		})
-	case rep["verdict"] == "PASS_UNTIMED":
-		return store.SubmissionOutcome{}, fmt.Errorf("%w: the baseline has no timing on cases %v", adapter.ErrInfra, cases)
-	}
-	// One pair of samples is a hint, so the agent may ask again.
-	return outcomeJSON(store.SubmissionDone, rep["passed"] == true, start, rep)
-}
-
 // withDevice runs fn under the unified scheduler (slot lock, probe preflight, and scheduler_jobs receipt)
 // plus the OS-level GPU file lock, repeating while transient environment faults occur.
 func (r *optimizeRun) withDevice(ctx context.Context, fn func(context.Context) error) error {

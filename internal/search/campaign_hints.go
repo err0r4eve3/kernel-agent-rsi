@@ -329,7 +329,7 @@ func formatSpillEliminationHint(subID string, nSpills, nRegs int, isTriton bool,
 		)
 	}
 	return fmt.Sprintf(
-		"PRIORITY SPILL FIX for %s (%s): eliminate register/local spills to 0 before tuning other knobs. Tile reduction/K loops dynamically to shorten live ranges and avoid full `#pragma unroll` across wide accumulators. Check register cliffs: hw_get(arch=%q)",
+		"PRIORITY SPILL FIX for %s (%s): eliminate register/local spills to 0 before tuning other knobs. Tile outer reduction/K loops dynamically or split wide D across waves while keeping full `#pragma unroll` on inner loops indexing register arrays (`frag[i]`). Check register cliffs: hw_get(arch=%q)",
 		subID, stats, arch,
 	)
 }

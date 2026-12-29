@@ -189,7 +189,7 @@ func (o *openCampaign) reply(ctx context.Context, s store.Submission) (Submissio
 		if isTritonBase {
 			return fmt.Sprintf("[PRIORITY SPILL FIX: %s -> 0 via dynamic K/reduction tiling; NEVER use tl.static_range] ", stat)
 		}
-		return fmt.Sprintf("[PRIORITY SPILL FIX: %s -> 0 via dynamic reduction tiling; avoid full #pragma unroll] ", stat)
+		return fmt.Sprintf("[PRIORITY SPILL FIX: %s -> 0 via outer dynamic K-tiling or wave D-split; keep full #pragma unroll on frag[i] loops] ", stat)
 	}
 	var doneSpillHint string
 	var doneSpillCheck bool

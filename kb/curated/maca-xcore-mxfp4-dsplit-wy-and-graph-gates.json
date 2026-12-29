@@ -1,0 +1,77 @@
+{
+  "store": "gpu_wiki",
+  "wiki_id": "karsi::maca.xcore.mxfp4-f16-lut-dsplit-wy-and-serving-gates",
+  "source": "kernel_wiki",
+  "schema_version": "karsi-kb-card/v1",
+  "type": "technique-card",
+  "stage": "q2_verified",
+  "derived_from": [
+    "mxfp4_moe_v3_xcore",
+    "dsa_mqa256_v3_xcore",
+    "gdn_wy_v3_xcore",
+    "norm_topk_ssm_v3_xcore",
+    "q8_0_mmvq_v3_xcore"
+  ],
+  "bottleneck_tags": [
+    "COMPUTE_BOUND",
+    "MEM_BANDWIDTH_BOUND",
+    "REGISTER_OR_SRAM_SPILL",
+    "LAUNCH_OR_DISPATCH_BOUND"
+  ],
+  "cost_veto": "Never quantize activations to Q8_1 when a strict FP64 oracle enforces p50<=0.001 (Q8_1 floor is p50~0.0038), never use partial '#pragma unroll 2' on 16-element register fragment arrays (induces runtime indexing and 544B stack spills), never keep upstream CUDA '__launch_bounds__(N, 1)' on Wave64 APs, never route n_tokens<=4 decode into M=16 Matrix Core GEMM (75%-94% zero-pad waste), and never omit cparams.rs_replay (src_pend != nullptr) in MTP speculative serving.",
+  "status": "measured_single",
+  "applies_to": {
+    "vendor": "maca",
+    "arch": [
+      "maca",
+      "xcore1020",
+      "xcore1000",
+      "xcore1500",
+      "n260"
+    ],
+    "wave_mode": "wave64",
+    "dsl": [
+      "maca",
+      "cuda"
+    ],
+    "operators": [
+      "mxfp4_moe",
+      "grouped_gemm",
+      "q8_0_mmvq",
+      "sparse_attention",
+      "mqa",
+      "gated_delta_net",
+      "linear_attention",
+      "rms_norm",
+      "topk_moe",
+      "ssm_conv1d"
+    ],
+    "dtypes": [
+      "mxfp4",
+      "fp16",
+      "int8",
+      "q8_0",
+      "fp32"
+    ],
+    "regimes": [
+      "prefill",
+      "decode",
+      "batched"
+    ]
+  },
+  "when_conditions": {
+    "when_narrow": "Optimizing MXFP4 MoE, Q8_0 projections, D=256 sparse MQA/DSA, Gated DeltaNet Chunked WY recurrence, or backporting standalone Wave64 champions into llama.cpp / MTP full-model serving graphs",
+    "when_broad": "High-occupancy Wave64 Matrix Core kernels and full-graph serving integration on MetaX XCORE GPUs"
+  },
+  "index_summary": "Verified N260 (xcore1020) v3 laws: (1) 5-inst __builtin_mxc_byte_perm MXFP4->FP16 register unpack (LUT_LO=0x42403C00, LUT_HI=0x4A484644; all 16 E2M1 values have FP16 low byte 0x00) feeds BM=16/32 FP16 MMA directly without Q8_1 quantization or HBM dequant round-trip (4.46x T3, 13.02x n_tokens=128); (2) 2-Wave D-Split (d=0..127 / 128..255) Split-KV FP16 MMA cuts D=256 MQA MTregs 236->120 with 0B sm_Q when frag[16] loops keep full '#pragma unroll' (6.77x 32K sparse); (3) 2-stage M=48 Chunked WY FP16 MMA + lane-coalesced workspace prepack + <=32 KiB padded LDS + 1-Wave64 0-barrier Stage-2 recurrence reaches 2.22x on T=1024; (4) Serving backport must drop '__launch_bounds__(N, 1)', gate M=16 MMA MoE at n_tokens>=5, and replay src_pend in registers under MTP rs_replay.",
+  "payload": {
+    "failure_category": "q8_oracle_floor_partial_unroll_spill_and_serving_graph_dispatch_mismatch",
+    "symptom_or_when_to_use": "1) INT8 Q8_1 MoE candidates fail strict FP64 oracle (p50=0.0038 > 0.001) or suffer HBM FP16 weight dequant round-trips on large batches. 2) D=256 MQA 1-wave MMA hits 236 MTregs (1 wave/PEU), or adding '#pragma unroll 2' triggers a 544B stack-spill RESOURCE_CLIFF. 3) Sequential SIMT Gated DeltaNet stalls on 2048 barriers at T=1024, or falls back 100% to scalar in llama-server --spec-type draft-mtp. 4) Backported M=16 MMA regresses single-stream tg64 decode by -5.4%.",
+    "mechanism": "1) Every E2M1 MXFP4 magnitude {0, 0.5, 1, 1.5, 2, 3, 4, 6} has exact IEEE-754 FP16 high byte {0x00, 0x38->0x00/sub, 0x3C, 0x3E, 0x40, 0x42, 0x44, 0x46} (or 2x scaled {0x00, 0x3C, 0x40, 0x42, 0x44, 0x46, 0x48, 0x4A} with 0.5x E8M0 scale) and low byte 0x00, so 2 byte_perm lookups + sign shift + 4 zero-interleave byte_perms unpack 8 MXFP4 weights into four half2 registers in 5 instructions with 0 LDS and 10x better precision than Q8_1. 2) Splitting D=256 across 2 waves (128t/CTA) halves persistent q_frag/o_frag registers without sm_Q, while full '#pragma unroll' keeps fragment indices compile-time constants (preventing local-memory stack frame allocation). 3) Grouping B=16 tokens x 3 streams = M=48 Householder steps maps Gated DeltaNet exactly onto 3x3 tiles of 16x16x16 FP16 MMA; pre-packing W/K/Q/U0 in Wave64 MMA-lane order removes 16x strided Stage-2 cache-line traffic. 4) In llama-server draft-mtp, cparams.rs_replay is always true so src_pend is non-null on 100% of prefill/decode calls; upstream '__launch_bounds__(N, 1)' clamps Wave64 residency to 1 CTA/AP; and M=16 MMA wastes 14..15/16 rows on n_tokens=1..2.",
+    "procedure_or_alternative": "1) For MXFP4 GEMM/MoE, unpack 8 nibbles via LUT_LO=0x42403C00u / LUT_HI=0x4A484644u (absorb 0.5f into e8m0_to_fp32_half), stage activations as half2 in padded sm_x[4][BM][17], and pipeline uint4 aligned weight prefetch with empty asm volatile(\"\" ::: \"memory\") fence using BM=16/32 (avoid BM=64 WSM cliff). 2) For Q8_0 projections, use <=62 MTreg __mckl_sdot4 for ncols=1, 4-wave 32x16 CTA-Split-K (<8 KiB WSM, 8 waves/PEU) for ncols=6..16, and 32x64/64x64 warp-tiled INT8 MMA for ncols>=32. 3) For D=256 attention, use 2-wave D-split Split-KV FP16 MMA on sparse/small-Q and register-Q BR=4 (n_q<448) / BR=8 (n_q>=448) with Wave64 __shfl_xor_sync(32, 16) on dense prefill, always keeping full '#pragma unroll' on register fragment arrays. 4) When integrating into serving engines, strip ', 1' from __launch_bounds__(N, 1), gate grouped M=16 MMA MoE at n_tokens>=5 (keep SIMT/per-slot kernel for n_tokens=1..4), and implement in-register pending-token state replay when src_pend != nullptr.",
+    "memory_and_do_no_harm_contract": "Benchmark backported kernels with 4-round interleaved ABBA across both decode (tg64, pp2) and prefill (pp6..pp2048) plus real server flags (e.g. --spec-type draft-mtp -kvu) to confirm fast-path activation and zero single-stream decode regression."
+  },
+  "provenance": {
+    "source_ref": "docs/dataset-catalog.json"
+  }
+}

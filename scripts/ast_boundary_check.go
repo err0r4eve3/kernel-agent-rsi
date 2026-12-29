@@ -10,6 +10,8 @@
 //   - C15: No silent error drop (`_ =`) on core RSI/ledger calls across internal/search and internal/rsi/gate.go
 //   - C16: MCP builtin registry delegation uniqueness & handler <-> inputSchema parameter parity
 //   - C17: Go <-> Rust IPC opcode & ArchSpec field bi-directional parity
+//
+// defect_class_check.go in this directory adds C20, the defect ledger and the defect-class checks (--classes).
 package main
 
 import (
@@ -68,6 +70,7 @@ type repoTypes struct {
 	fset    *token.FileSet
 	pkgs    map[string]*pkgInfo
 	dirs    []string
+	errs    []string // parse and type errors; a file with errors is only partly checked
 }
 
 func loadRepoTypes(root string) *repoTypes {
@@ -89,8 +92,9 @@ func loadRepoTypes(root string) *repoTypes {
 			}
 			relDir, _ := filepath.Rel(root, filepath.Dir(path))
 			relDir = filepath.ToSlash(relDir)
-			af, perr := parser.ParseFile(rt.fset, path, nil, 0)
+			af, perr := parser.ParseFile(rt.fset, path, nil, parser.ParseComments)
 			if perr != nil {
+				rt.errs = append(rt.errs, perr.Error())
 				return nil
 			}
 			pi := rt.pkgs[relDir]
@@ -147,7 +151,7 @@ func loadRepoTypes(root string) *repoTypes {
 		cfg := types.Config{
 			Importer:                 imp,
 			DisableUnusedImportCheck: true,
-			Error:                    func(error) {},
+			Error:                    func(err error) { rt.errs = append(rt.errs, err.Error()) },
 		}
 		pkgName := pi.files[0].Name.Name
 		tp, _ := cfg.Check(pi.importPath, rt.fset, pi.files, info)
@@ -208,7 +212,7 @@ var stdInterfaceMethods = map[string]bool{
 
 func main() {
 	var root string
-	var checkTables, checkExports, checkHints, checkPrimary, checkAuditChains, checkMCP, checkRust, checkBlobRouter bool
+	var checkTables, checkExports, checkHints, checkPrimary, checkAuditChains, checkMCP, checkRust, checkBlobRouter, checkClasses, classSelftest, pruneBaseline bool
 	flag.StringVar(&root, "root", ".", "repository root directory")
 	flag.BoolVar(&checkTables, "tables", true, "run C8 SQLite table read/write closure check")
 	flag.BoolVar(&checkExports, "exports", true, "run C9 go/types reachability and dead-symbol check")
@@ -218,8 +222,14 @@ func main() {
 	flag.BoolVar(&checkMCP, "mcp-parity", true, "run C16 MCP builtin uniqueness and schema/handler parity check")
 	flag.BoolVar(&checkRust, "rust-parity", true, "run C17 Go <-> Rust IPC opcode and ArchSpec parity check")
 	flag.BoolVar(&checkBlobRouter, "blob-router", true, "run C19 memory Blob* constant and bucket router ExpectedGeomean parity check")
+	flag.BoolVar(&checkClasses, "classes", false, "run only C20: the defect ledger and the defect-class checks D1-D3")
+	flag.BoolVar(&classSelftest, "class-selftest", false, "check that C20 rejects past defects and accepts correct code")
+	flag.BoolVar(&pruneBaseline, "prune-baseline", false, "with --classes, delete fixed violations from the baseline")
 	flag.Parse()
 
+	if classSelftest {
+		os.Exit(runClassSelftest())
+	}
 	absRoot, err := filepath.Abs(root)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "FAIL [ast-check] resolve root: %v\n", err)
@@ -227,6 +237,12 @@ func main() {
 	}
 
 	rt := loadRepoTypes(absRoot)
+	if checkClasses {
+		if runDefectClassGate(rt, pruneBaseline) > 0 {
+			os.Exit(1)
+		}
+		return
+	}
 	fails := 0
 	if checkTables {
 		fails += runTableClosureCheck(absRoot)

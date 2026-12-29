@@ -1,0 +1,436 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"sort"
+	"strings"
+)
+
+const (
+	defectLedgerPath   = "docs/defect-classes.json"
+	defectBaselinePath = "docs/defect-baseline.txt"
+)
+
+// defectLedger records what code review found, by class. The question that it answers is whether reviews keep
+// finding classes that are already known.
+type defectLedger struct {
+	Schema  string         `json:"schema"`
+	Reviews []defectReview `json:"reviews"`
+	Classes []defectClass  `json:"classes"`
+}
+
+type defectReview struct {
+	ID       string `json:"id"`
+	Date     string `json:"date"`
+	Commit   string `json:"commit"`
+	Findings int    `json:"findings"`
+	// Complete says that every finding is in the ledger or in OneOffs, so the repeat share is exact.
+	Complete bool     `json:"complete"`
+	OneOffs  []string `json:"one_offs,omitempty"`
+}
+
+type defectClass struct {
+	ID          string             `json:"id"`
+	Property    string             `json:"property"` // what must hold for every member of the class
+	Layer       string             `json:"layer"`    // structure, check, property-test, manual
+	Enforcers   []string           `json:"enforcers,omitempty"`
+	Since       string             `json:"since,omitempty"` // date from which the enforcer runs
+	WhyManual   string             `json:"why_manual,omitempty"`
+	Occurrences []defectOccurrence `json:"occurrences"`
+}
+
+type defectOccurrence struct {
+	Review   string `json:"review"`
+	Finding  string `json:"finding"` // number in the review
+	What     string `json:"what"`
+	MissedBy string `json:"missed_by"` // why the checks of that day let it through
+	Status   string `json:"status"`    // open, fixed
+}
+
+var defectDateRe = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}$`)
+
+// validateLedger returns one message for each problem.
+func validateLedger(root string, l *defectLedger) []string {
+	var bad []string
+	addf := func(format string, a ...any) { bad = append(bad, fmt.Sprintf(format, a...)) }
+	if l.Schema != "karsi-defect-classes/v1" {
+		addf("schema is %q, want karsi-defect-classes/v1", l.Schema)
+	}
+	if len(l.Classes) == 0 || len(l.Reviews) == 0 {
+		addf("the ledger has no classes or no reviews")
+	}
+	reviews, filed := map[string]defectReview{}, map[string]map[string]bool{}
+	for _, r := range l.Reviews {
+		if r.ID == "" || !defectDateRe.MatchString(r.Date) || r.Commit == "" || r.Findings <= 0 {
+			addf("review %q needs id, date, commit, and findings", r.ID)
+		}
+		if _, dup := reviews[r.ID]; dup {
+			addf("review %q is listed twice", r.ID)
+		}
+		reviews[r.ID] = r
+		filed[r.ID] = map[string]bool{}
+		for _, f := range r.OneOffs {
+			filed[r.ID][f] = true
+		}
+	}
+	seen := map[string]bool{}
+	for _, c := range l.Classes {
+		if c.ID == "" || seen[c.ID] {
+			addf("class id %q is empty or repeated", c.ID)
+		}
+		seen[c.ID] = true
+		if strings.TrimSpace(c.Property) == "" {
+			addf("class %s: property is empty; state what must hold for every member", c.ID)
+		}
+		dates := map[string]bool{}
+		for _, o := range c.Occurrences {
+			r, ok := reviews[o.Review]
+			if !ok {
+				addf("class %s: review %q is not in reviews", c.ID, o.Review)
+				continue
+			}
+			dates[r.Date] = true
+			filed[o.Review][o.Finding] = true
+			if strings.TrimSpace(o.What) == "" || strings.TrimSpace(o.Finding) == "" {
+				addf("class %s: an occurrence of %s needs finding and what", c.ID, o.Review)
+			}
+			if strings.TrimSpace(o.MissedBy) == "" {
+				addf("class %s: %s #%s has no missed_by; say why the checks of that day let it through", c.ID, o.Review, o.Finding)
+			}
+			if o.Status != "open" && o.Status != "fixed" {
+				addf("class %s: %s #%s has status %q, want open or fixed", c.ID, o.Review, o.Finding, o.Status)
+			}
+		}
+		if len(c.Occurrences) == 0 {
+			addf("class %s has no occurrence; a class starts from a real finding", c.ID)
+		}
+		switch c.Layer {
+		case "structure", "check", "property-test":
+			if len(c.Enforcers) == 0 || !defectDateRe.MatchString(c.Since) {
+				addf("class %s: layer %s needs enforcers and since", c.ID, c.Layer)
+			}
+			for _, e := range c.Enforcers {
+				if !enforcerExists(root, e) {
+					addf("class %s: enforcer %q does not exist; use path or path#symbol", c.ID, e)
+				}
+			}
+		case "manual":
+			if strings.TrimSpace(c.WhyManual) == "" {
+				addf("class %s was seen on %d date(s) and has no check; add one, or say in why_manual what blocks it", c.ID, len(dates))
+			}
+		default:
+			addf("class %s: layer %q must be structure, check, property-test, or manual", c.ID, c.Layer)
+		}
+	}
+	for _, r := range l.Reviews {
+		if n := len(filed[r.ID]); r.Complete && n != r.Findings {
+			addf("review %s is marked complete, but %d of %d findings are filed", r.ID, n, r.Findings)
+		}
+	}
+	return bad
+}
+
+// enforcerExists accepts "path" and "path#symbol"; the symbol must be in the file.
+func enforcerExists(root, ref string) bool {
+	path, symbol, _ := strings.Cut(ref, "#")
+	b, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(path)))
+	return err == nil && strings.Contains(string(b), symbol)
+}
+
+// repeatLines reports, for each complete review, the share of findings whose class an earlier review had found.
+func repeatLines(l *defectLedger) []string {
+	date := map[string]string{}
+	for _, r := range l.Reviews {
+		date[r.ID] = r.Date
+	}
+	reviews := slices.Clone(l.Reviews)
+	sort.SliceStable(reviews, func(i, j int) bool { return reviews[i].Date < reviews[j].Date })
+	var out []string
+	for _, r := range reviews {
+		if !r.Complete {
+			continue
+		}
+		repeats, escaped := map[string]bool{}, map[string]bool{}
+		for _, c := range l.Classes {
+			known := false
+			for _, o := range c.Occurrences {
+				known = known || date[o.Review] < r.Date
+			}
+			for _, o := range c.Occurrences {
+				if o.Review == r.ID && known {
+					repeats[o.Finding] = true
+					if c.Layer != "manual" && c.Since < r.Date {
+						escaped[o.Finding] = true
+					}
+				}
+			}
+		}
+		out = append(out, fmt.Sprintf("INFO [C20 repeat-share] %s: %d of %d findings are of a known class, %d of them got past the check of that class",
+			r.ID, len(repeats), r.Findings, len(escaped)))
+	}
+	return out
+}
+
+func readBaseline(path string) (header []string, keys []string, err error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, ln := range strings.Split(strings.TrimRight(string(b), "\n"), "\n") {
+		if strings.HasPrefix(ln, "#") {
+			header = append(header, ln)
+		} else if strings.TrimSpace(ln) != "" {
+			keys = append(keys, ln)
+		}
+	}
+	return header, keys, nil
+}
+
+// runDefectClassGate is C20. It returns the number of FAIL lines.
+func runDefectClassGate(rt *repoTypes, prune bool) int {
+	fails := 0
+	failf := func(format string, a ...any) {
+		fails++
+		fmt.Printf("FAIL [C20 "+format+"\n", a...)
+	}
+	var ledger defectLedger
+	if b, err := os.ReadFile(filepath.Join(rt.root, defectLedgerPath)); err != nil {
+		failf("defect-ledger] %v", err)
+	} else if err := json.Unmarshal(b, &ledger); err != nil {
+		failf("defect-ledger] %s: %v", defectLedgerPath, err)
+	} else {
+		for _, m := range validateLedger(rt.root, &ledger) {
+			failf("defect-ledger] %s", m)
+		}
+		for _, ln := range repeatLines(&ledger) {
+			fmt.Println(ln)
+		}
+	}
+	for i, e := range rt.errs {
+		if i == 5 {
+			break
+		}
+		failf("class-scan] cannot check all code: %s", e)
+	}
+
+	scan := runClassScan(rt)
+	for _, d := range []string{"D1", "D2", "D3"} {
+		if scan.checked[d] == 0 {
+			failf("class-scan] %s checked nothing; the check no longer matches the code", d)
+		}
+	}
+	path := filepath.Join(rt.root, defectBaselinePath)
+	header, keys, err := readBaseline(path)
+	if err != nil && !os.IsNotExist(err) {
+		failf("defect-baseline] %v", err)
+	}
+	accepted, live := map[string]bool{}, map[string]bool{}
+	for _, k := range keys {
+		accepted[k] = true
+	}
+	fresh := 0
+	for _, h := range scan.hits {
+		id := h.Check + " " + h.Key
+		live[id] = true
+		if !accepted[id] {
+			fresh++
+			failf("%s] %s %s: %s. %s", classNames[h.Check], h.Pos, h.Key, h.Text, classAdvice[h.Check])
+		}
+	}
+	kept := header
+	for _, k := range keys {
+		if live[k] {
+			kept = append(kept, k)
+		} else if !prune {
+			failf("defect-baseline] %q is fixed; delete the line, or run: go run ./scripts --classes --prune-baseline", k)
+		}
+	}
+	if prune && err == nil {
+		if werr := os.WriteFile(path, []byte(strings.Join(kept, "\n")+"\n"), 0o644); werr != nil {
+			failf("defect-baseline] %v", werr)
+		}
+		fmt.Printf("INFO [C20 defect-baseline] deleted %d fixed line(s)\n", len(header)+len(keys)-len(kept))
+	}
+	if fails == 0 {
+		fmt.Printf("PASS [C20 defect-classes] (%d classes; checked D1=%d fields D2=%d calls D3=%d inputs; %d known violations)\n",
+			len(ledger.Classes), scan.checked["D1"], scan.checked["D2"], scan.checked["D3"], len(scan.hits)-fresh)
+	}
+	return fails
+}
+
+var classNames = map[string]string{"D1": "D1 unwired-field", "D2": "D2 lost-error", "D3": "D3 entry-parity"}
+
+var classAdvice = map[string]string{
+	"D1": "Set the field on every production path, or delete it",
+	"D2": "Return or record the error; if losing it is correct, put \"" + waiverPrefix + "<reason>\" on the line above",
+	"D3": "Set the field here too; if this entry must differ, add the line to " + defectBaselinePath + " under a comment with the reason",
+}
+
+// runClassSelftest checks C20 on small copies of past defects and on their fixed forms.
+func runClassSelftest() int {
+	tmp, err := os.MkdirTemp("", "karsi-c20-")
+	if err != nil {
+		fmt.Println("SELFTEST FAIL:", err)
+		return 1
+	}
+	defer os.RemoveAll(tmp)
+	bad := 0
+	expect := func(name string, ok bool, detail any) {
+		if !ok {
+			bad++
+			fmt.Printf("SELFTEST FAIL: %s: %v\n", name, detail)
+		}
+	}
+	scanOf := func(name string, files map[string]string) []string {
+		root := filepath.Join(tmp, name)
+		for p, src := range files {
+			fp := filepath.Join(root, p)
+			_ = os.MkdirAll(filepath.Dir(fp), fs.ModePerm)
+			_ = os.WriteFile(fp, []byte(src), 0o644)
+		}
+		rt := loadRepoTypes(root)
+		expect(name+" fixture compiles", len(rt.errs) == 0, rt.errs)
+		var keys []string
+		for _, h := range runClassScan(rt).hits {
+			keys = append(keys, h.Check+" "+h.Key)
+		}
+		return keys
+	}
+
+	got := scanOf("bad", classFixture(false))
+	want := []string{
+		"D1 lib.ScreenConfig.CaseSpecs",
+		"D2 lib.PersistReview -> InsertReview",
+		"D2 lib.saveState -> InsertReview",
+		"D2 lib.saveState -> InsertReview #2",
+		"D3 lib.ScreenConfig.EvolvedRules @ main.cmdScreen",
+	}
+	expect("past defects are found", slices.Equal(got, want), got)
+	got = scanOf("good", classFixture(true))
+	expect("fixed code is clean", len(got) == 0, got)
+
+	root := filepath.Join(tmp, "good")
+	good := func() *defectLedger {
+		return &defectLedger{
+			Schema:  "karsi-defect-classes/v1",
+			Reviews: []defectReview{{ID: "r1", Date: "2026-12-27", Commit: "a", Findings: 2}, {ID: "r2", Date: "2026-12-29", Commit: "b", Findings: 2, Complete: true, OneOffs: []string{"2"}}},
+			Classes: []defectClass{{ID: "lost-error", Property: "p", Layer: "check", Since: "2026-12-28", Enforcers: []string{"internal/lib/lib.go#InsertReview"},
+				Occurrences: []defectOccurrence{{Review: "r1", Finding: "1", What: "w", MissedBy: "m", Status: "fixed"}, {Review: "r2", Finding: "1", What: "w", MissedBy: "m", Status: "open"}}}},
+		}
+	}
+	expect("a correct ledger passes", len(validateLedger(root, good())) == 0, validateLedger(root, good()))
+	line := strings.Join(repeatLines(good()), "\n")
+	expect("the repeat share counts known classes", strings.Contains(line, "r2: 1 of 2 findings are of a known class, 1 of them"), line)
+	for name, breakIt := range map[string]func(*defectLedger){
+		"no missed_by":          func(l *defectLedger) { l.Classes[0].Occurrences[1].MissedBy = "" },
+		"missing enforcer":      func(l *defectLedger) { l.Classes[0].Enforcers = []string{"internal/lib/lib.go#Gone"} },
+		"repeat without layer":  func(l *defectLedger) { l.Classes[0].Layer = "" },
+		"manual without reason": func(l *defectLedger) { l.Classes[0].Layer = "manual" },
+		"unfiled finding":       func(l *defectLedger) { l.Reviews[1].OneOffs = nil },
+		"empty ledger":          func(l *defectLedger) { l.Classes = nil },
+	} {
+		l := good()
+		breakIt(l)
+		expect("ledger with "+name+" is rejected", len(validateLedger(root, l)) > 0, "accepted")
+	}
+
+	// The gate itself: a listed violation passes, a new one fails, a fixed one must leave the baseline.
+	gate := func(name, baseline string) int {
+		b, _ := json.Marshal(good())
+		_ = os.MkdirAll(filepath.Join(tmp, name, "docs"), fs.ModePerm)
+		_ = os.WriteFile(filepath.Join(tmp, name, defectLedgerPath), b, 0o644)
+		_ = os.WriteFile(filepath.Join(tmp, name, defectBaselinePath), []byte(baseline), 0o644)
+		stdout := os.Stdout
+		os.Stdout, _ = os.Open(os.DevNull)
+		defer func() { os.Stdout = stdout }()
+		return runDefectClassGate(loadRepoTypes(filepath.Join(tmp, name)), false)
+	}
+	all := strings.Join(want, "\n") + "\n"
+	expect("known violations pass", gate("bad", all) == 0, "failed")
+	expect("a new violation fails", gate("bad", strings.Join(want[1:], "\n")+"\n") == 1, "passed")
+	expect("a fixed violation must leave the baseline", gate("good", want[0]+"\n") == 1, "passed")
+	_ = os.MkdirAll(filepath.Join(tmp, "empty", "internal", "lib"), fs.ModePerm)
+	_ = os.WriteFile(filepath.Join(tmp, "empty", "internal", "lib", "lib.go"), []byte("package lib\n\nfunc InsertReview() {}\n"), 0o644)
+	expect("a scan that checks nothing fails", gate("empty", "") == 3, "passed")
+	if bad == 0 {
+		fmt.Println("selftest OK (C20)")
+	}
+	return min(bad, 1)
+}
+
+// classFixture reduces the CaseSpecs, persistReview, saveSearchState, and cmdScreen defects of December 2026.
+func classFixture(fixed bool) map[string]string {
+	pick := func(bad, good string) string {
+		if fixed {
+			return good
+		}
+		return bad
+	}
+	return map[string]string{
+		"go.mod": "module demo\n\ngo 1.26\n",
+		"internal/lib/lib.go": `package lib
+
+import "os"
+
+type ScreenConfig struct {
+	Path         string
+	CaseSpecs    map[int]int
+	EvolvedRules []string
+}
+
+func InsertReview() error { return os.WriteFile("review", nil, 0o644) }
+
+func PersistReview() (ok bool, err error) {
+` + pick(`	if err := InsertReview(); err == nil {
+		ok = true
+	}
+	return ok, nil
+`, `	if err := InsertReview(); err != nil {
+		return false, err
+	}
+	return true, nil
+`) + `}
+
+func saveState() {
+` + pick(`	_ = InsertReview()
+	InsertReview()
+`, `	// best-effort: the next save writes the same state again
+	_ = InsertReview()
+`) + `}
+
+func Screen(c ScreenConfig) int { saveState(); return len(c.CaseSpecs) + len(c.EvolvedRules) + len(c.Path) }
+`,
+		"cmd/app/main.go": `package main
+
+import "demo/internal/lib"
+
+func cmdScreen() int {
+	return lib.Screen(lib.ScreenConfig{Path: "a"` + pick("", `, EvolvedRules: rules(), CaseSpecs: specs()`) + `})
+}
+
+func cmdRun() int {
+	return lib.Screen(lib.ScreenConfig{Path: "a", EvolvedRules: rules()` + pick("", `, CaseSpecs: specs()`) + `})
+}
+
+func cmdTune() int {
+	c := lib.ScreenConfig{Path: "a"` + pick("", `, CaseSpecs: specs()`) + `}
+	c.EvolvedRules = rules()
+	return lib.Screen(c)
+}
+
+func rules() []string    { return nil }
+func specs() map[int]int { return nil }
+
+func main() {
+	ok, err := lib.PersistReview()
+	println(ok, err != nil, cmdScreen(), cmdRun(), cmdTune())
+}
+`,
+	}
+}

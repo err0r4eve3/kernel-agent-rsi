@@ -1,23 +1,27 @@
 package funnel
 
 import (
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
 )
 
 // notInReuseKey lists the ScreenConfig fields that a reused T2 result does not depend on, with the reason.
-// Every other field must change the key. A new field therefore fails this test until it is in the key or here.
+// A reason starts with "T2 reads it: " when the T2 code uses the field. Every other field must change the key. A new field therefore fails this test until it is in the key or here.
 var notInReuseKey = map[string]string{
 	// The key holds what the field stands for.
 	"ControlPath":    "the key has the SHA-256 of the control",
 	"CandidatePath":  "the key has the native signature of the candidate for each case",
-	"Adapter":        "envFP has Adapter.Fingerprint",
-	"T1Resident":     "envFP has the worker command",
+	"Adapter":        "T2 reads it: envFP has Adapter.Fingerprint",
+	"T1Resident":     "T2 reads it: envFP has the worker command",
 	"EnvFingerprint": "it is the start of envFP",
-	"Monitor":        "it is in envFP when EnvFingerprint is empty",
-	"DeviceIndex":    "it is in envFP when EnvFingerprint is empty",
+	"Monitor":        "T2 reads it: it is in envFP when EnvFingerprint is empty",
+	"DeviceIndex":    "T2 reads it: it is in envFP when EnvFingerprint is empty",
 
 	// T0 and T1 use the field, and each candidate runs them before the lookup.
 	"OracleVersion": "label", "OracleConfig": "T1 checks correctness before the lookup",
@@ -29,17 +33,17 @@ var notInReuseKey = map[string]string{
 	"DisableISAGate": "the ISA gate runs before the lookup", "ISAGate": "the ISA gate runs before the lookup",
 
 	// The field says who asked, or where files go.
-	"Ctx": "cancellation", "Verifier": "client handle", "MemoryStore": "episode output", "EpisodeID": "label",
+	"Ctx": "T2 reads it: cancellation", "Verifier": "T2 reads it: client handle", "MemoryStore": "episode output", "EpisodeID": "label",
 	"SubmissionID": "label", "CampaignID": "label", "Task": "label", "Hypothesis": "label", "Confirmed": "label",
-	"Family": "label", "Parent": "label", "OutputDir": "output path", "RecordFile": "output path",
-	"CacheFile": "T1 baseline cache path", "SharedCacheRoot": "compile cache path", "UQStateFile": "statistics kept across screens",
-	"AuditLosses": "statistics that are not in the reused result", "DriftAlpha": "statistics that are not in the reused result",
-	"DriftDelta": "statistics that are not in the reused result",
+	"Family": "label", "Parent": "label", "OutputDir": "T2 reads it: output path", "RecordFile": "output path",
+	"CacheFile": "T1 baseline cache path", "SharedCacheRoot": "compile cache path", "UQStateFile": "T2 reads it: statistics kept across screens",
+	"AuditLosses": "T2 reads it: statistics that are not in the reused result", "DriftAlpha": "T2 reads it: statistics that are not in the reused result",
+	"DriftDelta": "T2 reads it: statistics that are not in the reused result",
 
 	// The field decides if there is a lookup.
 	"ResultCacheFile": "the cache itself", "DisableIdenticalBinaryShortCircuit": "it turns the cache off",
-	"Confirmation": "a confirmation must be fresh, so it has no ResultCacheFile",
-	"ArchSpec":     "T2 and checkPhysics do not read it; when they do, it must be in the key",
+	"Confirmation": "T2 reads it: a confirmation must be fresh, so it has no ResultCacheFile",
+	"ArchSpec":     "T2 reads it: OPEN: review 2026-12-29 #12. The physics check reads it, so a corrected profile reuses the old result",
 }
 
 func reuseKeyOf(cfg ScreenConfig) string {
@@ -157,5 +161,38 @@ func TestReuseKeyCheckFindsAMissingField(t *testing.T) {
 	})
 	if !missed["OracleConfig"] {
 		t.Fatalf("a field outside the key went unnoticed: %v", missed)
+	}
+}
+
+// A reason can become false when T2 starts to read a field, as with ArchSpec in b7fae1c.
+func TestReuseKeyReasonsMatchWhatT2Reads(t *testing.T) {
+	const admits = "T2 reads it: "
+	read := map[string]bool{}
+	for _, file := range []string{"stage_t2.go", "stage_report.go"} {
+		f, err := parser.ParseFile(token.NewFileSet(), file, nil, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ast.Inspect(f, func(n ast.Node) bool {
+			if sel, ok := n.(*ast.SelectorExpr); ok {
+				switch x := sel.X.(type) {
+				case *ast.Ident: // cfg.Field
+					read[sel.Sel.Name] = read[sel.Sel.Name] || x.Name == "cfg"
+				case *ast.SelectorExpr: // s.cfg.Field
+					read[sel.Sel.Name] = read[sel.Sel.Name] || x.Sel.Name == "cfg"
+				}
+			}
+			return true
+		})
+	}
+	if !read["Cases"] {
+		t.Fatal("found no config reads in the T2 files")
+	}
+	for name, reason := range notInReuseKey {
+		if says := strings.HasPrefix(reason, admits); read[name] && !says {
+			t.Errorf("T2 reads ScreenConfig.%s now. Put it in screenRun.reuseKey, or start its reason with %q and say why the result does not depend on it", name, admits)
+		} else if says && !read[name] {
+			t.Errorf("T2 does not read ScreenConfig.%s; correct its reason", name)
+		}
 	}
 }

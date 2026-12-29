@@ -140,7 +140,7 @@
         {
           "review": "2026-12-29-chain-review",
           "finding": "12",
-          "what": "with the uncommitted change, the physics check reads ArchSpec, and the T2 reuse key leaves it out",
+          "what": "since b7fae1c, the physics check reads ArchSpec, and the T2 reuse key leaves it out",
           "missed_by": "the tests named the fields that they checked",
           "status": "open"
         },
@@ -233,7 +233,7 @@
         {
           "review": "2026-12-29-chain-review",
           "finding": "9",
-          "what": "with the uncommitted change, a partial byte count replaces the total, and the physics bound drops from 1311 to 5 us",
+          "what": "since b7fae1c, a partial byte count replaces the total, and the physics bound drops from 1311 to 5 us",
           "missed_by": "no test compares the parts with the total",
           "status": "open"
         }

@@ -9,34 +9,35 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 )
 
+func (c *mcpClient) callRaw(name string, args any) (isError bool, text []string) {
+	var res struct {
+		IsError bool `json:"isError"`
+		Content []struct {
+			Text string `json:"text"`
+		} `json:"content"`
+	}
+	c.request("tools/call", map[string]any{"name": name, "arguments": args}, &res)
+	for _, b := range res.Content {
+		text = append(text, b.Text)
+	}
+	return res.IsError, text
+}
+
 // An agent under the launcher hits errors, is asked for the cause and reports it, all over the real MCP server.
 func TestFrictionThroughTheLauncherToolSet(t *testing.T) {
 	t.Parallel()
 	f := newCampaignFixture(t)
 	f.start("--max-submissions", "5")
 	c := f.mcp("--no-finish")
-	raw := func(name string, args any) (isError bool, text []string) {
-		var res struct {
-			IsError bool `json:"isError"`
-			Content []struct {
-				Text string `json:"text"`
-			} `json:"content"`
-		}
-		c.request("tools/call", map[string]any{"name": name, "arguments": args}, &res)
-		for _, b := range res.Content {
-			text = append(text, b.Text)
-		}
-		return res.IsError, text
-	}
 	bad := map[string]any{"path": f.write("k.c", kernelSource(80, "")), "parent": "root", "wrong": 1}
-	if isErr, text := raw("campaign_submit", bad); !isErr || len(text) != 1 {
+	if isErr, text := c.callRaw("campaign_submit", bad); !isErr || len(text) != 1 {
 		t.Fatalf("first error: %v", text)
 	}
-	isErr, text := raw("campaign_submit", bad)
+	isErr, text := c.callRaw("campaign_submit", bad)
 	if !isErr || len(text) != 2 || !json.Valid([]byte(text[0])) || !strings.Contains(text[1], "campaign_friction(") || !strings.Contains(text[1], "about=1") {
 		t.Fatalf("a repeated error must ask for the cause: %v", text)
 	}
-	if isErr, _ := raw("campaign_friction", map[string]any{"kind": "other", "text": "no proof", "evidence": " "}); !isErr {
+	if isErr, _ := c.callRaw("campaign_friction", map[string]any{"kind": "other", "text": "no proof", "evidence": " "}); !isErr {
 		t.Error("accepted a report without evidence")
 	}
 	var rep search.FrictionReply
@@ -83,27 +84,14 @@ func TestFriction4xxFilterNeverRejectAndAgentAssistOverRealMCP(t *testing.T) {
 	f := newCampaignFixture(t)
 	f.start("--max-submissions", "5")
 	c := f.mcp("--no-finish")
-	raw := func(name string, args any) (isError bool, text []string) {
-		var res struct {
-			IsError bool `json:"isError"`
-			Content []struct {
-				Text string `json:"text"`
-			} `json:"content"`
-		}
-		c.request("tools/call", map[string]any{"name": name, "arguments": args}, &res)
-		for _, b := range res.Content {
-			text = append(text, b.Text)
-		}
-		return res.IsError, text
-	}
 
 	// 1. Repeated 4xx client type mismatch and disabled-tool policy errors must neither persist nor emit <hint>.
 	kpath := f.write("k.c", kernelSource(80, ""))
 	for range 2 {
-		if isErr, text := raw("campaign_submit", map[string]any{"path": kpath, "parent": 123}); !isErr || len(text) != 1 {
+		if isErr, text := c.callRaw("campaign_submit", map[string]any{"path": kpath, "parent": 123}); !isErr || len(text) != 1 {
 			t.Fatalf("expected 4xx type mismatch to stay hint-free, got isErr=%v text=%v", isErr, text)
 		}
-		if isErr, text := raw("campaign_finish", map[string]any{}); !isErr || len(text) != 1 {
+		if isErr, text := c.callRaw("campaign_finish", map[string]any{}); !isErr || len(text) != 1 {
 			t.Fatalf("expected disabled tool refusal to stay hint-free, got isErr=%v text=%v", isErr, text)
 		}
 	}
@@ -145,7 +133,7 @@ func TestFriction4xxFilterNeverRejectAndAgentAssistOverRealMCP(t *testing.T) {
 	// 3. Once resolved, hitting the same pattern over real MCP returns immediate Agent Assist in both JSON and <hint>.
 	var closed store.Friction
 	f.run(&closed, "friction", "--resolve", "1", "--resolution", "pass --prewarm-cache to adapter")
-	isErr, blocks := raw("campaign_friction", map[string]any{
+	isErr, blocks := c.callRaw("campaign_friction", map[string]any{
 		"kind":     "tool-failure",
 		"text":     "cold cache stalled again",
 		"evidence": "adapter.log:88",

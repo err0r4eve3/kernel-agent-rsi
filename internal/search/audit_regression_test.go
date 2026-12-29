@@ -9,7 +9,6 @@ import (
 	"testing"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
-	"github.com/err0r4eve3/kernel-agent-rsi/internal/datarsi"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/funnel"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/harness"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
@@ -106,7 +105,6 @@ func TestEvolvedVerifierRulesEnforcedAndPlaybookScopeMatched(t *testing.T) {
 	if !strings.Contains(lh.ActiveHint(), "CAMPAIGN_SCOPED_LESSON_SPLIT_KV") || !strings.Contains(lh.ActiveHint(), "GLOBAL_LESSON_COALESCE") {
 		t.Fatalf("expected both campaign and global playbook bullets in ActiveHint, got:\n%s", lh.ActiveHint())
 	}
-	_ = datarsi.OnlineCurateConfig{}
 }
 
 func TestAutotuneAndDropoutHonorGeomeanObjective(t *testing.T) {

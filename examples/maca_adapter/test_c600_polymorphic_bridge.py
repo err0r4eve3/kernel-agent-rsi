@@ -194,25 +194,28 @@ class TestC600PolymorphicBridge(unittest.TestCase):
                 encoding="utf-8",
             )
             manifest = root / "benchmark_manifest.json"
-            manifest.write_text(
-                json.dumps(
-                    pinned(root, {
-                        "name": "so_fixture",
-                        "mode": "cpp_extension",
-                        "backend": "maca",
-                        "arch_target": "xcore1500",
-                        "cpp_extension": {
-                            "setup_py": "fake_build.py",
-                            "artifact_glob": "build/libext.so",
-                            "build_cmd": [sys.executable, "fake_build.py"],
-                            "symbol_fn": "forward",
-                            "reference_module": "reference.py",
-                            "cases": [{"id": 1, "args": {"m": 8}}],
-                        },
-                    })
-                ),
-                encoding="utf-8",
-            )
+            def _write_manifest(name, cases):
+                manifest.write_text(
+                    json.dumps(
+                        pinned(root, {
+                            "name": name,
+                            "mode": "cpp_extension",
+                            "backend": "maca",
+                            "arch_target": "xcore1500",
+                            "cpp_extension": {
+                                "setup_py": "fake_build.py",
+                                "artifact_glob": "build/libext.so",
+                                "build_cmd": [sys.executable, "fake_build.py"],
+                                "symbol_fn": "forward",
+                                "reference_module": "reference.py",
+                                "cases": cases,
+                            },
+                        })
+                    ),
+                    encoding="utf-8",
+                )
+
+            _write_manifest("so_fixture", [{"id": 1, "args": {"m": 8}}])
             art = root / "out" / "cpp_art.json"
             rc, comp = self._run_cli(
                 "compile",
@@ -236,59 +239,28 @@ class TestC600PolymorphicBridge(unittest.TestCase):
             import argparse
             from contextlib import redirect_stdout
 
-            loaded = bridge.load_manifest(str(manifest))
-            chk_args = argparse.Namespace(
-                cases="1",
-                source=None,
-                artifact=str(root / "ext_wrap.py"),
-                atol=1e-3,
-                rtol=1e-3,
-            )
-            buf = io.StringIO()
-            with mock.patch.object(bridge, "measure_hot_path_allocs", return_value=2):
-                with redirect_stdout(buf):
-                    chk_rc = bridge.cmd_check_multi(loaded, chk_args)
+            def _run_chk(cases_str, **patch_kw):
+                loaded = bridge.load_manifest(str(manifest))
+                chk_args = argparse.Namespace(
+                    cases=cases_str, source=None, artifact=str(root / "ext_wrap.py"), atol=1e-3, rtol=1e-3
+                )
+                buf = io.StringIO()
+                with mock.patch.object(bridge, "measure_hot_path_allocs", **patch_kw):
+                    with redirect_stdout(buf):
+                        chk_rc = bridge.cmd_check_multi(loaded, chk_args)
+                return chk_rc, json.loads(buf.getvalue().strip())
+
+            chk_rc, payload = _run_chk("1", return_value=2)
             self.assertEqual(chk_rc, 1)
-            payload = json.loads(buf.getvalue().strip())
             self.assertFalse(payload["passed"])
             self.assertEqual(payload["hot_path_allocs"], 2)
             self.assertEqual(payload["results"][0]["error"], "graph_unsafe_hot_path_alloc")
             self.assertEqual(payload["results"][0]["hot_path_allocs"], 2)
 
             # Verify multi-case checks every case: clean case 1 must not mask alloc leak on case 2.
-            manifest.write_text(
-                json.dumps(
-                    pinned(root, {
-                        "name": "so_fixture_multi",
-                        "mode": "cpp_extension",
-                        "backend": "maca",
-                        "arch_target": "xcore1500",
-                        "cpp_extension": {
-                            "setup_py": "fake_build.py",
-                            "artifact_glob": "build/libext.so",
-                            "build_cmd": [sys.executable, "fake_build.py"],
-                            "symbol_fn": "forward",
-                            "reference_module": "reference.py",
-                            "cases": [{"id": 1, "args": {"m": 8}}, {"id": 2, "args": {"m": 64}}],
-                        },
-                    })
-                ),
-                encoding="utf-8",
-            )
-            loaded_multi = bridge.load_manifest(str(manifest))
-            chk_multi_args = argparse.Namespace(
-                cases="1,2",
-                source=None,
-                artifact=str(root / "ext_wrap.py"),
-                atol=1e-3,
-                rtol=1e-3,
-            )
-            buf2 = io.StringIO()
-            with mock.patch.object(bridge, "measure_hot_path_allocs", side_effect=[0, 3]):
-                with redirect_stdout(buf2):
-                    chk_rc2 = bridge.cmd_check_multi(loaded_multi, chk_multi_args)
+            _write_manifest("so_fixture_multi", [{"id": 1, "args": {"m": 8}}, {"id": 2, "args": {"m": 64}}])
+            chk_rc2, payload2 = _run_chk("1,2", side_effect=[0, 3])
             self.assertEqual(chk_rc2, 1)
-            payload2 = json.loads(buf2.getvalue().strip())
             self.assertFalse(payload2["passed"])
             self.assertEqual(payload2["hot_path_allocs"], 3)
             self.assertTrue(payload2["results"][0]["passed"])

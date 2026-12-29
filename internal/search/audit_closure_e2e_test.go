@@ -70,20 +70,22 @@ elif cmd in ("check", "check-multi"):
     if "BROKEN" in src:
         sys.stderr.write("check failed\n")
         sys.exit(1)
-elif cmd == "bench":
-    src = Path(arg("--artifact")).read_text()
-    case_id = int(arg("--case", "1"))
-    us = 100.0
+def sim_us(src, case_id):
     if "SYNTH_ROUTER" in src or "dispatch" in src or ("FAST_CASE1" in src and "FAST_CASE2" in src):
-        us = 35.0
-    elif "FAST_STEP2" in src:
-        us = 40.0
-    elif "FAST_CASE1" in src:
-        us = 42.0 if case_id == 1 else 95.0
-    elif "FAST_CASE2" in src:
-        us = 95.0 if case_id == 1 else 42.0
-    elif "FAST_STEP1" in src:
-        us = 70.0
+        return 35.0
+    if "FAST_STEP2" in src:
+        return 40.0
+    if "FAST_CASE1" in src:
+        return 42.0 if case_id == 1 else 95.0
+    if "FAST_CASE2" in src:
+        return 95.0 if case_id == 1 else 42.0
+    if "FAST_STEP1" in src:
+        return 70.0
+    return 100.0
+
+if cmd == "bench":
+    src = Path(arg("--artifact")).read_text()
+    us = sim_us(src, int(arg("--case", "1")))
     print(json.dumps({"samples_us": [us, us+0.1, us+0.2, us+0.1], "gpu_event_us": us+0.1, "n_regs": 64, "n_spills": 0, "shared_bytes": 4096}))
 elif cmd == "bench-multi":
     src = Path(arg("--artifact")).read_text()
@@ -91,17 +93,7 @@ elif cmd == "bench-multi":
     samples = max(4, int(arg("--samples", "4")))
     out = {}
     for c in cases:
-        us = 100.0
-        if "SYNTH_ROUTER" in src or "dispatch" in src or ("FAST_CASE1" in src and "FAST_CASE2" in src):
-            us = 35.0
-        elif "FAST_STEP2" in src:
-            us = 40.0
-        elif "FAST_CASE1" in src:
-            us = 42.0 if c == 1 else 95.0
-        elif "FAST_CASE2" in src:
-            us = 95.0 if c == 1 else 42.0
-        elif "FAST_STEP1" in src:
-            us = 70.0
+        us = sim_us(src, c)
         s_arr = [us + 0.1 * (i % 3) for i in range(samples)]
         out[str(c)] = {"samples_us": s_arr, "gpu_event_us": us + 0.1, "n_regs": 64, "n_spills": 0, "shared_bytes": 4096}
     print(json.dumps({"cases": out}))

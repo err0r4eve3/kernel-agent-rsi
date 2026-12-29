@@ -72,9 +72,13 @@ func closeWithClaim(t *testing.T, claimedPct float64) (*CampaignService, Campaig
 	return closeWithEvidence(t, claimedPct, 80, nil)
 }
 
-// closeWithEvidence lets a test break one thing about a sound re-test of 8 pairs: tamper gets the raw samples
-// before their digest is taken, and the evidence that the ledger keeps.
-func closeWithEvidence(t *testing.T, claimedPct, candUs float64, tamper func(row map[string]any, ev *funnel.RetestEvidence, res *ConfirmOutcome)) (*CampaignService, CampaignReport) {
+// setupEightPairConfirmCampaign prepares a sealed active campaign with an 8-pair confirm submission ready for svc.close.
+func setupEightPairConfirmCampaign(
+	t *testing.T,
+	id string,
+	claimedPct, candUs float64,
+	tamper func(row map[string]any, ev *funnel.RetestEvidence, res *ConfirmOutcome),
+) (*CampaignService, *openCampaign, *store.DB) {
 	t.Helper()
 	ctx := context.Background()
 	root := t.TempDir()
@@ -82,40 +86,49 @@ func closeWithEvidence(t *testing.T, claimedPct, candUs float64, tamper func(row
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { db.Close() })
-	if err := db.CreateCampaign(ctx, store.Campaign{ID: "c1", State: "active"}); err != nil {
+	if err := db.CreateCampaign(ctx, store.Campaign{ID: id, State: "active"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.CreateCampaignContract(ctx, store.CampaignContract{CampaignID: "c1",
-		ConfigJSON: `{"optimize":{"control_path":"ref.c","cases":[1],"memory_root":"none"}}`, BaselineSHA256: strings.Repeat("0", 64)}); err != nil {
+	base := strings.Repeat("0", 64)
+	if err := db.CreateCampaignContract(ctx, store.CampaignContract{
+		CampaignID: id, ConfigJSON: `{"optimize":{"control_path":"ref.c","cases":[1],"memory_root":"none"}}`, BaselineSHA256: base,
+	}); err != nil {
 		t.Fatal(err)
 	}
-	sub, _, err := db.ReserveSubmission(ctx, store.Submission{CampaignID: "c1", DedupKey: "k", Purpose: store.PurposeConfirm,
-		SourceSHA256: strings.Repeat("a", 64), SourceExt: ".c", State: store.SubmissionQueued})
+	sub, _, err := db.ReserveSubmission(ctx, store.Submission{
+		CampaignID: id, DedupKey: "k", Purpose: store.PurposeConfirm,
+		SourceSHA256: strings.Repeat("a", 64), SourceExt: ".c", State: store.SubmissionQueued,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	dir := filepath.Join(root, "c1")
+	dir := filepath.Join(root, id)
 	win := filepath.Join(dir, "win.c")
 	evalDir := filepath.Join(dir, "eval", "confirm-win")
 	if err := os.MkdirAll(evalDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	base, src := strings.Repeat("0", 64), hashContent("int x;\n")
+	src := hashContent("int x;\n")
 	var pairs [][]float64
 	var env []any
 	for range 8 {
 		pairs = append(pairs, []float64{100, candUs})
 		env = append(env, map[string]any{"schema": "kernel-agent-rsi-env/v1", "backend": "noop", "before_percent": 0, "after_percent": 0})
 	}
-	row := map[string]any{"case": 1, "mode": "public", "timing_mode": "warm", "evidence_schema": "kernel-agent-rsi-paired/v1",
+	row := map[string]any{
+		"case": 1, "mode": "public", "timing_mode": "warm", "evidence_schema": "kernel-agent-rsi-paired/v1",
 		"control_source_sha256": base, "candidate_source_sha256": src, "correct": true, "native_preflight_passed": true,
 		"control_native_signature": "a", "candidate_native_signature": "b", "native_changed_between_preflight_and_timing": false,
 		"control_cache_dir": "x", "candidate_cache_dir": "y",
-		"schedule": funnel.BalancedOrder(8), "pairs_us": pairs, "cold_protocols": map[string]any{"control": env, "candidate": env},
-		"environment_protocols": map[string]any{"control": env, "candidate": env}}
-	ev := &funnel.RetestEvidence{ControlSHA256: base, CandidateSHA256: src, Mode: "public", TimingMode: "warm", PlannedPairs: 8,
-		Pairs: map[int]int{1: 8}, StopReason: "full_plan", GainPct: 100 - candUs, Options: verify.VerdictOptions{FloorPct: 0.5, MinPairs: 3}}
+		"schedule": funnel.BalancedOrder(8), "pairs_us": pairs,
+		"cold_protocols":        map[string]any{"control": env, "candidate": env},
+		"environment_protocols": map[string]any{"control": env, "candidate": env},
+	}
+	ev := &funnel.RetestEvidence{
+		ControlSHA256: base, CandidateSHA256: src, Mode: "public", TimingMode: "warm", PlannedPairs: 8,
+		Pairs: map[int]int{1: 8}, StopReason: "full_plan", GainPct: 100 - candUs,
+		Options: verify.VerdictOptions{FloorPct: 0.5, MinPairs: 3},
+	}
 	conf := ConfirmOutcome{Verdict: "CONFIRMED", Champion: "win", SourceSHA: src, GainPct: claimedPct, SourcePath: win, Evidence: ev}
 	if tamper != nil {
 		tamper(row, ev, &conf)
@@ -137,17 +150,79 @@ func closeWithEvidence(t *testing.T, claimedPct, candUs float64, tamper func(row
 		t.Fatal(err)
 	}
 	svc := &CampaignService{Root: root}
-	o := &openCampaign{Ledger: &campaign.Ledger{ID: "c1", Dir: dir, DB: db}}
+	o := &openCampaign{Ledger: &campaign.Ledger{ID: id, Dir: dir, DB: db}}
 	o.contract.BaselineSHA256 = base
 	o.spec.Optimize.MemoryRoot = "none"
 	if err := o.SealFiles(ctx, win); err != nil {
 		t.Fatal(err)
 	}
-	out, err := svc.close(ctx, o, "finished")
+	return svc, o, db
+}
+
+// closeWithEvidence lets a test break one thing about a sound re-test of 8 pairs: tamper gets the raw samples
+// before their digest is taken, and the evidence that the ledger keeps.
+func closeWithEvidence(t *testing.T, claimedPct, candUs float64, tamper func(row map[string]any, ev *funnel.RetestEvidence, res *ConfirmOutcome)) (*CampaignService, CampaignReport) {
+	t.Helper()
+	svc, o, db := setupEightPairConfirmCampaign(t, "c1", claimedPct, candUs, tamper)
+	t.Cleanup(func() { db.Close() })
+	out, err := svc.close(context.Background(), o, "finished")
 	if err != nil {
 		t.Fatal(err)
 	}
 	return svc, out.(CampaignReport)
+}
+
+func setupSimpleConfirmCampaign(t *testing.T, db *store.DB, root, id string, maxWall *int64, writePaired bool, conf ConfirmOutcome) (*CampaignService, *openCampaign, string) {
+	t.Helper()
+	ctx := context.Background()
+	if err := db.CreateCampaign(ctx, store.Campaign{ID: id, State: "active"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CreateCampaignContract(ctx, store.CampaignContract{
+		CampaignID:     id,
+		ConfigJSON:     `{"optimize":{"control_path":"ref.c","cases":[1],"memory_root":"none"}}`,
+		BaselineSHA256: strings.Repeat("0", 64),
+		MaxWallMillis:  maxWall,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	sub, _, err := db.ReserveSubmission(ctx, store.Submission{
+		CampaignID: id, DedupKey: "k", Purpose: store.PurposeConfirm,
+		SourceSHA256: strings.Repeat("a", 64), SourceExt: ".c", State: store.SubmissionQueued,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(root, id)
+	win := filepath.Join(dir, "win.c")
+	evalDir := filepath.Join(dir, "eval", "confirm-win")
+	if err := os.MkdirAll(evalDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(win, []byte("int x;\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if writePaired {
+		if err := os.WriteFile(filepath.Join(evalDir, "paired.json"), []byte(`{"rows":[{"case":1,"pairs_us":[[100,80],[100,80],[100,80]]}]}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	conf.SourcePath = win
+	res, _ := json.Marshal(conf)
+	if _, err := db.FinishSubmission(ctx, sub.ID, store.SubmissionOutcome{State: store.SubmissionDone, ResultJSON: string(res)}); err != nil {
+		t.Fatal(err)
+	}
+	svc := &CampaignService{Root: root}
+	o := &openCampaign{Ledger: &campaign.Ledger{ID: id, Dir: dir, DB: db}}
+	o.spec.Optimize.MemoryRoot = "none"
+	o.contract, err = db.GetCampaignContract(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := o.SealFiles(ctx, win); err != nil {
+		t.Fatal(err)
+	}
+	return svc, o, win
 }
 
 func TestCloseChecksTheFrozenRetestEvidence(t *testing.T) {
@@ -234,45 +309,9 @@ func TestCloseFailsOnReviewWriteErrorAndRejectsIncompletePaired(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	if err := db.CreateCampaign(ctx, store.Campaign{ID: "c-wf", State: "active"}); err != nil {
-		t.Fatal(err)
-	}
-	if err := db.CreateCampaignContract(ctx, store.CampaignContract{
-		CampaignID:     "c-wf",
-		ConfigJSON:     `{"optimize":{"control_path":"ref.c","cases":[1],"memory_root":"none"}}`,
-		BaselineSHA256: strings.Repeat("0", 64),
-	}); err != nil {
-		t.Fatal(err)
-	}
-	sub, _, err := db.ReserveSubmission(ctx, store.Submission{
-		CampaignID: "c-wf", DedupKey: "k", Purpose: store.PurposeConfirm,
-		SourceSHA256: strings.Repeat("a", 64), SourceExt: ".c", State: store.SubmissionQueued,
+	svc, o, _ := setupSimpleConfirmCampaign(t, db, root, "c-wf", nil, true, ConfirmOutcome{
+		Verdict: "CONFIRMED", Champion: "win", GainPct: 45,
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	dir := filepath.Join(root, "c-wf")
-	win := filepath.Join(dir, "win.c")
-	evalDir := filepath.Join(dir, "eval", "confirm-win")
-	if err := os.MkdirAll(evalDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(win, []byte("int x;\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(evalDir, "paired.json"), []byte(`{"rows":[{"case":1,"pairs_us":[[100,80],[100,80],[100,80]]}]}`), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	res, _ := json.Marshal(ConfirmOutcome{Verdict: "CONFIRMED", Champion: "win", GainPct: 45, SourcePath: win})
-	if _, err := db.FinishSubmission(ctx, sub.ID, store.SubmissionOutcome{State: store.SubmissionDone, ResultJSON: string(res)}); err != nil {
-		t.Fatal(err)
-	}
-	svc := &CampaignService{Root: root}
-	o := &openCampaign{Ledger: &campaign.Ledger{ID: "c-wf", Dir: dir, DB: db}}
-	o.spec.Optimize.MemoryRoot = "none"
-	if err := o.SealFiles(ctx, win); err != nil {
-		t.Fatal(err)
-	}
 	if _, err := db.Raw().ExecContext(ctx, `CREATE TRIGGER reject_claim BEFORE INSERT ON reviews WHEN NEW.kind='claim' BEGIN SELECT RAISE(ABORT,'review write failure'); END`); err != nil {
 		t.Fatal(err)
 	}
@@ -378,64 +417,18 @@ func TestCloseWithdrawsOnMissingPairedAndSealFailureAndFreezesWallClock(t *testi
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { db.Close() })
-		if err := db.CreateCampaign(ctx, store.Campaign{ID: id, State: "active"}); err != nil {
-			t.Fatal(err)
-		}
 		maxWall := int64(60000)
-		if err := db.CreateCampaignContract(ctx, store.CampaignContract{
-			CampaignID:     id,
-			ConfigJSON:     `{"optimize":{"control_path":"ref.c","cases":[1],"memory_root":"none"}}`,
-			BaselineSHA256: strings.Repeat("0", 64),
-			MaxWallMillis:  &maxWall,
-		}); err != nil {
-			t.Fatal(err)
-		}
-		sub, _, err := db.ReserveSubmission(ctx, store.Submission{
-			CampaignID: id, DedupKey: "k", Purpose: store.PurposeConfirm,
-			SourceSHA256: strings.Repeat("a", 64), SourceExt: ".c", State: store.SubmissionQueued,
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		dir := filepath.Join(root, id)
-		win := filepath.Join(dir, "win.c")
-		evalDir := filepath.Join(dir, "eval", "confirm-win")
-		if err := os.MkdirAll(evalDir, 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(win, []byte("int x;\n"), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		if writePaired {
-			if err := os.WriteFile(filepath.Join(evalDir, "paired.json"), []byte(`{"rows":[{"case":1,"pairs_us":[[100,80],[100,80],[100,80]]}]}`), 0o644); err != nil {
-				t.Fatal(err)
-			}
-		}
-		res, _ := json.Marshal(ConfirmOutcome{
-			Verdict:    "CONFIRMED",
-			Champion:   "win",
-			GainPct:    20,
-			SourcePath: win,
-			SourceSHA:  strings.Repeat("a", 64),
+		svc, o, win := setupSimpleConfirmCampaign(t, db, root, id, &maxWall, writePaired, ConfirmOutcome{
+			Verdict:   "CONFIRMED",
+			Champion:  "win",
+			GainPct:   20,
+			SourceSHA: strings.Repeat("a", 64),
 			Evidence: &funnel.RetestEvidence{
 				ControlSHA256:   strings.Repeat("0", 64),
 				CandidateSHA256: strings.Repeat("a", 64),
 				PlannedPairs:    1,
 			},
 		})
-		if _, err := db.FinishSubmission(ctx, sub.ID, store.SubmissionOutcome{State: store.SubmissionDone, ResultJSON: string(res)}); err != nil {
-			t.Fatal(err)
-		}
-		svc := &CampaignService{Root: root}
-		o := &openCampaign{Ledger: &campaign.Ledger{ID: id, Dir: dir, DB: db}}
-		o.spec.Optimize.MemoryRoot = "none"
-		o.contract, err = db.GetCampaignContract(ctx, id)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := o.SealFiles(ctx, win); err != nil {
-			t.Fatal(err)
-		}
 		if tamperWin {
 			if err := os.WriteFile(win, []byte("int x = 999;\n"), 0o644); err != nil {
 				t.Fatal(err)
@@ -677,46 +670,9 @@ func TestStageDreamSkipsDisabledMemoryAndCloseSealErrorLeavesActive(t *testing.T
 	}
 
 	// If sealing report.json fails during close(), campaign must stay active with nil champion.
-	if err := db.CreateCampaign(ctx, store.Campaign{ID: "c-sealfail", State: "active"}); err != nil {
-		t.Fatal(err)
-	}
-	if err := db.CreateCampaignContract(ctx, store.CampaignContract{
-		CampaignID:     "c-sealfail",
-		ConfigJSON:     `{"optimize":{"control_path":"ref.c","cases":[1],"memory_root":"none"}}`,
-		BaselineSHA256: strings.Repeat("0", 64),
-	}); err != nil {
-		t.Fatal(err)
-	}
-	sub, _, err := db.ReserveSubmission(ctx, store.Submission{
-		CampaignID: "c-sealfail", DedupKey: "k", Purpose: store.PurposeConfirm,
-		SourceSHA256: strings.Repeat("a", 64), SourceExt: ".c", State: store.SubmissionQueued,
+	svc, o, _ := setupSimpleConfirmCampaign(t, db, root, "c-sealfail", nil, true, ConfirmOutcome{
+		Verdict: "CONFIRMED", Champion: "win", GainPct: 20,
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	dir := filepath.Join(root, "c-sealfail")
-	win := filepath.Join(dir, "win.c")
-	evalDir := filepath.Join(dir, "eval", "confirm-win")
-	if err := os.MkdirAll(evalDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(win, []byte("int x;\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(evalDir, "paired.json"), []byte(`{"rows":[{"case":1,"pairs_us":[[100,80],[100,80],[100,80]]}]}`), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	res, _ := json.Marshal(ConfirmOutcome{Verdict: "CONFIRMED", Champion: "win", GainPct: 20, SourcePath: win})
-	if _, err := db.FinishSubmission(ctx, sub.ID, store.SubmissionOutcome{State: store.SubmissionDone, ResultJSON: string(res)}); err != nil {
-		t.Fatal(err)
-	}
-	svc := &CampaignService{Root: root}
-	o := &openCampaign{Ledger: &campaign.Ledger{ID: "c-sealfail", Dir: dir, DB: db}}
-	o.spec.Optimize.MemoryRoot = "none"
-	o.contract, _ = db.GetCampaignContract(ctx, "c-sealfail")
-	if err := o.SealFiles(ctx, win); err != nil {
-		t.Fatal(err)
-	}
 	if _, err := db.Raw().ExecContext(ctx, `CREATE TRIGGER reject_report_seal BEFORE INSERT ON sealed_manifests WHEN NEW.rel_path LIKE '%report.json' BEGIN SELECT RAISE(ABORT,'seal report failure'); END`); err != nil {
 		t.Fatal(err)
 	}

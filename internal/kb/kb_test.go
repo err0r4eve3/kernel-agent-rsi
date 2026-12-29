@@ -4,6 +4,7 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -323,7 +324,7 @@ func TestSearchWithOptionsFiltersExcludedBackendAndExtractsRelevantLines(t *test
 			if h.Backend == "maca" {
 				t.Fatalf("query %q returned excluded maca card %q", tc.query, h.ID)
 			}
-			if len(h.Snippet) > 0 && containsFold(h.Snippet, tc.want) {
+			if len(h.Snippet) > 0 && strings.Contains(strings.ToLower(h.Snippet), strings.ToLower(tc.want)) {
 				foundWant = true
 			}
 		}
@@ -331,31 +332,6 @@ func TestSearchWithOptionsFiltersExcludedBackendAndExtractsRelevantLines(t *test
 			t.Fatalf("query %q expected %q in returned snippets, got %+v", tc.query, tc.want, hits)
 		}
 	}
-}
-
-func containsFold(s, sub string) bool {
-	return len(sub) == 0 || len(s) >= len(sub) && func() bool {
-		for i := 0; i+len(sub) <= len(s); i++ {
-			match := true
-			for j := 0; j < len(sub); j++ {
-				a, b := s[i+j], sub[j]
-				if a >= 'A' && a <= 'Z' {
-					a += 'a' - 'A'
-				}
-				if b >= 'A' && b <= 'Z' {
-					b += 'a' - 'A'
-				}
-				if a != b {
-					match = false
-					break
-				}
-			}
-			if match {
-				return true
-			}
-		}
-		return false
-	}()
 }
 
 func TestStrictArchWaveIsolationGetAndIndex(t *testing.T) {
@@ -423,14 +399,7 @@ func TestStrictArchWaveIsolationGetAndIndex(t *testing.T) {
 		t.Fatalf("unexpected catalog len=%d: %q", len(catalog), catalog)
 	}
 	for _, want := range []string{"amd.gfx1100.wmma.test", "anti-strategy", "gfx1100", "+5/-0", "WHEN:"} {
-		found := false
-		for i := 0; i+len(want) <= len(catalog); i++ {
-			if catalog[i:i+len(want)] == want {
-				found = true
-				break
-			}
-		}
-		if !found {
+		if !strings.Contains(catalog, want) {
 			t.Fatalf("catalog missing %q: %q", want, catalog)
 		}
 	}
@@ -593,7 +562,7 @@ func TestGlobalVetoBlocksNegativeTransferAndDeOverfitsGeneralCards(t *testing.T)
 	for _, h := range precHits {
 		if h.ID == "karsi::generic.triton.dual-bf16-residual-mma" {
 			foundDual = true
-			if !containsFold(h.Snippet, "COST_VETO:") {
+			if !strings.Contains(strings.ToLower(h.Snippet), "cost_veto:") {
 				t.Fatalf("expected COST_VETO banner in Dual-BF16 snippet, got %q", h.Snippet)
 			}
 		}
@@ -613,9 +582,9 @@ func TestGlobalVetoBlocksNegativeTransferAndDeOverfitsGeneralCards(t *testing.T)
 		if err != nil {
 			t.Fatalf("read %s: %v", rel, err)
 		}
-		txt := string(raw)
+		txt := strings.ToLower(string(raw))
 		for _, bad := range bannedLabels {
-			if containsFold(txt, bad) {
+			if strings.Contains(txt, bad) {
 				t.Fatalf("de-overfit guard failed: %s still hardcodes benchmark operator name %q", rel, bad)
 			}
 		}

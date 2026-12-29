@@ -110,10 +110,7 @@ func parseTupleProduct(raw string) (uint64, bool) {
 	if trimmed == "" {
 		return 0, false
 	}
-	wrapped := (strings.HasPrefix(trimmed, "(") && strings.HasSuffix(trimmed, ")")) ||
-		(strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]")) ||
-		(strings.HasPrefix(trimmed, "{") && strings.HasSuffix(trimmed, "}"))
-	if !wrapped && thousandsNumberRe.MatchString(trimmed) {
+	if thousandsNumberRe.MatchString(trimmed) {
 		f, ok := parseCleanFloat(trimmed)
 		if !ok || f <= 0 {
 			return 0, false
@@ -124,25 +121,13 @@ func parseTupleProduct(raw string) (uint64, bool) {
 	if s == "" {
 		return 0, false
 	}
-	if !strings.Contains(s, ",") {
-		f, ok := parseCleanFloat(s)
-		if !ok || f <= 0 {
-			return 0, false
-		}
-		return uint64(f + 0.5), true
-	}
 	prod := uint64(1)
-	count := 0
 	for _, part := range strings.Split(s, ",") {
 		f, ok := parseCleanFloat(part)
 		if !ok || f <= 0 {
 			return 0, false
 		}
 		prod *= uint64(f + 0.5)
-		count++
-	}
-	if count == 0 {
-		return 0, false
 	}
 	return prod, true
 }

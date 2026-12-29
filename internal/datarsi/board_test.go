@@ -143,7 +143,6 @@ func TestBoardRenderAlignmentAndRollup(t *testing.T) {
 		}
 	}
 
-	// Substring filter works cleanly.
 	filtered, err := LoadBoardSuite(ctx, []string{dbPath}, "moe")
 	if err != nil || len(filtered.Campaigns) != 1 || filtered.Campaigns[0].CampaignID != "moe-r2" {
 		t.Fatalf("filter 'moe' failed: %+v err=%v", filtered.Campaigns, err)

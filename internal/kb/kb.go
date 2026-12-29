@@ -185,9 +185,6 @@ func discoverDirFrom(explicit, envDir, cwd, exePath string) string {
 			}
 		}
 	}
-	if explicit != "" {
-		return explicit
-	}
 	return "kb"
 }
 
@@ -258,12 +255,10 @@ func Load(dirs ...string) (*Store, error) {
 		s.dl[i] = len(toks)
 		totalLen += len(toks)
 		freq := make(map[string]int)
-		seen := make(map[string]bool)
 		for _, tok := range toks {
 			freq[tok]++
-			if !seen[tok] {
+			if freq[tok] == 1 {
 				s.df[tok]++
-				seen[tok] = true
 			}
 		}
 		s.tf[i] = freq
@@ -289,8 +284,6 @@ func (s *Store) Get(id string) (Card, bool) {
 	return Card{}, false
 }
 
-// Search ranks KB cards with BM25 (k1=1.2, b=0.75) and returns up to limit hits.
-
 // List returns metadata for all loaded KB cards.
 func (s *Store) List() []SearchHit {
 	if s == nil {
@@ -302,5 +295,3 @@ func (s *Store) List() []SearchHit {
 	}
 	return out
 }
-
-// FormatIndexLine renders one compact single-line index catalog entry for lazy-loading via kb_get.

@@ -5,19 +5,13 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"sync"
 	"testing"
 )
 
 func TestCacheSaltStructuralTagStrip(t *testing.T) {
-	var mu sync.Mutex
-	var bodies []map[string]any
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&body)
-		mu.Lock()
-		bodies = append(bodies, body)
-		mu.Unlock()
 		if _, ok := body["cache_salt"]; ok {
 			http.Error(w, `{"error":"unknown parameter cache_salt"}`, http.StatusBadRequest)
 			return

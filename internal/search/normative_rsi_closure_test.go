@@ -10,7 +10,6 @@ import (
 	"testing"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
-	"github.com/err0r4eve3/kernel-agent-rsi/internal/harness"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/kb"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/rsi"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
@@ -25,31 +24,8 @@ func TestCrossCampaignEpochRSISessionAutoAttributionStuckBreakerAndRules(t *test
 	root := filepath.Join(dir, "karsi-root")
 	devIdx := 2500 + int(lifecycleDevice.Add(1))
 
-	harnessSh := filepath.Join(dir, "harness.sh")
-	script := `#!/bin/sh
-src="$2"
-case "$1" in
-compile)
-  if grep -q BROKEN_COMPILE "$src"; then echo "compile error: undeclared identifier" >&2; exit 1; fi
-  cp "$src" "$3" ;;
-check) exit 0 ;;
-bench) sed -n 's/.*latency_us = \([0-9]*\).*/[\1.0, \1.0, \1.0, \1.0]/p' "$src" ;;
-inspect) echo '{"available":true,"cases":[{"case":1,"tensors":[{"name":"x","shape":[1024],"dtype":"float16","numel":1024}]}]}' ;;
-esac
-`
-	if err := os.WriteFile(harnessSh, []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	specPath := filepath.Join(dir, "spec.json")
-	specBytes, _ := json.Marshal(adapter.CmdAdapterSpec{
-		CompileCmd: []string{harnessSh, "compile", "{source}", "{artifact}"},
-		CheckCmd:   []string{harnessSh, "check", "{source}"},
-		BenchCmd:   []string{harnessSh, "bench", "{source}"},
-		InspectCmd: []string{harnessSh, "inspect", "{cases}"},
-	})
-	if err := os.WriteFile(specPath, specBytes, 0o644); err != nil {
-		t.Fatal(err)
-	}
+	harnessSh, specPath := writeLatencyShellAdapterSpec(t, dir, "compile error: undeclared identifier",
+		`{"available":true,"cases":[{"case":1,"tensors":[{"name":"x","shape":[1024],"dtype":"float16","numel":1024}]}]}`)
 
 	// Create a KB directory with one gfx1100 card so Micro-KB injection and kb_get attribution run end-to-end.
 	kbDir := filepath.Join(dir, "kb")
@@ -80,11 +56,10 @@ Use 1D single-row tiles on gfx1100.
 		t.Fatal(err)
 	}
 	rulesJSON := `[{"id":"ER-FORBID-CUSTOM-GLUE","description":"Block custom_bad_launcher call in candidate source","pattern":"\\bcustom_bad_launcher\\s*\\(","severity":"error"}]`
-	if err := os.WriteFile(harness.VerifierRulesPath(rsiDir), []byte(rulesJSON), 0o644); err != nil {
+	if err := os.WriteFile(store.VerifierRulesPathInDir(rsiDir), []byte(rulesJSON), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
-	basePath := filepath.Join(dir, "base.c")
 	writeC := func(name string, lat int, comment string) string {
 		p := filepath.Join(dir, name)
 		src := fmt.Sprintf("static const int latency_us = %d;\nint k(int a) { %s return a + latency_us; }\n", lat, comment)
@@ -93,7 +68,7 @@ Use 1D single-row tiles on gfx1100.
 		}
 		return p
 	}
-	basePath = writeC("base.c", 100, "")
+	basePath := writeC("base.c", 100, "")
 
 	vc, err := verify.NewClient("")
 	if err != nil {

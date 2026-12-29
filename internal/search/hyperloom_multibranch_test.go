@@ -39,18 +39,20 @@ elif cmd == "compile":
     Path(arg("--artifact")).write_text(Path(arg("--source")).read_text())
 elif cmd in ("check", "check-multi"):
     pass
-elif cmd == "bench":
-    src = Path(arg("--artifact")).read_text()
-    c = int(arg("--case", "1"))
-    us = 100.0
+def sim_us(src, c):
     if "Specialist" in src or ("WIN_LARGE" in src and "WIN_SMALL" in src):
-        us = 36.0
-    elif "WIN_LARGE" in src:
-        us = 95.0 if c == 1 else 35.0
-    elif "WIN_SMALL" in src:
-        us = 40.0 if c == 1 else 98.0
-    elif "SLOW_OTHER" in src:
-        us = 85.0
+        return 36.0
+    if "WIN_LARGE" in src:
+        return 95.0 if c == 1 else 35.0
+    if "WIN_SMALL" in src:
+        return 40.0 if c == 1 else 98.0
+    if "SLOW_OTHER" in src:
+        return 85.0
+    return 100.0
+
+if cmd == "bench":
+    src = Path(arg("--artifact")).read_text()
+    us = sim_us(src, int(arg("--case", "1")))
     print(json.dumps({"samples_us": [us, us+0.1, us+0.2, us+0.1], "gpu_event_us": us+0.1, "n_regs": 64, "n_spills": 0, "shared_bytes": 4096}))
 elif cmd == "bench-multi":
     src = Path(arg("--artifact")).read_text()
@@ -58,15 +60,7 @@ elif cmd == "bench-multi":
     samples = max(4, int(arg("--samples", "4")))
     out = {}
     for c in cases:
-        us = 100.0
-        if "Specialist" in src or ("WIN_LARGE" in src and "WIN_SMALL" in src):
-            us = 36.0
-        elif "WIN_LARGE" in src:
-            us = 95.0 if c == 1 else 35.0
-        elif "WIN_SMALL" in src:
-            us = 40.0 if c == 1 else 98.0
-        elif "SLOW_OTHER" in src:
-            us = 85.0
+        us = sim_us(src, c)
         out[str(c)] = {"samples_us": [us + 0.1 * (i % 3) for i in range(samples)], "gpu_event_us": us + 0.1, "n_regs": 64, "n_spills": 0, "shared_bytes": 4096}
     print(json.dumps({"cases": out}))
 `
@@ -231,83 +225,69 @@ func TestMultiStartSalvagesAbandonedSiblingSpecialistAndAudits(t *testing.T) {
 		t.Fatalf("expected mirrored multi_start_plan.json under winner %s, got ok=%v plan=%+v", settled.WinnerCampaign, ok, mirrored)
 	}
 
-	oWin, closeWinDB, err := svc.open(ctx, settled.WinnerCampaign)
-	if err != nil {
-		t.Fatal(err)
-	}
-	salvaged := svc.collectMultiStartSiblingSpecialists(ctx, oWin, []int{1, 2}, ".c")
-	if len(salvaged) != 2 {
-		closeWinDB()
-		t.Fatalf("expected 2 sibling specialists (ms-hl + ms-hl-s3), got %d: %+v", len(salvaged), salvaged)
-	}
-
-	if okSynth := svc.tryPreFinishAutoSynthesize(ctx, oWin, false, 0); !okSynth {
-		closeWinDB()
-		t.Fatalf("expected tryPreFinishAutoSynthesize to synthesize sibling specialist router for %s", settled.WinnerCampaign)
-	}
-	cfgW, closeW, err := svc.Connect(oWin.spec)
-	if err != nil {
-		closeWinDB()
-		t.Fatal(err)
-	}
-	cfgW = campaignRunConfig(cfgW, oWin.Ledger, oWin.contract.BaselineSHA256)
-	if err := oWin.RunWorker(ctx, "job-synth-score", func(ctx context.Context, sub store.Submission, p string) (campaign.Evaluation, error) {
-		return evalSubmission(ctx, cfgW, sub, p)
-	}); err != nil {
-		closeW()
-		closeWinDB()
-		t.Fatalf("synth score worker: %v", err)
-	}
-	subs, err := oWin.DB.ListSubmissions(ctx, oWin.ID, store.SubmissionDone)
-	if err != nil {
-		closeW()
-		closeWinDB()
-		t.Fatal(err)
-	}
-	foundSynth := false
-	for _, sub := range subs {
-		if sub.Family == "bucket_router_synthesis" {
-			foundSynth = true
-			if len(sub.ConstituentParents) < 2 {
-				closeW()
-				closeWinDB()
-				t.Fatalf("expected >=2 ConstituentParents on synthesized router, got %+v", sub.ConstituentParents)
-			}
+	func() {
+		oWin, closeWinDB, err := svc.open(ctx, settled.WinnerCampaign)
+		if err != nil {
+			t.Fatal(err)
 		}
-	}
-	if !foundSynth {
-		closeW()
-		closeWinDB()
-		t.Fatalf("expected bucket_router_synthesis submission in winner %s ledger", oWin.ID)
-	}
+		defer closeWinDB()
+		salvaged := svc.collectMultiStartSiblingSpecialists(ctx, oWin, []int{1, 2}, ".c")
+		if len(salvaged) != 2 {
+			t.Fatalf("expected 2 sibling specialists (ms-hl + ms-hl-s3), got %d: %+v", len(salvaged), salvaged)
+		}
 
-	target, err := svc.confirmTarget(ctx, oWin)
-	if err != nil || target == nil {
-		closeW()
-		closeWinDB()
-		t.Fatalf("confirmTarget: target=%+v err=%v", target, err)
-	}
-	if _, _, err := oWin.Submit(ctx, campaign.SubmitRequest{
-		Path: target.SourcePath, Purpose: store.PurposeConfirm,
-		ParentID: target.ID, ParentSHA: target.SourceHash, Family: target.Family, ExemptReason: "confirm_retest",
-	}); err != nil {
-		closeW()
-		closeWinDB()
-		t.Fatal(err)
-	}
-	if err := oWin.RunWorker(ctx, "job-confirm", func(ctx context.Context, sub store.Submission, p string) (campaign.Evaluation, error) {
-		return evalSubmission(ctx, cfgW, sub, p)
-	}); err != nil {
-		closeW()
-		closeWinDB()
-		t.Fatalf("confirm worker: %v", err)
-	}
-	closeW()
-	if _, err := svc.close(ctx, oWin, "finished"); err != nil {
-		closeWinDB()
-		t.Fatalf("close winner: %v", err)
-	}
-	closeWinDB()
+		if okSynth := svc.tryPreFinishAutoSynthesize(ctx, oWin, false, 0); !okSynth {
+			t.Fatalf("expected tryPreFinishAutoSynthesize to synthesize sibling specialist router for %s", settled.WinnerCampaign)
+		}
+		func() {
+			cfgW, closeW, err := svc.Connect(oWin.spec)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer closeW()
+			cfgW = campaignRunConfig(cfgW, oWin.Ledger, oWin.contract.BaselineSHA256)
+			if err := oWin.RunWorker(ctx, "job-synth-score", func(ctx context.Context, sub store.Submission, p string) (campaign.Evaluation, error) {
+				return evalSubmission(ctx, cfgW, sub, p)
+			}); err != nil {
+				t.Fatalf("synth score worker: %v", err)
+			}
+			subs, err := oWin.DB.ListSubmissions(ctx, oWin.ID, store.SubmissionDone)
+			if err != nil {
+				t.Fatal(err)
+			}
+			foundSynth := false
+			for _, sub := range subs {
+				if sub.Family == "bucket_router_synthesis" {
+					foundSynth = true
+					if len(sub.ConstituentParents) < 2 {
+						t.Fatalf("expected >=2 ConstituentParents on synthesized router, got %+v", sub.ConstituentParents)
+					}
+				}
+			}
+			if !foundSynth {
+				t.Fatalf("expected bucket_router_synthesis submission in winner %s ledger", oWin.ID)
+			}
+
+			target, err := svc.confirmTarget(ctx, oWin)
+			if err != nil || target == nil {
+				t.Fatalf("confirmTarget: target=%+v err=%v", target, err)
+			}
+			if _, _, err := oWin.Submit(ctx, campaign.SubmitRequest{
+				Path: target.SourcePath, Purpose: store.PurposeConfirm,
+				ParentID: target.ID, ParentSHA: target.SourceHash, Family: target.Family, ExemptReason: "confirm_retest",
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := oWin.RunWorker(ctx, "job-confirm", func(ctx context.Context, sub store.Submission, p string) (campaign.Evaluation, error) {
+				return evalSubmission(ctx, cfgW, sub, p)
+			}); err != nil {
+				t.Fatalf("confirm worker: %v", err)
+			}
+		}()
+		if _, err := svc.close(ctx, oWin, "finished"); err != nil {
+			t.Fatalf("close winner: %v", err)
+		}
+	}()
 
 	audit, err := svc.Audit(ctx, settled.WinnerCampaign)
 	if err != nil {

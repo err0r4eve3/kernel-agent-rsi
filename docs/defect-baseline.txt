@@ -3,7 +3,7 @@
 # When you fix a line, run: go run ./scripts --classes --prune-baseline
 # To accept a new D1 or D3 violation, add a block at the end: a comment with the reason, then the line.
 # To accept a lost error (D2), put "// best-effort: <reason>" in the code.
-# legacy: 203
+# legacy: 199
 D1 adapter.MultiMeasureRequest.Timeout
 D1 adapter.Runner.AdapterPath
 D1 bench.SWEKernelImportConfig.SourceType
@@ -193,13 +193,9 @@ D3 proc.RunOptions.Env @ probe.probeGPUIdentity #2
 D3 proc.RunOptions.Env @ probe.probeGPUIdentity #3
 D3 profiler.RunConfig.ArchSpec @ main.demoProfiler
 D3 profiler.RunConfig.Cases @ main.cmdProfile
-D3 profiler.RunConfig.Cases @ main.cmdProfile #2
 D3 profiler.RunConfig.Cases @ main.demoProfiler
 D3 profiler.RunConfig.Command @ main.demoProfiler
 D3 profiler.RunConfig.Command @ mcp.Server.toolProfileAnalyze
-D3 profiler.RunConfig.CustomCmd @ main.demoProfiler
-D3 profiler.RunConfig.CustomCmd @ mcp.Server.toolProfileAnalyze
-D3 profiler.RunConfig.CustomCmd @ search.optimizeRun.runProfileLocked
 D3 profiler.RunConfig.MemoryStore @ main.demoProfiler
 D3 tools.CampaignSubmitArgs.EvidenceRefs @ search.CampaignService.tryPreFinishBestQuickPromote
 D3 tools.CampaignSweepArgs.WaitSeconds @ main.cmdCampaign

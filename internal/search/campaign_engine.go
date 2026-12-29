@@ -571,8 +571,6 @@ func (r *optimizeRun) evalScore(ctx context.Context, s store.Submission, path, s
 	return so, err
 }
 
-// scoredTwin names the baseline or the scored submission that already holds this code. A result that may be
-// repeated, for example NOISY, does not count, and neither does one that the ledger refused.
 func summarizeMeasurementReasons(verdicts []verify.VerdictResult) string {
 	seen := make(map[string]bool)
 	var picked []string
@@ -604,6 +602,8 @@ func summarizeMeasurementReasons(verdicts []verify.VerdictResult) string {
 	return strings.Join(picked, "; ")
 }
 
+// scoredTwin names the baseline or the scored submission that already holds this code. A result that may be
+// repeated, for example NOISY, does not count, and neither does one that the ledger refused.
 func (r *optimizeRun) scoredTwin(ctx context.Context, s store.Submission, path, src string) (string, error) {
 	hash := patch.CanonicalCodeHash
 	if r.cfg.SkipT0 {

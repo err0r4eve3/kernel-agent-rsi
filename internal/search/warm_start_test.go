@@ -225,29 +225,8 @@ func TestCampaignServiceWarmStartEndToEnd(t *testing.T) {
 	root := filepath.Join(dir, "karsi-root")
 	devIdx := 2700 + int(lifecycleDevice.Add(1))
 
-	harnessSh := filepath.Join(dir, "harness.sh")
-	script := `#!/bin/sh
-src="$2"
-case "$1" in
-compile) cp "$src" "$3" ;;
-check) exit 0 ;;
-bench) sed -n 's/.*latency_us = \([0-9]*\).*/[\1.0, \1.0, \1.0, \1.0]/p' "$src" ;;
-inspect) echo '{"available":true,"cases":[{"case":1,"tensors":[{"name":"x","shape":[1024],"dtype":"float16","numel":1024}]}]}' ;;
-esac
-`
-	if err := os.WriteFile(harnessSh, []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	specPath := filepath.Join(dir, "spec.json")
-	specBytes, _ := json.Marshal(adapter.CmdAdapterSpec{
-		CompileCmd: []string{harnessSh, "compile", "{source}", "{artifact}"},
-		CheckCmd:   []string{harnessSh, "check", "{source}"},
-		BenchCmd:   []string{harnessSh, "bench", "{source}"},
-		InspectCmd: []string{harnessSh, "inspect", "{cases}"},
-	})
-	if err := os.WriteFile(specPath, specBytes, 0o644); err != nil {
-		t.Fatal(err)
-	}
+	harnessSh, specPath := writeLatencyShellAdapterSpec(t, dir, "",
+		`{"available":true,"cases":[{"case":1,"tensors":[{"name":"x","shape":[1024],"dtype":"float16","numel":1024}]}]}`)
 
 	ctrlA := filepath.Join(dir, "base_a.c")
 	ctrlB := filepath.Join(dir, "base_b.c")
@@ -333,14 +312,12 @@ esac
 	if !strings.HasPrefix(scoreOut.HypothesisCheck, "confirmed (") {
 		t.Fatalf("expected non-empty confirmed hypothesis_check, got %q (result=%s)", scoreOut.HypothesisCheck, sr.Result)
 	}
-	finRaw, err := svc.Finish(ctx, tools.CampaignFinishArgs{
+	if _, err := svc.Finish(ctx, tools.CampaignFinishArgs{
 		Campaign:    "ws-camp-a",
 		WaitSeconds: &waitSec,
-	})
-	if err != nil {
+	}); err != nil {
 		t.Fatalf("Finish A: %v", err)
 	}
-	_ = finRaw
 
 	// Campaign B: same canonical baseline + arch -> automatically warm-started with confirmed champion.
 	startBRaw, err := svc.Start(ctx, tools.CampaignStartArgs{

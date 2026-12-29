@@ -355,11 +355,10 @@ func (s *Server) toolKBGet(argsRaw json.RawMessage) map[string]any {
 					AllowCampaignID: sc.CampaignID,
 					ExcludedIDs:     scope.ExcludeCardIDs,
 				}
-				if _, eok, _ := mem.GetEpisode(id); eok {
+				if ep, eok, _ := mem.GetEpisode(id); eok {
 					if _, rerr := mem.ReadItem("ep:"+id, 1, 200, ropts); rerr != nil {
 						return wrapToolResult(map[string]any{"found": false, "error": rerr.Error()}, true)
 					}
-					ep, _, _ := mem.GetEpisode(id)
 					return wrapToolResult(map[string]any{"found": true, "episode": ep}, false)
 				}
 			}

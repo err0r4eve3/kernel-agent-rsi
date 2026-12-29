@@ -10,6 +10,9 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/probe"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 )
 
 // singleRun carries one single-case preflight/measure invocation across its steps.
@@ -70,7 +73,7 @@ func runCmdAdapterSingle(ctx context.Context, specPath, action string, args []st
 	}
 	if r.action == "compile" {
 		res := r.result()
-		res.SharedArtifact = !compilePerCase(r.spec.CompileCmd)
+		res.SharedArtifact = !usesVar(r.spec.CompileCmd, "case")
 		return json.NewEncoder(r.stdout).Encode(res)
 	}
 
@@ -161,7 +164,7 @@ func (r *singleRun) prepareDirs() (cleanupRefDir bool, err error) {
 func (r *singleRun) prepareVars() error {
 	ext := resolvedArtifactExt(r.spec)
 	r.artifact = filepath.Join(r.workCache, fmt.Sprintf("kernel_case_%d%s", *r.caseID, ext))
-	if len(r.spec.CompileCmd) > 0 && !compilePerCase(r.spec.CompileCmd) {
+	if len(r.spec.CompileCmd) > 0 && !usesVar(r.spec.CompileCmd, "case") {
 		// One binary serves every case: compile once per source instead of once per case.
 		r.artifact = filepath.Join(r.workCache, "kernel_shared"+ext)
 	}
@@ -182,34 +185,38 @@ func (r *singleRun) prepareVars() error {
 		return err
 	}
 
-	r.vars = map[string]string{
-		"spec_dir":            filepath.Dir(mustAbs(r.specPath)),
-		"source":              r.absSource,
-		"source_sha":          r.srcSHA,
-		"case":                strconv.Itoa(*r.caseID),
-		"cases":               strconv.Itoa(*r.caseID),
-		"mode":                *r.mode,
-		"seed":                strconv.Itoa(*r.seed),
-		"query_b_seed_offset": strconv.Itoa(QueryBSeedOffset),
-		"replay_seed_offset":  strconv.Itoa(ReplaySeedOffset),
-		"cache_dir":           r.workCache,
-		"artifact":            r.artifact,
-		"ref_out":             r.refOut,
-		"ref_dir":             r.refDir,
-		"oracle_dir":          oracleDir,
-		"samples":             strconv.Itoa(*r.samples),
-		"timing_mode":         *r.timingMode,
-		"flush_bytes":         strconv.FormatInt(*r.flushBytes, 10),
-		"device_index":        strconv.Itoa(*r.deviceIndex),
-	}
-
 	allocOffsetBytes := 0
 	if r.spec.ShiftingAllocSeed > 0 {
 		allocOffsetBytes = shiftedAllocOffset(fmt.Sprintf("%d|%d|%d|%s", r.spec.ShiftingAllocSeed, *r.caseID, *r.seed, r.srcSHA))
 	}
-	r.vars["alloc_offset_bytes"] = strconv.Itoa(allocOffsetBytes)
+	caseStr := strconv.Itoa(*r.caseID)
+	r.vars = r.commonVars(caseStr, r.refDir, oracleDir, *r.seed, allocOffsetBytes)
+	r.vars["case"] = caseStr
+	r.vars["artifact"] = r.artifact
+	r.vars["ref_out"] = r.refOut
 	r.buildEnv(allocOffsetBytes)
 	return nil
+}
+
+func (e *cmdExec) commonVars(cases, refDir, oracleDir string, seed, allocOffsetBytes int) map[string]string {
+	return map[string]string{
+		"spec_dir":            filepath.Dir(mustAbs(e.specPath)),
+		"source":              e.absSource,
+		"source_sha":          e.srcSHA,
+		"cases":               cases,
+		"mode":                *e.mode,
+		"seed":                strconv.Itoa(seed),
+		"query_b_seed_offset": strconv.Itoa(QueryBSeedOffset),
+		"replay_seed_offset":  strconv.Itoa(ReplaySeedOffset),
+		"cache_dir":           e.workCache,
+		"ref_dir":             refDir,
+		"oracle_dir":          oracleDir,
+		"samples":             strconv.Itoa(*e.samples),
+		"timing_mode":         *e.timingMode,
+		"flush_bytes":         strconv.FormatInt(*e.flushBytes, 10),
+		"alloc_offset_bytes":  strconv.Itoa(allocOffsetBytes),
+		"device_index":        strconv.Itoa(*e.deviceIndex),
+	}
 }
 
 func hasCompilerResourceDiag(stderr string) bool {
@@ -233,7 +240,7 @@ func (r *singleRun) compile() (done bool, err error) {
 	stampPath := filepath.Join(r.evalStateDir, filepath.Base(r.artifact)+".karsi-stamp")
 	diagPath := stampPath + ".diag"
 	cKey := compileCacheKey(r.srcSHA, *r.caseID, r.spec.CompileCmd, r.buildFP)
-	unlockCompile, lerr := lockFile(r.ctx, r.artifact+".lock")
+	unlockCompile, lerr := proc.LockFile(r.ctx, r.artifact+".lock")
 	if lerr != nil {
 		return false, lerr
 	}
@@ -309,14 +316,13 @@ func (r *singleRun) compile() (done bool, err error) {
 			}
 		}
 	}
-	unlockCompile()
 	return false, nil
 }
 
 func (r *cmdExec) snapshotThreads() int {
 	threadsBefore := 0
 	if r.spec.EnforceThreadGuard {
-		if b, terr := probeReadProcessThreads(); terr == nil {
+		if b, terr := probe.ReadProcessThreads(); terr == nil {
 			threadsBefore = b
 		}
 	}

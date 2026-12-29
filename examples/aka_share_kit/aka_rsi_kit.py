@@ -746,14 +746,10 @@ def extract_hotspot_excerpts(sources_by_role: dict[str, str], reads: list[dict[s
         lines = text.splitlines()
         start = 1
         count = 56
-        if reads:
-            recent = next((r for r in reversed(reads) if r.get("role") == role and int(r.get("start", 1)) <= len(lines)), None)
-            if recent:
-                start = max(1, int(recent["start"]))
-                count = min(100, int(recent.get("count", 56)))
-            else:
-                hot = next((n for n, ln in enumerate(lines, 1) if re.search(r"while\s*\(\s*K|for\s*\(\s*int\s+chunk", ln)), 1)
-                start = max(1, hot - 10)
+        recent = next((r for r in reversed(reads or []) if r.get("role") == role and int(r.get("start", 1)) <= len(lines)), None)
+        if recent:
+            start = max(1, int(recent["start"]))
+            count = min(100, int(recent.get("count", 56)))
         else:
             hot = next((n for n, ln in enumerate(lines, 1) if re.search(r"while\s*\(\s*K|for\s*\(\s*int\s+chunk", ln)), 1)
             start = max(1, hot - 10)

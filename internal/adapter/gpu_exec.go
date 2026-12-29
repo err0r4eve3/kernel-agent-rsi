@@ -306,7 +306,7 @@ func (e *cmdExec) fatal(err error) bool {
 // generateReference runs reference_cmd into a temporary file and renames it into place
 // only on success, so a failed or killed run never leaves a partial reference behind.
 func (e *cmdExec) generateReference(refOut string, vars map[string]string) error {
-	unlock, err := lockFile(e.ctx, refOut+".lock")
+	unlock, err := proc.LockFile(e.ctx, refOut+".lock")
 	if err != nil {
 		return err
 	}
@@ -351,7 +351,7 @@ func (e *cmdExec) generateReference(refOut string, vars map[string]string) error
 // falling back to reference_cmd for any it left unwritten. The command writes into a staging
 // dir that is published only on success, so a failed or killed run leaves nothing to reuse.
 func (e *cmdExec) generateReferenceBatch(refDir string, cases []int, caseVars func(int) map[string]string, batchVars map[string]string) error {
-	unlock, err := lockFile(e.ctx, filepath.Join(refDir, ".batch-ref.lock"))
+	unlock, err := proc.LockFile(e.ctx, filepath.Join(refDir, ".batch-ref.lock"))
 	if err != nil {
 		return err
 	}

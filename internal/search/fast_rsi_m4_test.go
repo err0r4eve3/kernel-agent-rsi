@@ -2,16 +2,13 @@ package search
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
-	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/campaign"
-	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/tools"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
@@ -86,51 +83,9 @@ class Model(nn.Module):
 	_ = os.WriteFile(spec512, []byte(makeSpecialist("512")), 0o644)
 
 	root := filepath.Join(dir, "campaigns")
-	memRoot := filepath.Join(root, "memory")
-	hwDir, _ := filepath.Abs("../../hardware")
 	// Test non-CUDA ROCm gfx1100 hardware matching + KP19 redline + L2/Infinity Cache hardware_facts!
 	t.Setenv("KARSI_MOCK_ENV_FINGERPRINT_JSON", `{"backend":"rocm","vendor":"AMD","device_name":"RX 7900 XTX","arch":"gfx1100","device_count":1}`)
-
-	var svc *CampaignService
-	svc = &CampaignService{
-		Root:     root,
-		FastWait: -1,
-		Prepare: func(a tools.CampaignStartArgs) (CampaignSpec, []string, error) {
-			return CampaignSpec{
-				Optimize: OptimizeConfig{
-					ControlPath:      ctrlPath,
-					Cases:            []int{1, 2, 3, 4},
-					LintPolicy:       &verify.PreflightPolicy{Language: "triton"},
-					HardwareDir:      hwDir,
-					MemoryRoot:       memRoot,
-					Monitor:          "mock",
-					SearchResidentT2: true,
-					TimingMode:       "cold",
-					FlushBytes:       1024,
-					PairedProcs:      3,
-					PairedSamples:    2,
-				},
-			}, []string{resPy, bridgePy}, nil
-		},
-		Connect: func(spec CampaignSpec) (OptimizeConfig, func(), error) {
-			cfg := spec.Optimize
-			cfg.Adapter = &adapter.Runner{BridgeCmd: []string{"python3", bridgePy}, SupportsMultiCase: true}
-			rw := &adapter.ResidentWorker{Cmd: []string{"python3", resPy}}
-			cfg.T1Resident = rw
-			cfg.Verifier = vc
-			ms, err := memory.Open(cfg.MemoryRoot, vc)
-			if err != nil {
-				rw.Close()
-				return cfg, nil, err
-			}
-			cfg.MemoryStore = ms
-			return cfg, func() {
-				ms.Close()
-				rw.Close()
-			}, nil
-		},
-		WorkerCmd: idleWorkerCmd,
-	}
+	svc := newMockTritonCampaignService(t, root, ctrlPath, resPy, bridgePy, vc, nil, true)
 
 	startRaw, err := svc.Start(ctx, tools.CampaignStartArgs{Campaign: "gfx-fast"})
 	if err != nil {
@@ -152,17 +107,7 @@ class Model(nn.Module):
 		t.Fatalf("expected Export to reject unconfirmed campaign")
 	}
 
-	wl := adapter.WorkloadReport{
-		Available: true,
-		Cases: []adapter.WorkloadCase{
-			{Case: 1, Tensors: []adapter.WorkloadTensor{{Name: "x", Shape: []int64{1, 128}, DType: "bfloat16", NumEl: 128}}},
-			{Case: 2, Tensors: []adapter.WorkloadTensor{{Name: "x", Shape: []int64{16, 128}, DType: "bfloat16", NumEl: 2048}}},
-			{Case: 3, Tensors: []adapter.WorkloadTensor{{Name: "x", Shape: []int64{512, 1024}, DType: "bfloat16", NumEl: 524288}}},
-			{Case: 4, Tensors: []adapter.WorkloadTensor{{Name: "x", Shape: []int64{4096, 1024}, DType: "bfloat16", NumEl: 4194304}}},
-		},
-	}
-	wb, _ := json.MarshalIndent(wl, "", "  ")
-	_ = os.WriteFile(filepath.Join(root, "gfx-fast", "workloads.json"), wb, 0o644)
+	wb := writeFourCaseWorkloads(t, filepath.Join(root, "gfx-fast"))
 
 	// Score both complementary specialists synchronously via Worker.
 	for _, p := range []string{spec128, spec512} {
@@ -207,7 +152,6 @@ class Model(nn.Module):
 	_ = svc.Worker(ctx, "gfx-fast", "job-synth")
 
 	// Finish & confirm the synthesized router, then verify Export succeeds strictly after CONFIRMED!
-	svc.WorkerCmd = idleWorkerCmd
 	// Run Finish asynchronously via direct worker pump: enqueue confirm via Finish with short wait, run Worker, then Finish again.
 	svc.MaxWait = 1
 	_, _ = svc.Finish(ctx, tools.CampaignFinishArgs{Campaign: "gfx-fast"})
@@ -239,7 +183,6 @@ class Model(nn.Module):
 	// 2) Finish MUST auto-run tryPreFinishAutoSynthesize (internal QuotaExempt) to eliminate regressed cases!
 	maxSubs := int64(2)
 	svc.MaxWait = 30 * 1e9
-	svc.WorkerCmd = idleWorkerCmd
 	if _, err := svc.Start(ctx, tools.CampaignStartArgs{Campaign: "gfx-autofinish", MaxSubmissions: &maxSubs}); err != nil {
 		t.Fatalf("Start gfx-autofinish failed: %v", err)
 	}
@@ -267,7 +210,6 @@ class Model(nn.Module):
 
 	// Now trigger Finish: tryPreFinishAutoSynthesize should queue the internal quota-exempt bucket router,
 	// and pumping workers finishes both the auto-synthesized router and fresh-seed confirmation!
-	svc.WorkerCmd = idleWorkerCmd
 	svc.MaxWait = 1
 	_, _ = svc.Finish(ctx, tools.CampaignFinishArgs{Campaign: "gfx-autofinish"})
 	_ = svc.Worker(ctx, "gfx-autofinish", "job-autosynth")

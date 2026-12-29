@@ -199,67 +199,39 @@ for cname, x, mask, sc in cases:
 		t.Fatal(err)
 	}
 	defer db.Close()
+	seedConfirmedChamp := func(campID, subID, dedupKey, controlPath, sha, src string) {
+		t.Helper()
+		meta, _ := json.Marshal(CampaignSpec{Optimize: OptimizeConfig{ControlPath: controlPath}})
+		if err := db.CreateCampaign(ctx, store.Campaign{
+			ID: campID, Name: campID, State: "active", MetadataJSON: string(meta),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.CreateCampaignContract(ctx, store.CampaignContract{CampaignID: campID, BaselineSHA256: sha}); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.PutCampaignSource(ctx, store.CampaignSource{
+			CampaignID: campID, SHA256: sha, Ext: ".py", Role: "submission", Content: src,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		sub, _, err := db.ReserveSubmission(ctx, store.Submission{
+			ID: subID, CampaignID: campID, DedupKey: dedupKey, Purpose: store.PurposeConfirm, SourceSHA256: sha, SourceExt: ".py",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.FinishSubmission(ctx, sub.ID, store.SubmissionOutcome{
+			State:      store.SubmissionDone,
+			ResultJSON: `{"verdict":"CONFIRMED","source_sha256":"` + sha + `"}`,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
 	otherSHA := strings.Repeat("a", 64)
-	otherMeta, _ := json.Marshal(CampaignSpec{Optimize: OptimizeConfig{ControlPath: "/work/unrelated_other_op.py"}})
-	if err := db.CreateCampaign(ctx, store.Campaign{
-		ID:           "other-camp",
-		Name:         "other-camp",
-		State:        "active",
-		MetadataJSON: string(otherMeta),
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if err := db.CreateCampaignContract(ctx, store.CampaignContract{CampaignID: "other-camp", BaselineSHA256: otherSHA}); err != nil {
-		t.Fatal(err)
-	}
-	if err := db.PutCampaignSource(ctx, store.CampaignSource{
-		CampaignID: "other-camp", SHA256: otherSHA, Ext: ".py", Role: "submission", Content: "def completely_different_sig(z): return z\n",
-	}); err != nil {
-		t.Fatal(err)
-	}
-	otherSub, _, err := db.ReserveSubmission(ctx, store.Submission{
-		ID: "sub-other-confirm", CampaignID: "other-camp", DedupKey: "confirm-other", Purpose: store.PurposeConfirm, SourceSHA256: otherSHA, SourceExt: ".py",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := db.FinishSubmission(ctx, otherSub.ID, store.SubmissionOutcome{
-		State:      store.SubmissionDone,
-		ResultJSON: `{"verdict":"CONFIRMED","source_sha256":"` + otherSHA + `"}`,
-	}); err != nil {
-		t.Fatal(err)
-	}
-
+	seedConfirmedChamp("other-camp", "sub-other-confirm", "confirm-other", "/work/unrelated_other_op.py", otherSHA, "def completely_different_sig(z): return z\n")
 	sameSHA := strings.Repeat("b", 64)
-	sameMeta, _ := json.Marshal(CampaignSpec{Optimize: OptimizeConfig{ControlPath: "/work/vec_scale_op.py"}})
-	if err := db.CreateCampaign(ctx, store.Campaign{
-		ID:           "same-camp",
-		Name:         "same-camp",
-		State:        "active",
-		MetadataJSON: string(sameMeta),
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if err := db.CreateCampaignContract(ctx, store.CampaignContract{CampaignID: "same-camp", BaselineSHA256: sameSHA}); err != nil {
-		t.Fatal(err)
-	}
-	if err := db.PutCampaignSource(ctx, store.CampaignSource{
-		CampaignID: "same-camp", SHA256: sameSHA, Ext: ".py", Role: "submission", Content: "def run(x, mask, scale): return [0.0 if m < 0 else float(v) * float(scale) for v, m in zip(x, mask)]\n",
-	}); err != nil {
-		t.Fatal(err)
-	}
-	sameSub, _, err := db.ReserveSubmission(ctx, store.Submission{
-		ID: "sub-same-confirm", CampaignID: "same-camp", DedupKey: "confirm-same", Purpose: store.PurposeConfirm, SourceSHA256: sameSHA, SourceExt: ".py",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := db.FinishSubmission(ctx, sameSub.ID, store.SubmissionOutcome{
-		State:      store.SubmissionDone,
-		ResultJSON: `{"verdict":"CONFIRMED","source_sha256":"` + sameSHA + `"}`,
-	}); err != nil {
-		t.Fatal(err)
-	}
+	seedConfirmedChamp("same-camp", "sub-same-confirm", "confirm-same", "/work/vec_scale_op.py", sameSHA, "def run(x, mask, scale): return [0.0 if m < 0 else float(v) * float(scale) for v, m in zip(x, mask)]\n")
 
 	svc := &CampaignService{Root: runtimeRoot}
 	gotChamps, cerr := svc.collectConfirmedChampionSources(ctx, db, "vec_scale_op", ".py")

@@ -98,11 +98,7 @@ const maxIdleStops = 2
 // scaled by plateauEscapeContextFactor during plateau_escape — never killing hot <300k sessions
 // on plateau_escape or fixed turn count alone).
 func shouldEconomicallyRolloverWorkerSession(campaignDir string, workerID int, madeProgress bool, cacheWriteReadRatio float64) (bool, string) {
-	return shouldEconomicallyRolloverWorkerSessionForSnapshot(campaignDir, workerID, madeProgress, cacheWriteReadRatio, 0)
-}
-
-func shouldEconomicallyRolloverWorkerSessionForSnapshot(campaignDir string, workerID int, madeProgress bool, cacheWriteReadRatio float64, snapshotBytes int) (bool, string) {
-	return shouldEconomicallyRolloverWorkerSessionWithFallback(campaignDir, workerID, madeProgress, cacheWriteReadRatio, snapshotBytes, 0)
+	return shouldEconomicallyRolloverWorkerSessionWithFallback(campaignDir, workerID, madeProgress, cacheWriteReadRatio, 0, 0)
 }
 
 func shouldEconomicallyRolloverWorkerSessionWithFallback(campaignDir string, workerID int, madeProgress bool, cacheWriteReadRatio float64, snapshotBytes int, fallbackReplayToks int) (bool, string) {

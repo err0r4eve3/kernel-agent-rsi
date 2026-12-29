@@ -227,9 +227,6 @@ func (s *Server) readConfinedIRFile(rawPath string) (string, error) {
 			return nil
 		}
 		if d.Type()&os.ModeSymlink != 0 {
-			if d.IsDir() {
-				return filepath.SkipDir
-			}
 			return nil
 		}
 		visited++

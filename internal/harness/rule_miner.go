@@ -20,9 +20,6 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
-// VerifierRulesPath is the file that LoadVerifierRules reads.
-func VerifierRulesPath(stateDir string) string { return store.VerifierRulesPathInDir(stateDir) }
-
 // RuleEvolutionConfig configures CAKE-style declarative rule mining and two-sided gating.
 type RuleEvolutionConfig struct {
 	RunID                string
@@ -67,7 +64,7 @@ func ResolveVerifierRules(root, explicitDir string) (dir, rulesPath string, rule
 		candidates = append(candidates, store.RSIDir(root))
 	}
 	for _, cand := range candidates {
-		rp := VerifierRulesPath(cand)
+		rp := store.VerifierRulesPathInDir(cand)
 		if _, serr := os.Stat(rp); serr == nil {
 			if absDir, aerr := filepath.Abs(cand); aerr == nil {
 				cand = absDir
@@ -87,7 +84,7 @@ func LoadVerifierRules(stateDir string) ([]VerifierRule, error) {
 	if stateDir == "" {
 		return nil, nil
 	}
-	b, err := os.ReadFile(VerifierRulesPath(stateDir))
+	b, err := os.ReadFile(store.VerifierRulesPathInDir(stateDir))
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}
@@ -105,7 +102,7 @@ func saveVerifierRules(stateDir string, rules []VerifierRule) (string, error) {
 	if err := os.MkdirAll(stateDir, 0o755); err != nil {
 		return "", err
 	}
-	p := VerifierRulesPath(stateDir)
+	p := store.VerifierRulesPathInDir(stateDir)
 	b, err := json.MarshalIndent(rules, "", "  ")
 	if err != nil {
 		return "", err
@@ -121,7 +118,7 @@ func backupVerifierRules(stateDir, runID string) error {
 	if err := os.MkdirAll(bdir, 0o755); err != nil {
 		return err
 	}
-	src := VerifierRulesPath(stateDir)
+	src := store.VerifierRulesPathInDir(stateDir)
 	b, err := os.ReadFile(src)
 	existed := err == nil
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -132,7 +129,7 @@ func backupVerifierRules(stateDir, runID string) error {
 		return err
 	}
 	if existed {
-		return proc.WriteFileAtomic(VerifierRulesPath(bdir), b, 0o644)
+		return proc.WriteFileAtomic(store.VerifierRulesPathInDir(bdir), b, 0o644)
 	}
 	return nil
 }
@@ -150,14 +147,14 @@ func RollbackVerifierRules(stateDir, runID string) error {
 	if err := json.Unmarshal(mb, &meta); err != nil {
 		return err
 	}
-	target := VerifierRulesPath(stateDir)
+	target := store.VerifierRulesPathInDir(stateDir)
 	if !meta.Existed {
 		if err := os.Remove(target); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
 		return nil
 	}
-	b, err := os.ReadFile(VerifierRulesPath(bdir))
+	b, err := os.ReadFile(store.VerifierRulesPathInDir(bdir))
 	if err != nil {
 		return err
 	}

@@ -84,8 +84,6 @@ pub fn directional_byte_floor_check(
         threshold_us,
         ratio_to_floor: if floor_us > 0.0 {
             measured_us / floor_us
-        } else if measured_us <= 0.0 {
-            1.0
         } else {
             0.0
         },

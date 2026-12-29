@@ -7,20 +7,10 @@ import (
 	"testing"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
-	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
 func TestDreamEpistemicSeparationAndAdHocConsolidation(t *testing.T) {
-	vc, err := verify.NewClient("")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer vc.Close()
-	st, err := memory.Open(filepath.Join(t.TempDir(), "mem"), vc)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer st.Close()
+	st := newEvidenceStore(t)
 
 	// Provisional mid-campaign GAIN must NOT enter Verified Gains.
 	if _, err := st.AppendEpisode(memory.EpisodeInput{
@@ -130,16 +120,7 @@ func TestDreamEpistemicSeparationAndAdHocConsolidation(t *testing.T) {
 }
 
 func TestShouldAutoDreamWatermarkAndLock(t *testing.T) {
-	vc, err := verify.NewClient("")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer vc.Close()
-	st, err := memory.Open(filepath.Join(t.TempDir(), "mem"), vc)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer st.Close()
+	st := newEvidenceStore(t)
 
 	// Cross-process flock prevents concurrent dream runs.
 	unlock, ok, err := TryAcquireDreamLock(st.Root)

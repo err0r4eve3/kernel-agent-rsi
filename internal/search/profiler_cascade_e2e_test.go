@@ -9,7 +9,6 @@ import (
 	"testing"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
-	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/tools"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
@@ -127,20 +126,7 @@ if cmd == "profile":
 	}
 
 	pump := func(campID string) {
-		for {
-			db, oerr := store.Open(filepath.Join(root, "campaigns.db"))
-			if oerr != nil {
-				t.Fatalf("open db: %v", oerr)
-			}
-			subs, _ := db.ListSubmissions(ctx, campID, store.SubmissionQueued)
-			_ = db.Close()
-			if len(subs) == 0 {
-				break
-			}
-			if werr := svc.Worker(ctx, campID, subs[0].ID+"-inline"); werr != nil {
-				t.Fatalf("Worker: %v", werr)
-			}
-		}
+		pumpCampaignQueue(t, ctx, svc, campID)
 	}
 
 	if _, err := svc.Start(ctx, tools.CampaignStartArgs{Campaign: "prof-3pt", AdapterSpec: specPath}); err != nil {
@@ -161,8 +147,7 @@ if cmd == "profile":
 	waitZero := 0
 
 	// Point 3b: Async submit with wait_seconds=0 + profile=true + profile_cases=[1] must persist
-	// and execute on-demand profiling when retrieved via svc.Result; then re-submitting same source
-	// with profile=true and default cases refreshes to slowest case 2 at 0 extra quota.
+	// and execute on-demand profiling when retrieved via svc.Result.
 	slowCand := filepath.Join(work, "cand_slow.py")
 	if err := os.WriteFile(slowCand, []byte("def kernel(x):\n    # SLOW_REGRESS\n    return x\n"), 0o644); err != nil {
 		t.Fatal(err)
@@ -211,24 +196,22 @@ if cmd == "profile":
 		t.Fatalf("expected on-demand hotspot profile on case 2, got %q", repSlow.HotspotProfile)
 	}
 
-	// Point 2 (including quick + profile=true -> score + profile=true promotion): must NOT short-circuit score!
+	// Point 2 (quick -> score + profile=true promotion): must NOT short-circuit score!
 	fastCand := filepath.Join(work, "cand_fast.py")
 	if err := os.WriteFile(fastCand, []byte("def kernel(x):\n    # FAST_V2\n    return x\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	rawFastQuick, err := svc.Submit(ctx, tools.CampaignSubmitArgs{
+	if _, err := svc.Submit(ctx, tools.CampaignSubmitArgs{
 		Campaign:    "prof-3pt",
 		Path:        fastCand,
 		Parent:      "root",
 		Purpose:     "quick",
 		Family:      "fused-reduce",
 		WaitSeconds: &waitZero,
-	})
-	if err != nil {
+	}); err != nil {
 		t.Fatalf("Submit fast quick: %v", err)
 	}
 	pump("prof-3pt")
-	_ = rawFastQuick
 	// Promoting the same fastCand to purpose="score" with Profile: true MUST execute score (not return the old quick reply!).
 	rawFastQ, err := svc.Submit(ctx, tools.CampaignSubmitArgs{
 		Campaign:    "prof-3pt",

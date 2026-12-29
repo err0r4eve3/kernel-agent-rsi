@@ -480,31 +480,21 @@ func enforceDreamPolicyBudget(updated []StagedNote, inherited []StagedNote, maxT
 	}
 	var out []StagedNote
 	used := 0
-	for _, n := range updated {
-		rem := min(maxDreamNoteBytes, maxTotal-used)
-		if rem < 256 {
-			break
+	for _, group := range [][]StagedNote{updated, inherited} {
+		for _, n := range group {
+			rem := min(maxDreamNoteBytes, maxTotal-used)
+			if rem < 256 {
+				sort.Slice(out, func(i, j int) bool { return out[i].Slug < out[j].Slug })
+				return out
+			}
+			c, ok := clampNoteBytes(n.Content, rem)
+			if !ok {
+				continue
+			}
+			n.Content = c
+			out = append(out, n)
+			used += len(c)
 		}
-		c, ok := clampNoteBytes(n.Content, rem)
-		if !ok {
-			continue
-		}
-		n.Content = c
-		out = append(out, n)
-		used += len(c)
-	}
-	for _, n := range inherited {
-		rem := min(maxDreamNoteBytes, maxTotal-used)
-		if rem < 256 {
-			continue
-		}
-		c, ok := clampNoteBytes(n.Content, rem)
-		if !ok {
-			continue
-		}
-		n.Content = c
-		out = append(out, n)
-		used += len(c)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Slug < out[j].Slug })
 	return out
@@ -743,11 +733,7 @@ func synthesizeDeterministic(episodes []memory.Episode, liveNotes map[string]str
 			antiLines = mergeUniqueLines(antiLines, parent.antis, blockedEpIDs)
 			otherLines = mergeUniqueLines(otherLines, parent.obs, blockedEpIDs)
 		}
-		var inheritedRules []string
-		if hasParent {
-			inheritedRules = parent.rules
-		}
-		ruleLines := buildConditionalSearchRules(k, eps, inheritedRules, blockedEpIDs)
+		ruleLines := buildConditionalSearchRules(k, eps, parent.rules, blockedEpIDs)
 		gains := len(gainLines)
 		fails := len(antiLines)
 
@@ -857,7 +843,7 @@ func BuildAutoReplayCases(episodes []memory.Episode) []ReplayCase {
 			continue
 		}
 		v := strings.ToUpper(strings.TrimSpace(ep.Verdict))
-		if v == "" || v == "CONTROL_ONLY" || v == "INCONCLUSIVE" || v == "NOISY" {
+		if v == "" {
 			continue
 		}
 		k := episodeGroupKey(ep)
@@ -878,7 +864,7 @@ func BuildAutoReplayCases(episodes []memory.Episode) []ReplayCase {
 			continue
 		}
 		v := strings.ToUpper(strings.TrimSpace(ep.Verdict))
-		if v == "" || v == "CONTROL_ONLY" || v == "INCONCLUSIVE" || v == "NOISY" {
+		if v == "" {
 			continue
 		}
 		k := episodeGroupKey(ep)
@@ -944,9 +930,6 @@ func dreamLocked(store *memory.Store, runID string, synth Synthesizer) (DreamRes
 		return DreamResult{}, fmt.Errorf("invalid dream runID %q", runID)
 	}
 	isDefaultSynth := synth == nil || reflect.ValueOf(synth).Pointer() == reflect.ValueOf(DeterministicSynthesizer).Pointer()
-	if synth == nil {
-		synth = DeterministicSynthesizer
-	}
 	eps, err := store.ListEpisodes()
 	if err != nil {
 		return DreamResult{}, err

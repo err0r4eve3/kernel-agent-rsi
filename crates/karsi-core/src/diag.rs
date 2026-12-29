@@ -870,8 +870,6 @@ pub fn parse_compiler_diag(stderr: &str, max_errors: usize) -> CompilerDiagRepor
             }
         }
     }
-    digest_lines.truncate(15);
-
     CompilerDiagReport {
         ptxas,
         generic_resources,
@@ -1130,7 +1128,6 @@ pub fn diagnose_numerical_failure(req: &NumericalDiagRequest) -> NumericalDiagRe
                     .copied()
                     .sum::<f64>();
                 let half_skew = second_half_err > 1e-2 && second_half_err > first_half_err * 5.0;
-                let warp64_skew = req.target_warp_size == Some(64) && half_skew;
                 let stride32_err = errs
                     .iter()
                     .enumerate()
@@ -1144,10 +1141,7 @@ pub fn diagnose_numerical_failure(req: &NumericalDiagRequest) -> NumericalDiagRe
                     .map(|(_, e)| *e)
                     .sum::<f64>()
                     / 31.0;
-                if warp64_skew
-                    || half_skew
-                    || (stride32_err > 1e-2 && stride32_err > other_err * 5.0)
-                {
+                if half_skew || (stride32_err > 1e-2 && stride32_err > other_err * 5.0) {
                     return NumericalDiagReport {
                         category: "WARP_OR_SPLIT_REDUCTION_ERROR".into(),
                         confidence: "high".into(),

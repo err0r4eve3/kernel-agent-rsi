@@ -1,6 +1,7 @@
 package search
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"os"
@@ -95,57 +96,19 @@ def eval_latency_for_case(src, c):
 	}
 	setCampaignLeft("camp-inflight", 750*time.Millisecond)
 	wallDeadline := time.Now().UTC().Add(750 * time.Millisecond)
-	waitCh := make(chan struct {
-		raw any
-		err error
-	}, 1)
-	waitFifteen := 15
-	go func() {
-		r, e := svc.Submit(ctx, tools.CampaignSubmitArgs{
-			Campaign: "camp-inflight", Path: candInflight, Parent: "root",
-			Purpose: campaign.PurposeQuick, AutoPromote: true, WaitSeconds: &waitFifteen,
-		})
-		waitCh <- struct {
-			raw any
-			err error
-		}{r, e}
-	}()
-	// Wait until Submit has enqueued a job, then run the worker under that exact active queue job ID.
-	deadlineA := time.Now().Add(15 * time.Second)
-	for time.Now().Before(deadlineA) {
-		select {
-		case res := <-waitCh:
-			if res.err != nil {
-				t.Fatalf("Submit quick+auto_promote across wall expiry: %v", res.err)
-			}
-			scored := res.raw.(SubmissionReply)
-			if scored.Purpose != campaign.PurposeScore || scored.State != store.SubmissionDone || !strings.Contains(string(scored.Result), `"accepted":true`) {
-				t.Fatalf("expected auto-promoted score to complete past wall expiry, got purpose=%q state=%q reason=%q result=%s",
-					scored.Purpose, scored.State, scored.Reason, scored.Result)
-			}
-			if !time.Now().UTC().After(wallDeadline) {
-				t.Fatalf("precondition failed: auto-promoted score finished BEFORE wallDeadline (%v); did not actually cross wall expiry", wallDeadline)
-			}
-			dbCheck, derr := store.Open(filepath.Join(svc.Root, "campaigns.db"))
-			if derr != nil {
-				t.Fatal(derr)
-			}
-			uCheck, uerr := dbCheck.GetCampaignUsage(ctx, "camp-inflight")
-			dbCheck.Close()
-			if uerr != nil || uCheck.WallMillis < wall*1000 {
-				t.Fatalf("expected net WallMillis >= %d after crossing wall expiry, got %d (err=%v)", wall*1000, uCheck.WallMillis, uerr)
-			}
-			goto partADone
-		default:
-		}
-		jid := activeQueueJobID(t, svc.Root, "camp-inflight")
-		if jid != "job-manual" {
-			_ = svc.Worker(ctx, "camp-inflight", jid)
-		}
-		time.Sleep(20 * time.Millisecond)
+	submitAutoPromoteAndPump(t, ctx, svc, "camp-inflight", candInflight, "wall expiry")
+	if !time.Now().UTC().After(wallDeadline) {
+		t.Fatalf("precondition failed: auto-promoted score finished BEFORE wallDeadline (%v); did not actually cross wall expiry", wallDeadline)
 	}
-	t.Fatal("timed out waiting for Part A Submit")
-partADone:
+	dbCheck, derr := store.Open(filepath.Join(svc.Root, "campaigns.db"))
+	if derr != nil {
+		t.Fatal(derr)
+	}
+	uCheck, uerr := dbCheck.GetCampaignUsage(ctx, "camp-inflight")
+	dbCheck.Close()
+	if uerr != nil || uCheck.WallMillis < wall*1000 {
+		t.Fatalf("expected net WallMillis >= %d after crossing wall expiry, got %d (err=%v)", wall*1000, uCheck.WallMillis, uerr)
+	}
 	// Wall clock is ALREADY expired (verified above) — new external submission must fail with ErrBudgetExhausted
 	// without manually forcing expiry.
 	candLate := filepath.Join(dir, "late_new.py")
@@ -167,33 +130,77 @@ partADone:
 	if err := os.WriteFile(candPre, []byte(strings.ReplaceAll(string(srcBytes), "return x\n", "return x + 0  # QUICK_ONLY_WIN\n")+"\nQUICK_ONLY_WIN = 1\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	finishQuickOnlyRescue(t, ctx, svc, "camp-prefinish", candPre, func() {
+		setCampaignLeft("camp-prefinish", -5*time.Second)
+	}, "wall expiry")
+}
+
+func submitAutoPromoteAndPump(t *testing.T, ctx context.Context, svc *CampaignService, camp, candPath, label string) {
+	t.Helper()
+	type submitResult struct {
+		raw any
+		err error
+	}
+	waitCh := make(chan submitResult, 1)
+	waitFifteen := 15
+	go func() {
+		r, e := svc.Submit(ctx, tools.CampaignSubmitArgs{
+			Campaign: camp, Path: candPath, Parent: "root",
+			Purpose: campaign.PurposeQuick, AutoPromote: true, WaitSeconds: &waitFifteen,
+		})
+		waitCh <- submitResult{r, e}
+	}()
+	deadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(deadline) {
+		select {
+		case res := <-waitCh:
+			if res.err != nil {
+				t.Fatalf("Submit quick+auto_promote across %s: %v", label, res.err)
+			}
+			scored := res.raw.(SubmissionReply)
+			if scored.Purpose != campaign.PurposeScore || scored.State != store.SubmissionDone || !strings.Contains(string(scored.Result), `"accepted":true`) {
+				t.Fatalf("expected auto-promoted score to complete past %s, got purpose=%q state=%q reason=%q result=%s",
+					label, scored.Purpose, scored.State, scored.Reason, scored.Result)
+			}
+			return
+		default:
+		}
+		if jid := activeQueueJobID(t, svc.Root, camp); jid != "job-manual" {
+			_ = svc.Worker(ctx, camp, jid)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s Submit", label)
+}
+
+func finishQuickOnlyRescue(t *testing.T, ctx context.Context, svc *CampaignService, camp, candPath string, expire func(), label string) {
+	t.Helper()
+	zero := 0
 	if _, err := svc.Submit(ctx, tools.CampaignSubmitArgs{
-		Campaign: "camp-prefinish", Path: candPre, Parent: "root",
+		Campaign: camp, Path: candPath, Parent: "root",
 		Purpose: campaign.PurposeQuick, AutoPromote: false, WaitSeconds: &zero,
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := svc.Worker(ctx, "camp-prefinish", activeQueueJobID(t, svc.Root, "camp-prefinish")); err != nil {
+	if err := svc.Worker(ctx, camp, activeQueueJobID(t, svc.Root, camp)); err != nil {
 		t.Fatal(err)
 	}
-	setCampaignLeft("camp-prefinish", -5*time.Second)
+	expire()
 	svc.MaxWait = 1
-	_, _ = svc.Finish(ctx, tools.CampaignFinishArgs{Campaign: "camp-prefinish"})
-	if err := svc.Worker(ctx, "camp-prefinish", activeQueueJobID(t, svc.Root, "camp-prefinish")); err != nil {
-		t.Fatal(err)
+	for range 2 {
+		_, _ = svc.Finish(ctx, tools.CampaignFinishArgs{Campaign: camp})
+		if err := svc.Worker(ctx, camp, activeQueueJobID(t, svc.Root, camp)); err != nil {
+			t.Fatal(err)
+		}
 	}
-	_, _ = svc.Finish(ctx, tools.CampaignFinishArgs{Campaign: "camp-prefinish"})
-	if err := svc.Worker(ctx, "camp-prefinish", activeQueueJobID(t, svc.Root, "camp-prefinish")); err != nil {
-		t.Fatal(err)
-	}
-	finRaw, err := svc.Finish(ctx, tools.CampaignFinishArgs{Campaign: "camp-prefinish"})
+	finRaw, err := svc.Finish(ctx, tools.CampaignFinishArgs{Campaign: camp})
 	if err != nil {
-		t.Fatalf("Finish after wall expiry: %v", err)
+		t.Fatalf("Finish after %s: %v", label, err)
 	}
 	finRep := finRaw.(CampaignReport)
 	if finRep.State != "closed" || finRep.Champion == nil || finRep.Champion.Verdict != "CONFIRMED" {
-		t.Fatalf("expected Finish after wall expiry to salvage and CONFIRM quick winner, got state=%q conclusion=%q champ=%+v",
-			finRep.State, finRep.Conclusion, finRep.Champion)
+		t.Fatalf("expected Finish after %s to salvage and CONFIRM quick winner, got state=%q conclusion=%q champ=%+v",
+			label, finRep.State, finRep.Conclusion, finRep.Champion)
 	}
 }
 
@@ -261,44 +268,7 @@ def eval_latency_for_case(src, c):
 	if err := os.WriteFile(candWin, []byte(strings.ReplaceAll(string(srcBytes), "return x\n", "return x + 0  # SLOW_GPU_SCORE_WIN\n")+"\nSLOW_GPU_SCORE_WIN = 1\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	waitCh := make(chan struct {
-		raw any
-		err error
-	}, 1)
-	waitFifteen := 15
-	go func() {
-		r, e := svc.Submit(ctx, tools.CampaignSubmitArgs{
-			Campaign: "camp-gpu-inflight", Path: candWin, Parent: "root",
-			Purpose: campaign.PurposeQuick, AutoPromote: true, WaitSeconds: &waitFifteen,
-		})
-		waitCh <- struct {
-			raw any
-			err error
-		}{r, e}
-	}()
-	deadlineA := time.Now().Add(15 * time.Second)
-	for time.Now().Before(deadlineA) {
-		select {
-		case res := <-waitCh:
-			if res.err != nil {
-				t.Fatalf("Submit quick+auto_promote across GPU cap: %v", res.err)
-			}
-			scored := res.raw.(SubmissionReply)
-			if scored.Purpose != campaign.PurposeScore || scored.State != store.SubmissionDone || !strings.Contains(string(scored.Result), `"accepted":true`) {
-				t.Fatalf("expected auto-promoted score to complete past GPU cap, got purpose=%q state=%q reason=%q result=%s",
-					scored.Purpose, scored.State, scored.Reason, scored.Result)
-			}
-			goto partAGPUDone
-		default:
-		}
-		jid := activeQueueJobID(t, svc.Root, "camp-gpu-inflight")
-		if jid != "job-manual" {
-			_ = svc.Worker(ctx, "camp-gpu-inflight", jid)
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	t.Fatal("timed out waiting for GPU Part A Submit")
-partAGPUDone:
+	submitAutoPromoteAndPump(t, ctx, svc, "camp-gpu-inflight", candWin, "GPU cap")
 	// New external submission after GPU budget exhaustion must still fail with ErrBudgetExhausted.
 	candLate := filepath.Join(dir, "gpu_late_new.py")
 	if err := os.WriteFile(candLate, []byte(strings.ReplaceAll(string(srcBytes), "return x\n", "return x + 0  # GPU_LATE_NEW\n")+"\nGPU_LATE_NEW = 1\n"), 0o644); err != nil {
@@ -318,32 +288,7 @@ partAGPUDone:
 	if err := os.WriteFile(candPre, []byte(strings.ReplaceAll(string(srcBytes), "return x\n", "return x + 0  # QUICK_GPU_ONLY_WIN\n")+"\nQUICK_GPU_ONLY_WIN = 1\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := svc.Submit(ctx, tools.CampaignSubmitArgs{
-		Campaign: "camp-gpu-prefinish", Path: candPre, Parent: "root",
-		Purpose: campaign.PurposeQuick, AutoPromote: false, WaitSeconds: &zero,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if err := svc.Worker(ctx, "camp-gpu-prefinish", activeQueueJobID(t, svc.Root, "camp-gpu-prefinish")); err != nil {
-		t.Fatal(err)
-	}
-	setUsedGPU("camp-gpu-prefinish", 2500)
-	svc.MaxWait = 1
-	_, _ = svc.Finish(ctx, tools.CampaignFinishArgs{Campaign: "camp-gpu-prefinish"})
-	if err := svc.Worker(ctx, "camp-gpu-prefinish", activeQueueJobID(t, svc.Root, "camp-gpu-prefinish")); err != nil {
-		t.Fatal(err)
-	}
-	_, _ = svc.Finish(ctx, tools.CampaignFinishArgs{Campaign: "camp-gpu-prefinish"})
-	if err := svc.Worker(ctx, "camp-gpu-prefinish", activeQueueJobID(t, svc.Root, "camp-gpu-prefinish")); err != nil {
-		t.Fatal(err)
-	}
-	finRaw, err := svc.Finish(ctx, tools.CampaignFinishArgs{Campaign: "camp-gpu-prefinish"})
-	if err != nil {
-		t.Fatalf("Finish after GPU expiry: %v", err)
-	}
-	finRep := finRaw.(CampaignReport)
-	if finRep.State != "closed" || finRep.Champion == nil || finRep.Champion.Verdict != "CONFIRMED" {
-		t.Fatalf("expected Finish after GPU expiry to salvage and CONFIRM quick winner, got state=%q conclusion=%q champ=%+v",
-			finRep.State, finRep.Conclusion, finRep.Champion)
-	}
+	finishQuickOnlyRescue(t, ctx, svc, "camp-gpu-prefinish", candPre, func() {
+		setUsedGPU("camp-gpu-prefinish", 2500)
+	}, "GPU expiry")
 }

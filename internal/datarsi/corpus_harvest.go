@@ -1084,8 +1084,6 @@ func (c *corpusCollector) extractCampaignFromOpenDB(ctx context.Context, db *sto
 	runTier := CompletenessMetrics
 	if len(subs) == 0 {
 		runTier = CompletenessPartial
-	} else if fullSrcSteps > 0 && fullSrcSteps == len(subs) {
-		runTier = CompletenessFull
 	} else if fullSrcSteps > 0 {
 		runTier = CompletenessFull
 	}

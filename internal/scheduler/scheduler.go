@@ -72,13 +72,6 @@ func (s *Scheduler) nextID(kind ResourceKind) string {
 	return fmt.Sprintf("%s-%d-%d", kind, time.Now().UTC().UnixNano(), n)
 }
 
-func (s *Scheduler) acquireSlot(ctx context.Context, slot string) (context.Context, func(), error) {
-	if slot == "" {
-		slot = "slot-0"
-	}
-	return proc.LockSlot(ctx, slot)
-}
-
 func (s *Scheduler) saveJob(ctx context.Context, rec Receipt) {
 	if s.Store == nil {
 		return
@@ -143,7 +136,7 @@ func (s *Scheduler) Submit(ctx context.Context, item WorkItem) (Receipt, error) 
 
 	runCtx := tracedCtx
 	if item.Kind == ResourceGPU || item.Kind == ResourceProfile {
-		lockedCtx, release, err := s.acquireSlot(tracedCtx, item.Slot)
+		lockedCtx, release, err := proc.LockSlot(tracedCtx, item.Slot)
 		if err != nil {
 			rec.State = "CANCELED"
 			if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {

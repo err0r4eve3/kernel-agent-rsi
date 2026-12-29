@@ -18,25 +18,25 @@ type t1Baseline struct {
 	hit           bool
 }
 
-func (s *screenRun) t1Case(t *t1Loop, caseID int, ctrlBatch, candBatch map[int]adapter.MeasureResult) (bool, error) {
+func (s *screenRun) t1Case(t *t1Loop, caseID int, ctrlBatch, candBatch map[int]adapter.MeasureResult) error {
 	ctrl, err := s.t1Control(t, caseID, ctrlBatch)
 	if err != nil {
-		return false, err
+		return err
 	}
 	candRes, err := s.t1Candidate(caseID, candBatch)
 	if err != nil {
-		return false, err
+		return err
 	}
 	s.t1Diagnose(candRes, t.ctrlCompileLog)
 	s.t1CheckCandidate(caseID, candRes, ctrl.hotPathAllocs)
 	if s.t1Rejected {
-		return false, nil
+		return nil
 	}
 	if candRes.MedianUs == nil || *candRes.MedianUs <= 0 {
-		return false, fmt.Errorf("T1 candidate returned invalid median_us for case=%d", caseID)
+		return fmt.Errorf("T1 candidate returned invalid median_us for case=%d", caseID)
 	}
 	candUs := *candRes.MedianUs
-	return false, s.t1Record(t, caseID, ctrl, candRes, candUs)
+	return s.t1Record(t, caseID, ctrl, candRes, candUs)
 }
 
 func (s *screenRun) t1Control(t *t1Loop, caseID int, ctrlBatch map[int]adapter.MeasureResult) (b t1Baseline, err error) {
@@ -95,15 +95,13 @@ func (s *screenRun) t1Control(t *t1Loop, caseID int, ctrlBatch map[int]adapter.M
 		if res.HotPathAllocs != nil && *res.HotPathAllocs > 0 {
 			b.hotPathAllocs = *res.HotPathAllocs
 		}
-		if res.Correct {
-			cache.Entries[key] = BaselineEntry{
-				MedianUs:        b.us,
-				NativeSignature: res.NativeSignature,
-				CompileLog:      t.ctrlCompileLog,
-				HotPathAllocs:   res.HotPathAllocs,
-				Correct:         res.Correct,
-				Timestamp:       time.Now().UTC().Format(time.RFC3339),
-			}
+		cache.Entries[key] = BaselineEntry{
+			MedianUs:        b.us,
+			NativeSignature: res.NativeSignature,
+			CompileLog:      t.ctrlCompileLog,
+			HotPathAllocs:   res.HotPathAllocs,
+			Correct:         res.Correct,
+			Timestamp:       time.Now().UTC().Format(time.RFC3339),
 		}
 	}
 	return b, nil

@@ -21,28 +21,20 @@ func stripCodeFence(s string) (string, bool) {
 	return out, true
 }
 
-func leadingIndent(line string) string {
-	i := 0
-	for i < len(line) && (line[i] == ' ' || line[i] == '\t') {
-		i++
-	}
-	return line[:i]
-}
-
-func findUniqueTrimmedSpan(srcLines, patLines []string) (int, int) {
+func findUniqueNormalizedSpan(srcLines, patLines []string, norm func(string) string) (int, int) {
 	if len(patLines) == 0 || len(patLines) > len(srcLines) {
 		return -1, 0
 	}
-	trimPat := make([]string, len(patLines))
+	normPat := make([]string, len(patLines))
 	for i, l := range patLines {
-		trimPat[i] = strings.TrimSpace(l)
+		normPat[i] = norm(l)
 	}
 	hitIdx := -1
 	hits := 0
 	for i := 0; i <= len(srcLines)-len(patLines); i++ {
 		ok := true
 		for j := 0; j < len(patLines); j++ {
-			if strings.TrimSpace(srcLines[i+j]) != trimPat[j] {
+			if norm(srcLines[i+j]) != normPat[j] {
 				ok = false
 				break
 			}
@@ -108,13 +100,13 @@ func AutoRepairEdits(source string, edits []EditOp) ([]EditOp, []string) {
 		}
 		if repaired.Search != "" && strings.Count(srcNorm, repaired.Search) == 0 {
 			patLines := strings.Split(repaired.Search, "\n")
-			if hitIdx, hits := findUniqueTrimmedSpan(srcLines, patLines); hits == 1 && hitIdx >= 0 {
+			if hitIdx, hits := findUniqueNormalizedSpan(srcLines, patLines, strings.TrimSpace); hits == 1 && hitIdx >= 0 {
 				srcBase := ""
 				patBase := ""
 				for j := 0; j < len(patLines); j++ {
 					if strings.TrimSpace(srcLines[hitIdx+j]) != "" {
-						srcBase = leadingIndent(srcLines[hitIdx+j])
-						patBase = leadingIndent(patLines[j])
+						srcBase = leadingWS(srcLines[hitIdx+j])
+						patBase = leadingWS(patLines[j])
 						break
 					}
 				}

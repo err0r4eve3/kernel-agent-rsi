@@ -88,7 +88,7 @@ func NewBandit() *Bandit {
 	}
 }
 
-func (b *Bandit) Observe(family string, rewardPct float64, gained bool) {
+func (b *Bandit) recordAttempt(family string) *FamilyStats {
 	if family == "" {
 		family = "general"
 	}
@@ -100,6 +100,11 @@ func (b *Bandit) Observe(family string, rewardPct float64, gained bool) {
 	b.Steps++
 	st.Attempts++
 	st.LastUsedStep = b.Steps
+	return st
+}
+
+func (b *Bandit) Observe(family string, rewardPct float64, gained bool) {
+	st := b.recordAttempt(family)
 	st.TotalReward += rewardPct
 	if gained {
 		st.Gains++
@@ -112,17 +117,7 @@ func (b *Bandit) Observe(family string, rewardPct float64, gained bool) {
 // ObserveNeutral records an undecided attempt (such as NOISY or INCONCLUSIVE on unlocked clocks)
 // so the arm exits unvisited priority without adding random noise to TotalReward or tripping ConsecutiveFails.
 func (b *Bandit) ObserveNeutral(family string) {
-	if family == "" {
-		family = "general"
-	}
-	st, ok := b.Stats[family]
-	if !ok {
-		st = &FamilyStats{}
-		b.Stats[family] = st
-	}
-	b.Steps++
-	st.Attempts++
-	st.LastUsedStep = b.Steps
+	b.recordAttempt(family)
 }
 
 func (b *Bandit) Save(path string) error {
@@ -188,18 +183,20 @@ func (b *Bandit) RecommendNext(
 	// neither exists yet, pick representative spread instead of falsely claiming headroom.
 	targetCases := append([]int{}, cases...)
 	targetLabel := "representative unmeasured cases"
-	if len(headroomUs) > 0 {
+	pickTop2By := func(scores map[int]float64) {
 		sort.Slice(targetCases, func(i, j int) bool {
-			hi := headroomUs[targetCases[i]]
-			hj := headroomUs[targetCases[j]]
-			if hi != hj {
-				return hi > hj
+			si, sj := scores[targetCases[i]], scores[targetCases[j]]
+			if si != sj {
+				return si > sj
 			}
 			return targetCases[i] < targetCases[j]
 		})
 		if len(targetCases) > 2 {
 			targetCases = targetCases[:2]
 		}
+	}
+	if len(headroomUs) > 0 {
+		pickTop2By(headroomUs)
 		targetLabel = "high-headroom cases"
 	} else if arch != nil && len(targetCases) > 0 {
 		remLat := make(map[int]float64, len(targetCases))
@@ -226,17 +223,7 @@ func (b *Bandit) RecommendNext(
 			}
 		}
 		if hasMeasured {
-			sort.Slice(targetCases, func(i, j int) bool {
-				li := remLat[targetCases[i]]
-				lj := remLat[targetCases[j]]
-				if li != lj {
-					return li > lj
-				}
-				return targetCases[i] < targetCases[j]
-			})
-			if len(targetCases) > 2 {
-				targetCases = targetCases[:2]
-			}
+			pickTop2By(remLat)
 			targetLabel = "lagging cases"
 		} else if len(targetCases) > 2 {
 			targetCases = []int{targetCases[0], targetCases[len(targetCases)-1]}

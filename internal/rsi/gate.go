@@ -244,18 +244,15 @@ func RunGate(live *memory.Store, cfg GateConfig) (GateReceipt, error) {
 	knownIDs := make([]string, 0, len(eps))
 	for _, ep := range eps {
 		knownIDs = append(knownIDs, ep.ID)
-		if _, err := baseStore.AppendEpisode(memory.EpisodeInput{
+		epIn := memory.EpisodeInput{
 			ID: ep.ID, Timestamp: ep.Timestamp, Kind: ep.Kind, Parent: ep.Parent,
 			Cases: ep.Cases, Family: ep.Family, Verdict: ep.Verdict,
 			OracleVersion: ep.OracleVersion, Summary: ep.Summary, Content: ep.Content, Metadata: ep.Metadata,
-		}); err != nil {
+		}
+		if _, err := baseStore.AppendEpisode(epIn); err != nil {
 			return rec, fmt.Errorf("copy episode %s to baseline sandbox: %w", ep.ID, err)
 		}
-		if _, err := candStore.AppendEpisode(memory.EpisodeInput{
-			ID: ep.ID, Timestamp: ep.Timestamp, Kind: ep.Kind, Parent: ep.Parent,
-			Cases: ep.Cases, Family: ep.Family, Verdict: ep.Verdict,
-			OracleVersion: ep.OracleVersion, Summary: ep.Summary, Content: ep.Content, Metadata: ep.Metadata,
-		}); err != nil {
+		if _, err := candStore.AppendEpisode(epIn); err != nil {
 			return rec, fmt.Errorf("copy episode %s to candidate sandbox: %w", ep.ID, err)
 		}
 	}

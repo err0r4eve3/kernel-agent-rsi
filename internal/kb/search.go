@@ -33,23 +33,15 @@ func cardOwnedByBackend(c Card, backend string) bool {
 }
 
 func cardMatchesBackend(c Card, backend string) bool {
+	if cardOwnedByBackend(c, backend) {
+		return true
+	}
 	b := strings.ToLower(strings.TrimSpace(backend))
 	if b == "" {
 		return false
 	}
-	cb := strings.ToLower(strings.TrimSpace(c.Backend))
-	id := strings.ToLower(strings.TrimSpace(c.ID))
-	if cb == b || strings.HasPrefix(id, b+"-") || strings.HasPrefix(id, b+"_") {
-		return true
-	}
-	for _, a := range c.Arch {
-		al := strings.ToLower(strings.TrimSpace(a))
-		if al == b || strings.HasPrefix(al, b) {
-			return true
-		}
-	}
 	for _, tag := range c.Tags {
-		if strings.ToLower(strings.TrimSpace(tag)) == b {
+		if strings.EqualFold(strings.TrimSpace(tag), b) {
 			return true
 		}
 	}
@@ -492,9 +484,6 @@ func FormatBoundedIndexLine(h SearchHit, maxBytes int) string {
 	return line[:maxBytes]
 }
 
-// LoadRatchetFilter reads <rsiDir>/ratchet_pool.json and <rsiDir>/ratchet_evicted.json,
-// returning evicted KB card IDs and empirical score multipliers for active items.
-
 func FormatIndexCatalog(hits []SearchHit, maxBytes int) string {
 	if len(hits) == 0 {
 		return ""
@@ -513,8 +502,6 @@ func FormatIndexCatalog(hits []SearchHit, maxBytes int) string {
 func (o SearchOptions) excludes(id string) bool {
 	return o.ExcludeCardIDs[id] || o.ExcludeCardIDs["kb:"+id]
 }
-
-// TaskName returns the operator that a baseline file implements: its file name, or its directory when
 
 func extractRelevantSnippet(text string, qtoks []string, maxRunes int) string {
 	trimmed := strings.TrimSpace(text)

@@ -233,10 +233,12 @@ func ComputeHeadroom(regimes []RegimeInput, targetOps []OpKey) (HeadroomReport, 
 			}
 
 			oh := OpHeadroom{Op: op, Status: "unprofiled"}
-			switch {
-			case exactIdx >= 0:
-				b := blocks[exactIdx]
-				oh.Status = "exact"
+			bIdx := exactIdx
+			if bIdx < 0 {
+				bIdx = subsumedIdx
+			}
+			if bIdx >= 0 {
+				b := blocks[bIdx]
 				fl := b.floorMs
 				meas := b.measuredMs
 				head := math.Max(0, meas-fl)
@@ -245,27 +247,19 @@ func ComputeHeadroom(regimes []RegimeInput, targetOps []OpKey) (HeadroomReport, 
 				oh.MeasuredMs = &meas
 				oh.HeadroomMs = &head
 				oh.PctOfStep = &pct
-				regTotalHead += head
-				opWeighted[op] += w * pct
-				opStatus[op] = "exact"
-			case subsumedIdx >= 0:
-				b := blocks[subsumedIdx]
-				oh.Status = "subsumed"
-				fl := b.floorMs
-				meas := b.measuredMs
-				head := math.Max(0, meas-fl)
-				pct := (head / reg.StepMs) * 100.0
-				oh.FloorMs = &fl
-				oh.MeasuredMs = &meas
-				oh.HeadroomMs = &head
-				oh.PctOfStep = &pct
-				if opStatus[op] != "exact" {
-					opStatus[op] = "subsumed"
+				if exactIdx >= 0 {
+					oh.Status = "exact"
+					regTotalHead += head
+					opWeighted[op] += w * pct
+					opStatus[op] = "exact"
+				} else {
+					oh.Status = "subsumed"
+					if opStatus[op] != "exact" {
+						opStatus[op] = "subsumed"
+					}
 				}
-			default:
-				if opStatus[op] == "" {
-					opStatus[op] = "unprofiled"
-				}
+			} else if opStatus[op] == "" {
+				opStatus[op] = "unprofiled"
 			}
 			rh.OpBreakdowns = append(rh.OpBreakdowns, oh)
 		}

@@ -25,9 +25,6 @@ func ComputeLineHash(line string) string {
 // prefixed with `<line>#<hash>| ` anchors for weak-model editing.
 func FormatHashlines(source string, startLine, endLine int) string {
 	lines := strings.Split(source, "\n")
-	if len(lines) == 0 {
-		return ""
-	}
 	if startLine <= 0 {
 		startLine = 1
 	}
@@ -250,26 +247,17 @@ func ApplyHashlineEdits(source string, ops []HashlineOp) (string, error) {
 		sIdx := n.start - 1
 		eIdx := n.end // exclusive end for slice [sIdx:eIdx]
 		switch n.op {
-		case "swap", "replace":
+		case "swap", "replace", "del":
 			next := make([]string, 0, len(out)-(eIdx-sIdx)+len(n.text))
 			next = append(next, out[:sIdx]...)
 			next = append(next, n.text...)
 			next = append(next, out[eIdx:]...)
 			out = next
-		case "del":
-			next := make([]string, 0, len(out)-(eIdx-sIdx))
-			next = append(next, out[:sIdx]...)
-			next = append(next, out[eIdx:]...)
-			out = next
-		case "ins_after":
-			pos := sIdx + 1
-			next := make([]string, 0, len(out)+len(n.text))
-			next = append(next, out[:pos]...)
-			next = append(next, n.text...)
-			next = append(next, out[pos:]...)
-			out = next
-		case "ins_before":
+		case "ins_after", "ins_before":
 			pos := sIdx
+			if n.op == "ins_after" {
+				pos++
+			}
 			next := make([]string, 0, len(out)+len(n.text))
 			next = append(next, out[:pos]...)
 			next = append(next, n.text...)

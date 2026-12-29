@@ -11,9 +11,6 @@ import (
 // compiled register, shared/WSM, and spill metrics against the target ArchSpec limits.
 // Returns "" when neither resource metrics nor cliff conditions are present.
 func FormatOccupancyCliff(arch *verify.ArchSpec, nRegs *int, sharedBytes *int64, nSpills *int) string {
-	if nRegs == nil && sharedBytes == nil && nSpills == nil {
-		return ""
-	}
 	var parts []string
 	if nSpills != nil && *nSpills > 0 {
 		parts = append(parts, fmt.Sprintf("SPILL=%dB (cliff: local memory traffic; unroll double-buffers)", *nSpills))
@@ -65,9 +62,6 @@ func FormatOccupancyCliff(arch *verify.ArchSpec, nRegs *int, sharedBytes *int64,
 		} else {
 			parts = append(parts, fmt.Sprintf("REG=%d", *nRegs))
 		}
-	}
-	if len(parts) == 0 {
-		return ""
 	}
 	return strings.Join(parts, "; ")
 }

@@ -200,6 +200,18 @@ def extract_moe_resource_usage(log_text: str) -> list[dict[str, Any]]:
             )
             entries.append(item)
 
+    def _new_entry(kernel: str) -> dict[str, Any]:
+        return {
+            "kernel": kernel,
+            "mtregs": 0,
+            "stregs": 0,
+            "shared_bytes": 0,
+            "stack_frame_bytes": 0,
+            "spill_bytes": 0,
+            "static_max_warps": 0,
+            "two_cta_eligible": False,
+        }
+
     for raw in log_text.splitlines():
         line = raw.strip()
         if not line:
@@ -207,27 +219,9 @@ def extract_moe_resource_usage(log_text: str) -> list[dict[str, Any]]:
         m_fn = re_fn.search(line)
         if m_fn:
             _finalize(cur)
-            cur = {
-                "kernel": m_fn.group(1),
-                "mtregs": 0,
-                "stregs": 0,
-                "shared_bytes": 0,
-                "stack_frame_bytes": 0,
-                "spill_bytes": 0,
-                "static_max_warps": 0,
-                "two_cta_eligible": False,
-            }
+            cur = _new_entry(m_fn.group(1))
         elif cur is None and (re_mt.search(line) or re_smem.search(line) or re_warps.search(line)):
-            cur = {
-                "kernel": f"kernel_{len(entries)}",
-                "mtregs": 0,
-                "stregs": 0,
-                "shared_bytes": 0,
-                "stack_frame_bytes": 0,
-                "spill_bytes": 0,
-                "static_max_warps": 0,
-                "two_cta_eligible": False,
-            }
+            cur = _new_entry(f"kernel_{len(entries)}")
         if cur is None:
             continue
         m_stack = re_stack.search(line)
@@ -644,26 +638,21 @@ def main(argv: list[str] | None = None) -> int:
     p_chk.add_argument("--check-graph-capture", action="store_true")
     p_chk.set_defaults(func=cmd_check_multi)
 
-    p_bs = sub.add_parser("bench-single")
-    p_bs.add_argument("--artifact", required=True)
+    bench_common = argparse.ArgumentParser(add_help=False)
+    bench_common.add_argument("--artifact", required=True)
+    bench_common.add_argument("--seed", default="0")
+    bench_common.add_argument("--samples", type=int, default=5)
+    bench_common.add_argument("--flush-bytes", type=int, default=0)
+    bench_common.add_argument("--timing-mode", default="cold")
+    bench_common.add_argument("--routing-profile", choices=list(VALID_ROUTING_PROFILES), default="uniform")
+    bench_common.add_argument("--zipf-alpha", type=float, default=DEFAULT_ZIPF_ALPHA)
+
+    p_bs = sub.add_parser("bench-single", parents=[bench_common])
     p_bs.add_argument("--case", type=int, required=True)
-    p_bs.add_argument("--seed", default="0")
-    p_bs.add_argument("--samples", type=int, default=5)
-    p_bs.add_argument("--flush-bytes", type=int, default=0)
-    p_bs.add_argument("--timing-mode", default="cold")
-    p_bs.add_argument("--routing-profile", choices=list(VALID_ROUTING_PROFILES), default="uniform")
-    p_bs.add_argument("--zipf-alpha", type=float, default=DEFAULT_ZIPF_ALPHA)
     p_bs.set_defaults(func=cmd_bench_single)
 
-    p_bm = sub.add_parser("bench-multi")
-    p_bm.add_argument("--artifact", required=True)
+    p_bm = sub.add_parser("bench-multi", parents=[bench_common])
     p_bm.add_argument("--cases", default="")
-    p_bm.add_argument("--seed", default="0")
-    p_bm.add_argument("--samples", type=int, default=5)
-    p_bm.add_argument("--flush-bytes", type=int, default=0)
-    p_bm.add_argument("--timing-mode", default="cold")
-    p_bm.add_argument("--routing-profile", choices=list(VALID_ROUTING_PROFILES), default="uniform")
-    p_bm.add_argument("--zipf-alpha", type=float, default=DEFAULT_ZIPF_ALPHA)
     p_bm.set_defaults(func=cmd_bench_multi)
 
     p_pr = sub.add_parser("profile")

@@ -10,7 +10,6 @@ import (
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/campaign"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
-	"github.com/err0r4eve3/kernel-agent-rsi/internal/tools"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
@@ -158,5 +157,4 @@ func TestExportVerifiesChampionSHA256(t *testing.T) {
 	if _, statErr := os.Stat(corruptPath); !os.IsNotExist(statErr) {
 		t.Fatalf("expected corrupt export destination not to be created, statErr=%v", statErr)
 	}
-	_ = tools.CampaignSubmitArgs{AutoPromote: true}
 }

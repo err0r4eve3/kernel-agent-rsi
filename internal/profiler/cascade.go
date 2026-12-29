@@ -153,6 +153,7 @@ func RunCascade(cfg CascadeConfig) CascadeResult {
 		// L3 timeline tracer candidate (e.g. nsys+ncu or mcTracer+mcProfiler), scout with L3 first
 		// to early-exit launch_bound kernels or target L2 PMU strictly at the Top-1 hotspot kernel.
 		pmuIdx, tracerIdx := findDistinctZoomInPair(candidates)
+		skipIdx := -1
 		if (eff == "" || eff == "auto") && strings.TrimSpace(cfg.Base.KernelName) == "" && pmuIdx >= 0 && tracerIdx >= 0 {
 			tracerCand := candidates[tracerIdx]
 			pmuCand := candidates[pmuIdx]
@@ -195,27 +196,14 @@ func RunCascade(cfg CascadeConfig) CascadeResult {
 					}
 				}
 			} else {
-				// L3 scout failed; try remaining non-tracer candidates normally.
-				for i, cand := range candidates {
-					if i == tracerIdx {
-						continue
-					}
-					_, sum, complete := runProbe(cand, "")
-					if sum == "" {
-						continue
-					}
-					vendorComplete = complete
-					vendorTier = cand.Tier
-					if !vendorComplete && vendorTier == "hardware_pmu" {
-						vendorTier = "timeline_tracer"
-					}
-					vendorBackend = cand.Backend
-					vendorSummary = sum
-					break
-				}
+				skipIdx = tracerIdx
 			}
-		} else {
-			for _, cand := range candidates {
+		}
+		if vendorSummary == "" {
+			for i, cand := range candidates {
+				if i == skipIdx {
+					continue
+				}
 				_, sum, complete := runProbe(cand, "")
 				if sum == "" {
 					continue
@@ -420,8 +408,7 @@ func PrependBottleneckRatioPrescription(summary, archHint string) string {
 	return trimmed
 }
 
-// diagnoseLoweredIRDir inspects cacheDir for lowered compiler IR files (.dlink-asm, .maca.s, .amdgcn,
-// .ptx, .ttgir, lowered.ir) and runs Rust DiagnoseIR on up to two representative artifacts.
+// diagnoseLoweredIRDir diagnoses lowered compiler IR files in cacheDir and summarizes up to four representative entries.
 func diagnoseLoweredIRDir(verifier *verify.Client, cacheDir string) string {
 	if verifier == nil || strings.TrimSpace(cacheDir) == "" {
 		return ""
@@ -466,7 +453,6 @@ func diagnoseLoweredIRDir(verifier *verify.Client, cacheDir string) string {
 	})
 	type diagEntry struct {
 		base   string
-		stem   string
 		prio   int
 		spills int
 		ops    int
@@ -490,7 +476,6 @@ func diagnoseLoweredIRDir(verifier *verify.Client, cacheDir string) string {
 		}
 		cand := diagEntry{
 			base:   base,
-			stem:   stem,
 			prio:   f.prio,
 			spills: rep.SpillOpCount,
 			ops:    rep.TotalOps,
@@ -498,7 +483,6 @@ func diagnoseLoweredIRDir(verifier *verify.Client, cacheDir string) string {
 		}
 		prev, exists := bestByStem[stem]
 		if !exists ||
-			(cand.spills > 0) != (prev.spills > 0) && cand.spills > 0 ||
 			cand.spills > prev.spills ||
 			(cand.spills == prev.spills && cand.prio < prev.prio) ||
 			(cand.spills == prev.spills && cand.prio == prev.prio && cand.ops > prev.ops) {
@@ -513,10 +497,6 @@ func diagnoseLoweredIRDir(verifier *verify.Client, cacheDir string) string {
 		entries = append(entries, e)
 	}
 	sort.SliceStable(entries, func(i, j int) bool {
-		si, sj := entries[i].spills > 0, entries[j].spills > 0
-		if si != sj {
-			return si
-		}
 		if entries[i].spills != entries[j].spills {
 			return entries[i].spills > entries[j].spills
 		}
@@ -529,7 +509,6 @@ func diagnoseLoweredIRDir(verifier *verify.Client, cacheDir string) string {
 		return entries[i].base < entries[j].base
 	})
 	var parts []string
-	seenSummary := make(map[string]bool)
 	for _, e := range entries {
 		if len(parts) >= 2 && e.spills == 0 {
 			break
@@ -537,10 +516,6 @@ func diagnoseLoweredIRDir(verifier *verify.Client, cacheDir string) string {
 		if len(parts) >= 4 {
 			break
 		}
-		if seenSummary[e.line] {
-			continue
-		}
-		seenSummary[e.line] = true
 		parts = append(parts, e.line)
 	}
 	return strings.Join(parts, "\n")

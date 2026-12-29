@@ -9,7 +9,6 @@ import (
 	"testing"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
-	"github.com/err0r4eve3/kernel-agent-rsi/internal/campaign"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/kb"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/tools"
@@ -115,8 +114,6 @@ func TestRestoreParentRestoresRootAndRejectsSymlink(t *testing.T) {
 	if string(got) != baselineSrc {
 		t.Fatalf("got %q, want %q", string(got), baselineSrc)
 	}
-	// Silence unused import if ledger contract changes.
-	_ = campaign.PurposeQuick
 }
 
 func TestMACACppRedlinesAndFirstScreenKBPinning(t *testing.T) {

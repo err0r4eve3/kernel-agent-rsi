@@ -176,8 +176,7 @@ func beginLockWait(ctx context.Context, start time.Time) func(done bool) {
 	}
 }
 
-// CompletedLockWaitSpans returns all finished LockSlot wait intervals recorded on the innermost tracker of ctx.
-func CompletedLockWaitSpans(ctx context.Context) []TimeSpan {
+func innermostLockWaitTracker(ctx context.Context) *lockWaitSpanTracker {
 	if ctx == nil {
 		return nil
 	}
@@ -185,7 +184,12 @@ func CompletedLockWaitSpans(ctx context.Context) []TimeSpan {
 	if len(trackers) == 0 {
 		return nil
 	}
-	tr := trackers[len(trackers)-1]
+	return trackers[len(trackers)-1]
+}
+
+// CompletedLockWaitSpans returns all finished LockSlot wait intervals recorded on the innermost tracker of ctx.
+func CompletedLockWaitSpans(ctx context.Context) []TimeSpan {
+	tr := innermostLockWaitTracker(ctx)
 	if tr == nil {
 		return nil
 	}
@@ -197,14 +201,7 @@ func CompletedLockWaitSpans(ctx context.Context) []TimeSpan {
 
 // DrainLockWaitSpans returns completed LockSlot wait intervals not yet drained from the innermost tracker of ctx.
 func DrainLockWaitSpans(ctx context.Context) []TimeSpan {
-	if ctx == nil {
-		return nil
-	}
-	trackers, _ := ctx.Value(lockWaitTrackerKey{}).([]*lockWaitSpanTracker)
-	if len(trackers) == 0 {
-		return nil
-	}
-	tr := trackers[len(trackers)-1]
+	tr := innermostLockWaitTracker(ctx)
 	if tr == nil {
 		return nil
 	}
@@ -222,14 +219,7 @@ func DrainLockWaitSpans(ctx context.Context) []TimeSpan {
 // CurrentLockWaitSpans returns finished (undrained) plus currently in-progress LockSlot wait intervals
 // on the innermost tracker of ctx.
 func CurrentLockWaitSpans(ctx context.Context) []TimeSpan {
-	if ctx == nil {
-		return nil
-	}
-	trackers, _ := ctx.Value(lockWaitTrackerKey{}).([]*lockWaitSpanTracker)
-	if len(trackers) == 0 {
-		return nil
-	}
-	tr := trackers[len(trackers)-1]
+	tr := innermostLockWaitTracker(ctx)
 	if tr == nil {
 		return nil
 	}
@@ -250,14 +240,7 @@ func CurrentLockWaitSpans(ctx context.Context) []TimeSpan {
 // CurrentLockWaitMillis returns completed plus currently in-progress LockSlot wait time in
 // milliseconds for the innermost tracker attached to ctx.
 func CurrentLockWaitMillis(ctx context.Context) int64 {
-	if ctx == nil {
-		return 0
-	}
-	trackers, _ := ctx.Value(lockWaitTrackerKey{}).([]*lockWaitSpanTracker)
-	if len(trackers) == 0 {
-		return 0
-	}
-	tr := trackers[len(trackers)-1]
+	tr := innermostLockWaitTracker(ctx)
 	if tr == nil {
 		return 0
 	}
@@ -297,9 +280,6 @@ func NormalizeSlotToken(slot string) string {
 		} else {
 			b.WriteByte('_')
 		}
-	}
-	if b.Len() == 0 {
-		return "0"
 	}
 	return b.String()
 }

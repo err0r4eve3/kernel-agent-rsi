@@ -66,7 +66,6 @@ type ExperienceEdge struct {
 	CreatedAt      string  `json:"CreatedAt"`
 }
 
-// PlaybookBullet is one itemized ACE (ICLR 2026) delta-updated context bullet.
 func normalizeContentHash(content string) string {
 	norm := strings.Join(strings.Fields(strings.ToLower(strings.TrimSpace(content))), " ")
 	sum := sha256.Sum256([]byte(norm))

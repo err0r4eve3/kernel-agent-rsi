@@ -89,16 +89,23 @@ func LoadCorpusCatalog(datasetDir string) (CorpusCatalog, error) {
 	return cat, nil
 }
 
-// ReadCorpusRuns reads runs.jsonl from datasetDir for visibility ("public", "private", or "all"/"").
-func ReadCorpusRuns(datasetDir, visibility string) ([]CorpusRun, error) {
-	parts := resolveVisibilities(visibility)
-	var all []CorpusRun
-	for _, vis := range parts {
-		rows, err := readJSONLFile[CorpusRun](filepath.Join(datasetDir, vis, CorpusRunsFile))
+func readCorpusPartitions[T any](datasetDir, visibility, file string) ([]T, error) {
+	var all []T
+	for _, vis := range resolveVisibilities(visibility) {
+		rows, err := readJSONLFile[T](filepath.Join(datasetDir, vis, file))
 		if err != nil {
 			return nil, err
 		}
 		all = append(all, rows...)
+	}
+	return all, nil
+}
+
+// ReadCorpusRuns reads runs.jsonl from datasetDir for visibility ("public", "private", or "all"/"").
+func ReadCorpusRuns(datasetDir, visibility string) ([]CorpusRun, error) {
+	all, err := readCorpusPartitions[CorpusRun](datasetDir, visibility, CorpusRunsFile)
+	if err != nil {
+		return nil, err
 	}
 	sort.Slice(all, func(i, j int) bool { return all[i].RunID < all[j].RunID })
 	return all, nil
@@ -106,14 +113,9 @@ func ReadCorpusRuns(datasetDir, visibility string) ([]CorpusRun, error) {
 
 // ReadCorpusSteps reads steps.jsonl from datasetDir for visibility ("public", "private", or "all"/"").
 func ReadCorpusSteps(datasetDir, visibility string) ([]CorpusStep, error) {
-	parts := resolveVisibilities(visibility)
-	var all []CorpusStep
-	for _, vis := range parts {
-		rows, err := readJSONLFile[CorpusStep](filepath.Join(datasetDir, vis, CorpusStepsFile))
-		if err != nil {
-			return nil, err
-		}
-		all = append(all, rows...)
+	all, err := readCorpusPartitions[CorpusStep](datasetDir, visibility, CorpusStepsFile)
+	if err != nil {
+		return nil, err
 	}
 	sort.Slice(all, func(i, j int) bool {
 		if all[i].RunID != all[j].RunID {
@@ -129,14 +131,9 @@ func ReadCorpusSteps(datasetDir, visibility string) ([]CorpusStep, error) {
 
 // ReadCorpusMeasurements reads measurements.jsonl from datasetDir for visibility ("public", "private", or "all"/"").
 func ReadCorpusMeasurements(datasetDir, visibility string) ([]CorpusMeasurement, error) {
-	parts := resolveVisibilities(visibility)
-	var all []CorpusMeasurement
-	for _, vis := range parts {
-		rows, err := readJSONLFile[CorpusMeasurement](filepath.Join(datasetDir, vis, CorpusMeasurementsFile))
-		if err != nil {
-			return nil, err
-		}
-		all = append(all, rows...)
+	all, err := readCorpusPartitions[CorpusMeasurement](datasetDir, visibility, CorpusMeasurementsFile)
+	if err != nil {
+		return nil, err
 	}
 	sort.Slice(all, func(i, j int) bool { return all[i].MeasID < all[j].MeasID })
 	return all, nil

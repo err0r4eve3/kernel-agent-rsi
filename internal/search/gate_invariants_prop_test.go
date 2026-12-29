@@ -12,7 +12,6 @@ import (
 	"testing"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
-	"github.com/err0r4eve3/kernel-agent-rsi/internal/campaign"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/datarsi"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/funnel"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/patch"
@@ -259,73 +258,7 @@ func TestPropertyCloseGateTamperAndWriteFailureFailClosed(t *testing.T) {
 		// Write-failure triggers (bits 6 & 7) run through dedicated DB setup path.
 		if mask&0xc0 != 0 && rng.IntN(2) == 0 {
 			ctx := context.Background()
-			root := t.TempDir()
-			db, err := store.Open(store.CampaignsDBPath(root))
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := db.CreateCampaign(ctx, store.Campaign{ID: "cw", State: "active"}); err != nil {
-				t.Fatal(err)
-			}
-			if err := db.CreateCampaignContract(ctx, store.CampaignContract{
-				CampaignID: "cw", ConfigJSON: `{"optimize":{"control_path":"ref.c","cases":[1],"memory_root":"none"}}`,
-				BaselineSHA256: strings.Repeat("0", 64),
-			}); err != nil {
-				t.Fatal(err)
-			}
-			sub, _, err := db.ReserveSubmission(ctx, store.Submission{
-				CampaignID: "cw", DedupKey: "k", Purpose: store.PurposeConfirm,
-				SourceSHA256: strings.Repeat("a", 64), SourceExt: ".c", State: store.SubmissionQueued,
-			})
-			if err != nil {
-				t.Fatal(err)
-			}
-			dir := filepath.Join(root, "cw")
-			win := filepath.Join(dir, "win.c")
-			evalDir := filepath.Join(dir, "eval", "confirm-win")
-			if err := os.MkdirAll(evalDir, 0o755); err != nil {
-				t.Fatal(err)
-			}
-			base, src := strings.Repeat("0", 64), hashContent("int x;\n")
-			var pairs [][]float64
-			var env []any
-			for range 8 {
-				pairs = append(pairs, []float64{100, 80})
-				env = append(env, map[string]any{"schema": "kernel-agent-rsi-env/v1", "backend": "noop", "before_percent": 0, "after_percent": 0})
-			}
-			row := map[string]any{
-				"case": 1, "mode": "public", "timing_mode": "warm", "evidence_schema": "kernel-agent-rsi-paired/v1",
-				"control_source_sha256": base, "candidate_source_sha256": src, "correct": true, "native_preflight_passed": true,
-				"control_native_signature": "a", "candidate_native_signature": "b", "native_changed_between_preflight_and_timing": false,
-				"control_cache_dir": "x", "candidate_cache_dir": "y",
-				"schedule": funnel.BalancedOrder(8), "pairs_us": pairs,
-				"cold_protocols":        map[string]any{"control": env, "candidate": env},
-				"environment_protocols": map[string]any{"control": env, "candidate": env},
-			}
-			raw, _ := json.Marshal(map[string]any{"rows": []any{row}})
-			ev := &funnel.RetestEvidence{
-				ControlSHA256: base, CandidateSHA256: src, Mode: "public", TimingMode: "warm", PlannedPairs: 8,
-				Pairs: map[int]int{1: 8}, StopReason: "full_plan", GainPct: 20, PairedSHA256: hashContent(string(raw)),
-				Options: verify.VerdictOptions{FloorPct: 0.5, MinPairs: 3},
-			}
-			conf := ConfirmOutcome{Verdict: "CONFIRMED", Champion: "win", SourceSHA: src, GainPct: 20, SourcePath: win, Evidence: ev}
-			if err := os.WriteFile(win, []byte("int x;\n"), 0o644); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(filepath.Join(evalDir, "paired.json"), raw, 0o644); err != nil {
-				t.Fatal(err)
-			}
-			res, _ := json.Marshal(conf)
-			if _, err := db.FinishSubmission(ctx, sub.ID, store.SubmissionOutcome{State: store.SubmissionDone, ResultJSON: string(res)}); err != nil {
-				t.Fatal(err)
-			}
-			svc := &CampaignService{Root: root}
-			o := &openCampaign{Ledger: &campaign.Ledger{ID: "cw", Dir: dir, DB: db}}
-			o.contract.BaselineSHA256 = base
-			o.spec.Optimize.MemoryRoot = "none"
-			if err := o.SealFiles(ctx, win); err != nil {
-				t.Fatal(err)
-			}
+			svc, o, db := setupEightPairConfirmCampaign(t, "cw", 20, 80, nil)
 			wantTriggerErr := "boom-seal"
 			if mask&0x40 != 0 {
 				wantTriggerErr = "boom-review"

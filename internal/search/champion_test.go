@@ -9,9 +9,6 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
-// Regression for review finding P1-statistics: the best candidate was never re-tested, so a
-// lucky draw (winner's curse) became the reported champion. Here the candidate looks 20%
-// faster on the loop's inputs but is identical on the fresh confirmation inputs.
 func TestSummarizeMeasurementReasonsSurfacesForeignProcsInNoisyFriction(t *testing.T) {
 	verdicts := []verify.VerdictResult{
 		{

@@ -41,7 +41,7 @@ func TestSubmitInlineAblateHintAndIRPathResolution(t *testing.T) {
 		t.Fatalf("expected watermark throttling on immediate repeat, got %v", hints2)
 	}
 
-	// 2. Real compiled IR files in eval/shared-caches resolve into concrete diag_ir paths.
+	// 2. IR files in eval/shared-caches resolve into concrete diag_ir paths.
 	candDir := filepath.Join(dir, "eval", "shared-caches", "cache-"+candSHA[:16])
 	parentDir := filepath.Join(dir, "eval", "shared-caches", "cache-"+parentSHA[:16])
 	_ = os.MkdirAll(candDir, 0o755)
@@ -184,11 +184,11 @@ func TestDescribeTensorIncludesNonSyntheticRangeAndRule(t *testing.T) {
 
 func TestClassifySubmissionBottleneckPrioritizesSpillAndLowOccupancy(t *testing.T) {
 	dsaJSON := `{"gpu_event_us":525.0,"physical_roofline_pct":1.27,"profile":"static_ir[_dsa_scan.amdgcn]: ir(amdgcn): bound=REGISTER_OR_SRAM_SPILL ops=1901 spills=114","buckets":[{"bucket":"B0_TINY","speedup_vs_root":32.1,"physical_roofline_pct":0.04},{"bucket":"B3_LARGE","speedup_vs_root":3.1,"physical_roofline_pct":2.0}]}`
-	if b, _, _ := classifySubmissionBottleneck(dsaJSON); b != "REGISTER_OR_SRAM_SPILL" {
+	if b, _, _ := ClassifySubmissionBottleneck(dsaJSON); b != "REGISTER_OR_SRAM_SPILL" {
 		t.Fatalf("expected REGISTER_OR_SRAM_SPILL for spilled DSA profile, got %q", b)
 	}
 	cdroJSON := `{"gpu_event_us":231.1,"n_regs":233,"occupancy_cliff":"REG=233 (13 waves/CU (low occupancy cliff))","physical_roofline_pct":15.39,"buckets":[{"bucket":"B0_TINY","speedup_vs_root":18.15,"physical_roofline_pct":6.03},{"bucket":"B3_LARGE","speedup_vs_root":6.26,"physical_roofline_pct":17.9}]}`
-	if b, _, _ := classifySubmissionBottleneck(cdroJSON); b != "LOW_OCCUPANCY_UNDERUTILIZED" {
+	if b, _, _ := ClassifySubmissionBottleneck(cdroJSON); b != "LOW_OCCUPANCY_UNDERUTILIZED" {
 		t.Fatalf("expected LOW_OCCUPANCY_UNDERUTILIZED for high-VGPR low-roofline CDRO, got %q", b)
 	}
 }

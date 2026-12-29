@@ -278,9 +278,6 @@ func DiagnoseCampaignSubmissionsWithPolicy(subs []store.Submission, workloadTags
 	if ablateCount == 0 {
 		var unrewarded []string
 		for _, s := range finished {
-			if s.Purpose == "ablate" {
-				continue
-			}
 			o := parseSubOutcome(s.ResultJSON)
 			if !o.Accepted && o.Verdict != "PASS_FASTER" && o.Verdict != "GAIN" {
 				unrewarded = append(unrewarded, s.ID)

@@ -101,9 +101,6 @@ func ReadFreeMemMB() (int, error) {
 		for _, line := range strings.Split(string(vmRes.Stdout), "\n") {
 			if strings.HasPrefix(line, "Pages free:") || strings.HasPrefix(line, "Pages inactive:") {
 				parts := strings.SplitN(line, ":", 2)
-				if len(parts) != 2 {
-					continue
-				}
 				numStr := strings.TrimSuffix(strings.TrimSpace(parts[1]), ".")
 				n, err := strconv.ParseInt(numStr, 10, 64)
 				if err != nil {

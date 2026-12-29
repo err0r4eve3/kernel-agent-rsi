@@ -12,19 +12,26 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
-func TestExportRLVRPreservesNegativesAndFiltersZeroVariance(t *testing.T) {
-	c, err := verify.NewClient("")
-	if err != nil {
-		t.Fatalf("verify.NewClient: %v", err)
-	}
-	defer c.Close()
-
-	tmp := t.TempDir()
-	st, err := Open(filepath.Join(tmp, "mem"), c)
+func readRLVRByID(t *testing.T, path string) map[string]RLVRRecord {
+	t.Helper()
+	b, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
+	byID := map[string]RLVRRecord{}
+	for _, ln := range strings.Split(strings.TrimSpace(string(b)), "\n") {
+		var r RLVRRecord
+		if err := json.Unmarshal([]byte(ln), &r); err != nil {
+			t.Fatal(err)
+		}
+		byID[r.EpisodeID] = r
+	}
+	return byID
+}
+
+func TestExportRLVRPreservesNegativesAndFiltersZeroVariance(t *testing.T) {
+	tmp := t.TempDir()
+	st := openTestMemoryStore(t)
 
 	pairedGain := []byte(`{"rows":[],"verdicts":[{"case":1,"verdict":"GAIN","mean_reduction_pct":12.0}]}`)
 	_, _ = st.AppendEpisode(EpisodeInput{
@@ -81,18 +88,8 @@ func TestExportRLVRPreservesNegativesAndFiltersZeroVariance(t *testing.T) {
 }
 
 func TestExportRLVRBestStepAntiLeakageAndProfilerDiag(t *testing.T) {
-	c, err := verify.NewClient("")
-	if err != nil {
-		t.Fatalf("verify.NewClient: %v", err)
-	}
-	defer c.Close()
-
 	tmp := t.TempDir()
-	st, err := Open(filepath.Join(tmp, "mem"), c)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer st.Close()
+	st := openTestMemoryStore(t)
 
 	fakeKey := "sk-" + "abcdefghijklmnopqrstuvwxyz012345"
 	_, _ = st.AppendEpisode(EpisodeInput{
@@ -186,16 +183,7 @@ func TestExportRLVRBestStepAntiLeakageAndProfilerDiag(t *testing.T) {
 
 func TestExportRLVRMilestoneScheduleAndStepDiscount(t *testing.T) {
 	dir := t.TempDir()
-	c, err := verify.NewClient("")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { c.Close() })
-	st, err := Open(dir, c)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { st.Close() })
+	st := openTestMemoryStore(t)
 
 	appendWithPaired := func(id, parent, verdict string, redPct float64) {
 		t.Helper()
@@ -230,15 +218,7 @@ func TestExportRLVRMilestoneScheduleAndStepDiscount(t *testing.T) {
 	if sum.Exported != 6 {
 		t.Fatalf("expected 6 exported rows, got %+v", sum)
 	}
-	byID := map[string]RLVRRecord{}
-	b, _ := os.ReadFile(out)
-	for _, ln := range strings.Split(strings.TrimSpace(string(b)), "\n") {
-		var r RLVRRecord
-		if err := json.Unmarshal([]byte(ln), &r); err != nil {
-			t.Fatal(err)
-		}
-		byID[r.EpisodeID] = r
-	}
+	byID := readRLVRByID(t, out)
 	if byID["ep-hack"].MilestoneStage != "rejected_anti_hack" || byID["ep-hack"].Reward != -1.0 {
 		t.Fatalf("unexpected hack row: %+v", byID["ep-hack"])
 	}
@@ -263,15 +243,7 @@ func TestExportRLVRMilestoneScheduleAndStepDiscount(t *testing.T) {
 	if _, err := st.ExportRLVR(RLVRExportOptions{OutPath: outDefault}); err != nil {
 		t.Fatal(err)
 	}
-	byDefault := map[string]RLVRRecord{}
-	bd, _ := os.ReadFile(outDefault)
-	for _, ln := range strings.Split(strings.TrimSpace(string(bd)), "\n") {
-		var r RLVRRecord
-		if err := json.Unmarshal([]byte(ln), &r); err != nil {
-			t.Fatal(err)
-		}
-		byDefault[r.EpisodeID] = r
-	}
+	byDefault := readRLVRByID(t, outDefault)
 	if byDefault["ep-base"].MilestoneStage != "beat_baseline" || byDefault["ep-base"].Reward != 0.6 {
 		t.Fatalf("expected default schedule to use milestone beat_baseline, got %+v", byDefault["ep-base"])
 	}

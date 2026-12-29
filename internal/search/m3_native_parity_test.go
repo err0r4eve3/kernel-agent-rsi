@@ -168,11 +168,6 @@ func TestInspectOncePersistsSchedulerJobReceipt(t *testing.T) {
 	}
 	defer db.Close()
 
-	exe, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = exe
 	cfg := OptimizeConfig{
 		Cases:         []int{1, 2},
 		DeviceIndices: []int{991},

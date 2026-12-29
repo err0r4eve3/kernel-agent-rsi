@@ -73,8 +73,7 @@ func RatchetOnlyOptions(rsiDir string) SearchOptions {
 	return SearchOptions{ExcludeCardIDs: evicted, RatchetMultipliers: mults}
 }
 
-// FormatIndexCatalog renders a strictly byte-bounded single-line index catalog of hits.
-
+// TaskName returns the operator that a baseline file implements: its file name, or its directory when
 // the file has a generic name.
 func TaskName(controlPath string) string {
 	base := strings.ToLower(filepath.Base(controlPath))

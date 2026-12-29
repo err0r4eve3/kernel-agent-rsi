@@ -11,13 +11,13 @@ const (
 	SoftFusedEchoBytes = 1600
 	// SoftFusedEchoRatio is the minimum unchanged-line fraction paired with SoftFusedEchoBytes to warn.
 	SoftFusedEchoRatio = 0.60
-	// HardFusedEchoBytes rejects gratuitous whole-file echoes inside inline edits/patch on non-root parents.
+	// HardFusedEchoBytes triggers a PatchEconomy warning on gratuitous whole-file echoes inside inline edits/patch on non-root parents.
 	HardFusedEchoBytes = 10000
-	// HardFusedCoverageRatio rejects inline edits spanning nearly an entire non-root file with mostly unchanged echo.
+	// HardFusedCoverageRatio triggers a PatchEconomy warning when inline edits span nearly an entire non-root file with mostly unchanged echo.
 	HardFusedCoverageRatio = 0.85
-	// HardFusedEchoRatio is the unchanged-line fraction threshold for HardFusedCoverageRatio / HardFusedEchoBytes rejection.
+	// HardFusedEchoRatio is the unchanged-line fraction threshold for HardFusedCoverageRatio / HardFusedEchoBytes warnings.
 	HardFusedEchoRatio = 0.70
-	// MinParentBytesForCoverageReject prevents rejecting tiny helper snippets or short reference files.
+	// MinParentBytesForCoverageReject prevents coverage warnings on tiny helper snippets or short reference files.
 	MinParentBytesForCoverageReject = 2400
 )
 

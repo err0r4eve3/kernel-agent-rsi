@@ -375,7 +375,7 @@ func (r *optimizeRun) measureDraft(lctx context.Context, p, src string, cases []
 	}
 	equivKey := func(s string) string {
 		if strings.EqualFold(r.ext, ".py") {
-			return CanonicalPythonKernelEquivHash(s)
+			return patch.CanonicalTritonEquivHash(s)
 		}
 		return patch.CanonicalCodeHash(s)
 	}
@@ -448,7 +448,8 @@ func (r *optimizeRun) canProfile() bool {
 	return len(r.effectiveProfileCmd()) > 0 || r.cfg.T1Resident != nil || strings.TrimSpace(r.cfg.ProfilerBackend) != ""
 }
 
-// selectHotspotCases orders up to two representative cases with the primary bottleneck case FIRST
+// selectHotspotCases orders up to three representative cases (two when len(cases) < 6, plus a
+// median-latency bucket case when len(cases) >= 6) with the primary bottleneck case FIRST
 // (highest excess latency over roofline floor, highest headroom, or slowest measured latency) so
 // single-case vendor PMU profilers always inspect the true bottleneck shape first.
 func (r *optimizeRun) selectHotspotCases(caseLats map[int]float64) []int {

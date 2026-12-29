@@ -3,6 +3,7 @@ package funnel
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"math"
 	"os"
 	"strings"
@@ -57,14 +58,7 @@ func cfgFloat(cfg map[string]any, key string, def float64) float64 {
 }
 
 func cloneCfg(cfg map[string]any) map[string]any {
-	if cfg == nil {
-		return nil
-	}
-	out := make(map[string]any, len(cfg)+1)
-	for k, v := range cfg {
-		out[k] = v
-	}
-	return out
+	return maps.Clone(cfg)
 }
 
 // oracleLimits are the loosest tolerances that a harness-written oracle file can ask for
@@ -536,9 +530,5 @@ func joinReasons(r []string) string {
 	if len(r) == 0 {
 		return "no reason given"
 	}
-	s := r[0]
-	for _, x := range r[1:] {
-		s += "; " + x
-	}
-	return s
+	return strings.Join(r, "; ")
 }

@@ -40,14 +40,14 @@ func (b *bundleEpisodeBatch) append(ctx context.Context, s *Store, episodes []bu
 	}
 	seen := make(map[string]bool, len(existing))
 	for _, e := range existing {
-		seen[safeID(e.ID)] = true
+		seen[SafeID(e.ID)] = true
 	}
 	for _, ep := range episodes {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		id := strings.TrimSpace(ep.ID)
-		if id == "" || seen[safeID(id)] {
+		if id == "" || seen[SafeID(id)] {
 			rep.SkippedEpisodes++
 			continue
 		}
@@ -66,7 +66,7 @@ func (b *bundleEpisodeBatch) append(ctx context.Context, s *Store, episodes []bu
 		}); err != nil {
 			return err
 		}
-		seen[safeID(id)] = true
+		seen[SafeID(id)] = true
 		rep.ImportedEpisodes++
 	}
 	return nil

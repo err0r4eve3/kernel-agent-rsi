@@ -3,6 +3,7 @@ package profiler
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -268,14 +269,7 @@ func TestMcProfilerAndMcTracerCLIAndDutyGuard(t *testing.T) {
 		t.Fatalf("must not emit --single-pass by default: %v", argv)
 	}
 	for _, want := range []string{"--config", "--kernelnames", "flash_mla_decode", "--counts", "1", "--output", "/tmp/out", "--cmdline", "./bench --arg 'hello world'"} {
-		found := false
-		for _, a := range argv {
-			if a == want {
-				found = true
-				break
-			}
-		}
-		if !found {
+		if !slices.Contains(argv, want) {
 			t.Fatalf("missing %q in mcProfiler argv: %v", want, argv)
 		}
 	}

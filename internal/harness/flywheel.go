@@ -93,11 +93,12 @@ func RunFlywheelCycle(ctx context.Context, db *store.DB, cfg FlywheelConfig) (Fl
 	}
 
 	// Stage 1: Data RSI Ingest + Online Curation.
-	if ir, err := datarsi.IngestCampaignLedger(ctx, db, cfg.CampaignDir, datarsi.IngestOptions{
+	ingestOpts := datarsi.IngestOptions{
 		CampaignID:    cfg.CampaignID,
 		ArchTag:       cfg.ArchTag,
 		OracleVersion: cfg.OracleVersion,
-	}); err != nil {
+	}
+	if ir, err := datarsi.IngestCampaignLedger(ctx, db, cfg.CampaignDir, ingestOpts); err != nil {
 		return rep, fmt.Errorf("ingest campaign ledger: %w", err)
 	} else if ir.TotalIngested > 0 || ir.ClustersUpdated > 0 || cfg.CampaignDir != "" {
 		rep.IngestReports = append(rep.IngestReports, ir)
@@ -107,11 +108,7 @@ func RunFlywheelCycle(ctx context.Context, db *store.DB, cfg FlywheelConfig) (Fl
 		if err != nil {
 			return rep, fmt.Errorf("open memory root: %w", err)
 		}
-		ir, err := datarsi.IngestMemoryStore(ctx, db, st, datarsi.IngestOptions{
-			CampaignID:    cfg.CampaignID,
-			ArchTag:       cfg.ArchTag,
-			OracleVersion: cfg.OracleVersion,
-		})
+		ir, err := datarsi.IngestMemoryStore(ctx, db, st, ingestOpts)
 		_ = st.Close()
 		if err != nil {
 			return rep, fmt.Errorf("ingest memory store: %w", err)
@@ -119,11 +116,7 @@ func RunFlywheelCycle(ctx context.Context, db *store.DB, cfg FlywheelConfig) (Fl
 		rep.IngestReports = append(rep.IngestReports, ir)
 	}
 	for _, sp := range cfg.SummaryPaths {
-		ir, err := datarsi.IngestOptimizeSummary(ctx, db, sp, datarsi.IngestOptions{
-			CampaignID:    cfg.CampaignID,
-			ArchTag:       cfg.ArchTag,
-			OracleVersion: cfg.OracleVersion,
-		})
+		ir, err := datarsi.IngestOptimizeSummary(ctx, db, sp, ingestOpts)
 		if err != nil {
 			return rep, fmt.Errorf("ingest summary %q: %w", sp, err)
 		}
@@ -193,17 +186,14 @@ func RunFlywheelCycle(ctx context.Context, db *store.DB, cfg FlywheelConfig) (Fl
 		LintPolicyPath:       cfg.LintPolicyPath,
 		RequireNoHarnessFail: true,
 	}
-	hasRealStageBC := false
 	if cfg.ShadowConfig != nil {
 		hrCfg.EvaluateArmMetrics = NewShadowCampaignEvaluator(*cfg.ShadowConfig)
 		hrCfg.EnforceCostGate = true
-		hasRealStageBC = true
 	} else if strings.TrimSpace(cfg.EvalCmd) != "" {
 		hrCfg.EvaluateArmMetrics = NewCommandArmEvaluator(cfg.EvalCmd, cfg.EvalTimeout)
 		hrCfg.EnforceCostGate = true
-		hasRealStageBC = true
 	}
-	if !hasRealStageBC && !allCorpusTasks(cfg.HarnessTasks) {
+	if hrCfg.EvaluateArmMetrics == nil && !allCorpusTasks(cfg.HarnessTasks) {
 		rep.HarnessRSI = HarnessRSIGateReceipt{
 			Schema:       "karsi-harness-rsi-gate/v1",
 			VersionID:    cfg.RunID,

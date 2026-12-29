@@ -150,7 +150,6 @@ type tuner struct {
 
 	mu       sync.Mutex // guards the counters in rep while several GPUs screen in parallel
 	rep      TuneReport
-	screened []TuneTrial
 	bestGain float64
 }
 
@@ -324,7 +323,6 @@ func (t *tuner) record(tr TuneTrial) bool {
 		t.rep.TrialsRun++
 	}
 	t.rep.Trials = append(t.rep.Trials, tr)
-	t.screened = append(t.screened, tr)
 	if best := tr.Passed && tr.SpeedupPct > t.bestGain; !best {
 		return false
 	}
@@ -356,7 +354,7 @@ func (t *tuner) promoteWinners() error {
 	}
 	var cands []TuneTrial
 	seen := make(map[string]bool)
-	for _, tr := range t.screened {
+	for _, tr := range t.rep.Trials {
 		if tr.Pruned || !tr.Passed {
 			continue
 		}

@@ -87,9 +87,6 @@ func (s *Store) SetPolicy(p Policy) error {
 func (s *Store) DreamOnlyNotes() bool {
 	p, err := s.Policy()
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return false
-		}
 		return true
 	}
 	return p.DreamOnlyNotes()

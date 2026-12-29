@@ -111,7 +111,7 @@ func TestRuleEvolutionAndRollback(t *testing.T) {
 	if err := RollbackVerifierRules(stateDir, "r-ok"); err != nil {
 		t.Fatalf("RollbackVerifierRules: %v", err)
 	}
-	if _, err := os.Stat(VerifierRulesPath(stateDir)); !os.IsNotExist(err) {
+	if _, err := os.Stat(store.VerifierRulesPathInDir(stateDir)); !os.IsNotExist(err) {
 		t.Fatalf("expected verifier_rules.json removed by rollback, err=%v", err)
 	}
 }

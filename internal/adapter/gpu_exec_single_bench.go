@@ -3,8 +3,8 @@ package adapter
 import (
 	"encoding/json"
 	"errors"
-	"fmt"
 	"strconv"
+	"strings"
 )
 
 var errCandidateBenchOOM = errors.New("candidate benchmark OOM")
@@ -71,21 +71,12 @@ func (r *singleRun) measure() error {
 
 // runBench runs one bench subprocess and adopts its native signature if none is known yet.
 func (r *singleRun) runBench(tmpl []string, vars map[string]string) (benchOutput, error) {
-	bOut, bErr, err := r.runStep(tmpl, vars)
+	bOut, err := r.runBenchStep("bench_cmd", tmpl, vars)
 	if err != nil {
-		diag := stepDiag(bErr, bOut, err)
-		bStage := classifyCheckErrorStage(diag)
-		if bStage == infraStage {
-			return benchOutput{}, infraf("bench_cmd OOM: %s", diag)
+		if errors.Is(err, errCandidateBenchOOM) {
+			r.checkStderr = strings.TrimPrefix(err.Error(), errCandidateBenchOOM.Error()+": ")
 		}
-		if bStage == "candidate_oom" && !r.fatal(err) {
-			r.checkStderr = diag
-			return benchOutput{}, fmt.Errorf("%w: %s", errCandidateBenchOOM, diag)
-		}
-		return benchOutput{}, fmt.Errorf("bench_cmd failed: %w (stderr=%s)", err, tailDiag(bErr))
-	}
-	if r.truncated {
-		return benchOutput{}, fmt.Errorf("bench_cmd stdout exceeds the capture limit")
+		return benchOutput{}, err
 	}
 	parsed, perr := parseBenchOutput(bOut)
 	if perr != nil {

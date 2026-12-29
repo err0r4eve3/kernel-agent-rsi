@@ -4,22 +4,10 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
-
-	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
 func TestClosedIndexAndMixedEffects(t *testing.T) {
-	c, err := verify.NewClient("")
-	if err != nil {
-		t.Fatalf("verify.NewClient: %v", err)
-	}
-	defer c.Close()
-
-	st, err := Open(filepath.Join(t.TempDir(), "mem"), c)
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
-	defer st.Close()
+	st := openTestMemoryStore(t)
 
 	if _, err := st.AppendEpisode(EpisodeInput{
 		ID: "ep-inc", Kind: "experiment", Cases: []string{"6"}, Family: "load-width", Verdict: "INCONCLUSIVE", Summary: "underpowered",
@@ -91,16 +79,7 @@ func TestClosedIndexAndMixedEffects(t *testing.T) {
 }
 
 func TestRefutationIsBoundToItsParent(t *testing.T) {
-	c, err := verify.NewClient("")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer c.Close()
-	st, err := Open(filepath.Join(t.TempDir(), "mem"), c)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer st.Close()
+	st := openTestMemoryStore(t)
 	for _, ep := range []EpisodeInput{
 		{ID: "bound", Kind: "experiment", Cases: []string{"1"}, Family: "tiling", Verdict: "INCORRECT", Summary: "x", Metadata: map[string]string{MetaParentSHA256: "aaa"}},
 		{ID: "legacy", Kind: "experiment", Cases: []string{"1"}, Family: "fusion", Verdict: "REGRESSION", Summary: "x"},

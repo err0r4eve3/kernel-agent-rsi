@@ -151,7 +151,6 @@ func TestTieredFunnelT0T1CacheEarlyStopAndT2(t *testing.T) {
 		t.Fatalf("expected 3 baseline cache hits and 0 misses, got %+v", r2.PromotionStats)
 	}
 
-	// Verify VERDICT.md was generated for T2 run 1.
 	verdictMD := filepath.Join(tmp, "out1", "VERDICT.md")
 	if b, err := os.ReadFile(verdictMD); err != nil || len(b) == 0 {
 		t.Fatalf("expected non-empty VERDICT.md at %s, err=%v", verdictMD, err)

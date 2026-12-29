@@ -49,9 +49,6 @@ func GroundHotspots(sourcePath, bottleneck, profileText string, maxSpans int) ([
 		return nil, err
 	}
 	lines := strings.Split(string(raw), "\n")
-	if len(lines) == 0 {
-		return nil, nil
-	}
 	absPath, absErr := filepath.Abs(sourcePath)
 	if absErr != nil {
 		absPath = filepath.Clean(sourcePath)

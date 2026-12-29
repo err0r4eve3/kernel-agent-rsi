@@ -174,6 +174,10 @@ func (o *openCampaign) observeSubmission(ctx context.Context, s store.Submission
 		fmt.Fprintf(os.Stderr, "campaign %s: frictions were not checked: %v\n", o.ID, err)
 		return ""
 	}
+	return o.observeSubmissionWithSubs(ctx, subs, s)
+}
+
+func (o *openCampaign) observeSubmissionWithSubs(ctx context.Context, subs []store.Submission, s store.Submission) string {
 	ask := ""
 	for _, f := range submissionFrictions(subs, s) {
 		rec, counted, err := o.DB.RecordFriction(ctx, f)
@@ -194,7 +198,7 @@ func (o *openCampaign) observeAll(ctx context.Context) {
 		return
 	}
 	for _, s := range subs {
-		o.observeSubmission(ctx, s)
+		o.observeSubmissionWithSubs(ctx, subs, s)
 	}
 }
 

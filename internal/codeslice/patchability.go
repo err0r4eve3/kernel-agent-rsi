@@ -30,11 +30,7 @@ var generatedCacheMarkers = []string{
 	"__pycache__",
 }
 
-var editableSourceExts = map[string]bool{
-	".cu": true, ".cuh": true, ".hip": true, ".maca": true,
-	".c": true, ".cc": true, ".cpp": true, ".cxx": true,
-	".h": true, ".hpp": true, ".hh": true, ".py": true,
-}
+var editableSourceExts = supportedExts
 
 // ClassifyPatchability applies a filesystem-free gate to rule out precompiled
 // vendor assembly or compiler-generated kernels across ROCm, CUDA, and MACA.

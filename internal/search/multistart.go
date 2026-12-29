@@ -637,9 +637,6 @@ func (s *CampaignService) PrepareMultiStart(ctx context.Context, campaignSpecArg
 		cpTotal := total
 		totalSubsPtr = &cpTotal
 		s1 := max(int64(1), total/2)
-		if total >= 8 && s1 < 4 {
-			s1 = 4
-		}
 		stage1SubsPtr = &s1
 	}
 	var stage1GPUPtr, totalGPUPtr *int64

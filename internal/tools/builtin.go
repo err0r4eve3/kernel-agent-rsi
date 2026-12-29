@@ -49,7 +49,6 @@ type BuiltinConfig struct {
 func NewBuiltinRegistry(cfg BuiltinConfig) *Registry {
 	reg := NewRegistry()
 
-	// 1. lint_and_check_patch — single most valuable tool for weak models.
 	reg.Register(ToolDef{
 		Name:        "lint_and_check_patch",
 		Description: "Apply SEARCH/REPLACE edits, hashline_edits, param_overrides, or full-file candidate_source (when allowed) in memory, verify protected regions and delimiter balance, and run karsi-verify lint kernel.",
@@ -150,7 +149,6 @@ func NewBuiltinRegistry(cfg BuiltinConfig) *Registry {
 		return res.ToolSummary(), nil
 	})
 
-	// 1b. read_hashlines — compact content-hash-anchored source reader for weak models.
 	const maxReadHashlines = 120
 	reg.Register(ToolDef{
 		Name:        "read_hashlines",

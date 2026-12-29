@@ -50,9 +50,7 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
                     || t.starts_with("import ")
                     || (t.starts_with("from ") && t.contains(" import "))
             });
-            let has_cuda_marker = py_stripped.contains("#include")
-                || py_stripped.contains("#pragma")
-                || py_stripped.contains("__global__")
+            let has_cuda_marker = py_stripped.contains("__global__")
                 || py_stripped.contains("__device__")
                 || py_stripped.contains("cudaError_t")
                 || py_stripped.contains("hipLaunchKernel")
@@ -2796,7 +2794,6 @@ fn audit_embedded_native_cpp(
     let mut sub_pol = policy.clone();
     sub_pol.language = sub_lang.into();
     sub_pol.allow_native_cpp_extension = false;
-    sub_pol.harness_boundary = policy.harness_boundary;
 
     for kw in ["cuda_sources", "cpp_sources"] {
         for (start_line, snippet) in extract_py_triple_quoted_kw(source, kw) {

@@ -100,16 +100,6 @@ def _is_triton_jit_decorator(dec: ast.AST) -> bool:
     return name in ("triton.jit", "jit", "triton.autotune", "autotune")
 
 
-def _is_constexpr_expr(node: ast.AST | None) -> bool:
-    if node is None:
-        return False
-    if isinstance(node, ast.Call):
-        fn = _dotted_name(node.func)
-        if fn in ("tl.constexpr", "triton.language.constexpr", "constexpr"):
-            return True
-    return False
-
-
 def _is_constexpr_ann(ann: ast.AST | None) -> bool:
     if ann is None:
         return False
@@ -199,8 +189,6 @@ def _extract_module_non_constexpr_scalars(tree: ast.Module) -> dict[str, int]:
     scalars: dict[str, int] = {}
     for stmt in tree.body:
         if isinstance(stmt, ast.Assign):
-            if _is_constexpr_expr(stmt.value):
-                continue
             if not isinstance(stmt.value, (ast.Constant, ast.UnaryOp)):
                 continue
             if isinstance(stmt.value, ast.Constant) and not isinstance(stmt.value.value, (int, float, bool)):
@@ -215,7 +203,7 @@ def _extract_module_non_constexpr_scalars(tree: ast.Module) -> dict[str, int]:
                 if isinstance(tgt, ast.Name) and tgt.id.isupper() or (isinstance(tgt, ast.Name) and tgt.id.startswith("_")):
                     scalars[tgt.id] = stmt.lineno
         elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
-            if _is_constexpr_ann(stmt.annotation) or _is_constexpr_expr(stmt.value):
+            if _is_constexpr_ann(stmt.annotation):
                 continue
             if isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, (int, float, bool)):
                 scalars[stmt.target.id] = stmt.lineno

@@ -193,20 +193,7 @@ func ReviewClaim(ctx context.Context, db *store.DB, req ClaimReviewRequest) (Rev
 			}
 			dec.WeightedGeomeanDeltaPct = &totalDelta
 			if req.Protocol.MaxCellRegressionPct == nil || dec.WorstCellDeltaPct == nil || *dec.WorstCellDeltaPct >= -(*req.Protocol.MaxCellRegressionPct)-fpEps {
-				switch {
-				case totalDelta >= req.Protocol.MinWinPct-fpEps:
-					dec.Verdict = VerdictWin
-					dec.Reason = fmt.Sprintf("weighted total_time +%.2f%% >= min_win_pct %.2f%%", totalDelta, req.Protocol.MinWinPct)
-				case totalDelta > req.Protocol.NoiseFloorPct+fpEps:
-					dec.Verdict = VerdictViable
-					dec.Reason = fmt.Sprintf("weighted total_time +%.2f%% above noise %.2f%% but below win %.2f%%", totalDelta, req.Protocol.NoiseFloorPct, req.Protocol.MinWinPct)
-				case totalDelta < -req.Protocol.NoiseFloorPct-fpEps:
-					dec.Verdict = VerdictLoss
-					dec.Reason = fmt.Sprintf("weighted total_time %.2f%% regressed beyond noise floor -%.2f%%", totalDelta, req.Protocol.NoiseFloorPct)
-				default:
-					dec.Verdict = VerdictNeutral
-					dec.Reason = fmt.Sprintf("weighted total_time delta %.2f%% within noise floor ±%.2f%%", totalDelta, req.Protocol.NoiseFloorPct)
-				}
+				dec.Verdict, dec.Reason = classifyDelta("weighted total_time", totalDelta, req.Protocol)
 			}
 		}
 	}

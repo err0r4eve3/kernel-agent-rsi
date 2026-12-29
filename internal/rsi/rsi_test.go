@@ -2,6 +2,7 @@ package rsi
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -10,7 +11,6 @@ import (
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
-	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
 func TestEnforcerRegistryMonotonicAndEscalation(t *testing.T) {
@@ -44,17 +44,7 @@ func TestEnforcerRegistryMonotonicAndEscalation(t *testing.T) {
 }
 
 func TestDreamGateApplyAndRollback(t *testing.T) {
-	client, err := verify.NewClient("")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer client.Close()
-
-	st, err := memory.Open(t.TempDir(), client)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer st.Close()
+	st := newEvidenceStore(t)
 
 	if _, err := st.AppendEpisode(memory.EpisodeInput{
 		ID:      "ep-vec4",
@@ -142,17 +132,7 @@ func TestDreamGateApplyAndRollback(t *testing.T) {
 }
 
 func TestApplyRejectsUnapprovedStagedFileWithoutBackup(t *testing.T) {
-	client, err := verify.NewClient("")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer client.Close()
-
-	st, err := memory.Open(t.TempDir(), client)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer st.Close()
+	st := newEvidenceStore(t)
 
 	runID := "run-empty-hashes"
 	stagingDir := filepath.Join(st.Root, "staging", runID)
@@ -193,6 +173,18 @@ var enforcerPathPrefixes = []string{
 	"scripts/", "docs/", "internal/", "cmd/", "crates/", "skills/", "examples/",
 }
 
+func isEnforcerPathRef(tok string) bool {
+	if tok == "Makefile" {
+		return true
+	}
+	for _, pfx := range enforcerPathPrefixes {
+		if strings.HasPrefix(tok, pfx) {
+			return true
+		}
+	}
+	return false
+}
+
 func checkEnforcerRefs(root string, entries []EnforcerEntry) []string {
 	var missing []string
 	var testCorpus string
@@ -223,16 +215,7 @@ func checkEnforcerRefs(root string, entries []EnforcerEntry) []string {
 	for _, e := range entries {
 		for _, tok := range strings.Fields(e.Enforcer) {
 			tok = strings.Trim(tok, "(),;:")
-			isRef := tok == "Makefile"
-			if !isRef {
-				for _, pfx := range enforcerPathPrefixes {
-					if strings.HasPrefix(tok, pfx) {
-						isRef = true
-						break
-					}
-				}
-			}
-			if !isRef {
+			if !isEnforcerPathRef(tok) {
 				continue
 			}
 			matches, err := filepath.Glob(filepath.Join(root, tok))
@@ -242,16 +225,7 @@ func checkEnforcerRefs(root string, entries []EnforcerEntry) []string {
 		}
 		if rf := strings.TrimSpace(e.RegressionFixture); rf != "" {
 			first := strings.Fields(rf)[0]
-			isPath := first == "Makefile"
-			if !isPath {
-				for _, pfx := range enforcerPathPrefixes {
-					if strings.HasPrefix(first, pfx) {
-						isPath = true
-						break
-					}
-				}
-			}
-			if isPath {
+			if isEnforcerPathRef(first) {
 				if matches, err := filepath.Glob(filepath.Join(root, first)); err != nil || len(matches) == 0 {
 					missing = append(missing, e.RuleID+": regression fixture path "+first)
 				}
@@ -529,17 +503,7 @@ func TestReconcileToolchainLineage(t *testing.T) {
 }
 
 func TestBuildAutoReplayCasesAndRunGate(t *testing.T) {
-	dir := t.TempDir()
-	vc, err := verify.NewClient("")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer vc.Close()
-	st, err := memory.Open(dir, vc)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer st.Close()
+	st := newEvidenceStore(t)
 
 	_, _ = st.AppendEpisode(memory.EpisodeInput{
 		ID: "ep-gain-1", Kind: "experiment", Family: "tiling_smem", Verdict: "GAIN",
@@ -633,19 +597,9 @@ func TestEvaluateCandidateCardPAIRVRealizationAndFalseDepGates(t *testing.T) {
 }
 
 func TestDreamArchIsolationAndGateBlocksCrossArchBleed(t *testing.T) {
-	dir := t.TempDir()
-	vc, err := verify.NewClient("")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer vc.Close()
-	st, err := memory.Open(dir, vc)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer st.Close()
+	st := newEvidenceStore(t)
 
-	_, err = st.AppendEpisode(memory.EpisodeInput{
+	_, err := st.AppendEpisode(memory.EpisodeInput{
 		ID: "ep-gfx1100-1", Kind: "experiment", Family: "tiling_smem", Verdict: "GAIN",
 		Summary: "Tile 64x64 cut latency 20%", Metadata: map[string]string{"arch": "gfx1100"},
 	})
@@ -737,23 +691,12 @@ func TestDreamArchIsolationAndGateBlocksCrossArchBleed(t *testing.T) {
 }
 
 func TestDeterministicSynthesizerNewestFirstAndOmissionBoundary(t *testing.T) {
-	dir := t.TempDir()
-	vc, err := verify.NewClient("")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer vc.Close()
-	st, err := memory.Open(dir, vc)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer st.Close()
+	st := newEvidenceStore(t)
 
 	for i := 1; i <= 11; i++ {
-		id := "ep-lw-" + strings.Repeat("0", 2-len(itoa(i))) + itoa(i)
 		if _, err := st.AppendEpisode(memory.EpisodeInput{
-			ID: id, Kind: "experiment", Family: "load_width", Verdict: "GAIN",
-			Summary: "Vectorized load variant " + itoa(i), Metadata: map[string]string{"arch": "gfx1100"},
+			ID: fmt.Sprintf("ep-lw-%02d", i), Kind: "experiment", Family: "load_width", Verdict: "GAIN",
+			Summary: fmt.Sprintf("Vectorized load variant %d", i), Metadata: map[string]string{"arch": "gfx1100"},
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -810,18 +753,4 @@ func TestDeterministicSynthesizerNewestFirstAndOmissionBoundary(t *testing.T) {
 	if !strings.Contains(body, "Scope: directional summary only") {
 		t.Fatalf("expected explicit scope boundary in body:\n%s", body)
 	}
-}
-
-func itoa(n int) string {
-	if n == 0 {
-		return "0"
-	}
-	var buf [12]byte
-	i := len(buf)
-	for n > 0 {
-		i--
-		buf[i] = byte('0' + n%10)
-		n /= 10
-	}
-	return string(buf[i:])
 }

@@ -278,10 +278,9 @@ func parseListValue(raw string) []string {
 func parseMarkdownCard(path, text string) Card {
 	base := strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))
 	card := Card{
-		ID:      base,
-		Title:   base,
-		Path:    path,
-		Content: text,
+		ID:    base,
+		Title: base,
+		Path:  path,
 	}
 	body := text
 	if strings.HasPrefix(text, "---\n") {

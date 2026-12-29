@@ -1004,7 +1004,6 @@ func (g *Gateway) route(r *http.Request) (*EgressRule, *url.URL, string, int, st
 		}
 		defURL = u
 	}
-	hasExplicitLogical := logical != ""
 	if logical == "" {
 		if defURL == nil {
 			return nil, nil, "", http.StatusForbidden, "no upstream specified"
@@ -1016,7 +1015,6 @@ func (g *Gateway) route(r *http.Request) (*EgressRule, *url.URL, string, int, st
 			}
 		}
 	}
-	_ = hasExplicitLogical
 	rule := g.matchRule(logical)
 	if rule == nil {
 		return nil, nil, logical, http.StatusForbidden, "host not in gateway allowlist"
@@ -1098,8 +1096,7 @@ func isTransientPreHeaderErr(err error) bool {
 	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 		return true
 	}
-	return strings.Contains(low, "unexpected eof") ||
-		strings.Contains(low, "eof") ||
+	return strings.Contains(low, "eof") ||
 		strings.Contains(low, "connection reset") ||
 		strings.Contains(low, "broken pipe") ||
 		strings.Contains(low, "server closed idle connection") ||

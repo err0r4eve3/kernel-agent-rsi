@@ -6,6 +6,14 @@ use std::io::{BufRead, Write};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+fn default_alpha() -> f64 {
+    0.10
+}
+
+fn default_delta() -> f64 {
+    0.05
+}
+
 use crate::diag::{
     amdahl_rank, diagnose_lowered_ir, diagnose_numerical_failure, diff_compiler_resources,
     diff_lowered_ir, parse_compiler_diag, parse_ptxas_output, parse_sanitizer_output,
@@ -389,9 +397,6 @@ fn handle_op(op: &str, payload: Value) -> Result<Value, String> {
                 #[serde(default = "default_seed")]
                 seed: u64,
             }
-            fn default_alpha() -> f64 {
-                0.10
-            }
             fn default_true() -> bool {
                 true
             }
@@ -427,12 +432,6 @@ fn handle_op(op: &str, payload: Value) -> Result<Value, String> {
                 max_bet_alarm: f64,
                 #[serde(default = "default_cert")]
                 max_bet_cert: f64,
-            }
-            fn default_alpha() -> f64 {
-                0.10
-            }
-            fn default_delta() -> f64 {
-                0.05
             }
             fn default_one() -> f64 {
                 1.0
@@ -477,9 +476,6 @@ fn handle_op(op: &str, payload: Value) -> Result<Value, String> {
             }
             fn default_k_min() -> usize {
                 3
-            }
-            fn default_delta() -> f64 {
-                0.05
             }
             fn default_rule() -> String {
                 "t".into()

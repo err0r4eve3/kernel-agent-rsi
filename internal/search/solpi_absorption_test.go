@@ -3,6 +3,7 @@ package search
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,29 +16,19 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
-func TestCampaignSubmitActionFusionTeamDeltaAndRouteState(t *testing.T) {
-	if os.Getenv("KARSI_VERIFY_BIN") == "" {
-		if absV, err := filepath.Abs("../../target/release/karsi-verify"); err == nil {
-			t.Setenv("KARSI_VERIFY_BIN", absV)
-		}
-	}
-	ctx := context.Background()
-	dir := t.TempDir()
-	root := filepath.Join(dir, "karsi-root")
-	devIdx := 2600 + int(lifecycleDevice.Add(1))
-
+func writeLatencyShellAdapterSpec(t *testing.T, dir, compileFailMsg, inspectJSON string) (string, string) {
+	t.Helper()
 	harnessSh := filepath.Join(dir, "harness.sh")
-	script := `#!/bin/sh
-src="$2"
-case "$1" in
-compile)
-  if grep -q BROKEN_COMPILE "$src"; then echo "compile error: syntax" >&2; exit 1; fi
-  cp "$src" "$3" ;;
-check) exit 0 ;;
-bench) sed -n 's/.*latency_us = \([0-9]*\).*/[\1.0, \1.0, \1.0, \1.0]/p' "$src" ;;
-inspect) echo '{"available":true,"cases":[{"case":1,"tensors":[{"name":"x","shape":[1024],"dtype":"float16","numel":1024}]},{"case":2,"tensors":[{"name":"x","shape":[4096],"dtype":"float16","numel":4096}]}]}' ;;
-esac
-`
+	compileCheck := ""
+	if compileFailMsg != "" {
+		compileCheck = fmt.Sprintf("  if grep -q BROKEN_COMPILE \"$src\"; then echo %q >&2; exit 1; fi\n", compileFailMsg)
+	}
+	script := "#!/bin/sh\nsrc=\"$2\"\ncase \"$1\" in\ncompile)\n" + compileCheck +
+		"  cp \"$src\" \"$3\" ;;\n" +
+		"check) exit 0 ;;\n" +
+		"bench) sed -n 's/.*latency_us = \\([0-9]*\\).*/[\\1.0, \\1.0, \\1.0, \\1.0]/p' \"$src\" ;;\n" +
+		"inspect) echo '" + inspectJSON + "' ;;\n" +
+		"esac\n"
 	if err := os.WriteFile(harnessSh, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -51,6 +42,22 @@ esac
 	if err := os.WriteFile(specPath, specBytes, 0o644); err != nil {
 		t.Fatal(err)
 	}
+	return harnessSh, specPath
+}
+
+func TestCampaignSubmitActionFusionTeamDeltaAndRouteState(t *testing.T) {
+	if os.Getenv("KARSI_VERIFY_BIN") == "" {
+		if absV, err := filepath.Abs("../../target/release/karsi-verify"); err == nil {
+			t.Setenv("KARSI_VERIFY_BIN", absV)
+		}
+	}
+	ctx := context.Background()
+	dir := t.TempDir()
+	root := filepath.Join(dir, "karsi-root")
+	devIdx := 2600 + int(lifecycleDevice.Add(1))
+
+	harnessSh, specPath := writeLatencyShellAdapterSpec(t, dir, "compile error: syntax",
+		`{"available":true,"cases":[{"case":1,"tensors":[{"name":"x","shape":[1024],"dtype":"float16","numel":1024}]},{"case":2,"tensors":[{"name":"x","shape":[4096],"dtype":"float16","numel":4096}]}]}`)
 
 	ctrlPath := filepath.Join(dir, "base.c")
 	ctrlSrc := "static const int latency_us = 100;\nint k(int a) { /* ANCHOR */ return a + latency_us; }\n"

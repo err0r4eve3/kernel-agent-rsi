@@ -98,11 +98,7 @@ def fast_native_signature(cache_dir: str, fallback_sha: str, file_hash_cache: di
         fkey = (p, st.st_mtime_ns, st.st_size)
         digest = file_hash_cache.get(fkey) if file_hash_cache is not None else None
         if digest is None:
-            h = hashlib.sha256()
-            with open(p, "rb") as f:
-                for chunk in iter(lambda: f.read(65536), b""):
-                    h.update(chunk)
-            digest = h.hexdigest()
+            digest = sha256_file(p)
             if file_hash_cache is not None:
                 file_hash_cache[fkey] = digest
         hashes.append(digest)
@@ -1424,11 +1420,7 @@ def kernel_binaries():
     files = []
     for ext in ("*.hsaco", "*.cubin", "*.amdgcn"):
         files += glob.glob(os.path.join(root, "**", ext), recursive=True)
-    out = []
-    for p in sorted(files):
-        with open(p, "rb") as f:
-            out.append((os.path.basename(p), hashlib.sha256(f.read()).hexdigest()))
-    return out
+    return [(os.path.basename(p), sha256_file(p)) for p in sorted(files)]
 
 
 def sha256_file(path) -> str:

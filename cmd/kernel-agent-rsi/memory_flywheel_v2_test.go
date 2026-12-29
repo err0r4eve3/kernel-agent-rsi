@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"encoding/json"
 	"os"
 	"os/exec"
@@ -213,5 +212,4 @@ func TestMemoryFlywheelArchHoldoutAndCitationRatchet(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = db.Close()
-	_ = context.Background()
 }

@@ -966,10 +966,6 @@ func runHarnessRSI(ctx context.Context, db *store.DB, cfg HarnessRSIConfig) (Har
 		}); err != nil {
 			return rollbackOnPersistErr(err)
 		}
-		editsJSON, err := json.Marshal(rec.Diff)
-		if err != nil {
-			return rollbackOnPersistErr(err)
-		}
 		if err := db.PutExperience(ctx, store.ExperienceEntry{
 			ID:               "exp-" + cfg.VersionID,
 			TaskID:           cfg.CampaignID,
@@ -977,7 +973,7 @@ func runHarnessRSI(ctx context.Context, db *store.DB, cfg HarnessRSIConfig) (Har
 			Title:            fmt.Sprintf("Harness RSI %s adopted %s", cfg.VersionID, best.ID),
 			Summary:          fmt.Sprintf("passed %d/%d tasks (baseline %d/%d)", activeOutcomes[best.ID].Passed, activeTaskLen, activeBase.Passed, activeTaskLen),
 			Why:              fmt.Sprintf("GEPA Pareto winner %s without baseline regression", best.ID),
-			EditsJSON:        string(editsJSON),
+			EditsJSON:        string(diffJSON),
 			TrajectoryIDs:    "[]",
 			Tags:             strings.Join([]string{"harness-rsi", cfg.CampaignID, best.ID}, " "),
 		}); err != nil {

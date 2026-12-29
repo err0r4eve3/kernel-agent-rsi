@@ -6,6 +6,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -274,18 +275,6 @@ func looseQueryUnits(exact []queryUnit) []queryUnit {
 	return out
 }
 
-func unitsEqual(a, b []queryUnit) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
-}
-
 func looseScoreTokens(units []queryUnit) []string {
 	var toks []string
 	for _, u := range units {
@@ -438,7 +427,7 @@ func (b *bm25Index) Search(query string, limit int) ([]RecallHit, error) {
 	}
 
 	// Tier 2: loose units ANDed (when a CJK sentence was relaxed), topped up with OR.
-	if len(loose) > 0 && !unitsEqual(loose, exact) {
+	if len(loose) > 0 && !slices.Equal(loose, exact) {
 		hits = b.scoreTier(loose, true, looseToks, unitTexts(loose), avgLen, df, limit)
 		if len(hits) < limit && len(loose) > 1 {
 			more := b.scoreTier(loose, false, looseToks, unitTexts(loose), avgLen, df, limit)

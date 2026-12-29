@@ -156,7 +156,6 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 	if strings.TrimSpace(a.Path) != "" && parentID != "root" && baseSrc != parentSrc {
 		if matchesAblateSubmission(ctx, o.DB, o.ID, baseSrc) || r.rejectDraft(baseSrc) != nil {
 			baseSrc = parentSrc
-			targetPath = parentPath
 			knobDiagNote = fmt.Sprintf("Workspace %s held a non-promotable or ablation draft; seeded sweep from declared parent %s instead.", filepath.Base(a.Path), parentID)
 		}
 	}
@@ -180,13 +179,12 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 
 	// Screen helper under GPU lock: runs T0 first (zero GPU), then measures all cases on the active route.
 	var rootBase, parentBase map[int]float64
-	var activeRoute measureRoute
 	specialists := make([]PythonSpecialist, 0, 12)
 	seenCanon := make(map[string]bool)
 	seenNative := make(map[string]bool)
 	equivKey := func(src string) string {
 		if strings.EqualFold(r.ext, ".py") {
-			return CanonicalPythonKernelEquivHash(src)
+			return patch.CanonicalTritonEquivHash(src)
 		}
 		return patch.CanonicalCodeHash(src)
 	}
@@ -263,8 +261,6 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 			return tr, nil, "", false
 		}
 		tr.SourcePath = p
-		callCtx := lctx
-		var cancelTrial context.CancelFunc
 		effDeadline := effectiveSweepDeadline()
 		if time.Now().After(effDeadline) {
 			reply.TimedOutPartial = true
@@ -287,7 +283,7 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 				trialDeadline = capEnd
 			}
 		}
-		callCtx, cancelTrial = context.WithDeadline(lctx, trialDeadline)
+		callCtx, cancelTrial := context.WithDeadline(lctx, trialDeadline)
 		defer cancelTrial()
 		tEvalStart := time.Now()
 		m, merr := r.measureCases(callCtx, p, evalCases)
@@ -310,7 +306,6 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 			tr.Reason = trimMax(merr.Error(), 300)
 			return tr, nil, "", false
 		}
-		activeRoute = m.route
 		r.storeSourceTimings(src, m)
 		if len(rootBase) == 0 {
 			rootBase = r.baselineFor(callCtx, m.route, cases)
@@ -320,21 +315,16 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 		}
 
 		lats := make(map[int]float64, len(evalCases))
-		cornerOK := true
 		var logSum float64
 		for _, cid := range evalCases {
 			mr, ok := m.results[cid]
 			if !ok || !mr.Correct {
 				tr.AllCorrect = false
-				if mr.CornerChecksPassed != nil && !*mr.CornerChecksPassed {
-					cornerOK = false
-				}
 				msg := strings.TrimSpace(strings.Join([]string{mr.CornerError, sanitizerDetail(r.cfg.Verifier, mr), mr.CheckStderr, mr.CompileStderr}, " "))
 				tr.Reason = fmt.Sprintf("case %d failed (%s): %s", cid, mr.ErrorStage, trimMax(msg, 240))
 				return tr, nil, "", false
 			}
 			if mr.CornerChecksPassed != nil && !*mr.CornerChecksPassed {
-				cornerOK = false
 				tr.Reason = trimMax(mr.CornerError, 240)
 				return tr, nil, "", false
 			}
@@ -364,7 +354,7 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 		}
 		tr.CasesEvaluated = len(evalCases)
 		tr.AllCorrect = true
-		tr.CornerPassed = cornerOK
+		tr.CornerPassed = true
 		tr.GeomeanSpeedup = round3(math.Exp(logSum / float64(len(evalCases))))
 		nativeSig := specialistCompiledSig(r.sourceCacheDir(p), m.results)
 		return tr, lats, nativeSig, true
@@ -445,9 +435,6 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 					_, parentBase = r.parentBaselineFor(preCtx, prefRoute, parentID, parentSrc, cases)
 				}
 				cancelPre()
-				if len(rootBase) > 0 {
-					activeRoute = prefRoute
-				}
 			}
 		}
 
@@ -473,7 +460,6 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 			} else if mode != "synthesize" && parentID != "root" && baseSrc != parentSrc && !budgetReached() {
 				// Workspace file failed seed verification; recover cleanly from the declared parent snapshot.
 				baseSrc = parentSrc
-				targetPath = parentPath
 				parentTrial, parentLats, parentSig, pok := evalOneSource(lctx, "seed-parent", parentSrc, nil)
 				reply.TrialsEvaluated++
 				reply.Trials = append(reply.Trials, parentTrial)
@@ -872,7 +858,6 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 				}
 			}
 		}
-		_ = activeRoute
 		return nil
 	})
 	flushSweepLockSpans()
@@ -1054,5 +1039,3 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 	reply.NextStep = partialPrefix + fmt.Sprintf("Submit %s with campaign_submit(path=%q, parent=%q, purpose=\"score\") to lock in official paired T2 promotion.", bestLabel, bestPath, parentID)
 	return reply, nil
 }
-
-// expandSweepAssignments generates up to maxTrials distinct parameter assignments prioritizing

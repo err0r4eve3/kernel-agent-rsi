@@ -268,21 +268,7 @@ func TestAuditAlreadySynthesizedChampionSkipsFalseSynthesisAction(t *testing.T) 
 		t.Fatal(err)
 	}
 	add := func(dedup, fam, sha, res string) {
-		sub, _, rerr := db.ReserveSubmission(ctx, store.Submission{
-			CampaignID: "camp-synth", DedupKey: dedup, Purpose: "score", ParentID: "root",
-			ParentSHA256: strings.Repeat("a", 64), SourceSHA256: sha, SourceExt: ".py", Family: fam,
-		})
-		if rerr != nil {
-			t.Fatal(rerr)
-		}
-		if _, _, cerr := db.ClaimNextSubmission(ctx, "camp-synth", "w1"); cerr != nil {
-			t.Fatal(cerr)
-		}
-		if _, ferr := db.FinishSubmission(ctx, sub.ID, store.SubmissionOutcome{
-			State: store.SubmissionDone, GPUMillis: 3500, ResultJSON: res,
-		}); ferr != nil {
-			t.Fatal(ferr)
-		}
+		addTestAuditSub(t, ctx, db, "camp-synth", dedup, "score", fam, sha, 3500, res)
 	}
 	add("s1", "fusion", strings.Repeat("1", 64),
 		`{"verdict":"GAIN","accepted":true,"gain_vs_baseline_pct":98.0,"cases":[{"case":1,"verdict":"GAIN","baseline_us":320,"candidate_us":30},{"case":2,"verdict":"GAIN","baseline_us":8000,"candidate_us":100}]}`)
@@ -325,21 +311,7 @@ func TestAuditCampaignTrajectoryCounterfactualMetrics(t *testing.T) {
 		t.Fatal(err)
 	}
 	add := func(dedup, purpose, sha, res string) {
-		sub, _, rerr := db.ReserveSubmission(ctx, store.Submission{
-			CampaignID: "camp-cf", DedupKey: dedup, Purpose: purpose, ParentID: "root",
-			ParentSHA256: strings.Repeat("a", 64), SourceSHA256: sha, SourceExt: ".py", Family: "fusion",
-		})
-		if rerr != nil {
-			t.Fatal(rerr)
-		}
-		if _, _, cerr := db.ClaimNextSubmission(ctx, "camp-cf", "w1"); cerr != nil {
-			t.Fatal(cerr)
-		}
-		if _, ferr := db.FinishSubmission(ctx, sub.ID, store.SubmissionOutcome{
-			State: store.SubmissionDone, GPUMillis: 1200, ResultJSON: res,
-		}); ferr != nil {
-			t.Fatal(ferr)
-		}
+		addTestAuditSub(t, ctx, db, "camp-cf", dedup, purpose, "fusion", sha, 1200, res)
 	}
 	add("s1", "score", strings.Repeat("1", 64),
 		`{"verdict":"GAIN","accepted":true,"gain_vs_baseline_pct":50.0,"cases":[{"case":1,"verdict":"GAIN","baseline_us":100,"candidate_us":60},{"case":2,"verdict":"GAIN","baseline_us":200,"candidate_us":80}],"buckets":[{"bucket":"B0_TINY","speedup_vs_parent":0.95},{"bucket":"B1_LARGE","speedup_vs_parent":1.40}]}`)
@@ -384,10 +356,7 @@ func TestWhiteBoxTrajectoryAuditAndHTMLRender(t *testing.T) {
 	srcSingle := "import triton\n@triton.jit\ndef k1(q, k):\n    BLOCK_N: tl.constexpr = 16\n    acc = tl.dot(q, tl.trans(k))\n    return acc\ndef forward(q, k):\n    k1[(1,)](q, k, num_warps=8)\n"
 	srcSpillFree := "import triton\n@triton.jit\ndef k1(q, k):\n    BLOCK_N: tl.constexpr = 32\n    BLOCK_D: tl.constexpr = 128\n    for d0 in range(0, 512, BLOCK_D):\n        acc = tl.dot(q, tl.trans(k))\n    return acc\ndef forward(q, k):\n    k1[(1,)](q, k, num_warps=8)\n"
 	srcSplit := "import triton\n@triton.jit\ndef split_kv_kernel(q, k, partial_out, lse):\n    BLOCK_N: tl.constexpr = 32\n    for d0 in range(0, 512, 128):\n        acc = tl.dot(q, tl.trans(k))\n@triton.jit\ndef combine_kernel(partial_out, lse):\n    return partial_out\ndef forward(q, k):\n    split_kv_kernel[(8,)](q, k, None, None, num_warps=8)\n    combine_kernel[(1,)](None, None, num_warps=8)\n"
-	sha := func(s string) string {
-		h := sha256.Sum256([]byte(s))
-		return hexString(h[:])
-	}
+	sha := func(s string) string { return sha256HexBytes([]byte(s)) }
 	shaBase, shaSingle, shaFree, shaSplit := sha(srcBase), sha(srcSingle), sha(srcSpillFree), sha(srcSplit)
 	for _, item := range []struct {
 		role, h, c string
@@ -567,12 +536,21 @@ func TestWhiteBoxTrajectoryAuditAndHTMLRender(t *testing.T) {
 	}
 }
 
-func hexString(b []byte) string {
-	const digits = "0123456789abcdef"
-	out := make([]byte, len(b)*2)
-	for i, v := range b {
-		out[i*2] = digits[v>>4]
-		out[i*2+1] = digits[v&0x0f]
+func addTestAuditSub(t *testing.T, ctx context.Context, db *store.DB, campaignID, dedup, purpose, fam, sha string, gpuMS int64, res string) {
+	t.Helper()
+	sub, _, rerr := db.ReserveSubmission(ctx, store.Submission{
+		CampaignID: campaignID, DedupKey: dedup, Purpose: purpose, ParentID: "root",
+		ParentSHA256: strings.Repeat("a", 64), SourceSHA256: sha, SourceExt: ".py", Family: fam,
+	})
+	if rerr != nil {
+		t.Fatal(rerr)
 	}
-	return string(out)
+	if _, _, cerr := db.ClaimNextSubmission(ctx, campaignID, "w1"); cerr != nil {
+		t.Fatal(cerr)
+	}
+	if _, ferr := db.FinishSubmission(ctx, sub.ID, store.SubmissionOutcome{
+		State: store.SubmissionDone, GPUMillis: gpuMS, ResultJSON: res,
+	}); ferr != nil {
+		t.Fatal(ferr)
+	}
 }

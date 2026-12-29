@@ -145,13 +145,7 @@ func BuildCloseEpochRetroState(ctx context.Context, db *store.DB, campaignID, ar
 		Frictions: groups.sorted(),
 		Summary:   summarizeTrajectorySuite([]CampaignTrajectoryAudit{audit}),
 	}
-	pkt := buildRetroPacketFromSuite(suite, campaignID, archTag, nil)
-	if cwd, cerr := os.Getwd(); cerr == nil {
-		if dch, derr := rsi.LoadDefectClassSummary(cwd); derr == nil {
-			pkt.DefectClassHealth = dch
-		}
-	}
-	return pkt, nil
+	return buildRetroPacketFromSuite(suite, campaignID, archTag, nil), nil
 }
 
 // WriteRetroState persists retro_state.json atomically inside dir.
@@ -317,7 +311,7 @@ func buildRetroPacketFromSuite(suite TrajectoryAuditSuite, campaignFilter, archT
 	}
 	slices.Sort(provSources)
 
-	return RetroPacket{
+	pkt := RetroPacket{
 		Schema:         "karsi-retro/v1",
 		GeneratedAt:    nowUTC(),
 		CampaignFilter: strings.TrimSpace(campaignFilter),
@@ -340,6 +334,12 @@ func buildRetroPacketFromSuite(suite TrajectoryAuditSuite, campaignFilter, archT
 		LayeredActions:      actions,
 		EnforcerEscalations: escIDs,
 	}
+	if cwd, cerr := os.Getwd(); cerr == nil {
+		if dch, derr := rsi.LoadDefectClassSummary(cwd); derr == nil {
+			pkt.DefectClassHealth = dch
+		}
+	}
+	return pkt
 }
 
 // RenderRetroMarkdown renders a compact, RL01-RL07 compliant Markdown report from a RetroPacket.
@@ -412,11 +412,6 @@ func RunRetroPipeline(ctx context.Context, cfg RetroPipelineConfig) (RetroPacket
 		escalations = reg.FindEscalationCandidates(recurringCampaigns)
 	}
 	pkt := buildRetroPacketFromSuite(suite, cfg.CampaignID, cfg.ArchTag, escalations)
-	if cwd, cerr := os.Getwd(); cerr == nil {
-		if dch, derr := rsi.LoadDefectClassSummary(cwd); derr == nil {
-			pkt.DefectClassHealth = dch
-		}
-	}
 
 	// Optional VaG-guarded deterministic KB card emission from CONFIRMED campaigns only.
 	if strings.TrimSpace(cfg.EmitKBCardsDir) != "" {

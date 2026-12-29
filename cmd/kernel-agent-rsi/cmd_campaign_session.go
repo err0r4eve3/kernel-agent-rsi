@@ -480,16 +480,7 @@ func reportedUsage(stdout []byte) json.RawMessage {
 		if led.APICalls == 0 {
 			continue
 		}
-		b, err := json.Marshal(map[string]int{
-			"input_tokens":                led.UncachedInputTokens,
-			"cache_creation_input_tokens": led.CacheCreationTokens,
-			"cache_read_input_tokens":     led.CacheReadTokens,
-			"output_tokens":               led.OutputTokens,
-		})
-		if err == nil {
-			return b
-		}
-		return raw
+		return usageJSON(led)
 	}
 	return nil
 }

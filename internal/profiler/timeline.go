@@ -8,7 +8,6 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/err0r4eve3/kernel-agent-rsi/internal/codeslice"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
@@ -627,12 +626,7 @@ func parseChromeTraceTimeline(raw []byte, backend string) (RawProfile, error) {
 	}
 
 	// Prefer host-to-device correlation latency when launches are present; fall back to inter-kernel gap.
-	medianGap := medianOf(interGaps)
-	if len(corrGaps) > 0 && len(interGaps) == 0 {
-		medianGap = medianOf(corrGaps)
-	} else if len(corrGaps) > 0 && medianOf(corrGaps) > medianGap {
-		medianGap = medianOf(corrGaps)
-	}
+	medianGap := max(medianOf(interGaps), medianOf(corrGaps))
 
 	wall := maxEnd - devSpans[0].start
 	idleRatio := 0.0
@@ -771,11 +765,7 @@ func ExtractAmdahlOpsFromTimeline(raw []byte, searchRoots []string, targetArch s
 	if err != nil {
 		return nil, err
 	}
-	roots := normalizeSearchRoots(searchRoots)
-	var cached *codeslice.Graph
-	if len(roots) > 0 {
-		cached = codeslice.BuildSearchGraph(roots)
-	}
+	resolve := newKernelSourceResolver(searchRoots, targetArch)
 	ops := make([]verify.AmdahlOpInput, 0, len(prof.Kernels))
 	for i, k := range prof.Kernels {
 		if k.DeviceTimeUs == nil || *k.DeviceTimeUs <= 0 {
@@ -789,18 +779,7 @@ func ExtractAmdahlOpsFromTimeline(raw []byte, searchRoots []string, targetArch s
 		if totalUs <= 0 {
 			continue
 		}
-		var hint kernelTraceHint
-		if i < len(prof.traceHints) {
-			hint = prof.traceHints[i]
-		}
-		res := codeslice.ResolveKernelSource(codeslice.ResolveRequest{
-			KernelName:  k.Name,
-			OpName:      hint.opName,
-			KernelFile:  hint.kernelFile,
-			CallStack:   hint.callStack,
-			SearchRoots: roots,
-			TargetArch:  targetArch,
-		}, cached)
+		res := resolve(&prof, i)
 		patchable := res.Patchable
 		op := verify.AmdahlOpInput{
 			Name:             k.Name,

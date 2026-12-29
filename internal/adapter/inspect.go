@@ -111,32 +111,19 @@ func (r *Runner) ResolveProfileCmd() []string {
 		dir = filepath.Dir(specPath)
 	}
 	if len(spec.ProfileCmd) > 0 {
-		out := make([]string, len(spec.ProfileCmd))
-		for i, tok := range spec.ProfileCmd {
-			out[i] = strings.ReplaceAll(tok, "{spec_dir}", dir)
+		return expandArgs(spec.ProfileCmd, map[string]string{"spec_dir": dir})
+	}
+	if len(spec.CompileCmd) == 0 && len(spec.BenchCmd) > 0 && !usesVar(spec.BenchCmd, "artifact") {
+		out := make([]string, len(spec.BenchCmd))
+		for i, tok := range spec.BenchCmd {
+			s := strings.ReplaceAll(tok, "{spec_dir}", dir)
+			s = strings.ReplaceAll(s, "{samples}", "2")
+			s = strings.ReplaceAll(s, "{seed}", "0")
+			s = strings.ReplaceAll(s, "{flush_bytes}", "0")
+			s = strings.ReplaceAll(s, "{mode}", "public")
+			out[i] = s
 		}
 		return out
-	}
-	if len(spec.CompileCmd) == 0 && len(spec.BenchCmd) > 0 {
-		needsArtifact := false
-		for _, tok := range spec.BenchCmd {
-			if strings.Contains(tok, "{artifact}") {
-				needsArtifact = true
-				break
-			}
-		}
-		if !needsArtifact {
-			out := make([]string, len(spec.BenchCmd))
-			for i, tok := range spec.BenchCmd {
-				s := strings.ReplaceAll(tok, "{spec_dir}", dir)
-				s = strings.ReplaceAll(s, "{samples}", "2")
-				s = strings.ReplaceAll(s, "{seed}", "0")
-				s = strings.ReplaceAll(s, "{flush_bytes}", "0")
-				s = strings.ReplaceAll(s, "{mode}", "public")
-				out[i] = s
-			}
-			return out
-		}
 	}
 	return nil
 }

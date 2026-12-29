@@ -86,7 +86,7 @@ func (s *Store) Regrade(newOracleVersion string, newOpts verify.VerdictOptions) 
 		Diff:          diff,
 		Skipped:       skipped,
 	}
-	outPath := filepath.Join(s.Root, "regrades", safeID(newOracleVersion)+".json")
+	outPath := filepath.Join(s.Root, "regrades", SafeID(newOracleVersion)+".json")
 	data, err := json.MarshalIndent(art, "", "  ")
 	if err != nil {
 		return RegradeArtifact{}, err

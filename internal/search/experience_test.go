@@ -31,7 +31,7 @@ func TestUndecidedMeasurementIsNoFailure(t *testing.T) {
 		r, db := experienceRun(t)
 		var sum OptimizeSummary
 		for i := 0; i < 3; i++ {
-			r.lh.Observe(ctx, Candidate{ID: "n", ParentID: "root", Family: "tiling", Verdict: verdict, SpeedupPct: -9}, "a", "b", "", nil, &sum)
+			r.lh.Observe(ctx, Candidate{ID: "n", ParentID: "root", Family: "tiling", Verdict: verdict, SpeedupPct: -9}, "", &sum)
 		}
 		fails := 0
 		for _, outcome := range []string{"fail", "loss"} {
@@ -47,5 +47,3 @@ func TestUndecidedMeasurementIsNoFailure(t *testing.T) {
 		}
 	}
 }
-
-// The loop's GAIN stays in the append-only ledger, but no reader may learn from it after a failed re-test.

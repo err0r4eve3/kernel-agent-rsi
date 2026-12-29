@@ -271,13 +271,6 @@ pub fn compute_margin(reductions: &[f64], floor_pct: f64, sigma_mult: f64) -> f6
     floor_pct.max(sigma_mult * sd / (n as f64).sqrt())
 }
 
-fn exact_int(v: &Value) -> Option<i64> {
-    if v.is_boolean() || !v.is_i64() {
-        return None;
-    }
-    v.as_i64()
-}
-
 pub fn validate_cold_protocol(
     protocol: &Value,
     expected_flush_bytes: Option<i64>,
@@ -290,20 +283,24 @@ pub fn validate_cold_protocol(
             "missing or invalid cold protocol schema (expected {COLD_SCHEMA})"
         ));
     }
-    let Some(samples) = obj.get("samples").and_then(exact_int).filter(|&s| s >= 2) else {
+    let Some(samples) = obj
+        .get("samples")
+        .and_then(Value::as_i64)
+        .filter(|&s| s >= 2)
+    else {
         return Err(format!(
             "cold timing requires samples >= 2, got {:?}",
             obj.get("samples")
         ));
     };
-    let flushes = obj.get("pre_call_flushes").and_then(exact_int);
+    let flushes = obj.get("pre_call_flushes").and_then(Value::as_i64);
     if flushes != Some(samples) {
         return Err(format!(
             "cold flush count mismatch: pre_call_flushes={:?} != samples={samples}",
             obj.get("pre_call_flushes")
         ));
     }
-    let flush_bytes = obj.get("flush_bytes").and_then(exact_int);
+    let flush_bytes = obj.get("flush_bytes").and_then(Value::as_i64);
     match flush_bytes {
         Some(fb) if fb > 0 => {
             if let Some(exp) = expected_flush_bytes {
@@ -348,7 +345,7 @@ pub fn validate_environment_protocol(protocol: &Value) -> Result<(), String> {
                     return Err(format!("environment monitor error at {key}: {err_val}"));
                 }
             }
-            match obj.get(key).and_then(exact_int) {
+            match obj.get(key).and_then(Value::as_i64) {
                 Some(0) => {}
                 Some(n) if n > 0 => {
                     return Err(format!(
@@ -373,7 +370,7 @@ pub fn validate_environment_protocol(protocol: &Value) -> Result<(), String> {
                 return Err(format!("environment monitor error at {key}: {err_val}"));
             }
         }
-        let val = obj.get(key).and_then(exact_int);
+        let val = obj.get(key).and_then(Value::as_i64);
         match val {
             Some(pct) if (0..=100).contains(&pct) => values.push(pct),
             _ => {
@@ -453,7 +450,7 @@ fn validate_env_extras(obj: &serde_json::Map<String, Value>) -> Result<(), Strin
                     return Err(format!("GPU throttling detected during timing: {reason}"));
                 }
             }
-        } else if let Some(bits) = exact_int(val) {
+        } else if let Some(bits) = val.as_i64() {
             if bits != 0 && throttle_is_active(&format!("0x{bits:x}")) {
                 let u_bits = bits as u64;
                 if !(bits > 0 && is_sw_power_cap_only_bits(u_bits) && clocks_within_5pct) {
@@ -531,8 +528,6 @@ fn check_native_identity(row: &PairedRow, allow_identical: &[Value]) -> Vec<Stri
         issues.push("native preflight failed".into());
     }
 
-    let unchanged = row.unchanged_control_case.unwrap_or(false)
-        || allow_identical.iter().any(|c| c == &row.case);
     let is_aa = matches!((ctrl_sha, cand_sha), (Some(a), Some(b)) if a == b);
 
     let ctrl_sig = row
@@ -640,10 +635,7 @@ pub fn evaluate_case(row: &PairedRow, opts: &VerdictOptions) -> VerdictResult {
                 ));
             }
         } else {
-            match parse_pairs(wall_raw).and_then(|wp| {
-                let _ = compute_pair_reductions(&wp)?;
-                Ok(wp)
-            }) {
+            match parse_pairs(wall_raw) {
                 Ok(wp) => parsed_wall_pairs = Some(wp),
                 Err(err) => {
                     if timing_error.is_none() {

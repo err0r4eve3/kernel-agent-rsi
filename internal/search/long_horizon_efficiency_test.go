@@ -40,74 +40,7 @@ class Model(nn.Module):
 	if err := os.WriteFile(ctrlPath, []byte(ctrlSrc), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	resPy := filepath.Join(dir, "eff_resident.py")
-	resBody := "#!/usr/bin/env python3\nimport hashlib, json, sys\n" + latencyLogicPy + `
-for line in sys.stdin:
-    line = line.strip()
-    if not line: continue
-    req = json.loads(line)
-    src = open(req["source_path"]).read()
-    sha = hashlib.sha256(src.encode()).hexdigest()
-    samples = max(2, int(req.get("samples") or 2))
-    flush = int(req.get("flush_bytes") or 1024)
-    def mk(c):
-        c = int(c)
-        us = eval_latency_for_case(src, c)
-        return {
-            "source_sha256": sha, "native_signature": "sig-" + sha[:12],
-            "correct": True, "compile_ok": True, "corner_checks_passed": True,
-            "n_regs": 48, "n_spills": 0, "shared_bytes": 4096,
-            "samples_us": [us]*samples, "median_us": us, "gpu_event_us": us,
-            "cache_dir": req.get("cache_dir") or ("/tmp/" + sha[:8]),
-            "cold_protocol": {"schema": "kernel-agent-rsi-cold/v1", "timing_mode": "cold", "samples": samples, "flush_bytes": flush, "pre_call_flushes": samples, "aggregation": "median"},
-            "environment_protocol": {"schema": "kernel-agent-rsi-env/v1", "backend": "noop", "before_percent": 0, "after_percent": 0},
-        }
-    if req.get("cases"):
-        print(json.dumps({"id": req.get("id", 0), "ok": True, "results": {str(c): mk(c) for c in req["cases"]}}))
-    else:
-        print(json.dumps({"id": req.get("id", 0), "ok": True, "result": mk(req.get("case", 1))}))
-    sys.stdout.flush()
-`
-	if err := os.WriteFile(resPy, []byte(resBody), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	bridgePy := filepath.Join(dir, "eff_bridge.py")
-	bridgeBody := "#!/usr/bin/env python3\nimport hashlib, json, sys\n" + latencyLogicPy + `
-args = sys.argv[1:]
-action = args[0] if args else "bench-multi"
-src_path = ""
-cases = [1, 2]
-samples = 2
-flush = 1024
-i = 1
-while i < len(args):
-    if args[i] == "--source": src_path = args[i+1]; i += 2
-    elif args[i] == "--case": cases = [int(args[i+1])]; i += 2
-    elif args[i] == "--cases": cases = [int(x) for x in args[i+1].split(",") if x]; i += 2
-    elif args[i] == "--samples": samples = max(2, int(args[i+1])); i += 2
-    elif args[i] == "--flush-bytes": flush = int(args[i+1]); i += 2
-    else: i += 1
-src = open(src_path).read()
-compile(src, src_path, "exec")
-sha = hashlib.sha256(src.encode()).hexdigest()
-def mk(c):
-    us = eval_latency_for_case(src, c)
-    return {
-        "source_sha256": sha, "native_signature": "sig-" + sha[:12],
-        "correct": True, "compile_ok": True, "corner_checks_passed": True,
-        "samples_us": [us]*samples, "median_us": us, "gpu_event_us": us,
-        "cache_dir": "/tmp/" + sha[:8],
-        "cold_protocol": {"schema": "kernel-agent-rsi-cold/v1", "timing_mode": "cold", "samples": samples, "flush_bytes": flush, "pre_call_flushes": samples, "aggregation": "median"},
-        "environment_protocol": {"schema": "kernel-agent-rsi-env/v1", "backend": "noop", "before_percent": 0, "after_percent": 0},
-    }
-if action.endswith("-multi"):
-    print(json.dumps({"results": {str(c): mk(c) for c in cases}}))
-else:
-    print(json.dumps(mk(cases[0])))
-`
-	if err := os.WriteFile(bridgePy, []byte(bridgeBody), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	resPy, bridgePy := writePyResidentAndBridge(t, dir, "eff", latencyLogicPy, false, "1, 2")
 	cfg := OptimizeConfig{
 		ControlPath:       ctrlPath,
 		Cases:             []int{1, 2},
@@ -122,8 +55,6 @@ else:
 		EnableLongHorizon: true,
 		ArchSpec:          &verify.ArchSpec{Name: "rx7900xtx-gfx1100"},
 	}
-	t.Setenv("KARSI_MOCK_ENV_FINGERPRINT_JSON", `{"backend":"rocm","vendor":"AMD","device_name":"RX 7900 XTX","arch":"gfx1100","device_count":1}`)
-	t.Setenv("KARSI_JOB_ENV_PASSTHROUGH", "ANTIGRAVITY_CREDENTIAL_SCOPE,ANTIGRAVITY_CSRF_TOKEN")
 	svc := &CampaignService{
 		Root:     filepath.Join(dir, ".karsi"),
 		FastWait: -1,

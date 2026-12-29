@@ -11,7 +11,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -131,7 +130,6 @@ type NoteAudit struct {
 //   - L2: episodes/episodes.jsonl + episodes/blobs/<id>/ (immutable, append-only)
 //   - L1: notes/<slug>.md (derived OKF notes gated by Rust memlint)
 //   - L0: index.md (compact injection index gated by budget & dead links)
-//   - cache/: rebuildable FTS5 SQLite index (zero CGO via modernc.org/sqlite)
 type Store struct {
 	Root     string
 	Verifier *verify.Client
@@ -240,7 +238,7 @@ func (s *Store) episodesPath() string {
 }
 
 func (s *Store) blobsDir(id string) string {
-	return filepath.Join(s.Root, "episodes", "blobs", safeID(id))
+	return filepath.Join(s.Root, "episodes", "blobs", SafeID(id))
 }
 
 func (s *Store) notesDir() string {
@@ -263,10 +261,6 @@ var unsafeIDRe = regexp.MustCompile(`[^a-zA-Z0-9._-]+`)
 
 // SafeID sanitizes an identifier into a safe single path component.
 func SafeID(id string) string {
-	return safeID(id)
-}
-
-func safeID(id string) string {
 	clean := unsafeIDRe.ReplaceAllString(strings.TrimSpace(id), "_")
 	clean = strings.Trim(clean, "._")
 	if clean == "" {
@@ -332,12 +326,12 @@ func (s *Store) appendEpisodeLocked(in EpisodeInput) (Episode, error) {
 	if err != nil {
 		return Episode{}, err
 	}
-	safe := safeID(id)
+	safe := SafeID(id)
 	for _, e := range existing {
 		if e.ID == id {
 			return Episode{}, fmt.Errorf("episode %q already exists (L2 episodes are append-only)", id)
 		}
-		if safeID(e.ID) == safe {
+		if SafeID(e.ID) == safe {
 			return Episode{}, fmt.Errorf("episode %q collides with existing episode %q on sanitized blob path %q", id, e.ID, safe)
 		}
 	}
@@ -514,8 +508,6 @@ func (s *Store) appendEpisodeLocked(in EpisodeInput) (Episode, error) {
 			s.epByID[ep.ID] = ep
 			s.epStatSize = fi.Size()
 			s.epStatMtime = fi.ModTime().UnixNano()
-		} else {
-			s.epCacheValid = false
 		}
 		if s.pairedCache != nil {
 			delete(s.pairedCache, ep.ID)
@@ -761,7 +753,7 @@ func (s *Store) WriteNote(slug, content string, cfg verify.MemoryLintConfig) (ve
 	if err != nil {
 		return verify.LintReport{}, err
 	}
-	name := safeID(strings.TrimSuffix(slug, ".md")) + ".md"
+	name := SafeID(strings.TrimSuffix(slug, ".md")) + ".md"
 	policy, _ := s.Policy()
 	_, peers, _ := s.ListNotes()
 	extra := checkNoteProvenance(name, content, epMap, peers, policy)
@@ -991,7 +983,6 @@ func (s *Store) ListNotes() ([]string, map[string]string, error) {
 		names = append(names, ent.Name())
 		contents[ent.Name()] = string(b)
 	}
-	sort.Strings(names)
 	return names, contents, nil
 }
 
@@ -1150,7 +1141,7 @@ func formatEpisodeRecallSnippet(ep Episode, maxRunes int) string {
 	return res
 }
 
-// SearchBackend reports the active cache backend name ("sqlite-fts5" or "bm25-memory").
+// SearchBackend reports the active cache backend name (e.g., "bm25-pure-go").
 func (s *Store) SearchBackend() string {
 	if s.index == nil {
 		return "none"

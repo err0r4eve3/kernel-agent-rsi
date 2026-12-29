@@ -59,17 +59,17 @@ func (m HarnessCaseMetric) TotalTokens() int {
 // HasTokenAccounting reports whether token usage was explicitly recorded for this task
 // (either positive token counts or ZeroTokensVerified). Contradictory accounting does not count.
 func (m HarnessCaseMetric) HasTokenAccounting() bool {
-	_, err := m.normalized()
-	return err == nil && (m.ZeroTokensVerified || m.TotalTokens() > 0)
+	n, err := m.normalized()
+	return err == nil && (n.ZeroTokensVerified || n.InputTokens+n.OutputTokens > 0)
 }
 
 // CacheWeightedTokenUnits returns billed-equivalent token units delegating to datarsi.BilledEquivalentTokens.
 func (m HarnessCaseMetric) CacheWeightedTokenUnits() float64 {
-	m, _ = m.normalized()
-	if m.UncachedInputTokens > 0 || m.CacheCreationTokens > 0 || m.CachedInputTokens > 0 {
-		return datarsi.BilledEquivalentTokens(m.UncachedInputTokens, m.CacheCreationTokens, m.CachedInputTokens, m.OutputTokens)
+	n, _ := m.normalized()
+	if n.UncachedInputTokens > 0 || n.CacheCreationTokens > 0 || n.CachedInputTokens > 0 {
+		return datarsi.BilledEquivalentTokens(n.UncachedInputTokens, n.CacheCreationTokens, n.CachedInputTokens, n.OutputTokens)
 	}
-	return datarsi.BilledEquivalentTokens(m.InputTokens, 0, 0, m.OutputTokens)
+	return datarsi.BilledEquivalentTokens(n.InputTokens, 0, 0, n.OutputTokens)
 }
 
 // SummarizeCaseMetrics populates scores, passed counts, and mean token/call statistics on an outcome.
@@ -89,14 +89,14 @@ func SummarizeCaseMetrics(label string, metrics map[int]HarnessCaseMetric, nTask
 			sumLogSpeedup += math.Log(m.Speedup)
 			speedupCount++
 		}
-		if !m.HasTokenAccounting() {
+		n, err := m.normalized()
+		if err != nil || (!n.ZeroTokensVerified && n.InputTokens+n.OutputTokens <= 0) {
 			missingTok++
 		}
-		n, _ := m.normalized() // an invalid metric is already counted as missing
 		totIn += n.InputTokens
-		totOut += m.OutputTokens
-		totCalls += m.Calls
-		totCacheWeighted += m.CacheWeightedTokenUnits()
+		totOut += n.OutputTokens
+		totCalls += n.Calls
+		totCacheWeighted += n.CacheWeightedTokenUnits()
 	}
 	if nTasks > len(metrics) {
 		missingTok += nTasks - len(metrics)

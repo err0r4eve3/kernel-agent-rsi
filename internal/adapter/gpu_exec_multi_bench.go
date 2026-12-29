@@ -95,9 +95,6 @@ func (r *multiRun) benchFlushed(b *multiBench) error {
 				if err != nil {
 					return err
 				}
-				if len(bo.SamplesUs) == 0 {
-					return fmt.Errorf("bench_cmd missing samples_us for case %d", cid)
-				}
 				have := b.cases[cid]
 				have.SamplesUs = append(have.SamplesUs, bo.SamplesUs[0])
 				mergeBenchStateful(&have, bo)
@@ -200,20 +197,20 @@ func (r *multiRun) benchPerCase(samples string) (map[int]benchOutput, error) {
 	return out, nil
 }
 
-func (r *multiRun) runBenchStep(name string, tmpl []string, vars map[string]string) ([]byte, error) {
-	bOut, bErr, err := r.runStep(tmpl, vars)
+func (e *cmdExec) runBenchStep(name string, tmpl []string, vars map[string]string) ([]byte, error) {
+	bOut, bErr, err := e.runStep(tmpl, vars)
 	if err != nil {
 		diag := stepDiag(bErr, bOut, err)
 		bStage := classifyCheckErrorStage(diag)
 		if bStage == infraStage {
 			return nil, infraf("%s OOM: %s", name, diag)
 		}
-		if bStage == "candidate_oom" && !r.fatal(err) {
+		if bStage == "candidate_oom" && !e.fatal(err) {
 			return nil, fmt.Errorf("%w: %s", errCandidateBenchOOM, diag)
 		}
 		return nil, fmt.Errorf("%s failed: %w (stderr=%s)", name, err, tailDiag(bErr))
 	}
-	if r.truncated {
+	if e.truncated {
 		return nil, fmt.Errorf("%s stdout exceeds the capture limit", name)
 	}
 	return bOut, nil

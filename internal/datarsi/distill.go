@@ -223,13 +223,7 @@ func DistillCampaign(ctx context.Context, db *store.DB, cfg DistillConfig, calle
 	}
 
 	seenDedup := loadExistingDedupHashes(cfg.OutDir)
-	var trajs []Trajectory
-	var err error
-	if cfg.ReadOnly {
-		trajs, err = listTrajectoriesNoDDL(ctx, db, cfg.CampaignID)
-	} else {
-		trajs, err = ListTrajectories(ctx, db, cfg.CampaignID)
-	}
+	trajs, err := ListTrajectories(ctx, db, cfg.CampaignID)
 	if err != nil {
 		return rep, err
 	}
@@ -411,13 +405,11 @@ func deterministicDistill(t Trajectory, pkt DistillEvidencePacket, ev rsi.Extrac
 		out.BulletTags = append(out.BulletTags, BulletTag{ID: id, Tag: tag})
 	}
 	if ev.IsSyntaxOrNameTypo {
-		out.ShouldEmitCard = false
 		return out
 	}
 	op := firstNonEmpty(t.BottleneckTag, t.Family, "kernel")
 	arch := strings.ToLower(strings.TrimSpace(pkt.HardwareContext.Arch))
 	if arch == "" || arch == "unknown" {
-		out.ShouldEmitCard = false
 		return out
 	}
 	if ev.CorrectnessPass && ev.EngagementVerified && ev.SpeedupMedian >= 1.05 {

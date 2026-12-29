@@ -752,12 +752,6 @@ func runWholeProgramReachabilityCheck(rt *repoTypes) int {
 }
 
 var hintToolCallRe = regexp.MustCompile(`\b([a-z][a-z0-9_]*)\s*\(`)
-var removedInnerTools = map[string]bool{
-	"quick_eval":           true,
-	"profile_kernel":       true,
-	"submit_candidate":     true,
-	"apply_hashline_edits": true,
-}
 var removedToolPhraseRe = regexp.MustCompile(`\b(quick_eval|profile_kernel|submit_candidate|apply_hashline_edits)\b`)
 
 func runHintToolReachabilityCheck(root string) int {
@@ -893,7 +887,7 @@ func runHintToolReachabilityCheck(root string) int {
 				}
 				for _, m := range removedToolPhraseRe.FindAllStringSubmatch(s, -1) {
 					toolName := m[1]
-					if removedInnerTools[toolName] && !strings.Contains(s, " ") {
+					if !strings.Contains(s, " ") {
 						continue
 					}
 					pos := fset.Position(bl.Pos())
@@ -990,10 +984,6 @@ func runPrimaryEntrypointClosureCheck(rt *repoTypes) int {
 			for s := range lsStrings {
 				consumerStrings[s] = true
 			}
-			// Also include const string bindings used inside LoadLiveSurface (e.g. HintPolicyFile).
-			for _, s := range collectStringConstsInFile(fset, liveSurfaceFile) {
-				consumerStrings[s] = true
-			}
 		}
 		for _, df := range declaredFiles {
 			if !consumerStrings[df] {
@@ -1029,12 +1019,6 @@ func runPrimaryEntrypointClosureCheck(rt *repoTypes) int {
 			// In minimal selftest fixtures without full module imports, fall back to bare call only if package itself isn't imported anywhere.
 			if !found && rt.pkgs[req.pkgSuffix] == nil && reachableBare[req.sym] {
 				found = true
-			}
-			if !found && rt.pkgs[req.pkgSuffix] != nil {
-				// If a selftest defines a minimal pkg without importing it into search, keep strict check on real pkg path.
-				if strings.HasPrefix(rt.modPath, "github.com/") || !reachableQualified[req.sym] {
-					found = false
-				}
 			}
 			if !found {
 				fmt.Printf("FAIL [C12 primary-entrypoint-closure] %s is unreachable from (*CampaignService) exported methods in internal/search (sidecar CLI or dead helpers do not count); wire %s\n", req.sym, req.owner)
@@ -1081,34 +1065,6 @@ func runPrimaryEntrypointClosureCheck(rt *repoTypes) int {
 		fmt.Printf("PASS [C12 primary-entrypoint-closure] (%d closure invariant group(s) verified)\n", checksRun)
 	}
 	return bad
-}
-
-func collectStringConstsInFile(fset *token.FileSet, path string) []string {
-	af, err := parser.ParseFile(fset, path, nil, 0)
-	if err != nil {
-		return nil
-	}
-	var out []string
-	for _, decl := range af.Decls {
-		gd, ok := decl.(*ast.GenDecl)
-		if !ok || gd.Tok != token.CONST {
-			continue
-		}
-		for _, sp := range gd.Specs {
-			vs, ok := sp.(*ast.ValueSpec)
-			if !ok {
-				continue
-			}
-			for _, v := range vs.Values {
-				if bl, ok := v.(*ast.BasicLit); ok && bl.Kind == token.STRING {
-					if s, uerr := strconv.Unquote(bl.Value); uerr == nil {
-						out = append(out, s)
-					}
-				}
-			}
-		}
-	}
-	return out
 }
 
 func computeCampaignServiceReachableCalls(rt *repoTypes, searchRelDir string) (qualified map[string]bool, bare map[string]bool, allIdents map[string]bool) {
@@ -1170,9 +1126,7 @@ func computeCampaignServiceReachableCalls(rt *repoTypes, searchRelDir string) (q
 						}
 					}
 					// Local method call within internal/search (e.g. s.helper or r.helper).
-					if fn.Sel != nil {
-						localAdj[fname][fn.Sel.Name] = true
-					}
+					localAdj[fname][fn.Sel.Name] = true
 				}
 				return true
 			})

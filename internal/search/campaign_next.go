@@ -180,7 +180,7 @@ func (s *CampaignService) WarmBaselineProfile(ctx context.Context, campaignID st
 
 const recentSubmissions = 5
 
-// Next suggests a parent and a direction from the current ledger. It changes nothing.
+// Next suggests a parent and a direction from the current ledger, pumping queued work and updating hint/attribution watermarks.
 func (s *CampaignService) Next(ctx context.Context, a tools.CampaignNextArgs) (any, error) {
 	o, closeDB, err := s.open(ctx, a.Campaign)
 	if err != nil {
@@ -248,6 +248,7 @@ func (s *CampaignService) Next(ctx context.Context, a tools.CampaignNextArgs) (a
 		return nil, err
 	}
 	firstScreen := true // until the agent submits; a warm start is the engine's own submission
+	var recentSubs []store.Submission
 	for _, sub := range subs {
 		firstScreen = firstScreen && sub.ExemptReason == exemptWarmStart
 		switch {
@@ -255,7 +256,7 @@ func (s *CampaignService) Next(ctx context.Context, a tools.CampaignNextArgs) (a
 			out.Pending = append(out.Pending, sub.ID)
 			out.InFlight = append(out.InFlight, newSubmissionView(sub))
 		default:
-			out.Recent = append(out.Recent, summarizeSubmission(sub))
+			recentSubs = append(recentSubs, sub)
 			switch {
 			case sub.ID == nonEmpty(prunedFrom(out.Parent.ID), out.Parent.ID):
 				out.Parent.Profile = submissionProfileWithDir(o.Dir, sub)
@@ -263,6 +264,9 @@ func (s *CampaignService) Next(ctx context.Context, a tools.CampaignNextArgs) (a
 				out.BestProfile = submissionProfileWithDir(o.Dir, sub)
 			}
 		}
+	}
+	for _, sub := range recentSubs[max(0, len(recentSubs)-recentSubmissions):] {
+		out.Recent = append(out.Recent, summarizeSubmission(sub))
 	}
 	if firstScreen {
 		out.T0Redlines = buildT0Redlines(o.spec.Optimize)
@@ -345,7 +349,6 @@ func (s *CampaignService) Next(ctx context.Context, a tools.CampaignNextArgs) (a
 			out.ActiveFrictions = append(out.ActiveFrictions, line)
 		}
 	}
-	out.Recent = out.Recent[max(0, len(out.Recent)-recentSubmissions):]
 	switch {
 	case c.State != "active":
 		out.NextStep = "This campaign is closed. campaign_finish returns its report."
@@ -810,7 +813,3 @@ func viewSubmission(s store.Submission) SubmissionView {
 	}
 	return v
 }
-
-// SubmissionNextState embeds lightweight post-submission ledger state and a hardware-counter-free
-// UnifiedBottleneckSignature directly inside SubmissionReply so coding agents can iterate in a single
-// tool call per edit without a mandatory campaign_next round-trip.

@@ -18,8 +18,7 @@ import (
 )
 
 // ResidentWorker keeps a single persistent JSON-lines worker subprocess alive
-// for T1 fast screening ONLY (eliminating cold-load overhead across candidates).
-// T2 final qualification always uses fresh process-isolated Runner invocations.
+// across candidates to eliminate cold-load overhead.
 type ResidentWorker struct {
 	Cmd         []string
 	Timeout     time.Duration

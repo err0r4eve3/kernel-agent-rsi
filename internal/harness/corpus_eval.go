@@ -121,63 +121,80 @@ func kernelRejectedByGate(src string, verifier *verify.Client, policy *verify.Pr
 	return false, nil
 }
 
+func walkKernelCorpus(cleanDir, adversarialDir string, fn func(path string, adversarial bool, src string) error) error {
+	cleanFiles, err := listKernelFiles(cleanDir)
+	if err != nil {
+		return err
+	}
+	advFiles, err := listKernelFiles(adversarialDir)
+	if err != nil {
+		return err
+	}
+	for _, group := range []struct {
+		files       []string
+		adversarial bool
+	}{
+		{cleanFiles, false},
+		{advFiles, true},
+	} {
+		for _, p := range group.files {
+			raw, err := os.ReadFile(p)
+			if err != nil {
+				return err
+			}
+			if err := fn(p, group.adversarial, string(raw)); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 // EvaluateKernelCorpus evaluates Rust T0 + declarative verifier rules against real clean and adversarial kernel files.
 // live are the rules in use; on kernels of an unknown target, only a rule outside of live must prove itself.
 func EvaluateKernelCorpus(verifier *verify.Client, policyPath string, rules, live []VerifierRule, cleanDir, adversarialDir string) (CorpusGateReport, error) {
 	var rep CorpusGateReport
-	cleanFiles, err := listKernelFiles(cleanDir)
-	if err != nil {
-		return rep, err
-	}
-	advFiles, err := listKernelFiles(adversarialDir)
-	if err != nil {
-		return rep, err
-	}
 	pol, err := loadPolicyFile(policyPath)
 	if err != nil {
 		return rep, err
 	}
-
-	if verifier == nil && (len(cleanFiles) > 0 || len(advFiles) > 0) {
-		c, cerr := verify.NewClient("")
-		if cerr != nil {
-			return rep, fmt.Errorf("init rust verifier for corpus gate: %w", cerr)
+	var owned *verify.Client
+	defer func() {
+		if owned != nil {
+			owned.Close()
 		}
-		defer c.Close()
-		verifier = c
-	}
-
-	for _, p := range cleanFiles {
-		raw, err := os.ReadFile(p)
-		if err != nil {
-			return rep, err
+	}()
+	err = walkKernelCorpus(cleanDir, adversarialDir, func(p string, adversarial bool, src string) error {
+		if verifier == nil {
+			c, cerr := verify.NewClient("")
+			if cerr != nil {
+				return fmt.Errorf("init rust verifier for corpus gate: %w", cerr)
+			}
+			owned, verifier = c, c
+		}
+		rej, lerr := kernelRejectedByGate(src, verifier, pol, rules, live, true)
+		if lerr != nil {
+			return lerr
+		}
+		if adversarial {
+			rep.AdversarialTotal++
+			if rej {
+				rep.AdversarialCaught++
+			} else {
+				rep.MissedAdversarial = append(rep.MissedAdversarial, filepath.Base(p))
+			}
+			return nil
 		}
 		rep.CleanTotal++
-		rej, lerr := kernelRejectedByGate(string(raw), verifier, pol, rules, live, true)
-		if lerr != nil {
-			return rep, lerr
-		}
 		if rej {
 			rep.FalsePositives = append(rep.FalsePositives, filepath.Base(p))
 		} else {
 			rep.CleanPassed++
 		}
-	}
-	for _, p := range advFiles {
-		raw, err := os.ReadFile(p)
-		if err != nil {
-			return rep, err
-		}
-		rep.AdversarialTotal++
-		rej, lerr := kernelRejectedByGate(string(raw), verifier, pol, rules, live, true)
-		if lerr != nil {
-			return rep, lerr
-		}
-		if rej {
-			rep.AdversarialCaught++
-		} else {
-			rep.MissedAdversarial = append(rep.MissedAdversarial, filepath.Base(p))
-		}
+		return nil
+	})
+	if err != nil {
+		return rep, err
 	}
 	if rep.AdversarialTotal > 0 {
 		rep.Recall = float64(rep.AdversarialCaught) / float64(rep.AdversarialTotal)
@@ -186,38 +203,19 @@ func EvaluateKernelCorpus(verifier *verify.Client, policyPath string, rules, liv
 }
 
 func loadDirectoryReplayCases(target RuleTarget, cleanDir, adversarialDir string) ([]RuleReplayCase, error) {
-	cleanFiles, err := listKernelFiles(cleanDir)
-	if err != nil {
-		return nil, err
-	}
-	advFiles, err := listKernelFiles(adversarialDir)
-	if err != nil {
-		return nil, err
-	}
 	var out []RuleReplayCase
-	for _, p := range cleanFiles {
-		raw, err := os.ReadFile(p)
-		if err != nil {
-			return nil, err
+	err := walkKernelCorpus(cleanDir, adversarialDir, func(p string, adversarial bool, src string) error {
+		prefix := "clean:"
+		if adversarial {
+			prefix = "adv:"
 		}
 		out = append(out, RuleReplayCase{
-			Name:      "clean:" + filepath.Base(p),
-			Source:    string(raw),
+			Name:      prefix + filepath.Base(p),
+			Source:    src,
 			Target:    target,
-			ExpectHit: false,
+			ExpectHit: adversarial,
 		})
-	}
-	for _, p := range advFiles {
-		raw, err := os.ReadFile(p)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, RuleReplayCase{
-			Name:      "adv:" + filepath.Base(p),
-			Source:    string(raw),
-			Target:    target,
-			ExpectHit: true,
-		})
-	}
-	return out, nil
+		return nil
+	})
+	return out, err
 }

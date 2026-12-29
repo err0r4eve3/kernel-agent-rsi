@@ -67,7 +67,7 @@ func compileCacheKey(srcSHA string, caseID int, compileCmd []string, buildFP str
 	h := sha256.New()
 	h.Write([]byte(srcSHA))
 	h.Write([]byte("|" + buildFP + "|"))
-	if compilePerCase(compileCmd) {
+	if usesVar(compileCmd, "case") {
 		h.Write([]byte(strconv.Itoa(caseID)))
 	}
 	h.Write([]byte("|"))

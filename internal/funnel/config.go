@@ -132,9 +132,6 @@ func RecommendedFlushBytes(arch *verify.ArchSpec) int64 {
 	if scaled < minAdaptiveFlushBytes {
 		return minAdaptiveFlushBytes
 	}
-	if scaled > defaultFallbackFlushBytes {
-		return defaultFallbackFlushBytes
-	}
 	return scaled
 }
 

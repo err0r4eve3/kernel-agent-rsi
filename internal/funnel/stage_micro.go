@@ -14,14 +14,13 @@ func (s *screenRun) screenMicroT1() (bool, error) {
 		return false, err
 	}
 	if !mrep.Passed {
-		s.t1Rejected = true
 		rep.StageReached = "T1_MICRO"
 		rep.ErrorStage = "check"
 		rep.MicroFailure = &mrep
 		rep.PromotionStats.T1Incorrect = 1
 		rep.PromotionStats.T1MicroRejected = 1
 		rep.Reason = mrep.SummaryLine()
-		rep.DiagnosticTrace = mrep.SummaryLine()
+		rep.DiagnosticTrace = rep.Reason
 		recordEpisodeIfEnabled(cfg, rep, string(s.ctrlBytes), string(s.candBytes), nil)
 		return true, nil
 	}

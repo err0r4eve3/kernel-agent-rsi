@@ -10,23 +10,8 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
-func openTestStore(t *testing.T) (*Store, *verify.Client) {
-	t.Helper()
-	client, err := verify.NewClient("")
-	if err != nil {
-		t.Fatalf("verify.NewClient: %v", err)
-	}
-	t.Cleanup(func() { _ = client.Close() })
-	st, err := Open(t.TempDir(), client)
-	if err != nil {
-		t.Fatalf("memory.Open: %v", err)
-	}
-	t.Cleanup(func() { _ = st.Close() })
-	return st, client
-}
-
 func TestL2AppendImmutabilityTamperAndRedaction(t *testing.T) {
-	st, _ := openTestStore(t)
+	st := openTestMemoryStore(t)
 
 	fakeTok := "ghp_" + strings.Repeat("Z", 24)
 	fakeHome := "/" + "Users" + "/alice/secret"
@@ -82,7 +67,7 @@ func TestL2AppendImmutabilityTamperAndRedaction(t *testing.T) {
 }
 
 func TestL1WriteGateAndL0Budget(t *testing.T) {
-	st, _ := openTestStore(t)
+	st := openTestMemoryStore(t)
 
 	// Empty store must still block fabricated source IDs.
 	broken := "---\nverified: 2026-12-21\nsources:\n  - ep-nonexistent\n---\nSome note.\n"
@@ -134,7 +119,7 @@ func TestL1WriteGateAndL0Budget(t *testing.T) {
 }
 
 func TestReindexRecallExcerptsAndDiff(t *testing.T) {
-	st, _ := openTestStore(t)
+	st := openTestMemoryStore(t)
 
 	_, err := st.AppendEpisode(EpisodeInput{
 		ID:           "exp-a",
@@ -210,7 +195,7 @@ func TestReindexRecallExcerptsAndDiff(t *testing.T) {
 }
 
 func TestNonDestructiveRegrade(t *testing.T) {
-	st, _ := openTestStore(t)
+	st := openTestMemoryStore(t)
 
 	cold := map[string]any{"schema": "kernel-agent-rsi-cold/v1", "flush_bytes": 1024, "samples": 10, "pre_call_flushes": 10, "aggregation": "median"}
 	env := map[string]any{"schema": "kernel-agent-rsi-env/v1", "backend": "mock", "before_percent": 0, "after_percent": 0}
@@ -259,7 +244,7 @@ func TestNonDestructiveRegrade(t *testing.T) {
 }
 
 func TestDreamPolicyAndBypassQuarantine(t *testing.T) {
-	st, _ := openTestStore(t)
+	st := openTestMemoryStore(t)
 
 	if st.DreamOnlyNotes() {
 		t.Fatalf("expected default DreamOnlyNotes=false")
@@ -326,7 +311,7 @@ func TestDreamPolicyAndBypassQuarantine(t *testing.T) {
 }
 
 func TestProvenanceWarningsSupportDuplicateAndTaint(t *testing.T) {
-	st, _ := openTestStore(t)
+	st := openTestMemoryStore(t)
 
 	if _, err := st.AppendEpisode(EpisodeInput{
 		ID:      "ep-kern",
@@ -400,7 +385,7 @@ func TestProvenanceWarningsSupportDuplicateAndTaint(t *testing.T) {
 }
 
 func TestChineseThreeTierRecall(t *testing.T) {
-	st, _ := openTestStore(t)
+	st := openTestMemoryStore(t)
 
 	if _, err := st.AppendEpisode(EpisodeInput{
 		ID:      "zh-target",

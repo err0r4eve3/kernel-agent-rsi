@@ -412,7 +412,6 @@ def cmd_profile(args: argparse.Namespace) -> int:
         calls = ((row.get("kernel_sum") or {}).get("soft_fp8") or {}).get("calls") or []
         per_call_totals: list[float] = []
         subkernel_totals: dict[str, float] = {}
-        subkernel_counts: dict[str, int] = {}
         for call in calls:
             ks = call.get("kernels") or []
             csum = 0.0
@@ -423,7 +422,6 @@ def cmd_profile(args: argparse.Namespace) -> int:
                 csum += dur
                 kname = str(k.get("name") or f"subkernel_{idx}")
                 subkernel_totals[kname] = subkernel_totals.get(kname, 0.0) + dur
-                subkernel_counts[kname] = subkernel_counts.get(kname, 0) + 1
             if csum > 0:
                 per_call_totals.append(csum)
         per_call_totals.sort()
@@ -472,21 +470,18 @@ def main(argv: list[str] | None = None) -> int:
     p_chk.add_argument("--seed", default="0")
     p_chk.add_argument("--check-graph-capture", action="store_true")
 
-    p_bnc_s = sub.add_parser("bench-single")
-    p_bnc_s.add_argument("--artifact", required=True)
-    p_bnc_s.add_argument("--case", required=True)
-    p_bnc_s.add_argument("--seed", default="0")
-    p_bnc_s.add_argument("--samples", type=int, default=12)
-    p_bnc_s.add_argument("--flush-bytes", type=int, default=0)
-    p_bnc_s.add_argument("--timing-mode", default="cold")
+    bench_common = argparse.ArgumentParser(add_help=False)
+    bench_common.add_argument("--artifact", required=True)
+    bench_common.add_argument("--seed", default="0")
+    bench_common.add_argument("--samples", type=int, default=12)
+    bench_common.add_argument("--flush-bytes", type=int, default=0)
+    bench_common.add_argument("--timing-mode", default="cold")
 
-    p_bnc = sub.add_parser("bench-multi")
-    p_bnc.add_argument("--artifact", required=True)
+    p_bnc_s = sub.add_parser("bench-single", parents=[bench_common])
+    p_bnc_s.add_argument("--case", required=True)
+
+    p_bnc = sub.add_parser("bench-multi", parents=[bench_common])
     p_bnc.add_argument("--cases", default="")
-    p_bnc.add_argument("--seed", default="0")
-    p_bnc.add_argument("--samples", type=int, default=12)
-    p_bnc.add_argument("--flush-bytes", type=int, default=0)
-    p_bnc.add_argument("--timing-mode", default="cold")
 
     p_prf = sub.add_parser("profile")
     p_prf.add_argument("--source", default="")

@@ -53,9 +53,6 @@ func NormalizeFrictionKind(raw string) (kind, rawKind string) {
 	if mapped, ok := frictionKindAliases[lower]; ok {
 		return mapped, ""
 	}
-	if mapped, ok := frictionKindAliases[trimmed]; ok {
-		return mapped, ""
-	}
 	return "other", clipBytes(trimmed, 80)
 }
 

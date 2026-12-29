@@ -135,14 +135,12 @@ func (a *Archive) Record(c Candidate, sourceContent string) bool {
 	if cp.Visits == 0 {
 		cp.Visits = 1
 	}
-	if cp.Valid {
-		val := cp.SpeedupPct
-		if cp.ParentID != "" && cp.ParentID != "root" {
-			val = cp.ParentDeltaPct
-		}
-		if val > 0 {
-			cp.TotalValue = val
-		}
+	val := cp.SpeedupPct
+	if cp.ParentID != "" && cp.ParentID != "root" {
+		val = cp.ParentDeltaPct
+	}
+	if cp.Valid && val > 0 {
+		cp.TotalValue = val
 	}
 	node := &cp
 	a.All = append(a.All, node)
@@ -151,10 +149,6 @@ func (a *Archive) Record(c Candidate, sourceContent string) bool {
 	// Backpropagate MCTS statistics along ancestor chain using marginal parent delta.
 	// State files written before IDs were unique across runs can hold a cycle, so every ancestor is visited at most once.
 	curID := node.ParentID
-	val := node.SpeedupPct
-	if node.ParentID != "" && node.ParentID != "root" {
-		val = node.ParentDeltaPct
-	}
 	visited := map[string]bool{node.ID: true}
 	for curID != "" && !visited[curID] {
 		visited[curID] = true
@@ -645,10 +639,9 @@ func (a *Archive) PromoteStagedParent(parentID string) bool {
 	if !ok || c == nil || !c.Staged {
 		return false
 	}
-	wasStaged := c.Staged
 	c.StagingRemaining = 0
 	c.Staged = false
-	return wasStaged
+	return true
 }
 
 // PruneExpiredStaged clears expired staged flags and returns how many were pruned.

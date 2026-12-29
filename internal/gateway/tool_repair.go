@@ -118,21 +118,18 @@ func (c *LLMClient) repairMalformedToolCall(
 		GuidedJSON:         nil,
 	}
 	resp, err := c.executeOnceWithStrip(ctx, profile, repairReq, mode)
+	resp.Usage.add(prior.Usage)
 	if err != nil {
-		resp.Usage.add(prior.Usage)
 		return resp, err
 	}
 	prop, perr := patch.ParseTextEditProposal(resp.Content)
 	if perr != nil {
-		resp.Usage.add(prior.Usage)
 		return resp, fmt.Errorf("tool-free text repair failed to parse SEARCH/REPLACE: %w", perr)
 	}
 	updated, aerr := patch.ApplyEdits(req.ToolFreeFallbackSource, prop.Edits)
 	if aerr != nil {
-		resp.Usage.add(prior.Usage)
 		return resp, fmt.Errorf("tool-free text repair failed to apply edits: %w", aerr)
 	}
-	resp.Usage.add(prior.Usage)
 	resp.TotalMs += prior.TotalMs
 	resp.ToolJSONRepaired = true
 	resp.RepairedSource = updated

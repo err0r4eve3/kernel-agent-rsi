@@ -12,6 +12,7 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/campaign"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/datarsi"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/harness"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/patch"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 )
 
@@ -72,13 +73,13 @@ func computeTrailingBarren(subs []store.Submission) int {
 
 // token5GramDissimilarity computes 1 - Jaccard(5-grams(a), 5-grams(b)) on stripped code tokens.
 func token5GramDissimilarity(srcA, srcB string) float64 {
-	toksA := tokenizeCode(stripSourceComments(srcA))
-	toksB := tokenizeCode(stripSourceComments(srcB))
+	toksA := tokenizeCode(patch.StripSourceComments(srcA))
+	toksB := tokenizeCode(patch.StripSourceComments(srcB))
 	if len(toksA) == 0 && len(toksB) == 0 {
 		return 0
 	}
 	if len(toksA) < 5 || len(toksB) < 5 {
-		return setJaccardDissim(toksA, toksB)
+		return setJaccardDissim(toStringSet(toksA), toStringSet(toksB))
 	}
 	gA := make(map[string]bool, len(toksA)-4)
 	for i := 0; i <= len(toksA)-5; i++ {
@@ -88,28 +89,18 @@ func token5GramDissimilarity(srcA, srcB string) float64 {
 	for i := 0; i <= len(toksB)-5; i++ {
 		gB[strings.Join(toksB[i:i+5], "\x00")] = true
 	}
-	inter := 0
-	for k := range gA {
-		if gB[k] {
-			inter++
-		}
-	}
-	union := len(gA) + len(gB) - inter
-	if union <= 0 {
-		return 0
-	}
-	return math.Round((1.0-float64(inter)/float64(union))*1000) / 1000
+	return setJaccardDissim(gA, gB)
 }
 
-func setJaccardDissim(a, b []string) float64 {
-	sA := make(map[string]bool, len(a))
-	for _, x := range a {
-		sA[x] = true
+func toStringSet(items []string) map[string]bool {
+	s := make(map[string]bool, len(items))
+	for _, x := range items {
+		s[x] = true
 	}
-	sB := make(map[string]bool, len(b))
-	for _, x := range b {
-		sB[x] = true
-	}
+	return s
+}
+
+func setJaccardDissim(sA, sB map[string]bool) float64 {
 	inter := 0
 	for k := range sA {
 		if sB[k] {

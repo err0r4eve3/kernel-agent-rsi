@@ -49,8 +49,8 @@ func (s *screenRun) screenT1() (bool, error) {
 		}
 
 		for _, caseID := range chunk {
-			if done, err := s.t1Case(t, caseID, ctrlBatch, candBatch); done || err != nil {
-				return done, err
+			if err := s.t1Case(t, caseID, ctrlBatch, candBatch); err != nil {
+				return false, err
 			}
 			if s.t1Rejected {
 				break

@@ -5,17 +5,13 @@ import (
 	"testing"
 )
 
-// Every operator on a shared experiment card must independently trigger holdout.
-func TestRDNA3ExperimentCardIsolation(t *testing.T) {
+func assertRDNA3CardIsolation(t *testing.T, cardTasks map[string][]string) {
+	t.Helper()
 	store, err := Load("../../kb")
 	if err != nil {
 		t.Fatal(err)
 	}
-	for card, tasks := range map[string][]string{
-		"rdna3-attention-experiments": {"dsa_sparse_attention", "mla_paged_decode", "mla_decode_attention", "muse_swa_qknorm_gated_decode"},
-		"rdna3-rows-experiments":      {"ds_fused_add_rmsnorm_h7168", "dit_adaln_softcap_gate_residual", "moe_align_block_size"},
-		"rdna3-fp8-experiments":       {"glm53_prefill_dense"},
-	} {
+	for card, tasks := range cardTasks {
 		for _, task := range tasks {
 			t.Run(task, func(t *testing.T) {
 				if !slices.Contains(store.SameTaskCards(task), card) {
@@ -40,6 +36,15 @@ func TestRDNA3ExperimentCardIsolation(t *testing.T) {
 			})
 		}
 	}
+}
+
+// Every operator on a shared experiment card must independently trigger holdout.
+func TestRDNA3ExperimentCardIsolation(t *testing.T) {
+	assertRDNA3CardIsolation(t, map[string][]string{
+		"rdna3-attention-experiments": {"dsa_sparse_attention", "mla_paged_decode", "mla_decode_attention", "muse_swa_qknorm_gated_decode"},
+		"rdna3-rows-experiments":      {"ds_fused_add_rmsnorm_h7168", "dit_adaln_softcap_gate_residual", "moe_align_block_size"},
+		"rdna3-fp8-experiments":       {"glm53_prefill_dense"},
+	})
 }
 
 func TestRDNA3CuratedDistilledCardsIsolation(t *testing.T) {

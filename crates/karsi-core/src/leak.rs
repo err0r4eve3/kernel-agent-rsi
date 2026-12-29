@@ -44,30 +44,6 @@ pub struct LeakReport {
     pub hits: Vec<LeakHit>,
 }
 
-fn generic_rules() -> Vec<(&'static str, Regex)> {
-    // Build pattern strings via concat/format where needed so scanning this
-    // repository itself never produces false positives.
-    let mac_home = format!(r"/{}/[A-Za-z0-9._-]+/", "Users");
-    let lin_home = format!(r"/(?:{0}|[a-z]+_{0})/[A-Za-z0-9._-]+(?:/|\b)", "home");
-    let gh_tok = format!(r"\b{}_[A-Za-z0-9]{{20,}}\b", "gh[pousr]");
-    let oai_key = format!(r"\b{}-[A-Za-z0-9_-]{{20,}}\b", "sk");
-    let aws_key = format!(r"\b{}[0-9A-Z]{{16}}\b", "AKIA");
-    let slack_tok = format!(r"\b{}-[A-Za-z0-9-]{{16,}}\b", "xox[baprs]");
-    let priv_key = format!(r"-----{} [A-Z0-9 ]*{}-----", "BEGIN", "PRIVATE KEY");
-    let ssh_pass = format!(r"(?i)\bssh{}\s+-p\b", "pass");
-
-    vec![
-        ("macos_home_path", Regex::new(&mac_home).unwrap()),
-        ("linux_home_path", Regex::new(&lin_home).unwrap()),
-        ("github_token", Regex::new(&gh_tok).unwrap()),
-        ("openai_key", Regex::new(&oai_key).unwrap()),
-        ("aws_access_key", Regex::new(&aws_key).unwrap()),
-        ("slack_token", Regex::new(&slack_tok).unwrap()),
-        ("private_key_block", Regex::new(&priv_key).unwrap()),
-        ("sshpass_literal", Regex::new(&ssh_pass).unwrap()),
-    ]
-}
-
 pub fn load_patterns_file(path: &Path) -> Result<Vec<String>, String> {
     let text = fs::read_to_string(path)
         .map_err(|e| format!("failed to read patterns file {}: {e}", path.display()))?;
@@ -177,7 +153,7 @@ fn redact_leak_excerpt(
 }
 
 pub fn scan_path(root: &Path, extra_patterns: &[String]) -> Result<LeakReport, String> {
-    let rules = generic_rules();
+    let rules = crate::lint::secret_rules();
     let extra = compile_extra_rules(extra_patterns)?;
 
     let mut files = Vec::new();

@@ -226,10 +226,8 @@ func computeProcessAttribution(trajs []Trajectory) processAttributionSummary {
 	progress := links.progress(trajs)
 
 	type chainResult struct {
-		cid       string
-		score     float64
-		succeeded bool
-		steps     []struct {
+		score float64
+		steps []struct {
 			epID       string
 			baseReturn float64
 			sc         stepProcessCredit
@@ -282,7 +280,7 @@ func computeProcessAttribution(trajs []Trajectory) processAttributionSummary {
 		if sumRawGain > 0 {
 			gammaTraj = math.Min(1.0, procevoChecklistBudget/sumRawGain)
 		}
-		cr := chainResult{cid: cid, succeeded: succeeded}
+		var cr chainResult
 		for i, idx := range items {
 			t, sc := trajs[idx], stepCredits[i]
 			if progress[idx].counted {

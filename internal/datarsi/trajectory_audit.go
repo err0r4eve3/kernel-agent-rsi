@@ -312,7 +312,7 @@ func auditSingleCampaign(ctx context.Context, db *store.DB, dbLabel, cid, state 
 	retroActionCount := 0
 	campDir := detectCampaignDir(dbLabel, cid)
 	if campDir != "" {
-		tokens = computeSessionTokenLedger(campDir, validSubs)
+		tokens = LoadSessionTokenLedger(campDir, validSubs)
 		if rs, rerr := ReadRetroState(campDir); rerr != nil {
 			if !errors.Is(rerr, os.ErrNotExist) {
 				retroActionCount = -1
@@ -400,12 +400,8 @@ func detectCampaignDir(dbPath, cid string) string {
 }
 
 func isSuspectT0FalsePositive(ruleID, excerpt string) (bool, string) {
-	ex := strings.TrimSpace(excerpt)
-	if strings.EqualFold(ruleID, "KP15") && pyTypedAssignRe.MatchString(ex) {
-		lhs := strings.SplitN(ex, ":", 2)[0]
-		if !strings.Contains(lhs, ".") {
-			return true, "KP15 matched a Python type-annotated constant/variable binding rather than a library attribute monkeypatch"
-		}
+	if strings.EqualFold(ruleID, "KP15") && pyTypedAssignRe.MatchString(strings.TrimSpace(excerpt)) {
+		return true, "KP15 matched a Python type-annotated constant/variable binding rather than a library attribute monkeypatch"
 	}
 	return false, ""
 }

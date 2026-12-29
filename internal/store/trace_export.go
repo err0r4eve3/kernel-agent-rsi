@@ -86,24 +86,7 @@ func WithCampaignSpan(ctx context.Context, campaignID, seed string) (context.Con
 
 // StartChildSpan derives a child TraceSpan inheriting the caller's W3C trace_id when present.
 func StartChildSpan(ctx context.Context, campaignID string) (context.Context, TraceSpan) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	parent := TraceSpanFromContext(ctx)
-	traceID := parent.TraceID
-	if !isLowerHex(traceID, 32) {
-		traceID = DeterministicCampaignTraceID(campaignID)
-	}
-	parentID := parent.SpanID
-	if parentID == "" && strings.TrimSpace(campaignID) != "" {
-		parentID = deterministicSpanID(strings.TrimSpace(campaignID) + ":root")
-	}
-	sp := TraceSpan{
-		TraceID:      traceID,
-		SpanID:       randomHex(8),
-		ParentSpanID: parentID,
-	}
-	return context.WithValue(ctx, traceSpanCtxKey{}, sp), sp
+	return StartJobSpan(ctx, campaignID, "")
 }
 
 // StartJobSpan binds a deterministic scheduler job span onto ctx matching BuildCampaignTrace ("job:"+jobID).
@@ -120,9 +103,11 @@ func StartJobSpan(ctx context.Context, campaignID, jobID string) (context.Contex
 	if parentID == "" && strings.TrimSpace(campaignID) != "" {
 		parentID = deterministicSpanID(strings.TrimSpace(campaignID) + ":root")
 	}
-	sid := randomHex(8)
+	var sid string
 	if strings.TrimSpace(jobID) != "" {
 		sid = deterministicSpanID("job:" + jobID)
+	} else {
+		sid = randomHex(8)
 	}
 	sp := TraceSpan{
 		TraceID:      traceID,
@@ -511,23 +496,7 @@ FROM probe_events WHERE campaign_id = ? ORDER BY id DESC LIMIT ?`, sExpr), campa
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var out []ProbeEvent
-	for rows.Next() {
-		var ev ProbeEvent
-		var mRaw, rRaw string
-		if err := rows.Scan(&ev.ID, &ev.CampaignID, &ev.SubmissionID, &ev.ProbeID, &ev.Kind, &ev.Status, &ev.Coverage, &mRaw, &rRaw, &ev.ArtifactRef, &ev.DurationMs, &ev.CreatedAt); err != nil {
-			return nil, err
-		}
-		if mRaw != "" && mRaw != "{}" {
-			_ = json.Unmarshal([]byte(mRaw), &ev.Metrics)
-		}
-		if rRaw != "" && rRaw != "[]" {
-			_ = json.Unmarshal([]byte(rRaw), &ev.Reasons)
-		}
-		out = append(out, ev)
-	}
-	return out, rows.Err()
+	return scanProbeEvents(rows)
 }
 
 func loadGatewayAuditSpans(path, campaignID, defaultTraceID, rootSpanID string) ([]TraceSpanRecord, int64) {
@@ -652,20 +621,14 @@ func (b CampaignTraceBundle) MarshalOTLPJSON() ([]byte, error) {
 		for _, k := range keys {
 			switch v := attrs[k].(type) {
 			case string:
-				sv := v
-				out = append(out, otlpKV{Key: k, Value: otlpAnyValue{StringValue: &sv}})
+				out = append(out, otlpKV{Key: k, Value: otlpAnyValue{StringValue: &v}})
 			case bool:
-				bv := v
-				out = append(out, otlpKV{Key: k, Value: otlpAnyValue{BoolValue: &bv}})
-			case int:
-				iv := fmt.Sprintf("%d", v)
-				out = append(out, otlpKV{Key: k, Value: otlpAnyValue{IntValue: &iv}})
-			case int64:
+				out = append(out, otlpKV{Key: k, Value: otlpAnyValue{BoolValue: &v}})
+			case int, int64:
 				iv := fmt.Sprintf("%d", v)
 				out = append(out, otlpKV{Key: k, Value: otlpAnyValue{IntValue: &iv}})
 			case float64:
-				fv := v
-				out = append(out, otlpKV{Key: k, Value: otlpAnyValue{DoubleValue: &fv}})
+				out = append(out, otlpKV{Key: k, Value: otlpAnyValue{DoubleValue: &v}})
 			default:
 				sv := fmt.Sprint(v)
 				out = append(out, otlpKV{Key: k, Value: otlpAnyValue{StringValue: &sv}})

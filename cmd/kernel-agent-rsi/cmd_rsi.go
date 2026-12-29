@@ -763,17 +763,9 @@ func cmdRSIEvolveHarness(ctx context.Context, o *rsiOptions) error {
 			return fmt.Errorf("parse --tasks %s: %w", o.tasksFile, err)
 		}
 	}
-	var shadowCfg *harness.ShadowCampaignConfig
-	if strings.TrimSpace(o.shadowCfgPath) != "" {
-		sb, err := os.ReadFile(o.shadowCfgPath)
-		if err != nil {
-			return err
-		}
-		var parsed harness.ShadowCampaignConfig
-		if err := json.Unmarshal(sb, &parsed); err != nil {
-			return fmt.Errorf("parse --shadow-config %s: %w", o.shadowCfgPath, err)
-		}
-		shadowCfg = &parsed
+	shadowCfg, err := loadShadowCampaignConfig(o.shadowCfgPath)
+	if err != nil {
+		return err
 	}
 	db, err := openStoreDB(o.dbPath)
 	if err != nil {
@@ -807,18 +799,25 @@ func cmdRSIEvolveHarness(ctx context.Context, o *rsiOptions) error {
 	return printJSON(rec)
 }
 
+func loadShadowCampaignConfig(path string) (*harness.ShadowCampaignConfig, error) {
+	if strings.TrimSpace(path) == "" {
+		return nil, nil
+	}
+	sb, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var parsed harness.ShadowCampaignConfig
+	if err := json.Unmarshal(sb, &parsed); err != nil {
+		return nil, fmt.Errorf("parse --shadow-config %s: %w", path, err)
+	}
+	return &parsed, nil
+}
+
 func cmdRSIFlywheel(ctx context.Context, o *rsiOptions) error {
-	var shadowCfg *harness.ShadowCampaignConfig
-	if strings.TrimSpace(o.shadowCfgPath) != "" {
-		sb, err := os.ReadFile(o.shadowCfgPath)
-		if err != nil {
-			return err
-		}
-		var parsed harness.ShadowCampaignConfig
-		if err := json.Unmarshal(sb, &parsed); err != nil {
-			return fmt.Errorf("parse --shadow-config %s: %w", o.shadowCfgPath, err)
-		}
-		shadowCfg = &parsed
+	shadowCfg, err := loadShadowCampaignConfig(o.shadowCfgPath)
+	if err != nil {
+		return err
 	}
 	db, err := openStoreDB(o.dbPath)
 	if err != nil {

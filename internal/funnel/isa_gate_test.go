@@ -74,22 +74,23 @@ func TestExtractCanonicalISA_PTXAndMIR(t *testing.T) {
 	}
 }
 
-// buildMinimalELF64 constructs a valid 64-bit ELF object with .text, .comment, and .shstrtab.
-func buildMinimalELF64(textBytes, commentBytes []byte) []byte {
-	shstr := []byte("\x00.text\x00.comment\x00.shstrtab\x00")
-	// Layout: 64B header | .text | .comment | .shstrtab | 4*64B section headers
+// buildTestELF64 constructs a minimal 64-bit little-endian ELF with .text, one extra section, and .shstrtab.
+func buildTestELF64(elfType uint16, alignShdr bool, textBytes []byte, extraName string, extraFlags uint64, extraBytes []byte) []byte {
+	shstr := []byte("\x00.text\x00" + extraName + "\x00.shstrtab\x00")
 	textOff := uint64(64)
-	commentOff := textOff + uint64(len(textBytes))
-	shstrOff := commentOff + uint64(len(commentBytes))
+	extraOff := textOff + uint64(len(textBytes))
+	shstrOff := extraOff + uint64(len(extraBytes))
 	shOff := shstrOff + uint64(len(shstr))
+	if alignShdr {
+		shOff = (shOff + 7) &^ 7
+	}
 	buf := make([]byte, shOff+4*64)
 
-	// ELF header
 	copy(buf[0:4], []byte{0x7f, 'E', 'L', 'F'})
-	buf[4] = 2                                    // ELFCLASS64
-	buf[5] = 1                                    // ELFDATA2LSB
-	buf[6] = 1                                    // EV_CURRENT
-	binary.LittleEndian.PutUint16(buf[16:18], 1)  // ET_REL
+	buf[4] = 2 // ELFCLASS64
+	buf[5] = 1 // ELFDATA2LSB
+	buf[6] = 1 // EV_CURRENT
+	binary.LittleEndian.PutUint16(buf[16:18], elfType)
 	binary.LittleEndian.PutUint16(buf[18:20], 62) // EM_X86_64
 	binary.LittleEndian.PutUint32(buf[20:24], 1)  // EV_CURRENT
 	binary.LittleEndian.PutUint64(buf[40:48], shOff)
@@ -99,7 +100,7 @@ func buildMinimalELF64(textBytes, commentBytes []byte) []byte {
 	binary.LittleEndian.PutUint16(buf[62:64], 3)  // shstrndx
 
 	copy(buf[textOff:], textBytes)
-	copy(buf[commentOff:], commentBytes)
+	copy(buf[extraOff:], extraBytes)
 	copy(buf[shstrOff:], shstr)
 
 	writeShdr := func(idx int, nameOff, typ uint32, flags, off, size uint64) {
@@ -110,10 +111,14 @@ func buildMinimalELF64(textBytes, commentBytes []byte) []byte {
 		binary.LittleEndian.PutUint64(buf[p+24:p+32], off)
 		binary.LittleEndian.PutUint64(buf[p+32:p+40], size)
 	}
-	writeShdr(1, 1, 1, 0x6, textOff, uint64(len(textBytes)))        // SHT_PROGBITS, SHF_ALLOC|SHF_EXECINSTR
-	writeShdr(2, 7, 1, 0x30, commentOff, uint64(len(commentBytes))) // .comment
-	writeShdr(3, 16, 3, 0, shstrOff, uint64(len(shstr)))            // SHT_STRTAB
+	writeShdr(1, 1, 1, 0x6, textOff, uint64(len(textBytes)))
+	writeShdr(2, 7, 1, extraFlags, extraOff, uint64(len(extraBytes)))
+	writeShdr(3, uint32(7+len(extraName)+1), 3, 0, shstrOff, uint64(len(shstr)))
 	return buf
+}
+
+func buildMinimalELF64(textBytes, commentBytes []byte) []byte {
+	return buildTestELF64(1, false, textBytes, ".comment", 0x30, commentBytes)
 }
 
 func TestExtractCanonicalISA_ELFIgnoresCommentSection(t *testing.T) {
@@ -248,7 +253,6 @@ func TestISAGateRealCCPUCanonicalNoOpAndDisasmFallback(t *testing.T) {
 	if rep.StageReached != "PREFLIGHT" || rep.Passed {
 		t.Fatalf("expected PREFLIGHT block, got stage=%s err=%s passed=%v reason=%s", rep.StageReached, rep.ErrorStage, rep.Passed, rep.Reason)
 	}
-	// Accept either isa_noop (differing whole binary, identical .text) or identical_binary if linker stripped dead const.
 	if rep.ErrorStage != "isa_noop" {
 		t.Fatalf("expected isa_noop (whole binary changed, canonical .text identical), got err=%s reason=%s isa=%+v", rep.ErrorStage, rep.Reason, rep.ISAGate)
 	}

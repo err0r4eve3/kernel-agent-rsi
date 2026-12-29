@@ -344,24 +344,19 @@ func Status(attemptDir string) (StatusResult, error) {
 	if err != nil {
 		return StatusResult{}, err
 	}
-	if spec.Transport == "local" {
-		lp := probe.LivenessProbe{Config: probe.LivenessConfig{
-			Transport:     "local",
-			LocalDir:      abs,
-			HeartbeatPath: filepath.Join(abs, "job.heartbeat"),
-		}}
-		st, err := lp.Inspect(context.Background())
-		if err != nil {
-			return StatusResult{}, err
-		}
-		return StatusResult{State: st.State, PID: st.PID, ExitCode: st.ExitCode}, nil
-	}
-
-	lp := probe.LivenessProbe{Config: probe.LivenessConfig{
+	cfg := probe.LivenessConfig{
 		Transport: "ssh",
 		SSHHost:   spec.SSHHost,
 		RemoteDir: spec.RemoteDir,
-	}}
+	}
+	if spec.Transport == "local" {
+		cfg = probe.LivenessConfig{
+			Transport:     "local",
+			LocalDir:      abs,
+			HeartbeatPath: filepath.Join(abs, "job.heartbeat"),
+		}
+	}
+	lp := probe.LivenessProbe{Config: cfg}
 	st, err := lp.Inspect(context.Background())
 	if err != nil {
 		return StatusResult{}, err

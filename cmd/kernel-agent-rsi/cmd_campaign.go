@@ -155,7 +155,7 @@ func prepareCampaign(root string, judge campaignJudge, a tools.CampaignStartArgs
 	others, gone := adapter.CommandFiles("", cfg.ResidentCmd, cfg.ProfileCmd)
 	seal, missing = append(seal, others...), append(missing, gone...)
 	if dir := cfg.VerifierRulesDir; dir != "" && !store.IsDisabledPath(dir) {
-		rules := harness.VerifierRulesPath(dir)
+		rules := store.VerifierRulesPathInDir(dir)
 		if _, err := os.Stat(rules); err == nil {
 			seal = append(seal, rules)
 		} else {
@@ -600,15 +600,11 @@ func normalizeCampaignWaitArgs(sub string, argv []string) []string {
 		if sub != "submit" && (arg == "--wait" || arg == "-wait" || arg == "--wait=true" || arg == "-wait=true" || arg == "--wait=false" || arg == "-wait=false") {
 			continue
 		}
-		if val, ok := strings.CutPrefix(arg, "--wait="); ok && isPositiveDigits(val) {
-			if sub == "submit" {
-				out = append(out, "--wait", "--wait-seconds="+val)
-			} else {
-				out = append(out, "--wait-seconds="+val)
-			}
-			continue
+		val, ok := strings.CutPrefix(arg, "--wait=")
+		if !ok {
+			val, ok = strings.CutPrefix(arg, "-wait=")
 		}
-		if val, ok := strings.CutPrefix(arg, "-wait="); ok && isPositiveDigits(val) {
+		if ok && isPositiveDigits(val) {
 			if sub == "submit" {
 				out = append(out, "--wait", "--wait-seconds="+val)
 			} else {

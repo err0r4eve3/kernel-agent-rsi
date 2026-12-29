@@ -51,12 +51,6 @@ func cmdScreen(args []string) error {
 				*ctrl = optCfg.ControlPath
 			}
 		}
-		if !visited["promotion-rule"] && optCfg.PromotionRule != "" {
-			*promotionRule = optCfg.PromotionRule
-		}
-		if !visited["guardrail-pct"] {
-			*guardrailPct = optCfg.GuardrailPct
-		}
 		if !visited["skip-t0"] {
 			*skipT0 = optCfg.SkipT0
 		}

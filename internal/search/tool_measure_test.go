@@ -35,7 +35,6 @@ func TestQuickEvalReportExplainsEveryFailedCase(t *testing.T) {
 	}
 }
 
-// A pruned variant that fails the re-test must not take its original down with it.
 func TestNoisyVerdictDoesNotPoisonBanditAndRX7900XTXArchCalibrated(t *testing.T) {
 	r := negOptRun(t)
 	r.bandit.ShortBudget = true

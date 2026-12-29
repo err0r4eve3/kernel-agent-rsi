@@ -80,7 +80,7 @@ func TestAncestryReuseAndSessionTokens(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(sessDir, "sessions.jsonl"), []byte(journal), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	ledger := computeSessionTokenLedger(dir, 2)
+	ledger := LoadSessionTokenLedger(dir, 2)
 	if ledger == nil {
 		t.Fatal("expected non-nil token ledger")
 	}
@@ -125,18 +125,7 @@ func TestInScribeResidualRescueAndNoLeak(t *testing.T) {
 	defer db.Close()
 	ctx := context.Background()
 	insertTraj := func(ep, parent, verdict, failClass, trace string, sol float64) {
-		t.Helper()
-		_, err := db.Raw().ExecContext(ctx, `
-			INSERT INTO datarsi_trajectories (
-				episode_id, campaign_id, chain_id, turn_index, parent_id, family, bottleneck_tag,
-				arch_tag, oracle_version, verdict, original_verdict, regraded, sol_score, sol_delta,
-				speedup_pct, discounted_sol_return, compile_recovered, is_anti_hack_negative,
-				template_hash, difficulty_bucket, fail_class, cases_json, trace_excerpt, summary, created_at
-			) VALUES (?, 'c1', 'ch1', 0, ?, 'f', 'memory_bw', 'gfx1100', 'v1', ?, ?, 0, ?, 0, 0, ?, 0, 0, ?, 'hard', ?, '["1"]', ?, ?, '2026-12-25T00:00:00Z')`,
-			ep, parent, verdict, verdict, sol, sol, ep+"-tpl", failClass, trace, trace)
-		if err != nil {
-			t.Fatal(err)
-		}
+		insertTestDatarsiTraj(t, ctx, db, "c1", "memory_bw", ep, parent, verdict, failClass, trace, sol)
 	}
 	// Group 1: mixed variance (retained normally)
 	insertTraj("g1-gain", "p1", "GAIN", "", "fast", 0.5)
@@ -212,7 +201,7 @@ func TestHardeningSingletonGainCrossHostLogAndGPUFlip(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(sessDir, "sessions.jsonl"), []byte(journal), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	ledger := computeSessionTokenLedger(dir, 2)
+	ledger := LoadSessionTokenLedger(dir, 2)
 	if ledger == nil || ledger.UncachedInputTokens != 1200 || ledger.CacheReadTokens != 3000 || ledger.OutputTokens != 300 {
 		t.Fatalf("expected cross-host fallback + summed multi-result tokens, got %+v", ledger)
 	}
@@ -250,18 +239,7 @@ func TestHardeningSingletonGainCrossHostLogAndGPUFlip(t *testing.T) {
 	}
 	defer db.Close()
 	insert := func(ep, parent, verdict, failClass, trace string, sol float64) {
-		t.Helper()
-		_, ierr := db.Raw().ExecContext(ctx, `
-			INSERT INTO datarsi_trajectories (
-				episode_id, campaign_id, chain_id, turn_index, parent_id, family, bottleneck_tag,
-				arch_tag, oracle_version, verdict, original_verdict, regraded, sol_score, sol_delta,
-				speedup_pct, discounted_sol_return, compile_recovered, is_anti_hack_negative,
-				template_hash, difficulty_bucket, fail_class, cases_json, trace_excerpt, summary, created_at
-			) VALUES (?, 'c-sg', 'ch1', 0, ?, 'f', 'mem', 'gfx1100', 'v1', ?, ?, 0, ?, 0, 0, ?, 0, 0, ?, 'hard', ?, '["1"]', ?, ?, '2026-12-25T00:00:00Z')`,
-			ep, parent, verdict, verdict, sol, sol, ep+"-tpl", failClass, trace, trace)
-		if ierr != nil {
-			t.Fatal(ierr)
-		}
+		insertTestDatarsiTraj(t, ctx, db, "c-sg", "mem", ep, parent, verdict, failClass, trace, sol)
 	}
 	insert("c-sg:root", "root", "CONTROL_ONLY", "", "baseline", 0.0)
 	insert("c-sg:s1", "p-win", "GAIN", "", "fast", 0.5)
@@ -285,5 +263,20 @@ func TestHardeningSingletonGainCrossHostLogAndGPUFlip(t *testing.T) {
 	}
 	if _, err := SynthesizeResidualDiagnosis([]Trajectory{{EpisodeID: "c-sg:root", Verdict: "INCORRECT"}}, nil); err == nil {
 		t.Fatal("expected :root row excluded from SynthesizeResidualDiagnosis")
+	}
+}
+
+func insertTestDatarsiTraj(t *testing.T, ctx context.Context, db *store.DB, campaignID, bottleneckTag, ep, parent, verdict, failClass, trace string, sol float64) {
+	t.Helper()
+	_, err := db.Raw().ExecContext(ctx, `
+		INSERT INTO datarsi_trajectories (
+			episode_id, campaign_id, chain_id, turn_index, parent_id, family, bottleneck_tag,
+			arch_tag, oracle_version, verdict, original_verdict, regraded, sol_score, sol_delta,
+			speedup_pct, discounted_sol_return, compile_recovered, is_anti_hack_negative,
+			template_hash, difficulty_bucket, fail_class, cases_json, trace_excerpt, summary, created_at
+		) VALUES (?, ?, 'ch1', 0, ?, 'f', ?, 'gfx1100', 'v1', ?, ?, 0, ?, 0, 0, ?, 0, 0, ?, 'hard', ?, '["1"]', ?, ?, '2026-12-25T00:00:00Z')`,
+		ep, campaignID, parent, bottleneckTag, verdict, verdict, sol, sol, ep+"-tpl", failClass, trace, trace)
+	if err != nil {
+		t.Fatal(err)
 	}
 }

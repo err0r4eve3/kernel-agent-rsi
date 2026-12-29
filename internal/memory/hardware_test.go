@@ -316,7 +316,6 @@ func TestMatchHardwareProfileExact(t *testing.T) {
 	st := openTestMemoryStore(t)
 	pubDir := filepath.Join("..", "..", "hardware", "profiles")
 
-	// 1. Public seed has RX 7900 XTX microarch details intact (including 64 MiB L2/Infinity Cache and parent dir discovery).
 	parentHardwareDir := filepath.Join("..", "..", "hardware")
 	p, err := st.MatchHardwareProfileExact(EnvFingerprint{
 		Hardware: HardwareFingerprint{Arch: "gfx1100", DeviceName: "RX 7900 XTX"},

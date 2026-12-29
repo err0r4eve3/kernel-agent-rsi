@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 )
 
 // multiRun carries one multi-case preflight-multi/measure-multi invocation across its steps.
@@ -89,11 +91,7 @@ func runCmdAdapterMulti(ctx context.Context, specPath, action string, args []str
 	r.writeStamps()
 
 	if r.action == "preflight-multi" {
-		results := map[string]MeasureResult{}
-		for _, cid := range r.cases {
-			results[strconv.Itoa(cid)] = r.result(cid)
-		}
-		return json.NewEncoder(r.stdout).Encode(map[string]any{"results": results})
+		return r.encodeResults()
 	}
 	for _, cid := range r.cases {
 		if r.stageMap[cid] == infraStage {
@@ -109,14 +107,18 @@ func runCmdAdapterMulti(ctx context.Context, specPath, action string, args []str
 			}
 		}
 		if !anyCorrect || r.batchCheckFailed {
-			results := map[string]MeasureResult{}
-			for _, cid := range r.cases {
-				results[strconv.Itoa(cid)] = r.result(cid)
-			}
-			return json.NewEncoder(r.stdout).Encode(map[string]any{"results": results})
+			return r.encodeResults()
 		}
 	}
 	return r.measure()
+}
+
+func (r *multiRun) encodeResults() error {
+	results := make(map[string]MeasureResult, len(r.cases))
+	for _, cid := range r.cases {
+		results[strconv.Itoa(cid)] = r.result(cid)
+	}
+	return json.NewEncoder(r.stdout).Encode(map[string]any{"results": results})
 }
 
 // candidatePreflight optionally runs the candidate on every case before any reference exists.
@@ -203,24 +205,7 @@ func (r *multiRun) prepare() error {
 	}
 	r.buildEnv(allocOffsetBytes)
 
-	r.baseVars = map[string]string{
-		"spec_dir":            filepath.Dir(mustAbs(r.specPath)),
-		"source":              r.absSource,
-		"source_sha":          r.srcSHA,
-		"cases":               *r.casesStr,
-		"mode":                *r.mode,
-		"seed":                strconv.Itoa(*r.seed),
-		"query_b_seed_offset": strconv.Itoa(QueryBSeedOffset),
-		"replay_seed_offset":  strconv.Itoa(ReplaySeedOffset),
-		"cache_dir":           r.workCache,
-		"ref_dir":             r.refDir,
-		"oracle_dir":          r.oracleDir,
-		"samples":             strconv.Itoa(*r.samples),
-		"timing_mode":         *r.timingMode,
-		"flush_bytes":         strconv.FormatInt(*r.flushBytes, 10),
-		"alloc_offset_bytes":  strconv.Itoa(allocOffsetBytes),
-		"device_index":        strconv.Itoa(*r.deviceIndex),
-	}
+	r.baseVars = r.commonVars(*r.casesStr, r.refDir, r.oracleDir, *r.seed, allocOffsetBytes)
 	return nil
 }
 
@@ -231,13 +216,13 @@ func (r *multiRun) compile() (done bool, err error) {
 	if len(r.spec.CompileCmd) == 0 {
 		return false, nil
 	}
-	if compilePerCase(r.spec.CompileCmd) {
+	if usesVar(r.spec.CompileCmd, "case") {
 		return false, setupf("adapter spec: multi-case mode cannot share an artifact when compile_cmd uses {case}")
 	}
 	stampPath := filepath.Join(r.evalStateDir, filepath.Base(artifact)+".karsi-stamp")
 	diagPath := stampPath + ".diag"
 	cKey := compileCacheKey(r.srcSHA, r.cases[0], r.spec.CompileCmd, r.buildFP)
-	unlock, lerr := lockFile(r.ctx, artifact+".lock")
+	unlock, lerr := proc.LockFile(r.ctx, artifact+".lock")
 	if lerr != nil {
 		return false, lerr
 	}

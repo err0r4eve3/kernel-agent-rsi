@@ -54,10 +54,18 @@ func (cfg *ScreenConfig) resolvedPhysicsSpecs() map[int]CasePhysicsSpec {
 // It returns true when any verdict was altered so the caller can recompute aggregate, UQ, and Markdown.
 func (s *screenRun) checkPhysics() bool {
 	cfg, rep := &s.cfg, &s.rep
-	changed := false
 	resolved := cfg.resolvedPhysicsSpecs()
 	checkedAny := false
 	failedAny := false
+	failCheck := func(i int, msg string, overwriteReason bool) {
+		rep.Passed = false
+		rep.Verdicts[i].Verdict = "CHECK_MEASUREMENT"
+		rep.Verdicts[i].Reasons = append(rep.Verdicts[i].Reasons, msg)
+		if overwriteReason || rep.Reason == "" {
+			rep.Reason = msg
+		}
+		failedAny = true
+	}
 	if len(resolved) > 0 {
 		for i := range rep.Verdicts {
 			v := rep.Verdicts[i]
@@ -96,15 +104,7 @@ func (s *screenRun) checkPhysics() bool {
 					bf, berr = cfg.Verifier.ByteFloor(*v.CandidateUs, uint64(totalBytes), copyBw, spec.LaunchUs, tol)
 				}
 				if berr != nil {
-					msg := fmt.Sprintf("case %d byte_floor check failed: %v", cid, berr)
-					rep.Passed = false
-					rep.Verdicts[i].Verdict = "CHECK_MEASUREMENT"
-					rep.Verdicts[i].Reasons = append(rep.Verdicts[i].Reasons, msg)
-					if rep.Reason == "" {
-						rep.Reason = msg
-					}
-					changed = true
-					failedAny = true
+					failCheck(i, fmt.Sprintf("case %d byte_floor check failed: %v", cid, berr), false)
 					continue
 				}
 				if rep.ByteFloorReports == nil {
@@ -112,13 +112,7 @@ func (s *screenRun) checkPhysics() bool {
 				}
 				rep.ByteFloorReports[cid] = bf
 				if bf.Suspicious {
-					msg := fmt.Sprintf("case %d flagged SUSPICIOUS_TOO_FAST by byte_floor (%.2fus < floor %.2fus)", cid, bf.MeasuredUs, bf.ThresholdUs)
-					rep.Passed = false
-					rep.Verdicts[i].Verdict = "CHECK_MEASUREMENT"
-					rep.Verdicts[i].Reasons = append(rep.Verdicts[i].Reasons, msg)
-					rep.Reason = msg
-					changed = true
-					failedAny = true
+					failCheck(i, fmt.Sprintf("case %d flagged SUSPICIOUS_TOO_FAST by byte_floor (%.2fus < floor %.2fus)", cid, bf.MeasuredUs, bf.ThresholdUs), true)
 				}
 			}
 			if spec.PeakGflops > 0 && (spec.Flops > 0 || (totalBytes > 0 && (copyBw > 0 || hasDirBw))) {
@@ -136,15 +130,7 @@ func (s *screenRun) checkPhysics() bool {
 					rf, rerr = cfg.Verifier.Roofline(*v.CandidateUs, spec.Flops, totalBytes, spec.PeakGflops, copyBw, spec.LaunchUs)
 				}
 				if rerr != nil {
-					msg := fmt.Sprintf("case %d roofline check failed: %v", cid, rerr)
-					rep.Passed = false
-					rep.Verdicts[i].Verdict = "CHECK_MEASUREMENT"
-					rep.Verdicts[i].Reasons = append(rep.Verdicts[i].Reasons, msg)
-					if rep.Reason == "" {
-						rep.Reason = msg
-					}
-					changed = true
-					failedAny = true
+					failCheck(i, fmt.Sprintf("case %d roofline check failed: %v", cid, rerr), false)
 					continue
 				}
 				if rep.RooflineReports == nil {
@@ -152,15 +138,7 @@ func (s *screenRun) checkPhysics() bool {
 				}
 				rep.RooflineReports[cid] = rf
 				if rf.Suspicious {
-					msg := fmt.Sprintf("case %d flagged SUSPICIOUS_TOO_FAST by roofline (%.2fus < 95%% of ideal %.2fus, bound=%s)", cid, rf.MeasuredUs, rf.IdealUs, rf.Bound)
-					rep.Passed = false
-					rep.Verdicts[i].Verdict = "CHECK_MEASUREMENT"
-					rep.Verdicts[i].Reasons = append(rep.Verdicts[i].Reasons, msg)
-					if rep.Reason == "" {
-						rep.Reason = msg
-					}
-					changed = true
-					failedAny = true
+					failCheck(i, fmt.Sprintf("case %d flagged SUSPICIOUS_TOO_FAST by roofline (%.2fus < 95%% of ideal %.2fus, bound=%s)", cid, rf.MeasuredUs, rf.IdealUs, rf.Bound), false)
 				}
 			}
 		}
@@ -173,7 +151,7 @@ func (s *screenRun) checkPhysics() bool {
 	default:
 		rep.PhysicsCheckStatus = "skipped_no_spec"
 	}
-	return changed
+	return failedAny
 }
 
 // renderVerdictMarkdown mirrors crates/karsi-core/src/verdict.rs:render_verdict_markdown

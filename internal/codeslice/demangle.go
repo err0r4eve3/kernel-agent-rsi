@@ -37,9 +37,6 @@ func CanonicalKernelSymbol(raw string) (baseName string, namespaces []string, ca
 			return b, ns, joinQualified(ns, b)
 		}
 	}
-	if simpleIdentRe.MatchString(s) {
-		return s, nil, s
-	}
 	return s, nil, s
 }
 

@@ -213,7 +213,7 @@ func (s *Store) ExportRLVR(opts RLVRExportOptions) (RLVRExportSummary, error) {
 
 	regradeMap := map[string]string{}
 	if opts.OracleVersion != "" {
-		rp := filepath.Join(s.Root, "regrades", safeID(opts.OracleVersion)+".json")
+		rp := filepath.Join(s.Root, "regrades", SafeID(opts.OracleVersion)+".json")
 		b, rerr := os.ReadFile(rp)
 		if rerr != nil {
 			return RLVRExportSummary{}, fmt.Errorf("load regrade artifact %q: %w", opts.OracleVersion, rerr)

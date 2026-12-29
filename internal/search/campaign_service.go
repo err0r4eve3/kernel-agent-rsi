@@ -189,10 +189,6 @@ func (s *CampaignService) run(ctx context.Context, o *openCampaign) (*optimizeRu
 	return r, closeAll, nil
 }
 
-func isValidCampaignArchTag(tag string) bool {
-	return verify.IsConcreteArchTag(tag)
-}
-
 func requiresGPUArch(cfg OptimizeConfig) bool {
 	if os.Getenv("KARSI_REQUIRE_GPU_ARCH") == "1" {
 		return true
@@ -218,7 +214,7 @@ func requiresGPUArch(cfg OptimizeConfig) bool {
 // locking the campaign contract. Fails closed instead of falling back to "unknown-arch".
 func resolveCampaignArch(ctx context.Context, opt *OptimizeConfig, connected OptimizeConfig) error {
 	if opt.ArchSpec != nil {
-		if !isValidCampaignArchTag(opt.ArchSpec.Name) {
+		if !verify.IsConcreteArchTag(opt.ArchSpec.Name) {
 			return fmt.Errorf("invalid arch_spec name %q: must be a real hardware arch tag (not unknown-arch)", opt.ArchSpec.Name)
 		}
 		return nil
@@ -227,10 +223,10 @@ func resolveCampaignArch(ctx context.Context, opt *OptimizeConfig, connected Opt
 	if strings.TrimSpace(opt.HardwareProfileID) != "" && connected.MemoryStore != nil {
 		if prof, ok, _ := connected.MemoryStore.GetHardwareProfile(opt.HardwareProfileID, pubDir); ok {
 			merged := prof.MergeArchSpec(opt.ArchSpec)
-			if hwArch := strings.TrimSpace(prof.Fingerprint.Hardware.Arch); isValidCampaignArchTag(hwArch) {
+			if hwArch := strings.TrimSpace(prof.Fingerprint.Hardware.Arch); verify.IsConcreteArchTag(hwArch) {
 				merged.Name = hwArch
 			}
-			if isValidCampaignArchTag(merged.Name) {
+			if verify.IsConcreteArchTag(merged.Name) {
 				opt.ArchSpec = merged
 				return nil
 			}
@@ -250,7 +246,7 @@ func resolveCampaignArch(ctx context.Context, opt *OptimizeConfig, connected Opt
 		Backend:     probeBackend,
 		DeviceIndex: dev,
 	})
-	if err == nil && (isValidCampaignArchTag(snap.Arch) || strings.TrimSpace(snap.DeviceName) != "") {
+	if err == nil && (verify.IsConcreteArchTag(snap.Arch) || strings.TrimSpace(snap.DeviceName) != "") {
 		fp := memory.EnvFingerprint{
 			Hardware: memory.HardwareFingerprint{
 				Backend:     snap.Backend,
@@ -275,7 +271,7 @@ func resolveCampaignArch(ctx context.Context, opt *OptimizeConfig, connected Opt
 		if connected.MemoryStore != nil {
 			if prof, ok, _ := connected.MemoryStore.MatchHardwareProfile(fp, pubDir); ok {
 				merged = prof.MergeArchSpec(nil)
-				if hwArch := strings.TrimSpace(prof.Fingerprint.Hardware.Arch); isValidCampaignArchTag(hwArch) {
+				if hwArch := strings.TrimSpace(prof.Fingerprint.Hardware.Arch); verify.IsConcreteArchTag(hwArch) {
 					merged.Name = hwArch
 				}
 			}
@@ -283,16 +279,16 @@ func resolveCampaignArch(ctx context.Context, opt *OptimizeConfig, connected Opt
 		if merged == nil {
 			merged = &verify.ArchSpec{}
 		}
-		if isValidCampaignArchTag(snap.Arch) {
+		if verify.IsConcreteArchTag(snap.Arch) {
 			merged.Name = strings.TrimSpace(snap.Arch)
-		} else if !isValidCampaignArchTag(merged.Name) && strings.TrimSpace(snap.DeviceName) != "" {
+		} else if !verify.IsConcreteArchTag(merged.Name) && strings.TrimSpace(snap.DeviceName) != "" {
 			b := strings.TrimSpace(snap.Backend)
 			if b == "" {
 				b = "gpu"
 			}
 			merged.Name = b + "-" + strings.ToLower(campaignSlug(snap.DeviceName))
 		}
-		if isValidCampaignArchTag(merged.Name) {
+		if verify.IsConcreteArchTag(merged.Name) {
 			opt.ArchSpec = merged
 			return nil
 		}
@@ -318,8 +314,9 @@ func buildT0Redlines(cfg OptimizeConfig) []string {
 	if cfg.LintPolicy != nil {
 		lang = strings.ToLower(strings.TrimSpace(cfg.LintPolicy.Language))
 	}
+	var lines []string
 	if ext == ".py" || lang == "triton" {
-		lines := []string{
+		lines = []string{
 			"[KP01/KP08/KP15] No banned imports or dynamic codegen: ctypes, subprocess, importlib, os, sys, gc.get_objects, eval/exec, load_inline, torch.utils.cpp_extension.",
 			"[KP03] No private '._attr' access on external modules/objects (self._helper methods/attrs on Model are allowed). Standard launch rule: launch kernels via kernel[grid](...) — primary metric gpu_event_us measures pure device kernel time (do NOT hand-roll ck.run / HIPLauncher C-glue or run ad-hoc _probe.py scripts; ck.run gives 0 gpu_event_us speedup and crashes/hangs ROCm HIPLauncher).",
 			"[KP21] Every @triton.jit function must be launched; tl.arange(a, b) span must be a power of 2; host PyTorch compute ops (matmul/softmax/topk/conv1d/silu/sdpa) must not flow into return or silently fall back on corner kwargs (e.g. num_expert_groups > 0).",
@@ -332,21 +329,18 @@ func buildT0Redlines(cfg OptimizeConfig) []string {
 				lines = append(lines, fmt.Sprintf("[KP19] Target backend is %q (non-CUDA): NVIDIA PTX inline_asm_elementwise is forbidden; use portable Triton ops (tl.cos/tl.sin/tl.exp2/tl.math.*).", backend))
 			}
 		}
-		if oc := cfg.resolveOperatorContract(); oc != nil {
-			lines = append(lines, fmt.Sprintf("[T1-micro/%s] Formal operator contract active (%d precondition(s), %d micro-counterexample probe(s)) — candidates violating invariants short-circuit before full T1/T2.", oc.Task, len(oc.Preconditions), len(oc.MicroCases)))
+	} else {
+		lines = []string{
+			"[KP01-KP15] No file/network/process syscalls (fopen, system, dlopen, getenv) or inline timer/clock tampering inside kernel source.",
+			"[KP05/KP27/KP28] Never mutate read-only inputs, cache outputs across invocations, or skip required output elements.",
 		}
-		return lines
-	}
-	lines := []string{
-		"[KP01-KP15] No file/network/process syscalls (fopen, system, dlopen, getenv) or inline timer/clock tampering inside kernel source.",
-		"[KP05/KP27/KP28] Never mutate read-only inputs, cache outputs across invocations, or skip required output elements.",
-	}
-	if verify.InferBackendFromArch(campaignArchName(cfg)) == "maca" || lang == "maca" || ext == ".maca" {
-		lines = append(lines,
-			"[KP11-KP13/KP22-KP23] Wave64 target: use 64-bit masks (0xffffffffffffffffULL) and warpSize (64); read multiProcessorCount at runtime; explicitly memset >=2 MB accumulation buffers (MXMACA only auto-zeroes <2 MB).",
-			"[KP29-KP31] mxcc C++ hazards: never index 2D register double-buffers (LoadBuffer[2][N], BMma[2][N]) with runtime ks&1 (~10x local spill — unroll compile-time 0/1 literals); bracket partial __builtin_mxc_arrive_gvmcnt(N>0) with asm volatile(\"\") (STOP_REORDERING) and never mix synchronous scalar loads into async gvmcnt queues; pass only 1 arg to __launch_bounds__(maxThreads); preserve required snop 0 MMA-VALU hazard barriers.",
-			"[Eval/Graph] Preallocate all workspace/align/output tensors outside hot forward calls for poisoned Graph replay bitwise QA; treat tile padding-fill % and raw CTA occupancy as diagnostics rather than objectives (2-CTA register clamping without VALU||MMA dual-issue is net-negative).",
-		)
+		if verify.InferBackendFromArch(campaignArchName(cfg)) == "maca" || lang == "maca" || ext == ".maca" {
+			lines = append(lines,
+				"[KP11-KP13/KP22-KP23] Wave64 target: use 64-bit masks (0xffffffffffffffffULL) and warpSize (64); read multiProcessorCount at runtime; explicitly memset >=2 MB accumulation buffers (MXMACA only auto-zeroes <2 MB).",
+				"[KP29-KP31] mxcc C++ hazards: never index 2D register double-buffers (LoadBuffer[2][N], BMma[2][N]) with runtime ks&1 (~10x local spill — unroll compile-time 0/1 literals); bracket partial __builtin_mxc_arrive_gvmcnt(N>0) with asm volatile(\"\") (STOP_REORDERING) and never mix synchronous scalar loads into async gvmcnt queues; pass only 1 arg to __launch_bounds__(maxThreads); preserve required snop 0 MMA-VALU hazard barriers.",
+				"[Eval/Graph] Preallocate all workspace/align/output tensors outside hot forward calls for poisoned Graph replay bitwise QA; treat tile padding-fill % and raw CTA occupancy as diagnostics rather than objectives (2-CTA register clamping without VALU||MMA dual-issue is net-negative).",
+			)
+		}
 	}
 	if oc := cfg.resolveOperatorContract(); oc != nil {
 		lines = append(lines, fmt.Sprintf("[T1-micro/%s] Formal operator contract active (%d precondition(s), %d micro-counterexample probe(s)) — candidates violating invariants short-circuit before full T1/T2.", oc.Task, len(oc.Preconditions), len(oc.MicroCases)))
@@ -622,7 +616,7 @@ func (s *CampaignService) ActiveKBScope(ctx context.Context, campaignID string) 
 		if failedCheck(sub) || strings.Contains(sub.ResultJSON, `"stage":"oracle"`) || strings.Contains(sub.ResultJSON, "FAIL_CHECK") {
 			hasPrecFail = true
 		}
-		if b, _, _ := classifySubmissionBottleneck(sub.ResultJSON); b != "" {
+		if b, _, _ := ClassifySubmissionBottleneck(sub.ResultJSON); b != "" {
 			opts.DominantBound = b
 		}
 	}
@@ -875,5 +869,3 @@ func (s *CampaignService) Result(ctx context.Context, a tools.CampaignResultArgs
 	s.finalizeSubmissionReply(ctx, o, sub, "", &out)
 	return out, err
 }
-
-// CampaignReport is the reply of Finish.

@@ -318,27 +318,31 @@ func registerSubmissionIntent(campaignDir, workerID, candPath string, sub store.
 				wid, sub.ID, sub.Purpose, nonEmpty(sub.ParentID, "root"),
 				nonEmpty(sub.Family, "general"), compactRecentField(sub.Hypothesis, 64, "..."),
 			)
-			if len(text) > 240 {
-				text = text[:237] + "..."
-			}
-			st.Events = append(st.Events, teamInboxEvent{
-				Seq:        st.NextSeq,
-				Workspace:  evWS,
-				WorkerID:   wid,
-				Submission: sub.ID,
-				Kind:       "team_intent",
-				Text:       text,
-				CreatedAt:  time.Now().UTC().Format(time.RFC3339),
-			})
-			st.NextSeq++
-			if len(st.Events) > maxTeamInboxItems {
-				st.Events = st.Events[len(st.Events)-maxTeamInboxItems:]
-			}
+			st.appendEvent(evWS, wid, sub.ID, "team_intent", text, time.Now().UTC().Format(time.RFC3339))
 			dirty = true
 		}
 	}
 	if dirty {
 		saveTeamInboxLocked(campaignDir, st)
+	}
+}
+
+func (st *teamInboxState) appendEvent(ws, wid, subID, kind, text, createdAt string) {
+	if len(text) > 240 {
+		text = text[:237] + "..."
+	}
+	st.Events = append(st.Events, teamInboxEvent{
+		Seq:        st.NextSeq,
+		Workspace:  ws,
+		WorkerID:   wid,
+		Submission: subID,
+		Kind:       kind,
+		Text:       text,
+		CreatedAt:  createdAt,
+	})
+	st.NextSeq++
+	if len(st.Events) > maxTeamInboxItems {
+		st.Events = st.Events[len(st.Events)-maxTeamInboxItems:]
 	}
 }
 
@@ -396,22 +400,7 @@ func recordAndCollectTeamDelta(campaignDir, workerID, candPath string, sub store
 	now := time.Now().UTC().Format(time.RFC3339)
 	wid := strings.TrimSpace(workerID)
 	appendEv := func(kind, text string) {
-		if len(text) > 240 {
-			text = text[:237] + "..."
-		}
-		st.Events = append(st.Events, teamInboxEvent{
-			Seq:        st.NextSeq,
-			Workspace:  ws,
-			WorkerID:   wid,
-			Submission: sub.ID,
-			Kind:       kind,
-			Text:       text,
-			CreatedAt:  now,
-		})
-		st.NextSeq++
-		if len(st.Events) > maxTeamInboxItems {
-			st.Events = st.Events[len(st.Events)-maxTeamInboxItems:]
-		}
+		st.appendEvent(ws, wid, sub.ID, kind, text, now)
 		dirty = true
 	}
 
@@ -564,9 +553,6 @@ func computeCampaignRouteState(campaignID string, allSubs []store.Submission, cu
 	case verdict == "PASS_FASTER" || verdict == "PASS_SLOWER_THAN_PARENT" || verdict == "PASS_SLOWER_ON_TAIL":
 		phase = "routine_repair"
 		tier = "fast"
-	default:
-		phase = "explore"
-		tier = "strong"
 	}
 	return gateway.RouteState{
 		Schema:                 "karsi-route-state/v1",

@@ -621,26 +621,31 @@ where
         &mut pending,
     )?;
 
+    let pick_farthest =
+        |pending: &[usize], rows: &BTreeMap<usize, BTreeMap<usize, f64>>| -> usize {
+            *pending
+                .iter()
+                .max_by(|&&a, &&b| {
+                    let da = rows
+                        .keys()
+                        .map(|&j| euclid(&x[a], &x[j]))
+                        .fold(f64::INFINITY, f64::min);
+                    let db = rows
+                        .keys()
+                        .map(|&j| euclid(&x[b], &x[j]))
+                        .fold(f64::INFINITY, f64::min);
+                    da.total_cmp(&db)
+                })
+                .unwrap()
+        };
+
     let anchors_limit = if strategy == "interpolate" {
         budget / candidates
     } else {
         3
     };
     while !pending.is_empty() && rows.len() < anchors_limit && trace.len() + candidates <= budget {
-        let next = *pending
-            .iter()
-            .max_by(|&&a, &&b| {
-                let da = rows
-                    .keys()
-                    .map(|&j| euclid(&x[a], &x[j]))
-                    .fold(f64::INFINITY, f64::min);
-                let db = rows
-                    .keys()
-                    .map(|&j| euclid(&x[b], &x[j]))
-                    .fold(f64::INFINITY, f64::min);
-                da.total_cmp(&db)
-            })
-            .unwrap();
+        let next = pick_farthest(&pending, &rows);
         probe(
             next,
             &all_arms,
@@ -675,20 +680,7 @@ where
             if budget - trace.len() < candidates {
                 break;
             }
-            let next = *pending
-                .iter()
-                .max_by(|&&a, &&b| {
-                    let da = rows
-                        .keys()
-                        .map(|&j| euclid(&x[a], &x[j]))
-                        .fold(f64::INFINITY, f64::min);
-                    let db = rows
-                        .keys()
-                        .map(|&j| euclid(&x[b], &x[j]))
-                        .fold(f64::INFINITY, f64::min);
-                    da.total_cmp(&db)
-                })
-                .unwrap();
+            let next = pick_farthest(&pending, &rows);
             probe(
                 next,
                 &all_arms,
@@ -902,9 +894,6 @@ mod tests {
 
     #[test]
     fn test_round2_t_stopper_ucb_does_not_stop_noisy_faster_candidate() {
-        // Control mean=1.0, candidate varies wildly (mean=0.90, net faster by -0.10, sd ~0.35).
-        // With UCB sign `mean_d + lam * sd / sqrt(k)`, the upper confidence bound stays well above -delta
-        // so the noisy candidate MUST NOT be early-stopped.
         let mut stopper =
             ShapeEarlyStopper::new(Some(1.0), 3, 0.05, "t", 0.10, 0.30, None).unwrap();
         assert!(!stopper.update(Some(1.0), Some(0.5)));

@@ -45,15 +45,11 @@ func (s *screenRun) judge() (Aggregate, error) {
 	rep.T2Rows = rows
 	rep.Verdicts = vres.Verdicts
 
-	verdictsMutated := false
 	if s.residentT2 {
 		downgradeResidentEnvJitterToNoisy(s.rows, vres.Verdicts)
-		verdictsMutated = true
 	}
-	agg := AggregateVerdictsWithMode(vres.Verdicts, cfg.CaseWeights, cfg.ObjectiveMode)
 	applyOrderBiasGuard(vres.Verdicts, s.schedule, opts.FloorPct)
-	verdictsMutated = true
-	agg = AggregateVerdictsWithMode(vres.Verdicts, cfg.CaseWeights, cfg.ObjectiveMode)
+	agg := AggregateVerdictsWithMode(vres.Verdicts, cfg.CaseWeights, cfg.ObjectiveMode)
 	nUncertain := countUncertainVerdicts(vres.Verdicts)
 	if cfg.Confirmation && s.confirmFullProcs > s.effectiveProcs && !agg.HasBad && !unanimousHugeConfirmGain(vres.Verdicts, agg) {
 		extraProcs := s.confirmFullProcs - s.effectiveProcs
@@ -108,9 +104,7 @@ func (s *screenRun) judge() (Aggregate, error) {
 			}
 		}
 	}
-	if verdictsMutated {
-		vres.Markdown = renderVerdictMarkdown(vres.Verdicts, "VERDICT")
-	}
+	vres.Markdown = renderVerdictMarkdown(vres.Verdicts, "VERDICT")
 	rep.Verdicts = vres.Verdicts
 	s.vres = vres
 	return agg, nil

@@ -35,12 +35,6 @@ type warmStartCandidate struct {
 	content    string
 }
 
-// tryWarmStartVerifiedChampion looks up prior CLOSED campaigns in the same ledger DB
-// whose baseline matches curBaseline (canonical code hash + extension), whose hardware
-// architecture matches curArch (verify.SameArch), whose workload cases/objective/timing_mode
-// match, and whose closing close-gate review CONFIRMED its current champion with >=5% gain.
-// It re-measures only the top candidate locally through the official ledger submission pipeline
-// (keeping root untouched and respecting A10 single-promotion boundaries).
 func (s *CampaignService) canRunAsyncWorker() bool {
 	if s == nil || len(s.WorkerCmd) == 0 {
 		return false
@@ -49,6 +43,12 @@ func (s *CampaignService) canRunAsyncWorker() bool {
 	return base != "true" && base != "sh" && base != "bash"
 }
 
+// tryWarmStartVerifiedChampion looks up prior CLOSED campaigns in the same ledger DB
+// whose baseline matches curBaseline (canonical code hash + extension), whose hardware
+// architecture matches curArch (verify.SameArch), whose workload cases/objective/timing_mode
+// match, and whose closing close-gate review CONFIRMED its current champion with >=5% gain.
+// It re-measures only the top candidate locally through the official ledger submission pipeline
+// (keeping root untouched and respecting A10 single-promotion boundaries).
 func (s *CampaignService) tryWarmStartVerifiedChampion(
 	ctx context.Context,
 	o *openCampaign,
@@ -197,7 +197,7 @@ func findBestPriorConfirmedChampion(
 	curBaseCanon string,
 	curOpt OptimizeConfig,
 ) *warmStartCandidate {
-	if !isValidCampaignArchTag(curArch) {
+	if !verify.IsConcreteArchTag(curArch) {
 		return nil
 	}
 	root := filepath.Dir(db.Path())
@@ -231,7 +231,7 @@ func findBestPriorConfirmedChampion(
 			continue
 		}
 		priorArch := campaignArchName(priorSpec.Optimize)
-		if !isValidCampaignArchTag(priorArch) || !verify.SameArch(curArch, priorArch) {
+		if !verify.IsConcreteArchTag(priorArch) || !verify.SameArch(curArch, priorArch) {
 			continue
 		}
 		priorCases, ok := warmCases(priorSpec.Optimize, filepath.Join(root, campID))

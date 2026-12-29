@@ -241,7 +241,8 @@ func computeStructuralDelta(parent, cur KernelStructureFingerprint, parentSrc, c
 		return nil, ""
 	}
 	if !parent.Available {
-		return []string{"topo:" + cur.ParallelTopology, fmt.Sprintf("lines:%d", cur.SourceLines)}, clipDiffExcerpt(buildKeyDiffExcerpt("", curSrc))
+		_, _, ex := diffLinesSummary("", curSrc)
+		return []string{"topo:" + cur.ParallelTopology, fmt.Sprintf("lines:%d", cur.SourceLines)}, ex
 	}
 	var deltas []string
 	if parent.ParallelTopology != cur.ParallelTopology {
@@ -303,62 +304,41 @@ func diffLinesSummary(parentSrc, curSrc string) (added, removed int, excerpt str
 	if parentSrc == curSrc {
 		return 0, 0, ""
 	}
-	pCount := make(map[string]int)
-	cCount := make(map[string]int)
+	countLines := func(lines []string) map[string]int {
+		counts := make(map[string]int)
+		for _, l := range lines {
+			if t := strings.TrimRight(l, "\r"); strings.TrimSpace(t) != "" {
+				counts[t]++
+			}
+		}
+		return counts
+	}
+	collectDiff := func(lines []string, other map[string]int, prefix string) (int, []string) {
+		seen := make(map[string]int)
+		var count int
+		var keys []string
+		for _, l := range lines {
+			t := strings.TrimRight(l, "\r")
+			if strings.TrimSpace(t) == "" {
+				continue
+			}
+			if other[t] > seen[t] {
+				seen[t]++
+				continue
+			}
+			count++
+			if isStructuralLine(t) && len(keys) < 9 {
+				keys = append(keys, prefix+clipText(strings.TrimSpace(t), 120))
+			}
+		}
+		return count, keys
+	}
 	pLines := strings.Split(parentSrc, "\n")
 	cLines := strings.Split(curSrc, "\n")
-	for _, l := range pLines {
-		t := strings.TrimRight(l, "\r")
-		if strings.TrimSpace(t) != "" {
-			pCount[t]++
-		}
-	}
-	for _, l := range cLines {
-		t := strings.TrimRight(l, "\r")
-		if strings.TrimSpace(t) != "" {
-			cCount[t]++
-		}
-	}
-	var keyRem, keyAdd []string
-	remSeen := make(map[string]int)
-	for _, l := range pLines {
-		t := strings.TrimRight(l, "\r")
-		if strings.TrimSpace(t) == "" {
-			continue
-		}
-		if cCount[t] > remSeen[t] {
-			remSeen[t]++
-			continue
-		}
-		removed++
-		if isStructuralLine(t) && len(keyRem) < 9 {
-			keyRem = append(keyRem, "- "+clipText(strings.TrimSpace(t), 120))
-		}
-	}
-	addSeen := make(map[string]int)
-	for _, l := range cLines {
-		t := strings.TrimRight(l, "\r")
-		if strings.TrimSpace(t) == "" {
-			continue
-		}
-		if pCount[t] > addSeen[t] {
-			addSeen[t]++
-			continue
-		}
-		added++
-		if isStructuralLine(t) && len(keyAdd) < 9 {
-			keyAdd = append(keyAdd, "+ "+clipText(strings.TrimSpace(t), 120))
-		}
-	}
-	var out []string
-	out = append(out, keyRem...)
-	out = append(out, keyAdd...)
-	return added, removed, clipDiffExcerpt(strings.Join(out, "\n"))
-}
-
-func buildKeyDiffExcerpt(parentSrc, curSrc string) string {
-	_, _, ex := diffLinesSummary(parentSrc, curSrc)
-	return ex
+	pCount, cCount := countLines(pLines), countLines(cLines)
+	removed, keyRem := collectDiff(pLines, cCount, "- ")
+	added, keyAdd := collectDiff(cLines, pCount, "+ ")
+	return added, removed, clipDiffExcerpt(strings.Join(append(keyRem, keyAdd...), "\n"))
 }
 
 func clipDiffExcerpt(s string) string {

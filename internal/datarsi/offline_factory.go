@@ -24,10 +24,6 @@ func ListTrajectories(ctx context.Context, db *store.DB, campaignID string) ([]T
 	if db == nil {
 		return nil, fmt.Errorf("datarsi.ListTrajectories: db is nil")
 	}
-	return listTrajectoriesNoDDL(ctx, db, campaignID)
-}
-
-func listTrajectoriesNoDDL(ctx context.Context, db *store.DB, campaignID string) ([]Trajectory, error) {
 	var hasTable int
 	if err := db.Raw().QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'datarsi_trajectories'`).Scan(&hasTable); err != nil {
 		return nil, err
@@ -537,27 +533,14 @@ func ExportDatasetArm(ctx context.Context, db *store.DB, opts ExportArmOptions) 
 				}
 			}
 		}
-		if len(keepGrp) > 0 {
+		if len(keepGrp) > 0 || len(rescued) > 0 {
 			var filtered []Trajectory
 			for _, t := range working {
 				gk := groupKeyFor(t)
-				if keepGrp[gk] {
+				if keepGrp[gk] || (len(keepGrp) == 0 && !rescuedGrp[gk]) {
 					filtered = append(filtered, t)
-				} else if rescuedGrp[gk] {
-					// Replaced with 1:1 clean+hinted rescued pair(s) below.
-				} else {
+				} else if !rescuedGrp[gk] {
 					zeroVarDropped++
-				}
-			}
-			working = append(filtered, rescued...)
-		} else if len(rescued) > 0 {
-			// Preserve all unrescued rows (including singleton GAIN groups) when len(keepGrp)==0;
-			// replace only groups actually rescued as 1:1 clean+hinted pairs (not counted as dropped).
-			var filtered []Trajectory
-			for _, t := range working {
-				gk := groupKeyFor(t)
-				if !rescuedGrp[gk] {
-					filtered = append(filtered, t)
 				}
 			}
 			working = append(filtered, rescued...)

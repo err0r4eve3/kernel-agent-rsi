@@ -184,7 +184,6 @@ func (q *Queue) Tick() (StatusReport, error) {
 						}
 						j.State = StateRunning
 						j.StartedAt = time.Now().UTC().Format(time.RFC3339Nano)
-						running = 1
 						break
 					}
 				}

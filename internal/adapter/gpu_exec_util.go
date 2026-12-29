@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"strconv"
 	"strings"
@@ -240,9 +241,6 @@ func parseBenchOutput(raw []byte) (benchOutput, error) {
 		}
 		vals = append(vals, v)
 	}
-	if len(vals) == 0 {
-		return benchOutput{}, fmt.Errorf("no timing samples parsed from bench stdout")
-	}
 	return benchOutput{SamplesUs: vals}, nil
 }
 
@@ -305,11 +303,7 @@ func safeFileToken(s string) string {
 }
 
 func cloneVars(vars map[string]string) map[string]string {
-	out := map[string]string{}
-	for k, v := range vars {
-		out[k] = v
-	}
-	return out
+	return maps.Clone(vars)
 }
 
 // stderrThenStdout joins subprocess diagnostics with a newline and bounds the result.

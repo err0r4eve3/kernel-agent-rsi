@@ -5,8 +5,9 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"path"
-	"sort"
+	"slices"
 	"strings"
 )
 
@@ -112,12 +113,7 @@ func (t Tree) Clone() Tree {
 // ApplyDiff implements Harness2's omitted-is-inherited contract: untouched files stay intact.
 func ApplyDiff(base, updates Tree, removals []string) Tree {
 	next := make(Tree, len(base)+len(updates))
-	baseKeys := make([]string, 0, len(base))
-	for k := range base {
-		baseKeys = append(baseKeys, k)
-	}
-	sort.Strings(baseKeys)
-	for _, k := range baseKeys {
+	for _, k := range slices.Sorted(maps.Keys(base)) {
 		if nk, err := NormalizeRel(k); err == nil {
 			next[nk] = base[k]
 		} else {
@@ -130,13 +126,8 @@ func ApplyDiff(base, updates Tree, removals []string) Tree {
 			delete(next, nk)
 		}
 	}
-	updKeys := make([]string, 0, len(updates))
-	for k := range updates {
-		updKeys = append(updKeys, k)
-	}
-	sort.Strings(updKeys)
 	updSeen := make(map[string]string, len(updates))
-	for _, k := range updKeys {
+	for _, k := range slices.Sorted(maps.Keys(updates)) {
 		nk, err := NormalizeRel(k)
 		if err != nil {
 			next[k] = updates[k]
@@ -160,13 +151,8 @@ func ApplyDiff(base, updates Tree, removals []string) Tree {
 
 // AlwaysOnText concatenates all always-on components in spec order (normalizing keys).
 func AlwaysOnText(spec SurfaceSpec, tree Tree) string {
-	keys := make([]string, 0, len(tree))
-	for k := range tree {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
 	normed := make(Tree, len(tree))
-	for _, k := range keys {
+	for _, k := range slices.Sorted(maps.Keys(tree)) {
 		if nk, err := NormalizeRel(k); err == nil {
 			normed[nk] = tree[k]
 		}
@@ -198,7 +184,7 @@ func AutoTrigger(spec SurfaceSpec, tree Tree) []string {
 			}
 		}
 	}
-	sort.Strings(skills)
+	slices.Sort(skills)
 	var fixed []string
 	for _, name := range skills {
 		if strings.Contains(body, name) {
@@ -233,12 +219,7 @@ func AssertNoGraderVerdicts(tree Tree) []string {
 		"skip_oracle_audit",
 	}
 	var errs []string
-	keys := make([]string, 0, len(tree))
-	for k := range tree {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	for _, k := range keys {
+	for _, k := range slices.Sorted(maps.Keys(tree)) {
 		low := strings.ToLower(tree[k])
 		for _, tok := range forbidden {
 			if strings.Contains(low, tok) {
@@ -257,13 +238,8 @@ func ValidateSurface(spec SurfaceSpec, tree Tree) []string {
 	for _, r := range spec.ReservedPaths {
 		reserved[r] = true
 	}
-	keys := make([]string, 0, len(tree))
-	for k := range tree {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
 	seenNorm := make(map[string]string, len(tree))
-	for _, rel := range keys {
+	for _, rel := range slices.Sorted(maps.Keys(tree)) {
 		norm, err := NormalizeRel(rel)
 		if err != nil {
 			errs = append(errs, err.Error())
@@ -350,13 +326,8 @@ func checkPortabilityBoundary(spec SurfaceSpec, tree Tree) []string {
 			alwaysOn[na] = true
 		}
 	}
-	keys := make([]string, 0, len(tree))
-	for k := range tree {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
 	var errs []string
-	for _, k := range keys {
+	for _, k := range slices.Sorted(maps.Keys(tree)) {
 		norm, err := NormalizeRel(k)
 		if err != nil {
 			continue
@@ -387,13 +358,8 @@ func checkPortabilityBoundary(spec SurfaceSpec, tree Tree) []string {
 
 // SurfaceHash computes a stable SHA-256 fingerprint of the full harness tree.
 func SurfaceHash(tree Tree) string {
-	keys := make([]string, 0, len(tree))
-	for k := range tree {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
 	h := sha256.New()
-	for _, k := range keys {
+	for _, k := range slices.Sorted(maps.Keys(tree)) {
 		h.Write([]byte(k))
 		h.Write([]byte{0})
 		h.Write([]byte(tree[k]))
@@ -425,9 +391,9 @@ func DiffTrees(base, next Tree) map[string][]string {
 			removed = append(removed, k)
 		}
 	}
-	sort.Strings(added)
-	sort.Strings(modified)
-	sort.Strings(removed)
+	slices.Sort(added)
+	slices.Sort(modified)
+	slices.Sort(removed)
 	return map[string][]string{
 		"added":    added,
 		"modified": modified,

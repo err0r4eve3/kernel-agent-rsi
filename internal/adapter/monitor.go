@@ -65,24 +65,13 @@ func RecordEnvironmentReading(proto map[string]any, mon Monitor, key string) {
 	proto[key] = val
 }
 
-// Telemetry holds optional extended GPU stability signals alongside utilization.
-type Telemetry struct {
-	UtilPercent     int
-	SMClockMHz      *int
-	TempC           *int
-	ThrottleReasons string
-}
+// Telemetry aliases probe.GPUTelemetry so extended GPU stability signals share one canonical type.
+type Telemetry = probe.GPUTelemetry
 
 // ReadTelemetryBestEffort delegates extended clock/temp/throttle probing to probe.GPUProbe.
 func ReadTelemetryBestEffort(mon Monitor) (Telemetry, error) {
 	if gm, ok := mon.(gpuMonitorAdapter); ok {
-		tel, err := gm.p.ReadTelemetryBestEffort(context.Background())
-		return Telemetry{
-			UtilPercent:     tel.UtilPercent,
-			SMClockMHz:      tel.SMClockMHz,
-			TempC:           tel.TempC,
-			ThrottleReasons: tel.ThrottleReasons,
-		}, err
+		return gm.p.ReadTelemetryBestEffort(context.Background())
 	}
 	u, err := mon.ReadUsage()
 	return Telemetry{UtilPercent: u}, err

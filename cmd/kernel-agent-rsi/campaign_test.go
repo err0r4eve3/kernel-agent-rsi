@@ -40,9 +40,9 @@ func kernelSource(latency int, extra string) string {
 }
 
 type campaignFixture struct {
-	t                                *testing.T
-	bin, dir, root, spec, cfg, judge string
-	verify                           string
+	t                         *testing.T
+	bin, dir, root, spec, cfg string
+	verify                    string
 }
 
 func newCampaignFixture(t *testing.T) *campaignFixture {
@@ -63,7 +63,7 @@ func newCampaignFixture(t *testing.T) *campaignFixture {
 			t.Fatal(err)
 		}
 	}
-	f.judge = f.write("harness.sh", harnessScript)
+	_ = f.write("harness.sh", harnessScript)
 	spec, err := json.Marshal(adapter.CmdAdapterSpec{
 		CompileCmd:       []string{"{spec_dir}/harness.sh", "compile", "{source}", "{artifact}"},
 		CheckCmd:         []string{"{spec_dir}/harness.sh", "check", "{source}"},

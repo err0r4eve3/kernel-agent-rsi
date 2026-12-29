@@ -148,15 +148,10 @@ func (r *optimizeRun) confirmChampion(ctx context.Context) error {
 			best.ConfirmReason = fmt.Sprintf("fresh re-test (seed+%d, %d paired procs) passed", confirmSeedOffset, execPairs)
 			r.sum.Telemetry.ChampionConfirmed = true
 			spRatio := 1.0
-			if best.ConfirmGainPct != nil {
-				if ratio, ok := memory.SpeedupFromReductionPct(*best.ConfirmGainPct); ok {
-					spRatio = round3(ratio)
-				}
+			if ratio, ok := memory.SpeedupFromReductionPct(*best.ConfirmGainPct); ok {
+				spRatio = round3(ratio)
 			}
-			cg := 0.0
-			if best.ConfirmGainPct != nil {
-				cg = round3(*best.ConfirmGainPct)
-			}
+			cg := round3(*best.ConfirmGainPct)
 			r.appendAttribution(ctx, AttributionRecord{
 				Kind:          "confirm",
 				StepID:        "confirm-" + best.ID,
@@ -283,7 +278,6 @@ func (r *optimizeRun) recordRetestEpisode(c *Candidate, rep funnel.ScreenReport,
 	} else {
 		meta[memory.MetaConfirmed] = "false"
 	}
-	content := orig.Content
 	_, _ = r.cfg.MemoryStore.AppendEpisode(memory.EpisodeInput{
 		ID:            orig.ID + "-retest",
 		Kind:          orig.Kind,
@@ -293,7 +287,7 @@ func (r *optimizeRun) recordRetestEpisode(c *Candidate, rep funnel.ScreenReport,
 		Verdict:       verdict,
 		OracleVersion: orig.OracleVersion,
 		Summary:       summary + " (" + c.ConfirmReason + ")",
-		Content:       content,
+		Content:       orig.Content,
 		ControlSrc:    string(r.ctrlRaw),
 		CandidateSrc:  string(src),
 		Trace:         rep.DiagnosticTrace,
@@ -341,9 +335,6 @@ func runProfileCases(ctx context.Context, tmpl []string, source string, cases []
 		s := runProfileCmd(ctx, tmpl, source, cid, cacheDir, device)
 		if s == "" {
 			continue
-		}
-		if len(s) > 2000 {
-			s = s[:2000] + " ...[truncated]"
 		}
 		parts = append(parts, s)
 	}

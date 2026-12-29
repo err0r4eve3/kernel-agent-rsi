@@ -259,21 +259,9 @@ func TestEveryCLICommandAndSubcommandDocumentedInUsage(t *testing.T) {
 }
 
 func TestCLIFlagCountBounded(t *testing.T) {
-	entries, err := os.ReadDir(".")
-	if err != nil {
-		t.Fatal(err)
-	}
-	fset := token.NewFileSet()
+	_, files := parseDirFiles(t, ".")
 	total := 0
-	for _, e := range entries {
-		name := e.Name()
-		if e.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
-			continue
-		}
-		af, err := parser.ParseFile(fset, name, nil, 0)
-		if err != nil {
-			t.Fatalf("parse %s: %v", name, err)
-		}
+	for _, af := range files {
 		ast.Inspect(af, func(n ast.Node) bool {
 			ce, ok := n.(*ast.CallExpr)
 			if !ok {

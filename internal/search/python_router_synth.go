@@ -132,12 +132,6 @@ func isPythonSpecialistGraphCaptureSafe(src string) bool {
 	return true
 }
 
-// CanonicalPythonKernelEquivHash hashes Python kernel code after stripping comments/whitespace
-// and normalizing dead num_stages knobs on loop-free @triton.jit kernels.
-func CanonicalPythonKernelEquivHash(src string) string {
-	return patch.CanonicalTritonEquivHash(src)
-}
-
 type physicalRouteKind string
 
 const (
@@ -515,7 +509,7 @@ func SynthesizePythonBucketRouter(
 	seenNative := make(map[string]bool, len(rawEligible))
 	var eligible []PythonSpecialist
 	for _, sp := range rawEligible {
-		eq := CanonicalPythonKernelEquivHash(sp.Source)
+		eq := patch.CanonicalTritonEquivHash(sp.Source)
 		ns := strings.TrimSpace(sp.NativeSignature)
 		if seenEquiv[eq] || (ns != "" && seenNative[ns]) {
 			continue
@@ -535,6 +529,19 @@ func SynthesizePythonBucketRouter(
 	splitPenalty := 0.005 * float64(len(orderedCases)) // ~0.5% geomean penalty per extra split
 
 	var candidates []physicalRoutePlan
+	addMonotonicCandidate := func(kind physicalRouteKind, byMetric map[int64][]int) {
+		if len(byMetric) < 2 {
+			return
+		}
+		groups := make([]caseMetricGroup, 0, len(byMetric))
+		for v, cids := range byMetric {
+			groups = append(groups, caseMetricGroup{val: v, cases: cids})
+		}
+		sort.Slice(groups, func(i, j int) bool { return groups[i].val < groups[j].val })
+		if plan, ok := fitMonotonicThresholds(kind, groups, pool, baselineUs, 3, splitPenalty); ok {
+			candidates = append(candidates, plan)
+		}
+	}
 
 	// 1. Monotonic contiguous numel buckets (<= 3 buckets).
 	numelMap := make(map[int64][]int)
@@ -542,16 +549,7 @@ func SynthesizePythonBucketRouter(
 		n := workloadTotalNumel(wlByCase[cid])
 		numelMap[n] = append(numelMap[n], cid)
 	}
-	if len(numelMap) >= 2 {
-		groups := make([]caseMetricGroup, 0, len(numelMap))
-		for v, cids := range numelMap {
-			groups = append(groups, caseMetricGroup{val: v, cases: cids})
-		}
-		sort.Slice(groups, func(i, j int) bool { return groups[i].val < groups[j].val })
-		if plan, ok := fitMonotonicThresholds(routeByNumel, groups, pool, baselineUs, 3, splitPenalty); ok {
-			candidates = append(candidates, plan)
-		}
-	}
+	addMonotonicCandidate(routeByNumel, numelMap)
 
 	// 2. Monotonic contiguous primary-dimension (arg0.shape[0]) buckets (<= 3 buckets).
 	dim0Map := make(map[int64][]int)
@@ -565,15 +563,8 @@ func SynthesizePythonBucketRouter(
 		d0 := t0.Shape[0]
 		dim0Map[d0] = append(dim0Map[d0], cid)
 	}
-	if dim0Valid && len(dim0Map) >= 2 {
-		groups := make([]caseMetricGroup, 0, len(dim0Map))
-		for v, cids := range dim0Map {
-			groups = append(groups, caseMetricGroup{val: v, cases: cids})
-		}
-		sort.Slice(groups, func(i, j int) bool { return groups[i].val < groups[j].val })
-		if plan, ok := fitMonotonicThresholds(routeByDim0, groups, pool, baselineUs, 3, splitPenalty); ok {
-			candidates = append(candidates, plan)
-		}
+	if dim0Valid {
+		addMonotonicCandidate(routeByDim0, dim0Map)
 	}
 
 	// 3. Single-axis power-of-2 alignment split (e.g. tail N % 128 != 0 vs N % 128 == 0).
@@ -671,7 +662,7 @@ func SynthesizePythonBucketRouter(
 				winsOnBucket[eIdx] = true
 			}
 		}
-		if len(used) < 2 || len(used) > 4 {
+		if len(used) < 2 {
 			continue
 		}
 		allJustified := true
@@ -716,9 +707,6 @@ func SynthesizePythonBucketRouter(
 			chosen = append(chosen, pool[eIdx])
 		}
 	}
-	if len(chosen) < 2 {
-		return PythonRouterResult{}, false, nil
-	}
 
 	caseToID := make(map[int]string, len(orderedCases))
 	for _, cid := range orderedCases {
@@ -728,10 +716,7 @@ func SynthesizePythonBucketRouter(
 
 	expectedGeo := math.Exp(winPlan.rawLogSum / float64(len(orderedCases)))
 
-	src, err := renderPythonRouterSource(chosen, winPlan, eIdxToSlot, orderedCases, wlByCase, useModelClass)
-	if err != nil {
-		return PythonRouterResult{}, false, err
-	}
+	src := renderPythonRouterSource(chosen, winPlan, eIdxToSlot, orderedCases, wlByCase, useModelClass)
 	ids := make([]string, len(chosen))
 	for i, sp := range chosen {
 		ids[i] = sp.ID
@@ -1043,7 +1028,7 @@ func renderPythonRouterSource(
 	cases []int,
 	wlByCase map[int]adapter.WorkloadCase,
 	useModelClass bool,
-) (string, error) {
+) string {
 	var allFuture, allImports []string
 	seenFuture := map[string]bool{}
 	seenImport := map[string]bool{"import torch": true}
@@ -1171,5 +1156,5 @@ func renderPythonRouterSource(
 		}
 		sb.WriteString("    return bucket_variant0_run(*args, **kwargs)\n")
 	}
-	return sb.String(), nil
+	return sb.String()
 }

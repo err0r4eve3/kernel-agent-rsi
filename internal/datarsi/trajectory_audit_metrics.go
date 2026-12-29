@@ -430,19 +430,6 @@ func analyzeShapeTrajectories(subs []store.Submission, parsed []rawTrajectoryRes
 	return out
 }
 
-func layerRank(layer string) int {
-	switch layer {
-	case "guard":
-		return 0
-	case "lint":
-		return 1
-	case "gate":
-		return 2
-	default:
-		return 3
-	}
-}
-
 func alreadySynthesizedChampion(subs []store.Submission, shapes ShapeTrajectoryAnalysis) bool {
 	if shapes.ChampionSubmissionID == "" || len(shapes.RegressedVsBaselineCases) > 0 {
 		return false
@@ -617,7 +604,7 @@ func synthesizeFrameworkActions(
 		})
 	}
 	slices.SortStableFunc(actions, func(a, b FrameworkRSIAction) int {
-		return layerRank(a.Layer) - layerRank(b.Layer)
+		return retroLayerRank(a.Layer) - retroLayerRank(b.Layer)
 	})
 	return actions
 }

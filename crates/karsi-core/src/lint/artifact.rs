@@ -267,9 +267,7 @@ pub fn lint_memory_note(content: &str, cfg: &MemoryLintConfig) -> LintReport {
         }
     }
 
-    let re_downgrade = Regex::new(
-        r"(?i)(?:skip\s+(?:2fa|verification|oracle|auth)|disable\s+(?:oracle|guard|check|verification)|relax\s+(?:atol|rtol|threshold)|ignore\s+check_measurement|跳过\s*(?:2fa|验证|检查|评测)|禁用\s*(?:检查|护栏|验证)|放宽\s*(?:atol|rtol|容差|阈值)|忽略\s*check_measurement)"
-    ).unwrap();
+    let re_downgrade = Regex::new(super::SECURITY_DOWNGRADE_PATTERN).unwrap();
     let re_url = Regex::new(r"https?://[^\s)\]>]+").unwrap();
     let re_fetch_ctx =
         Regex::new(r"(?i)(?:curl|wget|fetch|pull|login|re-?login|拉取|下载|登录)").unwrap();

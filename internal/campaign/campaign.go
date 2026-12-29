@@ -123,19 +123,19 @@ func EvaluateDecision(
 		return res
 	}
 
-	switch {
-	case geomeanDeltaPct >= proto.MinWinPct-fpEps:
-		res.Verdict = VerdictWin
-		res.Reason = fmt.Sprintf("weighted geomean +%.2f%% >= min_win_pct %.2f%%", geomeanDeltaPct, proto.MinWinPct)
-	case geomeanDeltaPct > proto.NoiseFloorPct+fpEps:
-		res.Verdict = VerdictViable
-		res.Reason = fmt.Sprintf("weighted geomean +%.2f%% above noise %.2f%% but below win %.2f%%", geomeanDeltaPct, proto.NoiseFloorPct, proto.MinWinPct)
-	case geomeanDeltaPct < -proto.NoiseFloorPct-fpEps:
-		res.Verdict = VerdictLoss
-		res.Reason = fmt.Sprintf("weighted geomean %.2f%% regressed beyond noise floor -%.2f%%", geomeanDeltaPct, proto.NoiseFloorPct)
-	default:
-		res.Verdict = VerdictNeutral
-		res.Reason = fmt.Sprintf("weighted geomean delta %.2f%% within noise floor ±%.2f%%", geomeanDeltaPct, proto.NoiseFloorPct)
-	}
+	res.Verdict, res.Reason = classifyDelta("weighted geomean", geomeanDeltaPct, proto)
 	return res
+}
+
+func classifyDelta(label string, delta float64, proto store.Protocol) (Verdict, string) {
+	switch {
+	case delta >= proto.MinWinPct-fpEps:
+		return VerdictWin, fmt.Sprintf("%s +%.2f%% >= min_win_pct %.2f%%", label, delta, proto.MinWinPct)
+	case delta > proto.NoiseFloorPct+fpEps:
+		return VerdictViable, fmt.Sprintf("%s +%.2f%% above noise %.2f%% but below win %.2f%%", label, delta, proto.NoiseFloorPct, proto.MinWinPct)
+	case delta < -proto.NoiseFloorPct-fpEps:
+		return VerdictLoss, fmt.Sprintf("%s %.2f%% regressed beyond noise floor -%.2f%%", label, delta, proto.NoiseFloorPct)
+	default:
+		return VerdictNeutral, fmt.Sprintf("%s delta %.2f%% within noise floor ±%.2f%%", label, delta, proto.NoiseFloorPct)
+	}
 }

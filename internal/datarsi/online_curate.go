@@ -25,10 +25,6 @@ type OnlineCurateConfig struct {
 	MinHarmfulPrune  int     // default 2
 }
 
-func isValidArchForGlobal(arch string) bool {
-	return verify.IsConcreteArchTag(arch)
-}
-
 // OnlineCurateReport reports counts written/skipped during one online curation pass.
 type OnlineCurateReport struct {
 	CampaignID    string `json:"campaign_id"`
@@ -105,10 +101,10 @@ func CurateOnline(ctx context.Context, db *store.DB, cfg OnlineCurateConfig) (On
 		return rep, err
 	}
 	inferredArch := strings.TrimSpace(cfg.ArchTag)
-	if !isValidArchForGlobal(inferredArch) {
+	if !verify.IsConcreteArchTag(inferredArch) {
 		inferredArch = ""
 		for _, t := range trajs {
-			if isValidArchForGlobal(t.ArchTag) {
+			if verify.IsConcreteArchTag(t.ArchTag) {
 				inferredArch = strings.TrimSpace(t.ArchTag)
 				break
 			}
@@ -167,11 +163,11 @@ func CurateOnline(ctx context.Context, db *store.DB, cfg OnlineCurateConfig) (On
 				continue
 			}
 			effArch := strings.TrimSpace(t.ArchTag)
-			if !isValidArchForGlobal(effArch) {
+			if !verify.IsConcreteArchTag(effArch) {
 				effArch = inferredArch
 			}
 			content := fmt.Sprintf("On %s, %s achieved %+.1f%% (SOL %+.3f)", t.BottleneckTag, firstNonEmpty(t.Family, "strategy"), t.SpeedupPct, t.SOLDelta)
-			if isValidArchForGlobal(effArch) {
+			if verify.IsConcreteArchTag(effArch) {
 				content = fmt.Sprintf("On [%s] %s, %s achieved %+.1f%% (SOL %+.3f)", effArch, t.BottleneckTag, firstNonEmpty(t.Family, "strategy"), t.SpeedupPct, t.SOLDelta)
 			}
 			if t.Evidence.Monotone != nil && !*t.Evidence.Monotone {
@@ -179,7 +175,7 @@ func CurateOnline(ctx context.Context, db *store.DB, cfg OnlineCurateConfig) (On
 			}
 			bullet := store.PlaybookDelta{Scope: cfg.Scope, Section: "win", Content: content, SubmissionID: t.SubmissionID}
 			bullets := []store.PlaybookDelta{bullet}
-			if cfg.Scope != "global" && isValidArchForGlobal(effArch) {
+			if cfg.Scope != "global" && verify.IsConcreteArchTag(effArch) {
 				bullet.Scope = "global"
 				bullets = append(bullets, bullet)
 			}
@@ -265,23 +261,18 @@ func CurateOnline(ctx context.Context, db *store.DB, cfg OnlineCurateConfig) (On
 			effArch := firstNonEmpty(t.ArchTag, inferredArch)
 			archLabel := firstNonEmpty(effArch, "unknown-arch")
 			antiContent := fmt.Sprintf("Avoid [%s] %s/%s: %s (%+.1f%%)", archLabel, firstNonEmpty(t.Family, "opt"), firstNonEmpty(t.FailClass, v), v, t.SpeedupPct)
-			deltas = append(deltas, store.PlaybookDelta{
+			delta := store.PlaybookDelta{
 				Action:       "add",
 				Scope:        cfg.Scope,
 				Section:      "anti-strategy",
 				Content:      antiContent,
 				CampaignID:   cfg.CampaignID,
 				SubmissionID: subRef,
-			})
-			if cfg.Scope != "global" && isValidArchForGlobal(effArch) {
-				deltas = append(deltas, store.PlaybookDelta{
-					Action:       "add",
-					Scope:        "global",
-					Section:      "anti-strategy",
-					Content:      antiContent,
-					CampaignID:   cfg.CampaignID,
-					SubmissionID: subRef,
-				})
+			}
+			deltas = append(deltas, delta)
+			if cfg.Scope != "global" && verify.IsConcreteArchTag(effArch) {
+				delta.Scope = "global"
+				deltas = append(deltas, delta)
 			}
 		}
 	}
@@ -293,24 +284,20 @@ func CurateOnline(ctx context.Context, db *store.DB, cfg OnlineCurateConfig) (On
 	}
 	for _, cl := range clusters {
 		pitContent := fmt.Sprintf("Avoid %s (%s, seen %dx)", cl.FailClass, cl.Signature, cl.Count)
-		if isValidArchForGlobal(inferredArch) {
+		if verify.IsConcreteArchTag(inferredArch) {
 			pitContent = fmt.Sprintf("Avoid [%s] %s (%s, seen %dx)", inferredArch, cl.FailClass, cl.Signature, cl.Count)
 		}
-		deltas = append(deltas, store.PlaybookDelta{
+		delta := store.PlaybookDelta{
 			Action:     "add",
 			Scope:      cfg.Scope,
 			Section:    "pitfall",
 			Content:    pitContent,
 			CampaignID: cfg.CampaignID,
-		})
-		if cfg.Scope != "global" && isValidArchForGlobal(inferredArch) {
-			deltas = append(deltas, store.PlaybookDelta{
-				Action:     "add",
-				Scope:      "global",
-				Section:    "pitfall",
-				Content:    pitContent,
-				CampaignID: cfg.CampaignID,
-			})
+		}
+		deltas = append(deltas, delta)
+		if cfg.Scope != "global" && verify.IsConcreteArchTag(inferredArch) {
+			delta.Scope = "global"
+			deltas = append(deltas, delta)
 		}
 	}
 

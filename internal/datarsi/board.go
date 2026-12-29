@@ -232,14 +232,14 @@ func loadBoardsFromDB(ctx context.Context, dbPath string) ([]CampaignBoard, erro
 		if err != nil {
 			return nil, err
 		}
-		budget := loadCampaignBudget(ctx, db, cid, state, camp, subs, audit.Funnel)
+		budget := loadCampaignBudget(ctx, db, cid, state, camp, audit.Funnel)
 		cb := buildCampaignBoard(dbPath, cid, state, subs, audit, budget, openFrictionByCamp[cid])
 		out = append(out, cb)
 	}
 	return out, nil
 }
 
-func loadCampaignBudget(ctx context.Context, db *store.DB, cid, state string, camp store.Campaign, subs []store.Submission, funnel FunnelEfficiencyStats) BoardBudget {
+func loadCampaignBudget(ctx context.Context, db *store.DB, cid, state string, camp store.Campaign, funnel FunnelEfficiencyStats) BoardBudget {
 	b := BoardBudget{
 		UsedGPUSeconds:  funnel.TotalGPUSeconds,
 		UsedWallSeconds: funnel.CampaignSpanSeconds,

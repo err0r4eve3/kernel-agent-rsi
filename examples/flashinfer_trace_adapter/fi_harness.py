@@ -46,6 +46,7 @@ from eval_rules import (  # noqa: E402
     counts_to_offsets,
     export_lowered_ir_artifacts,
     extract_triton_compile_metadata,
+    find_csr_pair,
     load_or_cache_fi_replay_outputs,
     power_of_two_fullscale_divisor,
     query_b_seed_offset,
@@ -156,7 +157,6 @@ _RECORD = torch.cuda.Event.record
 _ELAPSED = torch.cuda.Event.elapsed_time
 _EV_SYNC = torch.cuda.Event.synchronize
 _SYNC = torch.cuda.synchronize
-_ALLCLOSE_ABS = torch.abs
 DEVICE = "cuda"
 
 DTYPES = {
@@ -382,26 +382,6 @@ def query_set_b(defn, wl, fresh, seed):
 def query_set_replay(defn, wl, fresh, seed):
     """Fresh value set for untimed post-benchmark replay inside the timing process."""
     return _draw_fresh_set(defn, wl, fresh, seed + replay_seed_offset())
-
-
-def find_csr_pair(inputs):
-    """Detect a 1-D integer CSR (indptr, indices) pair so sparse corner buckets can be probed."""
-    int_1d = {
-        k: v for k, v in inputs.items()
-        if torch.is_tensor(v) and v.dtype in (torch.int32, torch.int64) and v.dim() == 1
-    }
-    for p_name, p_t in int_1d.items():
-        if ("indptr" not in p_name and "offsets" not in p_name) or p_t.numel() < 2:
-            continue
-        if int(p_t[0].item()) != 0:
-            continue
-        total = int(p_t[-1].item())
-        if total < 1:
-            continue
-        for i_name, i_t in int_1d.items():
-            if i_name != p_name and "indices" in i_name and i_t.numel() == total:
-                return p_name, i_name
-    return None, None
 
 
 def build_corner_csr_override(inputs, seed, expand_single_batch=True):
@@ -677,7 +657,6 @@ def _build_reference_bundle(defn, inputs, fresh, seed, ref_fn=None, fp32_fn=None
             fp32_fn = None
 
     set_a = {k: inputs[k].clone() for k in fresh}
-    wl_dummy = None  # fresh tensors already know shapes via set_a; query_set_b uses defn+wl when needed
     with torch.no_grad():
         outs_a = [t.detach().cpu() for t in as_tuple(ref_fn(**inputs), defn)]
         ctrl_max_err = None
@@ -1010,11 +989,6 @@ def _evaluate_stateful_gates(defn, inputs, fresh, set_a, fn, ref_fn, history_sna
     return meta, errs
 
 
-def checksum(t):
-    """Full-buffer SHA-256 byte digest (eliminates 1/512 sub-sampling & float-sum cancellation)."""
-    return bitwise_tensor_digest(t)
-
-
 def sample_oracle_pair_scaled(ref_t, out_t):
     exp = ref_t.float().flatten()
     got = out_t.detach().float().cpu().flatten()
@@ -1208,19 +1182,8 @@ def _run_candidate_checks(defn, inputs, fresh, set_a, set_b, seed, fn, ref, big,
 
     if len(outs_a) != len(names):
         errors.append(f"{prefix}candidate returned {len(outs_a)} outputs, definition has {len(names)} ({names})")
-        if other_stateful_errs:
-            errors.extend(f"{prefix}{e}" for e in other_stateful_errs)
-        if TL_PROBES_ENABLED and outs_a2 is not None:
-            det_err = check_double_run_determinism(outs_a, outs_a2, allow_atomic_tol=allow_atomic, atol=ATOL, rtol=RTOL)
-            if det_err:
-                errors.append(f"{prefix}[determinism] {det_err}")
-        if st_can:
-            can_err = verify_strided_canaries(st_can)
-            if can_err:
-                errors.append(f"{prefix}[strided_view] {can_err}")
     else:
-        primary_checks = [("A", outs_a, ref["A"]), ("B", outs_b, ref["B"])]
-        for tag, outs, wants in primary_checks:
+        for tag, outs, wants in (("A", outs_a, ref["A"]), ("B", outs_b, ref["B"])):
             if len(outs) != len(names):
                 errors.append(f"{prefix}[{tag}] returned {len(outs)} outputs, expected {len(names)}")
                 continue
@@ -1229,19 +1192,18 @@ def _run_candidate_checks(defn, inputs, fresh, set_a, set_b, seed, fn, ref, big,
                 if e:
                     errors.append(e)
 
-        if other_stateful_errs:
-            errors.extend(f"{prefix}{e}" for e in other_stateful_errs)
+    if other_stateful_errs:
+        errors.extend(f"{prefix}{e}" for e in other_stateful_errs)
+    if TL_PROBES_ENABLED and outs_a2 is not None:
+        det_err = check_double_run_determinism(outs_a, outs_a2, allow_atomic_tol=allow_atomic, atol=ATOL, rtol=RTOL)
+        if det_err:
+            errors.append(f"{prefix}[determinism] {det_err}")
+    if st_can:
+        can_err = verify_strided_canaries(st_can)
+        if can_err:
+            errors.append(f"{prefix}[strided_view] {can_err}")
 
-        if TL_PROBES_ENABLED and outs_a2 is not None:
-            det_err = check_double_run_determinism(outs_a, outs_a2, allow_atomic_tol=allow_atomic, atol=ATOL, rtol=RTOL)
-            if det_err:
-                errors.append(f"{prefix}[determinism] {det_err}")
-
-        if st_can:
-            can_err = verify_strided_canaries(st_can)
-            if can_err:
-                errors.append(f"{prefix}[strided_view] {can_err}")
-
+    if len(outs_a) == len(names):
         secondary_checks = []
         if outs_alg is not None and "algebraic" in ref:
             secondary_checks.append(("algebraic", outs_alg, ref["algebraic"]))
@@ -1680,7 +1642,6 @@ def cmd_resident(defn):
     """
     import collections
     import contextlib
-    import statistics
     import traceback
 
     real_stdout = sys.stdout

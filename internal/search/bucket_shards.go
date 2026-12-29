@@ -171,12 +171,6 @@ func BuildBucketShards(cases []CampaignCase, workloads []adapter.WorkloadCase, r
 	for i := 0; i < effective; i++ {
 		start := (i * n) / effective
 		end := ((i + 1) * n) / effective
-		if start >= n {
-			break
-		}
-		if end <= start {
-			end = min(n, start+1)
-		}
 		shardCases := make([]int, 0, end-start)
 		baseMap := make(map[int]float64, end-start)
 		for _, cc := range ordered[start:end] {
@@ -383,7 +377,6 @@ func recordShardBestAndCheckSynthReady(
 		return nil, false, false, "", nil
 	}
 
-	dirty := false
 	if sub.Terminal() && sub.State == store.SubmissionDone && !sub.ZeroGPUT0 &&
 		sub.Purpose == campaign.PurposeScore && sub.Family != "bucket_router_synthesis" &&
 		submissionPassedCorrectness(sub) {
@@ -407,13 +400,12 @@ func recordShardBestAndCheckSynthReady(
 					m.Shards[idx].BestGeomean = round3(sGeo)
 					m.Shards[idx].BestGainPct = round3(memory.ReductionPctFromSpeedup(sGeo))
 					m.Shards[idx].BestCasesUs = copyCaseLatencies(candLats, cases)
-					dirty = true
 					updated = true
 				}
 			}
 		}
 	}
-	if dirty {
+	if updated {
 		if serr := saveBucketShardsLocked(campaignDir, m); serr != nil {
 			return nil, false, false, "", fmt.Errorf("save bucket shards winner: %w", serr)
 		}
@@ -582,9 +574,7 @@ func (s *CampaignService) tryAutoSynthesizeShardedTeam(ctx context.Context, o *o
 		out.NextState.OwnedBucketLabel = owned.Label
 		out.NextState.OwnedBucketBestID = owned.BestID
 		out.NextState.OwnedBucketGainPct = owned.BestGainPct
-	}
-	if shardUpdated && owned != nil && len(owned.Cases) > 0 && out.NextState != nil {
-		if !slices.Contains(out.NextState.ComplementaryWinCases, owned.Cases[0]) && owned.BestID == sub.ID {
+		if shardUpdated && len(owned.Cases) > 0 && owned.BestID == sub.ID && !slices.Contains(out.NextState.ComplementaryWinCases, owned.Cases[0]) {
 			out.NextState.ComplementaryWinCases = slices.Clone(owned.Cases)
 		}
 	}
@@ -614,9 +604,6 @@ func (s *CampaignService) tryAutoSynthesizeShardedTeam(ctx context.Context, o *o
 	rep, ok := raw.(CampaignSweepReply)
 	if !ok || !rep.Synthesized || rep.PromotedSubmission == nil {
 		return
-	}
-	if out.NextState == nil {
-		out.NextState = &SubmissionNextState{ParentID: nonEmpty(sub.ParentID, "root")}
 	}
 	out.NextState.AutoSynthesizedID = rep.PromotedSubmission.ID
 	synthNote := fmt.Sprintf(

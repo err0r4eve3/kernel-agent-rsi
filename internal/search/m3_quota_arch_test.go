@@ -83,9 +83,7 @@ else:
 		FastWait: -1, // run worker inline in test so we control every step deterministically
 		Prepare: func(a tools.CampaignStartArgs) (CampaignSpec, []string, error) {
 			var as *verify.ArchSpec
-			if a.ArchSpec == "unknown-arch" {
-				as = &verify.ArchSpec{Name: "unknown-arch"}
-			} else if a.ArchSpec != "" {
+			if a.ArchSpec != "" {
 				as = &verify.ArchSpec{Name: a.ArchSpec}
 			}
 			pol := &verify.PreflightPolicy{Language: "triton"}

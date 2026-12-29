@@ -10,15 +10,10 @@ import (
 )
 
 type stubFusedCampaignOps struct {
+	okCampaigns
 	gotSubmit tools.CampaignSubmitArgs
 }
 
-func (s *stubFusedCampaignOps) Start(context.Context, tools.CampaignStartArgs) (any, error) {
-	return map[string]any{"ok": true}, nil
-}
-func (s *stubFusedCampaignOps) Next(context.Context, tools.CampaignNextArgs) (any, error) {
-	return map[string]any{"ok": true}, nil
-}
 func (s *stubFusedCampaignOps) Submit(_ context.Context, a tools.CampaignSubmitArgs) (any, error) {
 	s.gotSubmit = a
 	return map[string]any{
@@ -32,24 +27,6 @@ func (s *stubFusedCampaignOps) Submit(_ context.Context, a tools.CampaignSubmitA
 			"team_delta":          []string{"[TeamAutoSynth] merged"},
 		},
 	}, nil
-}
-func (s *stubFusedCampaignOps) RestoreParent(context.Context, tools.CampaignRestoreArgs) (any, error) {
-	return map[string]any{"ok": true}, nil
-}
-func (s *stubFusedCampaignOps) Sweep(context.Context, tools.CampaignSweepArgs) (any, error) {
-	return map[string]any{"ok": true}, nil
-}
-func (s *stubFusedCampaignOps) Result(context.Context, tools.CampaignResultArgs) (any, error) {
-	return map[string]any{"ok": true}, nil
-}
-func (s *stubFusedCampaignOps) Finish(context.Context, tools.CampaignFinishArgs) (any, error) {
-	return map[string]any{"ok": true}, nil
-}
-func (s *stubFusedCampaignOps) Friction(context.Context, tools.CampaignFrictionArgs) (any, error) {
-	return map[string]any{"ok": true}, nil
-}
-func (s *stubFusedCampaignOps) ObserveToolError(context.Context, string, string, string) string {
-	return ""
 }
 
 func TestMCPCampaignSubmitAdvertisesAndForwardsActionFusionAndTeamDelta(t *testing.T) {

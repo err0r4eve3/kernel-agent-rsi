@@ -54,7 +54,7 @@ func TestHarnessRSICavemanParadoxAndFailFastIllusionRejected(t *testing.T) {
 					out[i] = HarnessCaseMetric{Score: sc, InputTokens: 18000, OutputTokens: 4800, Calls: 6}
 				}
 			case "fail_fast":
-				// AppWorld RRSI illusion: overall tokens drop (56,000 -> 36,400, -35%),
+				// AppWorld RRSI illusion: overall tokens drop (56,000 -> 19,200, -65.7%),
 				// ONLY because it quits immediately on failed tasks t2, t3 (1000 tok each),
 				// while on jointly-solved tasks t0, t1 it actually spends MORE (17,200 vs 16,000, ratio=1.075)!
 				out[0] = HarnessCaseMetric{Score: 1, InputTokens: 4600, OutputTokens: 4000, Calls: 4}

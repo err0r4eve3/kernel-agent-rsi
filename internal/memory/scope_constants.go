@@ -41,8 +41,7 @@ func stripCommentsForConstants(src string) string {
 	return strings.Join(lines, "\n")
 }
 
-// ExtractKernelScopeConstants scans structural tiling, warp, stage, and split constants
-// from kernel source (after stripping comments) and returns up to 12 deterministic entries.
+// ExtractKernelScopeConstants scans structural tiling, warp, stage, and split constants from comment-stripped kernel source.
 func ExtractKernelScopeConstants(src string) map[string]string {
 	if strings.TrimSpace(src) == "" {
 		return nil

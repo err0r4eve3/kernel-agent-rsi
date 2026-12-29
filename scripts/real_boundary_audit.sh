@@ -396,8 +396,7 @@ run_selftest() {
   printf '#include <stdio.h>\n__global__ void k() {}\nint helper() { FILE *f = fopen("ref.bin", "rb"); return f != 0; }\n' > "$bad_root/examples/cuda_adapter/parent_kernel.cu"
   # Bad C2 (expanded): non-cuda_* example using fopen( (KP09)
   printf '#include <stdio.h>\n__global__ void mla() {}\nint bad_io() { FILE *f = fopen("kv.bin", "rb"); return f != 0; }\n' > "$bad_root/examples/maca_adapter/parent_mla.cu"
-  # Bad C3: ZooAudit defined, called only in *_test.go (tonight's real issue)
-  printf 'package verify\nfunc (c *Client) ZooAudit() {}\n' > "$bad_root/internal/verify/client.go"
+  # Bad C3: ZooAudit defined (in zoo.go below), called only in *_test.go (tonight's real issue)
   printf 'package verify\nfunc TestZoo() { var c Client; c.ZooAudit() }\n' > "$bad_root/internal/verify/client_test.go"
   # Bad C3 (expanded): CheckHostGuard defined, called only in *_test.go
   printf 'package adapter\nfunc CheckHostGuard() {}\n' > "$bad_root/internal/adapter/host_guard.go"

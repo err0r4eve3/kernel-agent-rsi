@@ -23,13 +23,9 @@ type DreamWatermark struct {
 	LastRunID          string `json:"last_run_id,omitempty"`
 }
 
-func dreamWatermarkPath(root string) string {
-	return store.DreamWatermarksPath(root)
-}
-
 // ReadDreamWatermark loads the persisted Dream high-water mark from cache/dream_watermarks.json.
 func ReadDreamWatermark(root string) (DreamWatermark, bool, error) {
-	b, err := os.ReadFile(dreamWatermarkPath(root))
+	b, err := os.ReadFile(store.DreamWatermarksPath(root))
 	if errors.Is(err, fs.ErrNotExist) {
 		return DreamWatermark{}, false, nil
 	}
@@ -48,7 +44,7 @@ func ReadDreamWatermark(root string) (DreamWatermark, bool, error) {
 
 // WriteDreamWatermark atomically persists the high-water mark after a successful Dream apply.
 func WriteDreamWatermark(root string, wm DreamWatermark) error {
-	path := dreamWatermarkPath(root)
+	path := store.DreamWatermarksPath(root)
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}

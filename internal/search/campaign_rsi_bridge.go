@@ -644,16 +644,7 @@ func (s *CampaignService) checkStuckBreaker(
 		text = fmt.Sprintf("Resubmitted identical source %s with the same purpose (%s) back-to-back.", prev.ID, purpose)
 	} else if parentID != "" && parentID != "root" && parentSHA != "" && candSHA == parentSHA && !hasUserFriction {
 		// Intercept full-file Write rewrites that reproduce the unchanged parent after an intervening failure.
-		var parentSub store.Submission
-		foundParent := false
-		for i := len(nonT0) - 1; i >= 0; i-- {
-			if nonT0[i].ID == parentID {
-				parentSub = nonT0[i]
-				foundParent = true
-				break
-			}
-		}
-		if foundParent && !isRetryableMeasurementSub(parentSub) {
+		if parentSub, ok := findLatestSubmissionByID(nonT0, parentID); ok && !isRetryableMeasurementSub(parentSub) {
 			matched = parentSub
 			sig = "stuck-loop:noop-parent-rewrite"
 			text = fmt.Sprintf("Candidate source is byte-identical to parent %s (%s); emit a minimal surgical diff instead of rewriting the parent unchanged.", parentID, purpose)
@@ -662,16 +653,7 @@ func (s *CampaignService) checkStuckBreaker(
 		strings.EqualFold(filepath.Ext(candPath), ".py") &&
 		patch.HasTritonJITWithoutLoops(parentSrc) && patch.HasTritonJITWithoutLoops(string(candBytes)) &&
 		patch.CanonicalTritonEquivHash(string(candBytes)) == patch.CanonicalTritonEquivHash(parentSrc) {
-		var parentSub store.Submission
-		foundParent := false
-		for i := len(nonT0) - 1; i >= 0; i-- {
-			if nonT0[i].ID == parentID {
-				parentSub = nonT0[i]
-				foundParent = true
-				break
-			}
-		}
-		if foundParent && !isRetryableMeasurementSub(parentSub) {
+		if parentSub, ok := findLatestSubmissionByID(nonT0, parentID); ok && !isRetryableMeasurementSub(parentSub) {
 			matched = parentSub
 			sig = "stuck-loop:dead-num-stages-noop"
 			text = fmt.Sprintf("Candidate changed only dead num_stages/comments on loop-free @triton.jit parent %s (compiles to identical machine code); add a pipelined tile loop or tune BLOCK/num_warps instead.", parentID)
@@ -753,6 +735,15 @@ func (s *CampaignService) selectEscapePivot(ctx context.Context, o *openCampaign
 
 // withLastHint adds a hint that the size limit must not drop, because its source is credited as read. A full list
 // loses its last hint, which is the least urgent one.
+func findLatestSubmissionByID(subs []store.Submission, id string) (store.Submission, bool) {
+	for i := len(subs) - 1; i >= 0; i-- {
+		if subs[i].ID == id {
+			return subs[i], true
+		}
+	}
+	return store.Submission{}, false
+}
+
 func withLastHint(hints []string, line string) []string {
 	return tools.ClampHints(append(slices.Clone(hints[:min(len(hints), tools.MaxToolHints-1)]), line))
 }
@@ -760,8 +751,8 @@ func withLastHint(hints []string, line string) []string {
 // microCardQuery words the card search after a losing submission. A slower kernel carries no diagnostic text, so
 // its spills must be named here: a card without a matching word scores 0, and DominantBound only reranks matches.
 // A kernel with wrong results keeps its own words, because repairing it comes before tuning it.
-func microCardQuery(sub store.Submission, verdict, stage, diag string, errs []string) string {
-	query := strings.TrimSpace(sub.Family + " " + stage + " " + diag + " " + strings.Join(errs, " "))
+func microCardQuery(sub store.Submission, verdict, stage, diag string) string {
+	query := strings.TrimSpace(sub.Family + " " + stage + " " + diag)
 	if query == "" {
 		query = verdict
 	}
@@ -782,17 +773,13 @@ func (s *CampaignService) injectBottleneckMicroCard(ctx context.Context, o *open
 	if verdict == "" || verdict == "GAIN" || verdict == "PASS_FASTER" || verdict == "CONFIRMED" || verdict == "ABLATION_TIMED" {
 		return
 	}
-	var quickErrs struct {
-		Errors []string `json:"errors"`
-	}
-	_ = json.Unmarshal([]byte(sub.ResultJSON), &quickErrs)
 	pol := s.activeHintPolicy()
 	maxBytes := pol.MicroCardMaxBytes
 	if maxBytes <= 0 {
 		maxBytes = 320
 	}
 	arch := campaignArchName(o.spec.Optimize)
-	query := microCardQuery(sub, verdict, stage, diag, quickErrs.Errors)
+	query := microCardQuery(sub, verdict, stage, diag)
 	st, serr := loadSessionAttribution(o.Dir)
 	if serr != nil {
 		recordEngineRSIFailure(ctx, o.DB, o.ID, "rsi:session_attribution_failed", serr)

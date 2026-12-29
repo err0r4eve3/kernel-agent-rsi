@@ -75,18 +75,32 @@ func parseOffline(backend, path string) (RawProfile, error) {
 	case BackendRocprofV3:
 		return ParseRocprofCSV(raw)
 	case BackendCustom:
-		var prof RawProfile
-		if err := json.Unmarshal(raw, &prof); err != nil {
-			return RawProfile{}, fmt.Errorf("parse custom profile JSON: %w", err)
-		}
-		if prof.Backend == "" {
-			prof.Backend = BackendCustom
-		}
-		prof.RawBytes = raw
-		return prof, nil
+		return parseCustomProfileJSON(raw, "parse custom profile JSON")
 	default:
 		return RawProfile{}, fmt.Errorf("unsupported profiler backend %q (expected ncu, nsys, mcprofiler, mctracer, rocprofv3, custom)", backend)
 	}
+}
+
+func parseCustomProfileJSON(raw []byte, errCtx string) (RawProfile, error) {
+	var prof RawProfile
+	if err := json.Unmarshal(bytes.TrimSpace(raw), &prof); err != nil {
+		return RawProfile{}, fmt.Errorf("%s: %w", errCtx, err)
+	}
+	if prof.Backend == "" {
+		prof.Backend = BackendCustom
+	}
+	prof.RawBytes = raw
+	return prof, nil
+}
+
+func withCUDARange(cfg RunConfig, useRange bool) RunConfig {
+	cfg.CaptureRange = useRange
+	v := "0"
+	if useRange {
+		v = "1"
+	}
+	cfg.Env = withEnvKV(cfg.Env, "KARSI_CUDA_PROFILER_RANGE", v)
+	return cfg
 }
 
 func captureLive(cfg RunConfig) (RawProfile, error) {
@@ -124,13 +138,7 @@ func captureLive(cfg RunConfig) (RawProfile, error) {
 	switch cfg.Backend {
 	case BackendNCU:
 		runNCU := func(useRange bool) (RawProfile, error) {
-			rc := cfg
-			rc.CaptureRange = useRange
-			if useRange {
-				rc.Env = withEnvKV(cfg.Env, "KARSI_CUDA_PROFILER_RANGE", "1")
-			} else {
-				rc.Env = withEnvKV(cfg.Env, "KARSI_CUDA_PROFILER_RANGE", "0")
-			}
+			rc := withCUDARange(cfg, useRange)
 			argv := BuildNCUCommand(rc)
 			stdout, stderr, err := rc.runIsolated(ctx, "", argv)
 			if err != nil {
@@ -146,13 +154,7 @@ func captureLive(cfg RunConfig) (RawProfile, error) {
 
 	case BackendNSys:
 		runNSys := func(useRange bool) (RawProfile, error) {
-			rc := cfg
-			rc.CaptureRange = useRange
-			if useRange {
-				rc.Env = withEnvKV(cfg.Env, "KARSI_CUDA_PROFILER_RANGE", "1")
-			} else {
-				rc.Env = withEnvKV(cfg.Env, "KARSI_CUDA_PROFILER_RANGE", "0")
-			}
+			rc := withCUDARange(cfg, useRange)
 			prefix := filepath.Join(outDir, "capture")
 			if !useRange {
 				prefix = filepath.Join(outDir, "capture_full")
@@ -248,15 +250,7 @@ func captureLive(cfg RunConfig) (RawProfile, error) {
 		if _, serr := os.Stat(outFile); serr == nil {
 			return parseOffline(BackendCustom, outFile)
 		}
-		var prof RawProfile
-		if err := json.Unmarshal(bytes.TrimSpace(stdout), &prof); err != nil {
-			return RawProfile{}, fmt.Errorf("custom profiler output invalid JSON: %w", err)
-		}
-		if prof.Backend == "" {
-			prof.Backend = BackendCustom
-		}
-		prof.RawBytes = stdout
-		return prof, nil
+		return parseCustomProfileJSON(stdout, "custom profiler output invalid JSON")
 
 	default:
 		return RawProfile{}, fmt.Errorf("unsupported profiler backend %q", cfg.Backend)
@@ -266,34 +260,8 @@ func captureLive(cfg RunConfig) (RawProfile, error) {
 // Run executes offline parsing or live profiling, runs Rust physical diagnosis,
 // and optionally archives the raw report + compact summary as an L2 profile episode.
 func Run(cfg RunConfig) (verify.ProfileAnalysisReport, error) {
-	backend := strings.ToLower(strings.TrimSpace(cfg.Backend))
-	if backend == "" {
-		return verify.ProfileAnalysisReport{}, fmt.Errorf("backend is required (ncu, nsys, mcprofiler, mctracer, rocprofv3, custom)")
-	}
-	cfg.Backend = backend
-	if cfg.Verifier == nil {
-		return verify.ProfileAnalysisReport{}, fmt.Errorf("verifier client is required")
-	}
-
-	arch := cfg.ArchSpec
-	if arch == nil && cfg.ArchSpecPath != "" {
-		loaded, err := LoadArchSpec(cfg.ArchSpecPath)
-		if err != nil {
-			return verify.ProfileAnalysisReport{}, err
-		}
-		arch = loaded
-	}
-
-	var (
-		rawProf RawProfile
-		err     error
-	)
-	rep, rawProf, err := runWithRaw(cfg)
-	if err != nil {
-		return verify.ProfileAnalysisReport{}, err
-	}
-	_ = rawProf
-	return rep, nil
+	rep, _, err := runWithRaw(cfg)
+	return rep, err
 }
 
 func runWithRaw(cfg RunConfig) (verify.ProfileAnalysisReport, RawProfile, error) {
@@ -422,20 +390,10 @@ func NewProfilerProbe(id string, cfg RunConfig) probe.Probe {
 			}
 		}
 		for _, rk := range rawProf.Kernels {
-			if rk.RawMetrics == nil {
-				continue
-			}
-			if v, ok := rk.RawMetrics["host_launch_gap_us"]; ok {
-				metrics["host_launch_gap_us"] = v
-			}
-			if v, ok := rk.RawMetrics["gpu_idle_ratio"]; ok {
-				metrics["gpu_idle_ratio"] = v
-			}
-			if v, ok := rk.RawMetrics["implicit_glue_pct"]; ok {
-				metrics["implicit_glue_pct"] = v
-			}
-			if v, ok := rk.RawMetrics["comm_overlap_ratio"]; ok {
-				metrics["comm_overlap_ratio"] = v
+			for _, key := range []string{"host_launch_gap_us", "gpu_idle_ratio", "implicit_glue_pct", "comm_overlap_ratio"} {
+				if v, ok := rk.RawMetrics[key]; ok {
+					metrics[key] = v
+				}
 			}
 		}
 		status := probe.StatusPass

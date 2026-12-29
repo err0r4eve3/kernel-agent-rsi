@@ -156,10 +156,8 @@ func (r *optimizeRun) measureVia(ctx context.Context, route measureRoute, src st
 	}
 	if route == routeSingle {
 		started := time.Now()
-		ranAny := false
 		out.results = make(map[int]adapter.MeasureResult, len(cases))
 		for i, cid := range cases {
-			ranAny = true
 			mr, err := r.cfg.Adapter.Measure(adapter.MeasureRequest{
 				Ctx: ctx, DeviceIndex: r.defaultDev, SourcePath: src, Case: cid, Mode: "public",
 				Seed: effSeed + cid, Samples: samples, TimingMode: r.cfg.TimingMode,
@@ -168,9 +166,7 @@ func (r *optimizeRun) measureVia(ctx context.Context, route measureRoute, src st
 			if err != nil {
 				out.missing[cid] = err.Error()
 				if stopsRun(ctx, err) { // says nothing about the source
-					if ranAny {
-						recordSweepGPUMeter(ctx, time.Since(started))
-					}
+					recordSweepGPUMeter(ctx, time.Since(started))
 					return out, err
 				}
 				continue
@@ -183,7 +179,7 @@ func (r *optimizeRun) measureVia(ctx context.Context, route measureRoute, src st
 				break
 			}
 		}
-		if ranAny {
+		if len(cases) > 0 {
 			recordSweepGPUMeter(ctx, time.Since(started))
 		}
 		return out, ctx.Err()
@@ -353,13 +349,13 @@ func (r *optimizeRun) baselineFor(ctx context.Context, route measureRoute, cases
 func (r *optimizeRun) baselineForWithCacheHit(ctx context.Context, route measureRoute, cases []int) (map[int]float64, bool) {
 	sameRouteAsScore := (route == routeResident && r.cfg.SearchResidentT2 && r.cfg.T1Resident != nil) ||
 		(route != routeResident && (!r.cfg.SearchResidentT2 || r.cfg.T1Resident == nil))
-	known := func(allowArchiveFallback bool) (map[int]float64, []int) {
+	known := func() (map[int]float64, []int) {
 		r.mu.Lock()
 		defer r.mu.Unlock()
 		out := make(map[int]float64, len(cases))
 		var missing []int
 		var rootLats map[int]float64
-		if allowArchiveFallback && sameRouteAsScore && r.arch != nil {
+		if sameRouteAsScore && r.arch != nil {
 			if root := r.arch.byID["root"]; root != nil {
 				rootLats = root.CaseLatenciesUs
 			}
@@ -367,9 +363,9 @@ func (r *optimizeRun) baselineForWithCacheHit(ctx context.Context, route measure
 		for _, cid := range cases {
 			if us := r.routeBaselineUs[route][cid]; us > 0 {
 				out[cid] = us
-			} else if allowArchiveFallback && sameRouteAsScore && r.baselineUs[cid] > 0 {
+			} else if sameRouteAsScore && r.baselineUs[cid] > 0 {
 				out[cid] = r.baselineUs[cid]
-			} else if allowArchiveFallback && sameRouteAsScore && rootLats[cid] > 0 {
+			} else if sameRouteAsScore && rootLats[cid] > 0 {
 				out[cid] = rootLats[cid]
 			} else {
 				missing = append(missing, cid)
@@ -377,7 +373,7 @@ func (r *optimizeRun) baselineForWithCacheHit(ctx context.Context, route measure
 		}
 		return out, missing
 	}
-	out, missing := known(true)
+	out, missing := known()
 	if len(missing) == 0 {
 		return out, len(cases) > 0
 	}
@@ -390,7 +386,7 @@ func (r *optimizeRun) baselineForWithCacheHit(ctx context.Context, route measure
 	if err == nil {
 		r.storeBaseline(m)
 	}
-	out, _ = known(true)
+	out, _ = known()
 	return out, false
 }
 

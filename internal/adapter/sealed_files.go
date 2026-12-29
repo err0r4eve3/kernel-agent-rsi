@@ -27,7 +27,7 @@ func SealedFiles(specPath string) (files, missing []string, err error) {
 		return nil, nil, fmt.Errorf("parse adapter spec %s: %w", abs, err)
 	}
 	dir := filepath.Dir(abs)
-	files, missing = CommandFiles(dir,
+	files, missing = commandFilesRaw(dir,
 		spec.CompileCmd, spec.ReferenceCmd, spec.ReferenceMultiCmd, spec.CheckCmd, spec.CheckMultiCmd, spec.SanitizerCmd, spec.BenchCmd, spec.BenchMultiCmd,
 		spec.BenchGraphCmd, spec.BenchGraphMultiCmd, spec.FlushCmd, spec.SandboxWrapper, spec.CandidatePreflightCmd,
 		spec.InspectCmd, spec.ProfileCmd)
@@ -74,6 +74,11 @@ func findAncestorRoot(start string) string {
 // an argument, as in "sh -c" lines and --option=path. Local Python imports of a named script are included.
 // missing holds the absolute paths that do not exist.
 func CommandFiles(dir string, cmds ...[]string) (files, missing []string) {
+	files, missing = commandFilesRaw(dir, cmds...)
+	return withPythonImports(files), missing
+}
+
+func commandFilesRaw(dir string, cmds ...[]string) (files, missing []string) {
 	repoRoot := findAncestorRoot(dir)
 	add := func(word string) {
 		// A bare word such as "check" is an option value, but "check.py" may be a script.
@@ -126,7 +131,7 @@ func CommandFiles(dir string, cmds ...[]string) (files, missing []string) {
 		}
 	}
 	slices.Sort(missing)
-	return withPythonImports(files), slices.Compact(missing)
+	return files, slices.Compact(missing)
 }
 
 func resolveIn(dir, p string) string {

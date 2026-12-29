@@ -8,31 +8,38 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/codeslice"
 )
 
-// EnrichProfileKernelSources resolves patchability verdicts, demangled canonical names,
-// and editable source locations for all kernels in prof using a single shared Graph.
-func EnrichProfileKernelSources(prof *RawProfile, searchRoots []string, targetArch string) {
-	if prof == nil || len(prof.Kernels) == 0 {
-		return
-	}
+func newKernelSourceResolver(searchRoots []string, targetArch string) func(prof *RawProfile, i int) codeslice.KernelSourceResolution {
 	roots := normalizeSearchRoots(searchRoots)
 	var cached *codeslice.Graph
 	if len(roots) > 0 {
 		cached = codeslice.BuildSearchGraph(roots)
 	}
-	for i := range prof.Kernels {
-		k := &prof.Kernels[i]
+	return func(prof *RawProfile, i int) codeslice.KernelSourceResolution {
 		var hint kernelTraceHint
 		if i < len(prof.traceHints) {
 			hint = prof.traceHints[i]
 		}
-		res := codeslice.ResolveKernelSource(codeslice.ResolveRequest{
-			KernelName:  k.Name,
+		return codeslice.ResolveKernelSource(codeslice.ResolveRequest{
+			KernelName:  prof.Kernels[i].Name,
 			OpName:      hint.opName,
 			KernelFile:  hint.kernelFile,
 			CallStack:   hint.callStack,
 			SearchRoots: roots,
 			TargetArch:  targetArch,
 		}, cached)
+	}
+}
+
+// EnrichProfileKernelSources resolves patchability verdicts, demangled canonical names,
+// and editable source locations for all kernels in prof using a single shared Graph.
+func EnrichProfileKernelSources(prof *RawProfile, searchRoots []string, targetArch string) {
+	if prof == nil || len(prof.Kernels) == 0 {
+		return
+	}
+	resolve := newKernelSourceResolver(searchRoots, targetArch)
+	for i := range prof.Kernels {
+		k := &prof.Kernels[i]
+		res := resolve(prof, i)
 		if res.CanonicalSymbol != "" {
 			k.CanonicalName = res.CanonicalSymbol
 		}

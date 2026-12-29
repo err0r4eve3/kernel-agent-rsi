@@ -2,6 +2,7 @@ package profiler
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/csv"
 	"encoding/json"
 	"fmt"
@@ -220,7 +221,6 @@ func ParseMcProfilerPath(path string) (RawProfile, error) {
 			names = append(names, filepath.Join(path, e.Name()))
 		}
 	}
-	sort.Strings(names)
 	if len(names) == 0 {
 		return RawProfile{}, fmt.Errorf("no .json or .csv report files found in mcprofiler output dir %q", path)
 	}
@@ -375,42 +375,18 @@ func parseMcProfKernelMap(m map[string]any) (verify.ProfileKernelInput, bool) {
 	// Parse nested metrics / MCPTI derived & domain maps if present.
 	mergeNested := func(nested map[string]any) {
 		sub, _ := parseMcProfKernelMap(nested)
-		if k.DeviceTimeUs == nil {
-			k.DeviceTimeUs = sub.DeviceTimeUs
-		}
-		if k.GridCTAs == nil {
-			k.GridCTAs = sub.GridCTAs
-		}
-		if k.ThreadsPerBlock == nil {
-			k.ThreadsPerBlock = sub.ThreadsPerBlock
-		}
-		if k.RegistersPerThread == nil {
-			k.RegistersPerThread = sub.RegistersPerThread
-		}
-		if k.SharedMemBytes == nil {
-			k.SharedMemBytes = sub.SharedMemBytes
-		}
-		if k.DRAMBytes == nil {
-			k.DRAMBytes = sub.DRAMBytes
-		}
-		if k.FLOPs == nil {
-			k.FLOPs = sub.FLOPs
-		}
-		if k.ComputePct == nil {
-			k.ComputePct = sub.ComputePct
-		}
-		if k.MemoryPct == nil {
-			k.MemoryPct = sub.MemoryPct
-		}
-		if k.L2HitPct == nil {
-			k.L2HitPct = sub.L2HitPct
-		}
-		if k.WaveLifeCycles == nil {
-			k.WaveLifeCycles = sub.WaveLifeCycles
-		}
-		if k.TotalCycles == nil {
-			k.TotalCycles = sub.TotalCycles
-		}
+		k.DeviceTimeUs = cmp.Or(k.DeviceTimeUs, sub.DeviceTimeUs)
+		k.GridCTAs = cmp.Or(k.GridCTAs, sub.GridCTAs)
+		k.ThreadsPerBlock = cmp.Or(k.ThreadsPerBlock, sub.ThreadsPerBlock)
+		k.RegistersPerThread = cmp.Or(k.RegistersPerThread, sub.RegistersPerThread)
+		k.SharedMemBytes = cmp.Or(k.SharedMemBytes, sub.SharedMemBytes)
+		k.DRAMBytes = cmp.Or(k.DRAMBytes, sub.DRAMBytes)
+		k.FLOPs = cmp.Or(k.FLOPs, sub.FLOPs)
+		k.ComputePct = cmp.Or(k.ComputePct, sub.ComputePct)
+		k.MemoryPct = cmp.Or(k.MemoryPct, sub.MemoryPct)
+		k.L2HitPct = cmp.Or(k.L2HitPct, sub.L2HitPct)
+		k.WaveLifeCycles = cmp.Or(k.WaveLifeCycles, sub.WaveLifeCycles)
+		k.TotalCycles = cmp.Or(k.TotalCycles, sub.TotalCycles)
 		for _, st := range sub.StallTop {
 			upsertStallSample(&k, st.Reason, st.Pct)
 		}

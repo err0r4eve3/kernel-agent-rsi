@@ -26,7 +26,7 @@ func TestCodexCachedInputTokensAndMultiStepTreeTurnIndexAndProcessCredit(t *test
 	if err := os.WriteFile(filepath.Join(sessDir, "001.log"), []byte(codexLine), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	led := computeSessionTokenLedger(tmp, 1)
+	led := LoadSessionTokenLedger(tmp, 1)
 	if led == nil {
 		t.Fatal("expected orphan 001.log to be recovered into SessionTokenLedger")
 	}

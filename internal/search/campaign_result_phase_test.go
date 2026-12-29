@@ -1,10 +1,8 @@
 package search
 
 import (
-	"context"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
@@ -94,6 +92,4 @@ func TestMaxToolWaitAndLiveSubmissionPhase(t *testing.T) {
 	if el := submissionElapsedSec(sub, time.Now()); el < 10.0 {
 		t.Fatalf("expected elapsed_sec >= 10.0, got %.1f", el)
 	}
-	_ = context.Background()
-	_ = strings.TrimSpace
 }

@@ -464,23 +464,17 @@ func runMicroCounterexamplesDetailed(ctx context.Context, c *OperatorContract, c
 			return MicroEvalReport{}, false, cerr
 		}
 		matched := re.MatchString(candSrc)
-		if p.StaticMustNotMatch && matched {
+		if matched == p.StaticMustNotMatch {
+			diag := fmt.Sprintf("candidate missed required static pattern /%s/", p.StaticPattern)
+			if p.StaticMustNotMatch {
+				diag = fmt.Sprintf("candidate matched forbidden static pattern /%s/", p.StaticPattern)
+			}
 			return MicroEvalReport{
 				Passed:                 false,
 				Stage:                  "static",
 				ViolatedPreconditionID: p.ID,
 				PreconditionStatement:  p.Statement,
-				Diagnostic:             fmt.Sprintf("candidate matched forbidden static pattern /%s/", p.StaticPattern),
-				ElapsedMillis:          time.Since(start).Milliseconds(),
-			}, false, nil
-		}
-		if !p.StaticMustNotMatch && !matched {
-			return MicroEvalReport{
-				Passed:                 false,
-				Stage:                  "static",
-				ViolatedPreconditionID: p.ID,
-				PreconditionStatement:  p.Statement,
-				Diagnostic:             fmt.Sprintf("candidate missed required static pattern /%s/", p.StaticPattern),
+				Diagnostic:             diag,
 				ElapsedMillis:          time.Since(start).Milliseconds(),
 			}, false, nil
 		}

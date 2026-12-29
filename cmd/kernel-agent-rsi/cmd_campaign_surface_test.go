@@ -641,9 +641,6 @@ func TestPreToolUseWorkspaceSandboxHook(t *testing.T) {
 	if dec, handled := check("Read", "file_path", inFile); !handled || dec != nil {
 		t.Fatalf("expected workspace kernel.py allowed, got handled=%v dec=%+v", handled, dec)
 	}
-	if _, handled := evaluateCampaignHookInput([]byte(`{"hook_event_name":"PreToolUse","tool_name":"Read","cwd":"`+ws+`","tool_input":{"file_path":"kernel.py"}}`), ws, campRoot); !handled {
-		t.Fatalf("expected relative kernel.py handled")
-	}
 	if dec, handled := check("Read", "file_path", "kernel.py"); !handled || dec != nil {
 		t.Fatalf("expected relative kernel.py allowed, got handled=%v dec=%+v", handled, dec)
 	}

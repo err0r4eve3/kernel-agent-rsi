@@ -156,12 +156,8 @@ func (r *optimizeRun) recordFailureDigest(msg string) {
 	}
 }
 
-func stripSourceComments(src string) string {
-	return patch.StripSourceComments(src)
-}
-
 func hasRealDeviceKernel(src string) bool {
-	code := stripSourceComments(src)
+	code := patch.StripSourceComments(src)
 	return strings.Contains(code, "@triton.jit") ||
 		strings.Contains(code, "@triton.autotune") ||
 		strings.Contains(code, "__global__") ||

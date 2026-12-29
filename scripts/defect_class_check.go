@@ -641,15 +641,8 @@ func funcLabel(fd *ast.FuncDecl) string {
 	if fd.Recv == nil || len(fd.Recv.List) == 0 {
 		return fd.Name.Name
 	}
-	t := fd.Recv.List[0].Type
-	if st, ok := t.(*ast.StarExpr); ok {
-		t = st.X
-	}
-	if ix, ok := t.(*ast.IndexExpr); ok {
-		t = ix.X
-	}
-	if id, ok := t.(*ast.Ident); ok {
-		return id.Name + "." + fd.Name.Name
+	if r := recvTypeName(fd.Recv.List[0].Type); r != "" && r != "recv" {
+		return r + "." + fd.Name.Name
 	}
 	return fd.Name.Name
 }

@@ -1,6 +1,7 @@
 package adapter
 
 import (
+	"bytes"
 	"encoding/json"
 	"os"
 	"os/exec"
@@ -116,11 +117,11 @@ void launch_kernel(const float *a, const float *b, float *out, size_t n, cudaStr
 			}{{[]string{"--timing-mode", "warm"}, 0}, {[]string{"--timing-mode", "cold"}, 3}, {nil, 3}} {
 				args := append([]string{"--mode", "bench", "--case", "1", "--samples", "3", "--flush-bytes", "4096"}, tc.mode...)
 				cmd := exec.Command(bin, args...)
-				stderr := &limitedLog{}
-				cmd.Stderr = stderr
+				var stderr bytes.Buffer
+				cmd.Stderr = &stderr
 				stdout, err := cmd.Output()
 				if err != nil {
-					t.Fatalf("%v: %v %s", tc.mode, err, stderr.b)
+					t.Fatalf("%v: %v %s", tc.mode, err, stderr.String())
 				}
 				var res benchOutput
 				if err := json.Unmarshal(stdout, &res); err != nil || res.PreCallFlushes == nil {
@@ -134,15 +135,11 @@ void launch_kernel(const float *a, const float *b, float *out, size_t n, cudaStr
 					if tc.want > 0 {
 						want = "memsets=" + strconv.Itoa(tc.want) + "\n"
 					}
-					if string(stderr.b) != want {
-						t.Errorf("%v: flush calls %q, want %q", tc.mode, stderr.b, want)
+					if stderr.String() != want {
+						t.Errorf("%v: flush calls %q, want %q", tc.mode, stderr.String(), want)
 					}
 				}
 			}
 		})
 	}
 }
-
-type limitedLog struct{ b []byte }
-
-func (l *limitedLog) Write(p []byte) (int, error) { l.b = append(l.b, p...); return len(p), nil }

@@ -251,10 +251,10 @@ func (c *LLMClient) Chat(ctx context.Context, req ChatRequest) (ChatResponse, er
 	if !ok {
 		return ChatResponse{}, fmt.Errorf("unknown LLM role %q", req.Role)
 	}
-	resp, err := c.chatWithProfile(ctx, profile, req, false)
+	resp, err := c.chatWithProfile(ctx, profile, req)
 	if err != nil && profile.FallbackRole != "" && profile.FallbackRole != req.Role && ctx.Err() == nil {
 		if fb, exists := c.Roles[profile.FallbackRole]; exists {
-			fbResp, fbErr := c.chatWithProfile(ctx, fb, req, true)
+			fbResp, fbErr := c.chatWithProfile(ctx, fb, req)
 			if fbErr == nil {
 				fbResp.Usage.add(resp.Usage)
 				fbResp.LengthTruncations += resp.LengthTruncations
@@ -266,7 +266,7 @@ func (c *LLMClient) Chat(ctx context.Context, req ChatRequest) (ChatResponse, er
 	return resp, err
 }
 
-func (c *LLMClient) chatWithProfile(ctx context.Context, profile RoleProfile, req ChatRequest, isFallback bool) (ChatResponse, error) {
+func (c *LLMClient) chatWithProfile(ctx context.Context, profile RoleProfile, req ChatRequest) (ChatResponse, error) {
 	mode := profile.ThinkingMode
 	if req.ThinkingOverride != "" {
 		mode = req.ThinkingOverride
@@ -321,9 +321,6 @@ func (c *LLMClient) chatWithProfile(ctx context.Context, profile RoleProfile, re
 		if resp.AbortedReason == "" {
 			resp.AbortedReason = "length_starved"
 		}
-	}
-	if isFallback {
-		resp.UsedFallback = true
 	}
 	return resp, nil
 }
@@ -848,17 +845,7 @@ func (c *LLMClient) doHTTP(ctx context.Context, profile RoleProfile, base, apiKe
 						} `json:"tool_calls"`
 					} `json:"delta"`
 				} `json:"choices"`
-				Usage struct {
-					PromptTokens        int `json:"prompt_tokens"`
-					CompletionTokens    int `json:"completion_tokens"`
-					CachedTokens        int `json:"cached_tokens"`
-					PromptTokensDetails struct {
-						CachedTokens int `json:"cached_tokens"`
-					} `json:"prompt_tokens_details"`
-					CompletionTokensDetails struct {
-						ReasoningTokens int `json:"reasoning_tokens"`
-					} `json:"completion_tokens_details"`
-				} `json:"usage"`
+				Usage llmUsageWire `json:"usage"`
 			}
 			if jerr := json.Unmarshal([]byte(data), &chunk); jerr != nil {
 				return false
@@ -1009,17 +996,7 @@ func (c *LLMClient) doHTTP(ctx context.Context, profile RoleProfile, base, apiKe
 					ToolCalls        []ToolCall `json:"tool_calls"`
 				} `json:"message"`
 			} `json:"choices"`
-			Usage struct {
-				PromptTokens        int `json:"prompt_tokens"`
-				CompletionTokens    int `json:"completion_tokens"`
-				CachedTokens        int `json:"cached_tokens"`
-				PromptTokensDetails struct {
-					CachedTokens int `json:"cached_tokens"`
-				} `json:"prompt_tokens_details"`
-				CompletionTokensDetails struct {
-					ReasoningTokens int `json:"reasoning_tokens"`
-				} `json:"completion_tokens_details"`
-			} `json:"usage"`
+			Usage llmUsageWire `json:"usage"`
 		}
 		if err := json.Unmarshal(raw, &parsed); err != nil {
 			return ChatResponse{}, hresp.StatusCode, "", fmt.Errorf("invalid LLM gateway JSON: %w", err)
@@ -1059,6 +1036,18 @@ func (c *LLMClient) doHTTP(ctx context.Context, profile RoleProfile, base, apiKe
 	return out, hresp.StatusCode, "", nil
 }
 
+type llmUsageWire struct {
+	PromptTokens        int `json:"prompt_tokens"`
+	CompletionTokens    int `json:"completion_tokens"`
+	CachedTokens        int `json:"cached_tokens"`
+	PromptTokensDetails struct {
+		CachedTokens int `json:"cached_tokens"`
+	} `json:"prompt_tokens_details"`
+	CompletionTokensDetails struct {
+		ReasoningTokens int `json:"reasoning_tokens"`
+	} `json:"completion_tokens_details"`
+}
+
 func hasJSONError(raw json.RawMessage) bool {
 	s := string(raw)
 	return s != "" && s != "null" && s != `""`
@@ -1081,13 +1070,8 @@ func detectRepetition(s string, minWindow int) bool {
 	if strings.Count(s, tail) >= 4 {
 		return true
 	}
-	if len(s) >= 64 {
-		chunk := s[len(s)-48 : len(s)-16]
-		if strings.Count(s, chunk) >= 4 {
-			return true
-		}
-	}
-	return false
+	chunk := s[len(s)-48 : len(s)-16]
+	return strings.Count(s, chunk) >= 4
 }
 
 func clipErr(s string, n int) string {

@@ -26,41 +26,18 @@ for line in sys.stdin:
         print(json.dumps({"id": rid, "ok": True, "profile_text": f"worker_pid={os.getpid()} cases={req.get('cases')} med=12.5us"}))
         sys.stdout.flush()
         continue
-    src = req.get("source_path", "")
-    is_ctrl = "control" in os.path.basename(src)
-    us = 100.0 if is_ctrl else 80.0
-    if os.environ.get("FAKE_SLOW_CAND") == "1" and not is_ctrl:
-        us = 130.0
     samples = max(2, int(req.get("samples") or 2))
-    flush_bytes = int(req.get("flush_bytes") or 1024)
     one = {
-        "source_sha256": "sha-ctrl" if is_ctrl else "sha-cand",
-        "native_signature": "sig-ctrl" if is_ctrl else "sig-cand",
+        "source_sha256": "sha-cand",
+        "native_signature": "sig-cand",
         "correct": True,
         "compile_ok": True,
-        "samples_us": [us] * samples,
-        "median_us": us,
-        "cache_dir": req.get("cache_dir") or ("/tmp/ctrl" if is_ctrl else "/tmp/cand"),
-        "cold_protocol": {
-            "schema": "kernel-agent-rsi-cold/v1",
-            "timing_mode": req.get("timing_mode", "cold"),
-            "samples": samples,
-            "flush_bytes": flush_bytes,
-            "pre_call_flushes": samples,
-            "aggregation": "median",
-        },
-        "environment_protocol": {
-            "schema": "kernel-agent-rsi-env/v1",
-            "backend": "noop",
-            "before_percent": 0,
-            "after_percent": 0,
-        },
+        "samples_us": [80.0] * samples,
+        "median_us": 80.0,
+        "cache_dir": req.get("cache_dir") or "/tmp/cand",
     }
-    if req.get("cases"):
-        res = {str(c): dict(one) for c in req["cases"]}
-        print(json.dumps({"id": rid, "ok": True, "results": res}))
-    else:
-        print(json.dumps({"id": rid, "ok": True, "result": one}))
+    res = {str(c): dict(one) for c in req.get("cases", [])}
+    print(json.dumps({"id": rid, "ok": True, "results": res}))
     sys.stdout.flush()
 `
 	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {

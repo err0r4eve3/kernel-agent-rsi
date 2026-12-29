@@ -38,8 +38,6 @@ func cmdLeakCheck(args []string) error {
 		if a == "--patterns-file" && i+1 < len(args) {
 			flagArgs = append(flagArgs, a, args[i+1])
 			i++
-		} else if strings.HasPrefix(a, "--patterns-file=") || a == "--selftest" || strings.HasPrefix(a, "--selftest=") {
-			flagArgs = append(flagArgs, a)
 		} else if strings.HasPrefix(a, "-") {
 			flagArgs = append(flagArgs, a)
 		} else {

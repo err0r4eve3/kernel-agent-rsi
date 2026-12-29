@@ -173,21 +173,12 @@ func (g *Gateway) applyModelSwitch(r *http.Request) (bodyBytes []byte, body io.R
 			if isMessagesPath {
 				if _, hasBudget := th["budget_tokens"]; !hasBudget {
 					budget := 10240
-					switch mt := doc["max_tokens"].(type) {
-					case float64:
+					if mt, ok := doc["max_tokens"].(float64); ok {
 						if mti := int(mt); mti > 1024 {
 							if budget >= mti {
 								budget = max(1024, mti/2)
 							}
 						} else if mti > 0 {
-							doc["max_tokens"] = 16384
-						}
-					case int:
-						if mt > 1024 {
-							if budget >= mt {
-								budget = max(1024, mt/2)
-							}
-						} else if mt > 0 {
 							doc["max_tokens"] = 16384
 						}
 					}

@@ -357,6 +357,24 @@ func shouldEnsureCampaignContract(root string, cfg OptimizeConfig) bool {
 	return err == nil && shipped != nil
 }
 
+func (o *openCampaign) contractTaskAndControlPath() (string, string) {
+	task := holdoutTask(o.spec.Optimize)
+	if task == "" {
+		task = memory.CanonicalTaskName(o.spec.Optimize.ControlPath)
+	}
+	if task == "" {
+		task = memory.CanonicalTaskName(o.baseline)
+	}
+	if task == "" {
+		return "", ""
+	}
+	ctrlPath := o.SourcePath(o.contract.BaselineSHA256, filepath.Ext(o.baseline))
+	if _, serr := os.Stat(ctrlPath); serr != nil {
+		ctrlPath = o.baseline
+	}
+	return task, ctrlPath
+}
+
 // EnsureCampaignContract promotes a shipped operator contract or extracts an S0 contract via internal/gateway
 // into <root>/contracts/<task>.json after passing zero-FP verification against baseline and known champions.
 func (s *CampaignService) EnsureCampaignContract(ctx context.Context, campaignID, baseURL, model string) (*harness.OperatorContract, string, error) {
@@ -369,23 +387,12 @@ func (s *CampaignService) EnsureCampaignContract(ctx context.Context, campaignID
 	}
 	defer closeDB()
 
-	task := holdoutTask(o.spec.Optimize)
-	if task == "" {
-		task = memory.CanonicalTaskName(o.spec.Optimize.ControlPath)
-	}
-	if task == "" {
-		task = memory.CanonicalTaskName(o.baseline)
-	}
+	task, ctrlPath := o.contractTaskAndControlPath()
 	if task == "" {
 		return nil, "", nil
 	}
 	runtimePath := store.ContractPath(s.Root, task)
 	python := o.spec.judgePython()
-
-	ctrlPath := o.SourcePath(o.contract.BaselineSHA256, filepath.Ext(o.baseline))
-	if _, serr := os.Stat(ctrlPath); serr != nil {
-		ctrlPath = o.baseline
-	}
 	champs, cerr := s.collectConfirmedChampionSources(ctx, o.DB, task, filepath.Ext(o.baseline))
 	if cerr != nil {
 		return nil, "", cerr
@@ -581,13 +588,7 @@ func (s *CampaignService) settleCampaignContractOnClose(ctx context.Context, o *
 	if s == nil || o == nil || o.DB == nil || store.IsDisabledPath(s.Root) {
 		return nil
 	}
-	task := holdoutTask(o.spec.Optimize)
-	if task == "" {
-		task = memory.CanonicalTaskName(o.spec.Optimize.ControlPath)
-	}
-	if task == "" {
-		task = memory.CanonicalTaskName(o.baseline)
-	}
+	task, ctrlPath := o.contractTaskAndControlPath()
 	if task == "" {
 		return nil
 	}
@@ -597,10 +598,6 @@ func (s *CampaignService) settleCampaignContractOnClose(ctx context.Context, o *
 		return err
 	}
 	contract = contract.WithInterpreter(o.spec.judgePython())
-	ctrlPath := o.SourcePath(o.contract.BaselineSHA256, filepath.Ext(o.baseline))
-	if _, serr := os.Stat(ctrlPath); serr != nil {
-		ctrlPath = o.baseline
-	}
 
 	subs, err := o.DB.ListSubmissions(ctx, o.ID, store.SubmissionDone)
 	if err != nil {

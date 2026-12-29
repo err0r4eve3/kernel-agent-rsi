@@ -151,11 +151,6 @@ func ResolveKernelSource(req ResolveRequest, cached *Graph) KernelSourceResoluti
 	}
 
 	if res, ok := resolveFromLauncherHints(req, baseName); ok {
-		if !res.Patchable {
-			res.KernelName = req.KernelName
-			res.CanonicalSymbol = canonical
-			return res
-		}
 		res.KernelName = req.KernelName
 		res.CanonicalSymbol = canonical
 		return res

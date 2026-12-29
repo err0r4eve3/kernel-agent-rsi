@@ -95,17 +95,22 @@ func (f FuncProbe) Check(ctx context.Context) Report {
 		}
 	}
 	rep := f.fn(ctx)
+	fillReportDefaults(&rep, f.id, f.kind, start)
+	if rep.Status == "" {
+		rep.Status = StatusPass
+	}
+	return rep
+}
+
+func fillReportDefaults(rep *Report, id string, kind Kind, start time.Time) {
 	if rep.ProbeID == "" {
-		rep.ProbeID = f.id
+		rep.ProbeID = id
 	}
 	if rep.Kind == "" {
-		rep.Kind = f.kind
+		rep.Kind = kind
 	}
 	if rep.Coverage == "" {
 		rep.Coverage = CoverageComplete
-	}
-	if rep.Status == "" {
-		rep.Status = StatusPass
 	}
 	if rep.DurationMs == 0 {
 		rep.DurationMs = time.Since(start).Milliseconds()
@@ -113,7 +118,6 @@ func (f FuncProbe) Check(ctx context.Context) Report {
 	if rep.Timestamp == "" {
 		rep.Timestamp = time.Now().UTC().Format(time.RFC3339Nano)
 	}
-	return rep
 }
 
 // Registry manages registered probes and optionally persists every Report to SQLite.
@@ -264,21 +268,7 @@ func (r *Registry) RunOne(ctx context.Context, id string) (Report, bool) {
 	}
 	start := time.Now()
 	rep := p.Check(ctx)
-	if rep.ProbeID == "" {
-		rep.ProbeID = p.ID()
-	}
-	if rep.Kind == "" {
-		rep.Kind = p.Kind()
-	}
-	if rep.Coverage == "" {
-		rep.Coverage = CoverageComplete
-	}
-	if rep.DurationMs == 0 {
-		rep.DurationMs = time.Since(start).Milliseconds()
-	}
-	if rep.Timestamp == "" {
-		rep.Timestamp = time.Now().UTC().Format(time.RFC3339Nano)
-	}
+	fillReportDefaults(&rep, p.ID(), p.Kind(), start)
 	r.persist(ctx, rep)
 	return rep, true
 }

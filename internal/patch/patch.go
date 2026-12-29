@@ -205,7 +205,7 @@ func ApplyEdits(source string, edits []EditOp) (string, error) {
 		}
 		// Fallback: unique whitespace-trimmed or collapsed-whitespace line-block match (only when want == 1).
 		if want == 1 {
-			next, matched := replaceTrimmedBlock(cur, op.Search, op.Replace)
+			next, matched := replaceNormalizedBlock(cur, op.Search, op.Replace, strings.TrimSpace)
 			if matched == 1 {
 				cur = next
 				continue
@@ -213,7 +213,7 @@ func ApplyEdits(source string, edits []EditOp) (string, error) {
 			if matched > 1 {
 				return "", fmt.Errorf("edit[%d]: ambiguous trimmed-block match (%d hits)", i, matched)
 			}
-			next, matched = replaceCollapsedWSBlock(cur, op.Search, op.Replace)
+			next, matched = replaceNormalizedBlock(cur, op.Search, op.Replace, collapseLineWS)
 			if matched == 1 {
 				cur = next
 				continue
@@ -227,76 +227,14 @@ func ApplyEdits(source string, edits []EditOp) (string, error) {
 	return cur, nil
 }
 
-func replaceCollapsedWSBlock(source, search, replace string) (string, int) {
-	srcLines := strings.Split(source, "\n")
-	patLines := strings.Split(search, "\n")
-	if len(patLines) == 0 || len(patLines) > len(srcLines) {
-		return source, 0
-	}
-	norm := func(s string) string {
-		return strings.Join(strings.Fields(s), " ")
-	}
-	normPat := make([]string, len(patLines))
-	for i, l := range patLines {
-		normPat[i] = norm(l)
-	}
-	hitIdx := -1
-	hits := 0
-	for i := 0; i <= len(srcLines)-len(patLines); i++ {
-		ok := true
-		for j := 0; j < len(patLines); j++ {
-			if norm(srcLines[i+j]) != normPat[j] {
-				ok = false
-				break
-			}
-		}
-		if ok {
-			hits++
-			hitIdx = i
-			if hits > 1 {
-				return source, hits
-			}
-		}
-	}
-	if hits != 1 {
-		return source, hits
-	}
-	repLines := strings.Split(replace, "\n")
-	out := make([]string, 0, len(srcLines)-len(patLines)+len(repLines))
-	out = append(out, srcLines[:hitIdx]...)
-	out = append(out, repLines...)
-	out = append(out, srcLines[hitIdx+len(patLines):]...)
-	return strings.Join(out, "\n"), 1
+func collapseLineWS(s string) string {
+	return strings.Join(strings.Fields(s), " ")
 }
 
-func replaceTrimmedBlock(source, search, replace string) (string, int) {
+func replaceNormalizedBlock(source, search, replace string, norm func(string) string) (string, int) {
 	srcLines := strings.Split(source, "\n")
 	patLines := strings.Split(search, "\n")
-	if len(patLines) == 0 || len(patLines) > len(srcLines) {
-		return source, 0
-	}
-	trimPat := make([]string, len(patLines))
-	for i, l := range patLines {
-		trimPat[i] = strings.TrimSpace(l)
-	}
-	hitIdx := -1
-	hits := 0
-	for i := 0; i <= len(srcLines)-len(patLines); i++ {
-		ok := true
-		for j := 0; j < len(patLines); j++ {
-			if strings.TrimSpace(srcLines[i+j]) != trimPat[j] {
-				ok = false
-				break
-			}
-		}
-		if ok {
-			hits++
-			hitIdx = i
-			if hits > 1 {
-				return source, hits
-			}
-		}
-	}
+	hitIdx, hits := findUniqueNormalizedSpan(srcLines, patLines, norm)
 	if hits != 1 {
 		return source, hits
 	}

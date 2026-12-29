@@ -739,29 +739,33 @@ def load_or_cache_fi_replay_outputs(
     return ref_outs, False
 
 
-def build_skewed_csr_override(inputs: dict, seed: int = 20261226, hot_share: float = 0.75, include_empty: bool = True):
-    """Build an extreme long-short ragged CSR ``(indptr, indices)`` override preserving KV budget."""
+def find_csr_pair(inputs: dict):
+    """Detect a 1-D integer CSR (indptr, indices) pair."""
     import torch
 
     int_1d = {
         k: v for k, v in inputs.items()
         if torch.is_tensor(v) and v.dtype in (torch.int32, torch.int64) and v.dim() == 1
     }
-    p_name, i_name = None, None
-    for cand_p, p_t in int_1d.items():
-        if ("indptr" not in cand_p and "offsets" not in cand_p) or p_t.numel() < 2:
+    for p_name, p_t in int_1d.items():
+        if ("indptr" not in p_name and "offsets" not in p_name) or p_t.numel() < 2:
             continue
         if int(p_t[0].item()) != 0:
             continue
         total = int(p_t[-1].item())
         if total < 1:
             continue
-        for cand_i, i_t in int_1d.items():
-            if cand_i != cand_p and "indices" in cand_i and i_t.numel() == total:
-                p_name, i_name = cand_p, cand_i
-                break
-        if p_name:
-            break
+        for i_name, i_t in int_1d.items():
+            if i_name != p_name and "indices" in i_name and i_t.numel() == total:
+                return p_name, i_name
+    return None, None
+
+
+def build_skewed_csr_override(inputs: dict, seed: int = 20261226, hot_share: float = 0.75, include_empty: bool = True):
+    """Build an extreme long-short ragged CSR ``(indptr, indices)`` override preserving KV budget."""
+    import torch
+
+    p_name, i_name = find_csr_pair(inputs)
     if not p_name:
         return None
     indptr = inputs[p_name]
@@ -779,11 +783,7 @@ def build_skewed_csr_override(inputs: dict, seed: int = 20261226, hot_share: flo
         raise ValueError(cerr)
     needed = int(offsets[-1])
     c_indptr = torch.tensor(offsets, dtype=indptr.dtype, device=indptr.device)
-    if needed <= budget:
-        c_indices = indices[:needed].clone()
-    else:
-        gather = torch.arange(needed, device=indices.device) % budget
-        c_indices = indices.index_select(0, gather).contiguous()
+    c_indices = indices[:needed].clone()
     return {
         "indptr_name": p_name,
         "indices_name": i_name,

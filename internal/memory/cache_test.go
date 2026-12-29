@@ -9,18 +9,18 @@ import (
 	"testing"
 )
 
-func TestEpisodeGenerationCacheAndPairedCache(t *testing.T) {
-	dir := t.TempDir()
+func openSeededCacheStore(tb testing.TB, n int) (string, *Store) {
+	tb.Helper()
+	dir := tb.TempDir()
 	st, err := Open(dir, nil)
 	if err != nil {
-		t.Fatalf("Open: %v", err)
+		tb.Fatalf("Open: %v", err)
 	}
-	defer st.Close()
+	tb.Cleanup(func() { _ = st.Close() })
 
 	paired := []byte(`{"verdicts":[{"case":1,"verdict":"GAIN"},{"case":2,"verdict":"REGRESSION"}]}`)
-	const n = 500
 	for i := 0; i < n; i++ {
-		_, err := st.AppendEpisode(EpisodeInput{
+		if _, err := st.AppendEpisode(EpisodeInput{
 			ID:         fmt.Sprintf("ep-%04d", i),
 			Kind:       "experiment",
 			Family:     fmt.Sprintf("fam-%d", i%5),
@@ -28,11 +28,16 @@ func TestEpisodeGenerationCacheAndPairedCache(t *testing.T) {
 			Verdict:    "MIXED",
 			Summary:    fmt.Sprintf("trial %d", i),
 			PairedJSON: paired,
-		})
-		if err != nil {
-			t.Fatalf("AppendEpisode %d: %v", i, err)
+		}); err != nil {
+			tb.Fatalf("AppendEpisode %d: %v", i, err)
 		}
 	}
+	return dir, st
+}
+
+func TestEpisodeGenerationCacheAndPairedCache(t *testing.T) {
+	const n = 500
+	dir, st := openSeededCacheStore(t, n)
 
 	readsBefore := st.epDiskReads.Load()
 	for i := 0; i < 50; i++ {
@@ -53,7 +58,6 @@ func TestEpisodeGenerationCacheAndPairedCache(t *testing.T) {
 		t.Fatalf("expected 0 extra disk reads across 150 cached calls after appends, got %d", readsDelta)
 	}
 
-	// Verify O(1) lookup via GetEpisode.
 	ep, ok, err := st.GetEpisode("ep-0250")
 	if err != nil || !ok || ep.ID != "ep-0250" {
 		t.Fatalf("GetEpisode(ep-0250): ok=%v ep=%v err=%v", ok, ep.ID, err)
@@ -78,27 +82,7 @@ func TestEpisodeGenerationCacheAndPairedCache(t *testing.T) {
 }
 
 func BenchmarkClosedIndex500(b *testing.B) {
-	dir := b.TempDir()
-	st, err := Open(dir, nil)
-	if err != nil {
-		b.Fatalf("Open: %v", err)
-	}
-	defer st.Close()
-
-	paired := []byte(`{"verdicts":[{"case":1,"verdict":"GAIN"},{"case":2,"verdict":"REGRESSION"}]}`)
-	for i := 0; i < 500; i++ {
-		if _, err := st.AppendEpisode(EpisodeInput{
-			ID:         fmt.Sprintf("ep-%04d", i),
-			Kind:       "experiment",
-			Family:     fmt.Sprintf("fam-%d", i%5),
-			Cases:      []string{"1", "2"},
-			Verdict:    "MIXED",
-			Summary:    fmt.Sprintf("trial %d", i),
-			PairedJSON: paired,
-		}); err != nil {
-			b.Fatalf("AppendEpisode: %v", err)
-		}
-	}
+	_, st := openSeededCacheStore(b, 500)
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		if _, err := st.ClosedIndex(ClosedIndexOptions{ClosedOnly: true}); err != nil {

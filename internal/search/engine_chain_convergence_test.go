@@ -17,6 +17,24 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
+func pumpCampaignQueue(t *testing.T, ctx context.Context, svc *CampaignService, campID string) {
+	t.Helper()
+	for {
+		db, err := store.Open(store.CampaignsDBPath(svc.Root))
+		if err != nil {
+			t.Fatalf("open db: %v", err)
+		}
+		subs, _ := db.ListSubmissions(ctx, campID, store.SubmissionQueued)
+		_ = db.Close()
+		if len(subs) == 0 {
+			return
+		}
+		if err := svc.Worker(ctx, campID, subs[0].ID+"-inline"); err != nil {
+			t.Fatalf("Worker(%s): %v", campID, err)
+		}
+	}
+}
+
 func TestEngineChainColocatedContractStartSubmitFinishAndLessonHints(t *testing.T) {
 	ctx := context.Background()
 	tmp := t.TempDir()
@@ -140,12 +158,7 @@ elif a.cmd == "bench-multi":
 	if err != nil || len(missing) > 0 {
 		t.Fatalf("SealedFiles: files=%v missing=%v err=%v", sealedFiles, missing, err)
 	}
-	bridgeCmd := []string{"go", "run", "../../cmd/kernel-agent-rsi", "adapter-cmd", "--spec", specPath}
-	if binAbs, berr := filepath.Abs("../../bin/kernel-agent-rsi"); berr == nil {
-		if _, stErr := os.Stat(binAbs); stErr == nil {
-			bridgeCmd = []string{binAbs, "adapter-cmd", "--spec", specPath}
-		}
-	}
+	bridgeCmd := []string{buildCLIForSearch(t), "adapter-cmd", "--spec", specPath}
 
 	svc := &CampaignService{
 		Root:      karsiRoot,
@@ -181,20 +194,7 @@ elif a.cmd == "bench-multi":
 	}
 
 	pumpQueue := func(campID string) {
-		for {
-			db, oerr := store.Open(store.CampaignsDBPath(karsiRoot))
-			if oerr != nil {
-				t.Fatalf("open db: %v", oerr)
-			}
-			subs, _ := db.ListSubmissions(ctx, campID, store.SubmissionQueued)
-			_ = db.Close()
-			if len(subs) == 0 {
-				break
-			}
-			if werr := svc.Worker(ctx, campID, subs[0].ID+"-inline"); werr != nil {
-				t.Fatalf("Worker(%s): %v", campID, werr)
-			}
-		}
+		pumpCampaignQueue(t, ctx, svc, campID)
 	}
 
 	maxSubs := int64(6)

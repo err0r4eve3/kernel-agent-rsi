@@ -310,7 +310,6 @@ func findPyDefHeader(rest string) (int, int, bool) {
 }
 
 // splitByMarkers extracts ordered outside segments (immutable) and inside segments (mutable).
-// It returns matched=true only when at least one begin/end pair is seen.
 func splitByMarkers(src string, beginRe, endRe *regexp.Regexp) (outside []string, inside []string, err string) {
 	lines := strings.Split(normalizeNL(src), "\n")
 	inBlock := false

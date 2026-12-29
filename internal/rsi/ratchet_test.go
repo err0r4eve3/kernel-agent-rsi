@@ -88,17 +88,7 @@ func TestRatchetEvictDualLeversDuplicateIDsAndRunGateIntegration(t *testing.T) {
 	}
 
 	// Verify RunGate rejects uncalibrated judge FPR in production path.
-	vc, err := verify.NewClient("")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer vc.Close()
-	st, err := memory.Open(t.TempDir(), vc)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer st.Close()
-	_, _ = st.AppendEpisode(memory.EpisodeInput{ID: "ep-1", Family: "vec", Verdict: "GAIN", Summary: "vec4 win"})
+	st := newEvidenceStore(t, memory.EpisodeInput{ID: "ep-1", Family: "vec", Verdict: "GAIN", Summary: "vec4 win"})
 	stageDir := filepath.Join(t.TempDir(), "stage")
 	_ = os.MkdirAll(filepath.Join(stageDir, "notes"), 0o755)
 	_ = os.WriteFile(filepath.Join(stageDir, "notes", "n1.md"), []byte("---\nverified: 2026-12-24\nsources:\n  - ep-1\n---\n# Note\nvec4 win\n"), 0o644)
@@ -117,17 +107,7 @@ func TestRatchetEvictDualLeversDuplicateIDsAndRunGateIntegration(t *testing.T) {
 }
 
 func TestRatchetEvictPropagatesThroughRunGateApplyAndRollback(t *testing.T) {
-	vc, err := verify.NewClient("")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer vc.Close()
-	st, err := memory.Open(t.TempDir(), vc)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer st.Close()
-	_, _ = st.AppendEpisode(memory.EpisodeInput{ID: "ep-live", Family: "vec", Verdict: "GAIN", Summary: "vectorized load"})
+	st := newEvidenceStore(t, memory.EpisodeInput{ID: "ep-live", Family: "vec", Verdict: "GAIN", Summary: "vectorized load"})
 
 	noteDoc := func(title, token string) string {
 		return "---\nverified: 2026-12-24\nsources:\n  - ep-live\n---\n# " + title + "\n" + token + "\n"

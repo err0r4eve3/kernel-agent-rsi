@@ -237,10 +237,7 @@ func (e *EagleOptimizer) Update(trialID, parentFlyID int, dna DNA, objective flo
 			return
 		}
 		// No improvement: decay perturbation and drop stale flies (keeping >= 1).
-		pf.Perturbation *= e.cfg.PenalizeFactor
-		if pf.Perturbation < e.cfg.PerturbationLowerBound && len(e.pool) > 1 {
-			e.pool = append(e.pool[:idx], e.pool[idx+1:]...)
-		}
+		e.penalizeAt(idx)
 		// Also admit genuinely distinct good points if pool has capacity.
 		if len(e.pool) < e.maxPool && e.isFarEnough(clean) {
 			e.addFly(clean, objective)
@@ -294,14 +291,16 @@ func (e *EagleOptimizer) findFlyIndex(flyID int) int {
 	return -1
 }
 
-func (e *EagleOptimizer) penalizeParent(parentFlyID int) {
-	idx := e.findFlyIndex(parentFlyID)
-	if idx < 0 {
-		return
-	}
+func (e *EagleOptimizer) penalizeAt(idx int) {
 	e.pool[idx].Perturbation *= e.cfg.PenalizeFactor
 	if e.pool[idx].Perturbation < e.cfg.PerturbationLowerBound && len(e.pool) > 1 {
 		e.pool = append(e.pool[:idx], e.pool[idx+1:]...)
+	}
+}
+
+func (e *EagleOptimizer) penalizeParent(parentFlyID int) {
+	if idx := e.findFlyIndex(parentFlyID); idx >= 0 {
+		e.penalizeAt(idx)
 	}
 }
 

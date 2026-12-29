@@ -1,7 +1,5 @@
 package patch
 
-var ()
-
 type lineHunk struct {
 	start int // 0-indexed inclusive in base
 	end   int // 0-indexed exclusive in base (insertion when start == end)

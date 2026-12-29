@@ -65,11 +65,7 @@ func loadKBEvidence(t *testing.T, path string) map[string][]kbEvidenceRow {
 func validateCardEvidenceTier(card Card, evs []kbEvidenceRow) string {
 	switch card.Status {
 	case "measured":
-		machines := make(map[string]bool)
-		for _, e := range evs {
-			machines[e.Machine] = true
-		}
-		if len(evs) < 2 && len(machines) < 2 {
+		if len(evs) < 2 {
 			return "measured requires >=2 evidence rows or >=2 machines"
 		}
 	case "measured_single":

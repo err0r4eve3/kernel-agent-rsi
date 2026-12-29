@@ -1,6 +1,5 @@
 import os
 import tempfile
-import time
 import unittest
 
 from karsi_py_eval import (
@@ -110,7 +109,6 @@ class TestSharedPyEval(unittest.TestCase):
             cache = {}
             sig1 = fast_native_signature(td, "fallback", cache)
             self.assertNotEqual(sig1, "fallback")
-            time.sleep(0.01)
             with open(cubin, "wb") as f:
                 f.write(b"cubin-v2-tampered")
             sig2 = fast_native_signature(td, "fallback", cache)
@@ -288,16 +286,6 @@ class TestSharedPyEval(unittest.TestCase):
             return None if got.values == want.values else f"{label}: mismatch {got.values} != {want.values}"
 
         # 1. Valid graph-capturable kernel captures & replays mutated input B identically.
-        captured_box = {}
-        def _good_fn(x):
-            out = _FakeGraphTensor([v * 2.0 for v in x.values], ptr=0x9000)
-            def _replay():
-                out.values[:] = [v * 2.0 for v in x.values]
-            # Simulate real CUDA graph re-executing kernel on static buffer `x` -> `out`.
-            ft.cuda._cur_graph.fn = _replay
-            captured_box["out"] = out
-            return out
-
         inp_a = {"x": _FakeGraphTensor([1.0, 2.0, 3.0], ptr=0x1000)}
         inp_b = {"x": _FakeGraphTensor([4.0, -5.0, 6.0], ptr=0x2000)}
         # On replay test, capture updates static_inputs["x"] in-place; make good_fn read static buf directly.

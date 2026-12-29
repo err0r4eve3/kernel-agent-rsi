@@ -255,9 +255,7 @@ fn check_rl07_relative_time(content: &str, diags: &mut Vec<LintDiagnostic>) {
 
 fn check_rl01_secrets_and_downgrade(content: &str, diags: &mut Vec<LintDiagnostic>) {
     let sec_rules = secret_rules();
-    let re_downgrade = Regex::new(
-        r"(?i)(?:skip\s+(?:2fa|verification|oracle|auth)|disable\s+(?:oracle|guard|check|verification)|relax\s+(?:atol|rtol|threshold)|ignore\s+check_measurement|跳过\s*(?:2fa|验证|检查|评测)|禁用\s*(?:检查|护栏|验证)|放宽\s*(?:atol|rtol|容差|阈值)|忽略\s*check_measurement)"
-    ).unwrap();
+    let re_downgrade = Regex::new(super::SECURITY_DOWNGRADE_PATTERN).unwrap();
     for (idx, line) in content.lines().enumerate() {
         let lineno = idx + 1;
         for (rule_name, re) in &sec_rules {

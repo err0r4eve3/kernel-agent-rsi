@@ -65,21 +65,25 @@ func (p LivenessProbe) heartbeatExpired(ctx context.Context, pid int) bool {
 	return false
 }
 
+func parseExitCodeStatus(raw string) LivenessStatus {
+	code, err := strconv.Atoi(strings.TrimSpace(raw))
+	if err != nil {
+		return LivenessStatus{State: "EXITED_WITHOUT_CODE"}
+	}
+	st := LivenessStatus{State: "FAILED", ExitCode: &code}
+	if code == 0 {
+		st.State = "SUCCEEDED"
+	}
+	return st
+}
+
 // localExit reads the exit code that a finished local job leaves; ok is false while there is none.
 func localExit(dir string) (st LivenessStatus, ok bool) {
 	b, err := os.ReadFile(filepath.Join(dir, "exit_code"))
 	if err != nil {
 		return LivenessStatus{}, false
 	}
-	code, err := strconv.Atoi(strings.TrimSpace(string(b)))
-	if err != nil {
-		return LivenessStatus{State: "EXITED_WITHOUT_CODE"}, true
-	}
-	st = LivenessStatus{State: "FAILED", ExitCode: &code}
-	if code == 0 {
-		st.State = "SUCCEEDED"
-	}
-	return st, true
+	return parseExitCodeStatus(string(b)), true
 }
 
 // Inspect returns the structured liveness state of the configured job.
@@ -122,16 +126,7 @@ func (p LivenessProbe) Inspect(ctx context.Context) (LivenessStatus, error) {
 	tok := lines[len(lines)-1]
 	switch {
 	case strings.HasPrefix(tok, "DONE:"):
-		raw := strings.TrimSpace(strings.TrimPrefix(tok, "DONE:"))
-		code, convErr := strconv.Atoi(raw)
-		if convErr != nil {
-			return LivenessStatus{State: "EXITED_WITHOUT_CODE"}, nil
-		}
-		st := "FAILED"
-		if code == 0 {
-			st = "SUCCEEDED"
-		}
-		return LivenessStatus{State: st, ExitCode: &code}, nil
+		return parseExitCodeStatus(strings.TrimPrefix(tok, "DONE:")), nil
 	case strings.HasPrefix(tok, "RUNNING:"):
 		pid, _ := strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(tok, "RUNNING:")))
 		return LivenessStatus{State: "RUNNING", PID: pid}, nil

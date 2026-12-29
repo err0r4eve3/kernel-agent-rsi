@@ -200,7 +200,8 @@ func applyPlaybookDelta(ctx context.Context, conn *sql.Conn, i int, dl PlaybookD
 			scopeTag := normalizeContentHash(scope)[:6]
 			id = fmt.Sprintf("pb-%s-%s-%s", scopeTag, section, ch[:10])
 		}
-		if _, err := conn.ExecContext(ctx, `
+		// An existing bullet with this content keeps its own id.
+		err := conn.QueryRowContext(ctx, `
 			INSERT INTO playbook_bullets (
 				id, scope, section, content, content_hash, helpful_count, harmful_count, active, last_campaign_id, last_submission_id, updated_at
 			) VALUES (?, ?, ?, ?, ?, 1, 0, 1, ?, ?, ?)
@@ -208,14 +209,10 @@ func applyPlaybookDelta(ctx context.Context, conn *sql.Conn, i int, dl PlaybookD
 				helpful_count = playbook_bullets.helpful_count + 1,
 				last_campaign_id = CASE WHEN excluded.last_campaign_id <> '' THEN excluded.last_campaign_id ELSE playbook_bullets.last_campaign_id END,
 				last_submission_id = CASE WHEN excluded.last_submission_id <> '' THEN excluded.last_submission_id ELSE playbook_bullets.last_submission_id END,
-				updated_at = excluded.updated_at`,
+				updated_at = excluded.updated_at
+			RETURNING id`,
 			id, scope, section, content, ch, dl.CampaignID, dl.SubmissionID, ts,
-		); err != nil {
-			return "", err
-		}
-		// An existing bullet with this content keeps its own id.
-		err := conn.QueryRowContext(ctx, `SELECT id FROM playbook_bullets WHERE scope = ? AND section = ? AND content_hash = ?`,
-			scope, section, ch).Scan(&id)
+		).Scan(&id)
 		return id, err
 	case "bump_helpful":
 		if _, err := conn.ExecContext(ctx, `
@@ -496,11 +493,7 @@ func (d *DB) AssembleActiveContext(ctx context.Context, req ActiveContextRequest
 
 	seenBullet := make(map[string]bool)
 	var localBullets []PlaybookBullet
-	type scoredImport struct {
-		bullet PlaybookBullet
-		score  int
-	}
-	var imported []scoredImport
+	var imported []scoredBullet
 
 	for _, sc := range scopes {
 		fetchLimit := req.MaxBullets
@@ -561,18 +554,11 @@ func (d *DB) AssembleActiveContext(ctx context.Context, req ActiveContextRequest
 			if hasContext && score <= 0 {
 				continue
 			}
-			imported = append(imported, scoredImport{bullet: bl, score: score})
+			imported = append(imported, scoredBullet{bullet: bl, score: score})
 		}
 	}
 
-	sort.SliceStable(imported, func(i, j int) bool {
-		if imported[i].score != imported[j].score {
-			return imported[i].score > imported[j].score
-		}
-		ui := imported[i].bullet.HelpfulCount - 2*imported[i].bullet.HarmfulCount
-		uj := imported[j].bullet.HelpfulCount - 2*imported[j].bullet.HarmfulCount
-		return ui > uj
-	})
+	sortScoredBullets(imported)
 	if hasContext && len(imported) > maxImported {
 		imported = imported[:maxImported]
 	}
@@ -817,18 +803,7 @@ func BulletApplicabilityScore(content, targetArch, targetBottleneck string, work
 				mentioned = append(mentioned, m)
 			}
 		}
-		for _, em := range extractExplicitArchMarkers(posBody) {
-			seen := false
-			for _, m := range mentioned {
-				if m == em {
-					seen = true
-					break
-				}
-			}
-			if !seen {
-				mentioned = append(mentioned, em)
-			}
-		}
+		mentioned = append(mentioned, extractExplicitArchMarkers(posBody)...)
 		if len(mentioned) > 0 {
 			if !archMentionsAllow(mentioned, tArch) {
 				return 0, true
@@ -847,6 +822,22 @@ func BulletApplicabilityScore(content, targetArch, targetBottleneck string, work
 		}
 	}
 	return score, false
+}
+
+type scoredBullet struct {
+	bullet PlaybookBullet
+	score  int
+}
+
+func sortScoredBullets(items []scoredBullet) {
+	sort.SliceStable(items, func(i, j int) bool {
+		if items[i].score != items[j].score {
+			return items[i].score > items[j].score
+		}
+		ui := items[i].bullet.HelpfulCount - 2*items[i].bullet.HarmfulCount
+		uj := items[j].bullet.HelpfulCount - 2*items[j].bullet.HarmfulCount
+		return ui > uj
+	})
 }
 
 // TransferPlaybookToCampaign screens active bullets from source scopes against the target
@@ -871,11 +862,7 @@ func (d *DB) TransferPlaybookToCampaign(ctx context.Context, req PlaybookTransfe
 	}
 
 	rep := PlaybookTransferReport{TargetCampaignID: target}
-	type cand struct {
-		b     PlaybookBullet
-		score int
-	}
-	var pool []cand
+	var pool []scoredBullet
 	seenHash := make(map[string]bool)
 
 	for _, sc := range sources {
@@ -926,18 +913,11 @@ func (d *DB) TransferPlaybookToCampaign(ctx context.Context, req PlaybookTransfe
 				rep.DroppedUnrelated++
 				continue
 			}
-			pool = append(pool, cand{b: b, score: score})
+			pool = append(pool, scoredBullet{bullet: b, score: score})
 		}
 	}
 
-	sort.SliceStable(pool, func(i, j int) bool {
-		if pool[i].score != pool[j].score {
-			return pool[i].score > pool[j].score
-		}
-		ui := pool[i].b.HelpfulCount - 2*pool[i].b.HarmfulCount
-		uj := pool[j].b.HelpfulCount - 2*pool[j].b.HarmfulCount
-		return ui > uj
-	})
+	sortScoredBullets(pool)
 	if len(pool) > maxSelect {
 		pool = pool[:maxSelect]
 	}
@@ -950,22 +930,22 @@ func (d *DB) TransferPlaybookToCampaign(ctx context.Context, req PlaybookTransfe
 	scopeTag := normalizeContentHash(target)[:6]
 	err := d.WithTx(ctx, func(conn *sql.Conn) error {
 		for _, c := range pool {
-			ch := normalizeContentHash(c.b.Content)
+			ch := normalizeContentHash(c.bullet.Content)
 			id := fmt.Sprintf("pb-%s-prov-%s", scopeTag, ch[:10])
-			srcCamp := strings.TrimSpace(c.b.LastCampaignID)
-			if srcCamp == "" && c.b.Scope != "" && c.b.Scope != "global" {
-				srcCamp = c.b.Scope
+			srcCamp := strings.TrimSpace(c.bullet.LastCampaignID)
+			if srcCamp == "" && c.bullet.Scope != "" && c.bullet.Scope != "global" {
+				srcCamp = c.bullet.Scope
 			}
-			srcRef := "src:" + c.b.ID
-			if strings.HasPrefix(c.b.LastSubmissionID, "src:") {
-				srcRef = c.b.LastSubmissionID
+			srcRef := "src:" + c.bullet.ID
+			if strings.HasPrefix(c.bullet.LastSubmissionID, "src:") {
+				srcRef = c.bullet.LastSubmissionID
 			}
 			res, err := conn.ExecContext(ctx, `
 				INSERT INTO playbook_bullets (
 					id, scope, section, content, content_hash, helpful_count, harmful_count, active, last_campaign_id, last_submission_id, updated_at
 				) VALUES (?, ?, 'provisional', ?, ?, 0, 0, 1, ?, ?, ?)
 				ON CONFLICT(scope, section, content_hash) DO NOTHING`,
-				id, target, c.b.Content, ch, srcCamp, srcRef, ts,
+				id, target, c.bullet.Content, ch, srcCamp, srcRef, ts,
 			)
 			if err != nil {
 				return err

@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"time"
 
@@ -51,7 +50,7 @@ func (s *Store) AppendAdHocNote(in AdHocNoteInput) (AdHocNote, error) {
 	if body == "" {
 		return AdHocNote{}, errors.New("ad-hoc note content must be nonempty")
 	}
-	slug := strings.ToLower(safeID(in.Slug))
+	slug := strings.ToLower(SafeID(in.Slug))
 	if slug == "" || slug == "item" {
 		slug = "note"
 	}
@@ -197,7 +196,6 @@ func (s *Store) ListAdHocNotes() ([]AdHocNote, error) {
 		}
 		names = append(names, ent.Name())
 	}
-	sort.Strings(names)
 	out := make([]AdHocNote, 0, len(names))
 	for _, name := range names {
 		raw, err := os.ReadFile(filepath.Join(s.adHocDir(), name))

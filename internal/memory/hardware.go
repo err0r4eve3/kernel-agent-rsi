@@ -247,9 +247,9 @@ func CanonicalProfileID(fp EnvFingerprint) string {
 		if len(tc8) > 8 {
 			tc8 = tc8[:8]
 		}
-		return safeID(fmt.Sprintf("%s-%s-%s", label, hw8, tc8))
+		return SafeID(fmt.Sprintf("%s-%s-%s", label, hw8, tc8))
 	}
-	return safeID(fmt.Sprintf("%s-%s", label, hw8))
+	return SafeID(fmt.Sprintf("%s-%s", label, hw8))
 }
 
 func hasToolchainData(tc ToolchainFingerprint) bool {
@@ -625,6 +625,37 @@ func (s *Store) SaveHardwareProfile(p HardwareProfile) (HardwareProfile, error) 
 	return s.saveHardwareProfileLocked(p)
 }
 
+func (s *Store) redactHardwareProfileText(p *HardwareProfile) error {
+	for k, m := range p.Metrics {
+		if m.Notes != "" {
+			red, err := s.redactFreeText(m.Notes)
+			if err != nil {
+				return err
+			}
+			m.Notes = red
+		}
+		p.Metrics[k] = m
+	}
+	for i := range p.Findings {
+		f := &p.Findings[i]
+		if f.Summary != "" {
+			red, err := s.redactFreeText(f.Summary)
+			if err != nil {
+				return err
+			}
+			f.Summary = red
+		}
+		if f.Evidence != "" {
+			red, err := s.redactFreeText(f.Evidence)
+			if err != nil {
+				return err
+			}
+			f.Evidence = red
+		}
+	}
+	return nil
+}
+
 func (s *Store) saveHardwareProfileLocked(p HardwareProfile) (HardwareProfile, error) {
 	p = cloneHardwareProfile(p)
 	p.Schema = HardwareProfileSchema
@@ -632,7 +663,7 @@ func (s *Store) saveHardwareProfileLocked(p HardwareProfile) (HardwareProfile, e
 	if strings.TrimSpace(p.ID) == "" {
 		p.ID = p.Fingerprint.ProfileID
 	}
-	p.ID = safeID(p.ID)
+	p.ID = SafeID(p.ID)
 	p.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
 
 	for k, m := range p.Metrics {
@@ -640,13 +671,6 @@ func (s *Store) saveHardwareProfileLocked(p HardwareProfile) (HardwareProfile, e
 		m.Scope = normalizeScope(m.Scope, k)
 		if m.Status == "" {
 			m.Status = HardwareStatusTentative
-		}
-		if m.Notes != "" {
-			red, err := s.redactFreeText(m.Notes)
-			if err != nil {
-				return HardwareProfile{}, err
-			}
-			m.Notes = red
 		}
 		p.Metrics[k] = m
 	}
@@ -656,20 +680,9 @@ func (s *Store) saveHardwareProfileLocked(p HardwareProfile) (HardwareProfile, e
 		if f.Status == "" {
 			f.Status = HardwareStatusTentative
 		}
-		if f.Summary != "" {
-			red, err := s.redactFreeText(f.Summary)
-			if err != nil {
-				return HardwareProfile{}, err
-			}
-			f.Summary = red
-		}
-		if f.Evidence != "" {
-			red, err := s.redactFreeText(f.Evidence)
-			if err != nil {
-				return HardwareProfile{}, err
-			}
-			f.Evidence = red
-		}
+	}
+	if err := s.redactHardwareProfileText(&p); err != nil {
+		return HardwareProfile{}, err
 	}
 	syncArchSpecFromMetrics(&p)
 
@@ -746,7 +759,7 @@ func (s *Store) loadLocalHardwareProfile(id string) (HardwareProfile, bool, erro
 	if s == nil {
 		return HardwareProfile{}, false, nil
 	}
-	path := filepath.Join(s.hardwareDir(), safeID(id)+".json")
+	path := filepath.Join(s.hardwareDir(), SafeID(id)+".json")
 	p, err := loadHardwareProfileFile(path, false)
 	if errors.Is(err, os.ErrNotExist) {
 		return HardwareProfile{}, false, nil
@@ -757,6 +770,33 @@ func (s *Store) loadLocalHardwareProfile(id string) (HardwareProfile, bool, erro
 	return p, true, nil
 }
 
+func walkPublicHardwareProfiles(publicDirs []string, visit func(entName string, p HardwareProfile) bool) {
+	for _, dir := range publicDirs {
+		if strings.TrimSpace(dir) == "" || !isDirPath(dir) {
+			continue
+		}
+		if sub := filepath.Join(dir, "profiles"); isDirPath(sub) {
+			dir = sub
+		}
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			continue
+		}
+		for _, ent := range entries {
+			if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".json") {
+				continue
+			}
+			p, err := loadHardwareProfileFile(filepath.Join(dir, ent.Name()), true)
+			if err != nil {
+				continue
+			}
+			if !visit(ent.Name(), p) {
+				return
+			}
+		}
+	}
+}
+
 // GetHardwareProfile looks up a profile by ID in local memory first, then publicDirs.
 func (s *Store) GetHardwareProfile(id string, publicDirs ...string) (HardwareProfile, bool, error) {
 	if strings.TrimSpace(id) == "" {
@@ -765,59 +805,27 @@ func (s *Store) GetHardwareProfile(id string, publicDirs ...string) (HardwarePro
 	if p, ok, err := s.loadLocalHardwareProfile(id); err != nil || ok {
 		return p, ok, err
 	}
-	want := safeID(id)
-	for _, dir := range publicDirs {
-		if strings.TrimSpace(dir) == "" || !isDirPath(dir) {
-			continue
+	want := SafeID(id)
+	var found HardwareProfile
+	var ok bool
+	walkPublicHardwareProfiles(publicDirs, func(entName string, p HardwareProfile) bool {
+		if SafeID(p.ID) == want || strings.TrimSuffix(entName, ".json") == want {
+			found = p
+			ok = true
+			return false
 		}
-		if sub := filepath.Join(dir, "profiles"); isDirPath(sub) {
-			dir = sub
-		}
-		entries, err := os.ReadDir(dir)
-		if err != nil {
-			continue
-		}
-		for _, ent := range entries {
-			if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".json") {
-				continue
-			}
-			p, err := loadHardwareProfileFile(filepath.Join(dir, ent.Name()), true)
-			if err != nil {
-				continue
-			}
-			if safeID(p.ID) == want || strings.TrimSuffix(ent.Name(), ".json") == want {
-				return p, true, nil
-			}
-		}
-	}
-	return HardwareProfile{}, false, nil
+		return true
+	})
+	return found, ok, nil
 }
 
 // ListHardwareProfiles returns all profiles from publicDirs overlaid by local .karsi/hardware/.
 func (s *Store) ListHardwareProfiles(publicDirs ...string) ([]HardwareProfile, error) {
 	byID := make(map[string]HardwareProfile)
-	for _, dir := range publicDirs {
-		if strings.TrimSpace(dir) == "" || !isDirPath(dir) {
-			continue
-		}
-		if sub := filepath.Join(dir, "profiles"); isDirPath(sub) {
-			dir = sub
-		}
-		entries, err := os.ReadDir(dir)
-		if err != nil {
-			continue
-		}
-		for _, ent := range entries {
-			if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".json") {
-				continue
-			}
-			p, err := loadHardwareProfileFile(filepath.Join(dir, ent.Name()), true)
-			if err != nil {
-				continue
-			}
-			byID[p.ID] = p
-		}
-	}
+	walkPublicHardwareProfiles(publicDirs, func(_ string, p HardwareProfile) bool {
+		byID[p.ID] = p
+		return true
+	})
 	if s != nil {
 		entries, err := os.ReadDir(s.hardwareDir())
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -1007,7 +1015,7 @@ func (s *Store) loadOrInitProfileLocked(profileID string, fp *EnvFingerprint) (H
 	}
 	return HardwareProfile{
 		Schema:      HardwareProfileSchema,
-		ID:          safeID(id),
+		ID:          SafeID(id),
 		Fingerprint: env,
 		Metrics:     make(map[string]HardwareMetric),
 	}, nil

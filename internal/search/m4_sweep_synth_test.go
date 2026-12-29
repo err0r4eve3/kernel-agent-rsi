@@ -10,10 +10,165 @@ import (
 	"testing"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/kb"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/tools"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
+
+func writePyResidentAndBridge(t *testing.T, dir, prefix, latencyLogicPy string, checkSyntax bool, defaultCases string) (string, string) {
+	t.Helper()
+	syntaxBlock := ""
+	if checkSyntax {
+		syntaxBlock = `    # Execute real Python syntax compile check on every candidate (including synthesized router!).
+    try:
+        compile(src, req["source_path"], "exec")
+    except SyntaxError as exc:
+        err = {"source_sha256": "bad", "correct": False, "compile_ok": False, "compile_stderr": str(exc), "error_stage": "compile"}
+        print(json.dumps({"id": rid, "ok": True, "results": {str(c): err for c in (req.get("cases") or [1])}}))
+        sys.stdout.flush()
+        continue
+`
+	}
+	resPy := filepath.Join(dir, prefix+"_resident.py")
+	resBody := "#!/usr/bin/env python3\nimport hashlib, json, sys\n" + latencyLogicPy + `
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    rid = req.get("id", 0)
+    src = open(req["source_path"]).read()
+` + syntaxBlock + `    sha = hashlib.sha256(src.encode()).hexdigest()
+    samples = max(2, int(req.get("samples") or 2))
+    flush = int(req.get("flush_bytes") or 1024)
+    def mk(c):
+        c = int(c)
+        us = eval_latency_for_case(src, c)
+        return {
+            "source_sha256": sha, "native_signature": "sig-" + sha[:12],
+            "correct": True, "compile_ok": True, "corner_checks_passed": True,
+            "n_regs": 48, "n_spills": 0, "shared_bytes": 4096,
+            "samples_us": [us]*samples, "median_us": us, "gpu_event_us": us,
+            "cache_dir": req.get("cache_dir") or ("/tmp/" + sha[:8]),
+            "cold_protocol": {"schema": "kernel-agent-rsi-cold/v1", "timing_mode": "cold", "samples": samples, "flush_bytes": flush, "pre_call_flushes": samples, "aggregation": "median"},
+            "environment_protocol": {"schema": "kernel-agent-rsi-env/v1", "backend": "noop", "before_percent": 0, "after_percent": 0},
+        }
+    if req.get("cases"):
+        print(json.dumps({"id": rid, "ok": True, "results": {str(c): mk(c) for c in req["cases"]}}))
+    else:
+        print(json.dumps({"id": rid, "ok": True, "result": mk(req.get("case", 1))}))
+    sys.stdout.flush()
+`
+	if err := os.WriteFile(resPy, []byte(resBody), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	bridgePy := filepath.Join(dir, prefix+"_bridge.py")
+	bridgeBody := "#!/usr/bin/env python3\nimport hashlib, json, sys\n" + latencyLogicPy + `
+args = sys.argv[1:]
+action = args[0] if args else "bench-multi"
+src_path = ""
+cases = [` + defaultCases + `]
+samples = 2
+flush = 1024
+i = 1
+while i < len(args):
+    if args[i] == "--source": src_path = args[i+1]; i += 2
+    elif args[i] == "--case": cases = [int(args[i+1])]; i += 2
+    elif args[i] == "--cases": cases = [int(x) for x in args[i+1].split(",") if x]; i += 2
+    elif args[i] == "--samples": samples = max(2, int(args[i+1])); i += 2
+    elif args[i] == "--flush-bytes": flush = int(args[i+1]); i += 2
+    else: i += 1
+src = open(src_path).read()
+compile(src, src_path, "exec")
+sha = hashlib.sha256(src.encode()).hexdigest()
+def mk(c):
+    us = eval_latency_for_case(src, c)
+    return {
+        "source_sha256": sha, "native_signature": "sig-" + sha[:12],
+        "correct": True, "compile_ok": True, "corner_checks_passed": True,
+        "samples_us": [us]*samples, "median_us": us, "gpu_event_us": us,
+        "cache_dir": "/tmp/" + sha[:8],
+        "cold_protocol": {"schema": "kernel-agent-rsi-cold/v1", "timing_mode": "cold", "samples": samples, "flush_bytes": flush, "pre_call_flushes": samples, "aggregation": "median"},
+        "environment_protocol": {"schema": "kernel-agent-rsi-env/v1", "backend": "noop", "before_percent": 0, "after_percent": 0},
+    }
+if action.endswith("-multi"):
+    print(json.dumps({"results": {str(c): mk(c) for c in cases}}))
+else:
+    print(json.dumps(mk(cases[0])))
+`
+	if err := os.WriteFile(bridgePy, []byte(bridgeBody), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return resPy, bridgePy
+}
+
+func newMockTritonCampaignService(t *testing.T, root, ctrlPath, resPy, bridgePy string, vc *verify.Client, kbs *kb.Store, searchResidentT2 bool) *CampaignService {
+	t.Helper()
+	memRoot := filepath.Join(root, "memory")
+	hwDir, _ := filepath.Abs("../../hardware")
+	return &CampaignService{
+		Root:     root,
+		FastWait: -1,
+		Prepare: func(a tools.CampaignStartArgs) (CampaignSpec, []string, error) {
+			return CampaignSpec{
+				Optimize: OptimizeConfig{
+					ControlPath:      ctrlPath,
+					Cases:            []int{1, 2, 3, 4},
+					LintPolicy:       &verify.PreflightPolicy{Language: "triton"},
+					HardwareDir:      hwDir,
+					MemoryRoot:       memRoot,
+					Monitor:          "mock",
+					SearchResidentT2: searchResidentT2,
+					TimingMode:       "cold",
+					FlushBytes:       1024,
+					PairedProcs:      3,
+					PairedSamples:    2,
+				},
+			}, []string{resPy, bridgePy}, nil
+		},
+		Connect: func(spec CampaignSpec) (OptimizeConfig, func(), error) {
+			cfg := spec.Optimize
+			cfg.Adapter = &adapter.Runner{BridgeCmd: []string{"python3", bridgePy}, SupportsMultiCase: true}
+			rw := &adapter.ResidentWorker{Cmd: []string{"python3", resPy}}
+			cfg.T1Resident = rw
+			cfg.Verifier = vc
+			if kbs != nil {
+				cfg.KBStore = kbs
+			}
+			ms, err := memory.Open(cfg.MemoryRoot, vc)
+			if err != nil {
+				rw.Close()
+				return cfg, nil, err
+			}
+			cfg.MemoryStore = ms
+			return cfg, func() {
+				ms.Close()
+				rw.Close()
+			}, nil
+		},
+		WorkerCmd: idleWorkerCmd,
+	}
+}
+
+func writeFourCaseWorkloads(t *testing.T, campaignDir string) []byte {
+	t.Helper()
+	wl := adapter.WorkloadReport{
+		Available: true,
+		Cases: []adapter.WorkloadCase{
+			{Case: 1, Tensors: []adapter.WorkloadTensor{{Name: "x", Shape: []int64{1, 128}, DType: "bfloat16", NumEl: 128}}},
+			{Case: 2, Tensors: []adapter.WorkloadTensor{{Name: "x", Shape: []int64{16, 128}, DType: "bfloat16", NumEl: 2048}}},
+			{Case: 3, Tensors: []adapter.WorkloadTensor{{Name: "x", Shape: []int64{512, 1024}, DType: "bfloat16", NumEl: 524288}}},
+			{Case: 4, Tensors: []adapter.WorkloadTensor{{Name: "x", Shape: []int64{4096, 1024}, DType: "bfloat16", NumEl: 4194304}}},
+		},
+	}
+	wb, _ := json.MarshalIndent(wl, "", "  ")
+	if err := os.WriteFile(filepath.Join(campaignDir, "workloads.json"), wb, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return wb
+}
 
 func writeM4ResidentAndBridge(t *testing.T, dir string) (string, string) {
 	t.Helper()
@@ -72,86 +227,7 @@ def eval_latency_for_case(src: str, cid: int) -> float:
         return _latency_for_block(int(m.group(1)), cid)
     return _latency_for_block(256, cid)
 `
-	resPy := filepath.Join(dir, "m4_resident.py")
-	resBody := "#!/usr/bin/env python3\nimport hashlib, json, sys\n" + logic + `
-for line in sys.stdin:
-    line = line.strip()
-    if not line:
-        continue
-    req = json.loads(line)
-    rid = req.get("id", 0)
-    src = open(req["source_path"]).read()
-    # Execute real Python syntax compile check on every candidate (including synthesized router!).
-    try:
-        compile(src, req["source_path"], "exec")
-    except SyntaxError as exc:
-        err = {"source_sha256": "bad", "correct": False, "compile_ok": False, "compile_stderr": str(exc), "error_stage": "compile"}
-        print(json.dumps({"id": rid, "ok": True, "results": {str(c): err for c in (req.get("cases") or [1])}}))
-        sys.stdout.flush()
-        continue
-    sha = hashlib.sha256(src.encode()).hexdigest()
-    samples = max(2, int(req.get("samples") or 2))
-    flush = int(req.get("flush_bytes") or 1024)
-    def mk(c):
-        c = int(c)
-        us = eval_latency_for_case(src, c)
-        return {
-            "source_sha256": sha, "native_signature": "sig-" + sha[:12],
-            "correct": True, "compile_ok": True, "corner_checks_passed": True,
-            "n_regs": 48, "n_spills": 0, "shared_bytes": 4096,
-            "samples_us": [us]*samples, "median_us": us, "gpu_event_us": us,
-            "cache_dir": req.get("cache_dir") or ("/tmp/" + sha[:8]),
-            "cold_protocol": {"schema": "kernel-agent-rsi-cold/v1", "timing_mode": "cold", "samples": samples, "flush_bytes": flush, "pre_call_flushes": samples, "aggregation": "median"},
-            "environment_protocol": {"schema": "kernel-agent-rsi-env/v1", "backend": "noop", "before_percent": 0, "after_percent": 0},
-        }
-    if req.get("cases"):
-        print(json.dumps({"id": rid, "ok": True, "results": {str(c): mk(c) for c in req["cases"]}}))
-    else:
-        print(json.dumps({"id": rid, "ok": True, "result": mk(req.get("case", 1))}))
-    sys.stdout.flush()
-`
-	if err := os.WriteFile(resPy, []byte(resBody), 0o755); err != nil {
-		t.Fatal(err)
-	}
-
-	bridgePy := filepath.Join(dir, "m4_bridge.py")
-	bridgeBody := "#!/usr/bin/env python3\nimport hashlib, json, sys\n" + logic + `
-args = sys.argv[1:]
-action = args[0]
-src_path = ""
-cases = [1]
-samples = 2
-flush = 1024
-i = 1
-while i < len(args):
-    if args[i] == "--source": src_path = args[i+1]; i += 2
-    elif args[i] == "--case": cases = [int(args[i+1])]; i += 2
-    elif args[i] == "--cases": cases = [int(x) for x in args[i+1].split(",") if x]; i += 2
-    elif args[i] == "--samples": samples = max(2, int(args[i+1])); i += 2
-    elif args[i] == "--flush-bytes": flush = int(args[i+1]); i += 2
-    else: i += 1
-src = open(src_path).read()
-compile(src, src_path, "exec")
-sha = hashlib.sha256(src.encode()).hexdigest()
-def mk(c):
-    us = eval_latency_for_case(src, c)
-    return {
-        "source_sha256": sha, "native_signature": "sig-" + sha[:12],
-        "correct": True, "compile_ok": True, "corner_checks_passed": True,
-        "samples_us": [us]*samples, "median_us": us, "gpu_event_us": us,
-        "cache_dir": "/tmp/" + sha[:8],
-        "cold_protocol": {"schema": "kernel-agent-rsi-cold/v1", "timing_mode": "cold", "samples": samples, "flush_bytes": flush, "pre_call_flushes": samples, "aggregation": "median"},
-        "environment_protocol": {"schema": "kernel-agent-rsi-env/v1", "backend": "noop", "before_percent": 0, "after_percent": 0},
-    }
-if action.endswith("-multi"):
-    print(json.dumps({"results": {str(c): mk(c) for c in cases}}))
-else:
-    print(json.dumps(mk(cases[0])))
-`
-	if err := os.WriteFile(bridgePy, []byte(bridgeBody), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	return resPy, bridgePy
+	return writePyResidentAndBridge(t, dir, "m4", logic, true, "1")
 }
 
 func TestM4ZeroLLMSweepAndPythonBucketRouterSynthesisPassT0AndFullShapes(t *testing.T) {
@@ -221,68 +297,15 @@ class Model(nn.Module):
 	}
 
 	root := filepath.Join(dir, "campaigns")
-	memRoot := filepath.Join(root, "memory")
-	hwDir, _ := filepath.Abs("../../hardware")
 	t.Setenv("KARSI_MOCK_ENV_FINGERPRINT_JSON", `{"backend":"cuda","vendor":"NVIDIA","device_name":"NVIDIA L4","arch":"sm_89","device_count":1}`)
-
-	svc := &CampaignService{
-		Root:     root,
-		FastWait: -1,
-		Prepare: func(a tools.CampaignStartArgs) (CampaignSpec, []string, error) {
-			return CampaignSpec{
-				Optimize: OptimizeConfig{
-					ControlPath:      ctrlPath,
-					Cases:            []int{1, 2, 3, 4},
-					LintPolicy:       &verify.PreflightPolicy{Language: "triton"},
-					HardwareDir:      hwDir,
-					MemoryRoot:       memRoot,
-					Monitor:          "mock",
-					SearchResidentT2: true,
-					TimingMode:       "cold",
-					FlushBytes:       1024,
-					PairedProcs:      3,
-					PairedSamples:    2,
-				},
-			}, []string{resPy, bridgePy}, nil
-		},
-		Connect: func(spec CampaignSpec) (OptimizeConfig, func(), error) {
-			cfg := spec.Optimize
-			cfg.Adapter = &adapter.Runner{BridgeCmd: []string{"python3", bridgePy}, SupportsMultiCase: true}
-			rw := &adapter.ResidentWorker{Cmd: []string{"python3", resPy}}
-			cfg.T1Resident = rw
-			cfg.Verifier = vc
-			ms, err := memory.Open(cfg.MemoryRoot, vc)
-			if err != nil {
-				rw.Close()
-				return cfg, nil, err
-			}
-			cfg.MemoryStore = ms
-			return cfg, func() {
-				ms.Close()
-				rw.Close()
-			}, nil
-		},
-		WorkerCmd: idleWorkerCmd,
-	}
+	svc := newMockTritonCampaignService(t, root, ctrlPath, resPy, bridgePy, vc, nil, true)
 
 	if _, err := svc.Start(ctx, tools.CampaignStartArgs{Campaign: "l4-m4"}); err != nil {
 		t.Fatalf("Start failed: %v", err)
 	}
 
 	// Write realistic workloads.json so exact shape tuples & numel buckets are synthesized!
-	wl := adapter.WorkloadReport{
-		Available: true,
-		Cases: []adapter.WorkloadCase{
-			{Case: 1, Tensors: []adapter.WorkloadTensor{{Name: "x", Shape: []int64{1, 128}, DType: "bfloat16", NumEl: 128}}},
-			{Case: 2, Tensors: []adapter.WorkloadTensor{{Name: "x", Shape: []int64{16, 128}, DType: "bfloat16", NumEl: 2048}}},
-			{Case: 3, Tensors: []adapter.WorkloadTensor{{Name: "x", Shape: []int64{512, 1024}, DType: "bfloat16", NumEl: 524288}}},
-			{Case: 4, Tensors: []adapter.WorkloadTensor{{Name: "x", Shape: []int64{4096, 1024}, DType: "bfloat16", NumEl: 4194304}}},
-		},
-	}
-	wb, _ := json.MarshalIndent(wl, "", "  ")
-	if err := os.WriteFile(filepath.Join(root, "l4-m4", "workloads.json"), wb, 0o644); err != nil {
-		t.Fatal(err)
-	}
+	writeFourCaseWorkloads(t, filepath.Join(root, "l4-m4"))
 
 	// Call campaign_sweep via tools.Registry (zero LLM gateway configured!).
 	reg := tools.NewRegistry()
@@ -573,49 +596,8 @@ class Model(nn.Module):
 		t.Fatal(err)
 	}
 	root := filepath.Join(dir, "campaigns")
-	memRoot := filepath.Join(root, "memory")
-	hwDir, _ := filepath.Abs("../../hardware")
 	t.Setenv("KARSI_MOCK_ENV_FINGERPRINT_JSON", `{"backend":"rocm","vendor":"AMD","device_name":"RX 7900 XTX","arch":"gfx1100","device_count":1}`)
-
-	svc := &CampaignService{
-		Root:     root,
-		FastWait: -1,
-		Prepare: func(a tools.CampaignStartArgs) (CampaignSpec, []string, error) {
-			return CampaignSpec{
-				Optimize: OptimizeConfig{
-					ControlPath:      ctrlPath,
-					Cases:            []int{1, 2, 3, 4},
-					LintPolicy:       &verify.PreflightPolicy{Language: "triton"},
-					HardwareDir:      hwDir,
-					MemoryRoot:       memRoot,
-					Monitor:          "mock",
-					SearchResidentT2: true,
-					TimingMode:       "cold",
-					FlushBytes:       1024,
-					PairedProcs:      3,
-					PairedSamples:    2,
-				},
-			}, []string{resPy, bridgePy}, nil
-		},
-		Connect: func(spec CampaignSpec) (OptimizeConfig, func(), error) {
-			cfg := spec.Optimize
-			cfg.Adapter = &adapter.Runner{BridgeCmd: []string{"python3", bridgePy}, SupportsMultiCase: true}
-			rw := &adapter.ResidentWorker{Cmd: []string{"python3", resPy}}
-			cfg.T1Resident = rw
-			cfg.Verifier = vc
-			ms, err := memory.Open(cfg.MemoryRoot, vc)
-			if err != nil {
-				rw.Close()
-				return cfg, nil, err
-			}
-			cfg.MemoryStore = ms
-			return cfg, func() {
-				ms.Close()
-				rw.Close()
-			}, nil
-		},
-		WorkerCmd: idleWorkerCmd,
-	}
+	svc := newMockTritonCampaignService(t, root, ctrlPath, resPy, bridgePy, vc, nil, true)
 	if _, err := svc.Start(ctx, tools.CampaignStartArgs{Campaign: "skip-knobs"}); err != nil {
 		t.Fatalf("Start failed: %v", err)
 	}

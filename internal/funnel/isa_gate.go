@@ -240,28 +240,22 @@ func ExtractCanonicalISA(path string, preferDisasm bool) (hashHex string, method
 	if _, serr := os.Stat(path); serr != nil {
 		return "", "", serr
 	}
-	if !preferDisasm {
-		if h, ok := extractELFTextHash(path); ok {
-			return h, "elf-text", nil
-		}
-		if h, ok := extractMachOTextHash(path); ok {
-			return h, "macho-text", nil
-		}
-		if h, m, ok := extractTextualISAHash(path); ok {
+	if preferDisasm {
+		if h, m, ok := extractViaDisassembler(path); ok {
 			return h, m, nil
 		}
 	}
-	if h, m, ok := extractViaDisassembler(path); ok {
+	if h, ok := extractELFTextHash(path); ok {
+		return h, "elf-text", nil
+	}
+	if h, ok := extractMachOTextHash(path); ok {
+		return h, "macho-text", nil
+	}
+	if h, m, ok := extractTextualISAHash(path); ok {
 		return h, m, nil
 	}
-	if preferDisasm {
-		if h, ok := extractELFTextHash(path); ok {
-			return h, "elf-text", nil
-		}
-		if h, ok := extractMachOTextHash(path); ok {
-			return h, "macho-text", nil
-		}
-		if h, m, ok := extractTextualISAHash(path); ok {
+	if !preferDisasm {
+		if h, m, ok := extractViaDisassembler(path); ok {
 			return h, m, nil
 		}
 	}

@@ -12,7 +12,6 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/campaign"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/kb"
-	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/tools"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
@@ -92,9 +91,8 @@ func TestInlineNextStateComplementarySignalCrossRouteSweepAndPreFinishQuotaExemp
 	}
 	defer vc.Close()
 
-	// Resident worker (T1 single-shot) purposefully adds +35% warm/JIT penalty to the synthesized router
-	// ("select_bucket_slot") so T1 single-shot GeomeanSpeedup (~2.95x) looks SLOWER than paired-T2 bestGeo (3.00x),
-	// reproducing the exact cold/warm route mismatch from last night's 7 missed campaigns!
+	// Resident worker (T1 single-shot) inflates latency on the synthesized router ("select_bucket_slot")
+	// to [12, 14, 26, 68] us (~2.37x geomean < single best 2.74x), reproducing a cold/warm route mismatch.
 	// Meanwhile, paired T2 bridge ("m4_bridge.py") measures the true paired latencies [6, 8, 15, 40] -> 4.229x.
 	resPy := filepath.Join(dir, "t1_mismatched_resident.py")
 	resBody := `#!/usr/bin/env python3
@@ -188,51 +186,9 @@ class Model(nn.Module):
 	if err != nil {
 		t.Fatalf("kb.Load(%s): %v", kbDir, err)
 	}
-	hwDir, _ := filepath.Abs("../../hardware")
 	root := filepath.Join(dir, "campaigns")
-	memRoot := filepath.Join(root, "memory")
 	t.Setenv("KARSI_MOCK_ENV_FINGERPRINT_JSON", `{"backend":"cuda","vendor":"NVIDIA","device_name":"NVIDIA A100","arch":"sm_80","device_count":1}`)
-
-	svc := &CampaignService{
-		Root:     root,
-		FastWait: -1,
-		Prepare: func(a tools.CampaignStartArgs) (CampaignSpec, []string, error) {
-			return CampaignSpec{
-				Optimize: OptimizeConfig{
-					ControlPath:      ctrlPath,
-					Cases:            []int{1, 2, 3, 4},
-					LintPolicy:       &verify.PreflightPolicy{Language: "triton"},
-					HardwareDir:      hwDir,
-					MemoryRoot:       memRoot,
-					Monitor:          "mock",
-					SearchResidentT2: false,
-					TimingMode:       "cold",
-					FlushBytes:       1024,
-					PairedProcs:      3,
-					PairedSamples:    2,
-				},
-			}, []string{resPy, bridgePy}, nil
-		},
-		Connect: func(spec CampaignSpec) (OptimizeConfig, func(), error) {
-			cfg := spec.Optimize
-			cfg.Adapter = &adapter.Runner{BridgeCmd: []string{"python3", bridgePy}, SupportsMultiCase: true}
-			rw := &adapter.ResidentWorker{Cmd: []string{"python3", resPy}}
-			cfg.T1Resident = rw
-			cfg.Verifier = vc
-			cfg.KBStore = kbs
-			ms, err := memory.Open(cfg.MemoryRoot, vc)
-			if err != nil {
-				rw.Close()
-				return cfg, nil, err
-			}
-			cfg.MemoryStore = ms
-			return cfg, func() {
-				ms.Close()
-				rw.Close()
-			}, nil
-		},
-		WorkerCmd: idleWorkerCmd,
-	}
+	svc := newMockTritonCampaignService(t, root, ctrlPath, resPy, bridgePy, vc, kbs, false)
 
 	startRaw, err := svc.Start(ctx, tools.CampaignStartArgs{Campaign: "eff-m3m4"})
 	if err != nil {
@@ -249,19 +205,7 @@ class Model(nn.Module):
 		}
 	}
 
-	wl := adapter.WorkloadReport{
-		Available: true,
-		Cases: []adapter.WorkloadCase{
-			{Case: 1, Tensors: []adapter.WorkloadTensor{{Name: "x", Shape: []int64{1, 128}, DType: "bfloat16", NumEl: 128}}},
-			{Case: 2, Tensors: []adapter.WorkloadTensor{{Name: "x", Shape: []int64{16, 128}, DType: "bfloat16", NumEl: 2048}}},
-			{Case: 3, Tensors: []adapter.WorkloadTensor{{Name: "x", Shape: []int64{512, 1024}, DType: "bfloat16", NumEl: 524288}}},
-			{Case: 4, Tensors: []adapter.WorkloadTensor{{Name: "x", Shape: []int64{4096, 1024}, DType: "bfloat16", NumEl: 4194304}}},
-		},
-	}
-	wb, _ := json.MarshalIndent(wl, "", "  ")
-	if err := os.WriteFile(filepath.Join(root, "eff-m3m4", "workloads.json"), wb, 0o644); err != nil {
-		t.Fatal(err)
-	}
+	writeFourCaseWorkloads(t, filepath.Join(root, "eff-m3m4"))
 
 	// 2. Submit Specialist A (BLOCK=128: geomean 2.757x, fast on cases 1 & 2) -> becomes reigning champion.
 	subARaw, err := svc.Submit(ctx, tools.CampaignSubmitArgs{
@@ -398,16 +342,16 @@ func TestSingleLineCaseWorkloadsAndBottleneckSaturationSignature(t *testing.T) {
 	}
 
 	// Verify hardware-counter-free UnifiedBottleneckSignature & 75% saturation mask.
-	bSpill, _, _ := classifySubmissionBottleneck(`{"n_spills":1404,"n_regs":256,"gpu_event_us":165.4,"physical_roofline_pct":28.5}`)
+	bSpill, _, _ := ClassifySubmissionBottleneck(`{"n_spills":1404,"n_regs":256,"gpu_event_us":165.4,"physical_roofline_pct":28.5}`)
 	if bSpill != "REGISTER_OR_SRAM_SPILL" {
 		t.Fatalf("expected REGISTER_OR_SRAM_SPILL, got %q", bSpill)
 	}
-	bVar, roof, sat := classifySubmissionBottleneck(`{"n_spills":0,"gpu_event_us":95.0,"physical_roofline_pct":52.0,"buckets":[{"bucket":"B0_TINY","speedup_vs_root":4.2,"physical_roofline_pct":18.0},{"bucket":"B3_LARGE","speedup_vs_root":19.5,"physical_roofline_pct":78.4}]}`)
+	bVar, roof, sat := ClassifySubmissionBottleneck(`{"n_spills":0,"gpu_event_us":95.0,"physical_roofline_pct":52.0,"buckets":[{"bucket":"B0_TINY","speedup_vs_root":4.2,"physical_roofline_pct":18.0},{"bucket":"B3_LARGE","speedup_vs_root":19.5,"physical_roofline_pct":78.4}]}`)
 	if bVar != "VARLEN_TAIL_IMBALANCE" || roof != 52.0 || len(sat) != 1 || !strings.HasPrefix(sat[0], "B3_LARGE") {
 		t.Fatalf("unexpected bottleneck signature: bound=%q roof=%.1f sat=%v", bVar, roof, sat)
 	}
 	// Also verify ScoreOutcome JSON (where physical_roofline_pct lives inside buckets[]) derives roofPct & MEM_BANDWIDTH_BOUND.
-	bScore, roofScore, _ := classifySubmissionBottleneck(`{"verdict":"FASTER","gpu_event_us":82.0,"buckets":[{"bucket":"B0_SMALL","speedup_vs_root":6.0,"physical_roofline_pct":48.0},{"bucket":"B2_LARGE","speedup_vs_root":8.5,"physical_roofline_pct":64.0}]}`)
+	bScore, roofScore, _ := ClassifySubmissionBottleneck(`{"verdict":"FASTER","gpu_event_us":82.0,"buckets":[{"bucket":"B0_SMALL","speedup_vs_root":6.0,"physical_roofline_pct":48.0},{"bucket":"B2_LARGE","speedup_vs_root":8.5,"physical_roofline_pct":64.0}]}`)
 	if bScore != "MEM_BANDWIDTH_BOUND" || roofScore != 56.0 {
 		t.Fatalf("expected ScoreOutcome bucket fallback MEM_BANDWIDTH_BOUND/56.0, got bound=%q roof=%.1f", bScore, roofScore)
 	}

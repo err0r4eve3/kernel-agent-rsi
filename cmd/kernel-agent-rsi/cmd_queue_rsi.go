@@ -166,14 +166,8 @@ func cmdMCP(args []string) error {
 		}
 	}
 
-	rootExplicit := false
-	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "root" {
-			rootExplicit = true
-		}
-	})
 	memRoot := *root
-	if !rootExplicit {
+	if !flagWasSet(fs, "root") {
 		memRoot = store.MemoryDir(campaigns.Root)
 		if scope.MemoryRoot != "" {
 			memRoot = scope.MemoryRoot

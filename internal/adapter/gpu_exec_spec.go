@@ -155,13 +155,3 @@ func ShouldUseGraphReplayMulti(spec CmdAdapterSpec, timingMode string, cases []i
 	}
 	return true
 }
-
-// compilePerCase reports whether the compile command specializes on the case ID.
-func compilePerCase(compileCmd []string) bool {
-	for _, a := range compileCmd {
-		if strings.Contains(a, "{case}") {
-			return true
-		}
-	}
-	return false
-}

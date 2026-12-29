@@ -52,7 +52,6 @@ type LintPatchRequest struct {
 	Policy            *verify.PreflightPolicy `json:"policy,omitempty"`
 	ArchSpec          *verify.ArchSpec        `json:"arch_spec,omitempty"`
 	EvolvedRules      []harness.VerifierRule  `json:"-"`
-	ThreadsPerBlock   int                     `json:"threads_per_block,omitempty"`
 }
 
 // LintPatchResult captures patch-match, protected-boundary, syntax-balance, and Rust KP lint results.
@@ -210,12 +209,9 @@ func LintAndCheckPatch(verifier *verify.Client, req LintPatchRequest) LintPatchR
 			return res
 		}
 		for k := range req.ParamOverrides {
-			for _, re := range pats {
-				if re.MatchString(k) {
-					res.ProtectedOK = false
-					res.MatchErrors = append(res.MatchErrors, fmt.Sprintf("param override %q targets a protected setting", k))
-					break
-				}
+			if lineMatchesAny(k, pats) {
+				res.ProtectedOK = false
+				res.MatchErrors = append(res.MatchErrors, fmt.Sprintf("param override %q targets a protected setting", k))
 			}
 		}
 		if !res.ProtectedOK {
@@ -380,10 +376,8 @@ func CheckProtectedDiff(before, after string, patterns []string) string {
 func CheckProtectedParamOverrides(overrides map[string]string, patterns []string) string {
 	pats := compileProtectedPatterns(patterns)
 	for k := range overrides {
-		for _, re := range pats {
-			if re.MatchString(k) {
-				return fmt.Sprintf("param override %q targets a protected setting", k)
-			}
+		if lineMatchesAny(k, pats) {
+			return fmt.Sprintf("param override %q targets a protected setting", k)
 		}
 	}
 	return ""
@@ -392,7 +386,7 @@ func CheckProtectedParamOverrides(overrides map[string]string, patterns []string
 func checkProtectedWholeFile(before, after string, pats []*regexp.Regexp) string {
 	if before == "" {
 		// Still block adding banned IO/timing calls when no parent was provided.
-		if added := addedProtectedLine("", after, pats); added != "" {
+		if added := changedProtectedLine("", after, pats); added != "" {
 			return fmt.Sprintf("protected line added: %q", clipStr(added, 80))
 		}
 		return ""
@@ -501,17 +495,6 @@ func changedProtectedLine(before, after string, pats []*regexp.Regexp) string {
 			return l
 		}
 	}
-	for l, n := range a {
-		if b[l] < n {
-			return l
-		}
-	}
-	return ""
-}
-
-func addedProtectedLine(before, after string, pats []*regexp.Regexp) string {
-	b := countProtectedLines(before, pats)
-	a := countProtectedLines(after, pats)
 	for l, n := range a {
 		if b[l] < n {
 			return l

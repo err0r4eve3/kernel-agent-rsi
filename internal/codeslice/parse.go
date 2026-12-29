@@ -31,11 +31,10 @@ var skipDirs = map[string]bool{
 }
 
 var (
-	cIncludeRe    = regexp.MustCompile(`^\s*#\s*include\s*"([^"]+)"`)
-	cDefineRe     = regexp.MustCompile(`^\s*#\s*define\s+([A-Za-z_][A-Za-z0-9_]*)(\([^)]*\))?(.*)$`)
-	cTypeRe       = regexp.MustCompile(`^\s*(?:template\s*<[^>]*>\s*)?(?:struct|class|union)\s+(?:alignas\([^)]*\)\s+)?([A-Za-z_][A-Za-z0-9_]*)`)
-	cIdentRe      = regexp.MustCompile(`[A-Za-z_][A-Za-z0-9_]*`)
-	cGuardMacroRe = regexp.MustCompile(`_(?:H|HH|HPP|CUH|INCLUDED)(?:_)?$`)
+	cIncludeRe = regexp.MustCompile(`^\s*#\s*include\s*"([^"]+)"`)
+	cDefineRe  = regexp.MustCompile(`^\s*#\s*define\s+([A-Za-z_][A-Za-z0-9_]*)(\([^)]*\))?(.*)$`)
+	cTypeRe    = regexp.MustCompile(`^\s*(?:template\s*<[^>]*>\s*)?(?:struct|class|union)\s+(?:alignas\([^)]*\)\s+)?([A-Za-z_][A-Za-z0-9_]*)`)
+	cIdentRe   = regexp.MustCompile(`[A-Za-z_][A-Za-z0-9_]*`)
 
 	pyDefClassRe = regexp.MustCompile(`^(\s*)(?:async\s+)?(def|class)\s+([A-Za-z_][A-Za-z0-9_]*)\b`)
 	pyImportRe   = regexp.MustCompile(`^\s*import\s+([A-Za-z_][A-Za-z0-9_.,\s]*)`)
@@ -181,7 +180,6 @@ func BuildFromSources(root string, sources map[string]string) (*Graph, error) {
 			g.Symbols = append(g.Symbols, *s)
 			g.byName[s.Name] = append(g.byName[s.Name], idx)
 		}
-		// If a duplicate name appeared, disambiguate the first occurrence too only if needed?
 		// Keep first as file:Name so stable IDs remain readable; later duplicates carry #L<line>.
 		g.Includes = append(g.Includes, incs...)
 		g.includesByFile[f] = incs
@@ -389,9 +387,6 @@ func parseCLike(file, src string, lines []string, fileSet map[string]bool) ([]Sy
 			name := m[1]
 			params := m[2]
 			val := strings.TrimSpace(m[3])
-			if val == "" && params == "" && cGuardMacroRe.MatchString(name) {
-				continue
-			}
 			if val == "" && params == "" {
 				// Skip pure header-guard macros like #define FOO_INCLUDED.
 				continue
@@ -569,7 +564,6 @@ func tryParseCLikeFunc(origLines, cleanLines []string, lineIdx int) (name string
 	var origBuf strings.Builder
 	openIdx := -1
 	parenDepth := 0
-	angleDepth := 0
 	seenParen := false
 	for j := lineIdx; j < maxLook; j++ {
 		cl := cleanLines[j]
@@ -588,14 +582,6 @@ func tryParseCLikeFunc(origLines, cleanLines []string, lineIdx int) (name string
 			case ')':
 				if parenDepth > 0 {
 					parenDepth--
-				}
-			case '<':
-				if parenDepth == 0 {
-					angleDepth++
-				}
-			case '>':
-				if parenDepth == 0 && angleDepth > 0 {
-					angleDepth--
 				}
 			case ';':
 				if parenDepth == 0 {
@@ -643,7 +629,6 @@ func tryParseCLikeFunc(origLines, cleanLines []string, lineIdx int) (name string
 	if beforeParen == "" {
 		return "", 0, 0, "", "", false
 	}
-	// Skip pure macro/constructor-like calls without return type only if keyword or lowercase?
 	// Extract the last identifier (after optional ::).
 	matches := cIdentRe.FindAllString(beforeParen, -1)
 	if len(matches) == 0 {

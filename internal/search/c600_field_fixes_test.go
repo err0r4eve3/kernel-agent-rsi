@@ -20,31 +20,6 @@ func writeColdBimodalBridge(t *testing.T, dir string, stateFile string, flushLog
 	body := `#!/usr/bin/env python3
 import hashlib, json, os, sys, time
 
-args = sys.argv[1:]
-action = args[0]
-src_path = ""
-cases = [1]
-samples = 2
-flush = 0
-i = 1
-while i < len(args):
-    if args[i] == "--source": src_path = args[i+1]; i += 2
-    elif args[i] == "--case": cases = [int(args[i+1])]; i += 2
-    elif args[i] == "--cases": cases = [int(x) for x in args[i+1].split(",") if x]; i += 2
-    elif args[i] == "--samples": samples = max(2, int(args[i+1])); i += 2
-    elif args[i] == "--flush-bytes": flush = int(args[i+1]); i += 2
-    else: i += 1
-
-if action == "case-info":
-    print(json.dumps({"cases": [{"id": c, "flops": 1000, "bytes": 1000} for c in cases]}))
-    sys.exit(0)
-
-if ` + "`" + `` + "`" + ` != "":
-    pass
-`
-	body = `#!/usr/bin/env python3
-import hashlib, json, os, sys, time
-
 STATE_FILE = ` + strconvQuote(stateFile) + `
 FLUSH_LOG = ` + strconvQuote(flushLog) + `
 SLEEP_SEC = ` + jsonNumber(float64(sleepMs)/1000.0) + `

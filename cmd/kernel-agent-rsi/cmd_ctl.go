@@ -316,10 +316,6 @@ func sealedEvalKeepSet(root, cid string, manifests []store.SealedEntry) map[stri
 			filepath.Clean("/" + filepath.FromSlash(rel)),
 		}
 		if cid != "" {
-			if strings.HasPrefix(rel, cid+"/") {
-				sub := strings.TrimPrefix(rel, cid+"/")
-				candidates = append(candidates, filepath.Clean(filepath.Join(root, cid, filepath.FromSlash(sub))))
-			}
 			marker := "/" + cid + "/"
 			if idx := strings.LastIndex(rel, marker); idx >= 0 {
 				sub := rel[idx+len(marker):]
@@ -559,12 +555,6 @@ func cmdTop(args []string) error {
 	})
 	if opts.DBInput == "" && fs.NArg() > 0 {
 		opts.DBInput = strings.Join(fs.Args(), ",")
-	}
-	if opts.Detail < 0 {
-		opts.HideDetail = true
-		opts.Detail = 0
-	} else if opts.Detail == 0 && !opts.HideDetail {
-		opts.Detail = 2
 	}
 	return runTop(context.Background(), opts)
 }

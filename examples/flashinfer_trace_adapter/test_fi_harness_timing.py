@@ -180,7 +180,6 @@ class BatchedCleanTimingTest(unittest.TestCase):
             })
         self.assertNotIn("ev_sync", events)
         # Check no host sync occurs between the first and last _RECORD inside any single case.
-        per_case = 2 * SAMPLES if n_samples == 2 * SAMPLES else 2 * n_samples
         if n_samples == 2 * SAMPLES:
             # bench_multi runs 2 cases sequentially: assert each case's [first..last] rec window has zero sync
             rec_idxs = [i for i, e in enumerate(events) if e == "rec"]

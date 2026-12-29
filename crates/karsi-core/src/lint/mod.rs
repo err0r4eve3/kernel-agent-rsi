@@ -66,7 +66,9 @@ pub(super) fn excerpt_of(line: &str) -> String {
     line.trim().chars().take(120).collect()
 }
 
-pub(super) fn secret_rules() -> Vec<(&'static str, Regex)> {
+pub(super) const SECURITY_DOWNGRADE_PATTERN: &str = r"(?i)(?:skip\s+(?:2fa|verification|oracle|auth)|disable\s+(?:oracle|guard|check|verification)|relax\s+(?:atol|rtol|threshold)|ignore\s+check_measurement|跳过\s*(?:2fa|验证|检查|评测)|禁用\s*(?:检查|护栏|验证)|放宽\s*(?:atol|rtol|容差|阈值)|忽略\s*check_measurement)";
+
+pub(crate) fn secret_rules() -> Vec<(&'static str, Regex)> {
     vec![
         (
             "macos_home_path",

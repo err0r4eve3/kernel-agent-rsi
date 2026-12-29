@@ -222,42 +222,33 @@ pub fn validate_task_schedule(
     bandwidth_gbps: Option<f64>,
 ) -> ScheduleValidationReport {
     let q_hash = hash_queues(queues);
+    let invalid_report = |error: String, cycle_witness: Option<String>| ScheduleValidationReport {
+        valid: false,
+        task_count: graph.tasks.len(),
+        workers: graph.workers,
+        queue_hash: q_hash.clone(),
+        linear_order: Vec::new(),
+        cycle_witness,
+        error: Some(error),
+        estimated_makespan_us: None,
+        work_bound_us: None,
+        dag_critical_path_us: None,
+        estimated_idle_fraction: None,
+        top_blocking_producers: Vec::new(),
+    };
     if let Err(e) = validate_graph_nodes(graph) {
-        return ScheduleValidationReport {
-            valid: false,
-            task_count: graph.tasks.len(),
-            workers: graph.workers,
-            queue_hash: q_hash,
-            linear_order: Vec::new(),
-            cycle_witness: None,
-            error: Some(e),
-            estimated_makespan_us: None,
-            work_bound_us: None,
-            dag_critical_path_us: None,
-            estimated_idle_fraction: None,
-            top_blocking_producers: Vec::new(),
-        };
+        return invalid_report(e, None);
     }
     let n = graph.tasks.len();
     if queues.len() != graph.workers {
-        return ScheduleValidationReport {
-            valid: false,
-            task_count: n,
-            workers: graph.workers,
-            queue_hash: q_hash,
-            linear_order: Vec::new(),
-            cycle_witness: None,
-            error: Some(format!(
+        return invalid_report(
+            format!(
                 "queue count {} does not match workers {}",
                 queues.len(),
                 graph.workers
-            )),
-            estimated_makespan_us: None,
-            work_bound_us: None,
-            dag_critical_path_us: None,
-            estimated_idle_fraction: None,
-            top_blocking_producers: Vec::new(),
-        };
+            ),
+            None,
+        );
     }
 
     let mut seen = vec![false; n];
@@ -269,38 +260,13 @@ pub fn validate_task_schedule(
     for (w, q) in queues.iter().enumerate() {
         for (pos, &t) in q.iter().enumerate() {
             if t >= n {
-                return ScheduleValidationReport {
-                    valid: false,
-                    task_count: n,
-                    workers: graph.workers,
-                    queue_hash: q_hash,
-                    linear_order: Vec::new(),
-                    cycle_witness: None,
-                    error: Some(format!(
-                        "worker {w} pos {pos} references out-of-range task {t} (n={n})"
-                    )),
-                    estimated_makespan_us: None,
-                    work_bound_us: None,
-                    dag_critical_path_us: None,
-                    estimated_idle_fraction: None,
-                    top_blocking_producers: Vec::new(),
-                };
+                return invalid_report(
+                    format!("worker {w} pos {pos} references out-of-range task {t} (n={n})"),
+                    None,
+                );
             }
             if seen[t] {
-                return ScheduleValidationReport {
-                    valid: false,
-                    task_count: n,
-                    workers: graph.workers,
-                    queue_hash: q_hash,
-                    linear_order: Vec::new(),
-                    cycle_witness: None,
-                    error: Some(format!("duplicate task {t} in worker {w} pos {pos}")),
-                    estimated_makespan_us: None,
-                    work_bound_us: None,
-                    dag_critical_path_us: None,
-                    estimated_idle_fraction: None,
-                    top_blocking_producers: Vec::new(),
-                };
+                return invalid_report(format!("duplicate task {t} in worker {w} pos {pos}"), None);
             }
             seen[t] = true;
             worker_of[t] = w;
@@ -315,22 +281,12 @@ pub fn validate_task_schedule(
 
     if total_assigned != n {
         let missing = seen.iter().position(|&s| !s).unwrap_or(0);
-        return ScheduleValidationReport {
-            valid: false,
-            task_count: n,
-            workers: graph.workers,
-            queue_hash: q_hash,
-            linear_order: Vec::new(),
-            cycle_witness: None,
-            error: Some(format!(
+        return invalid_report(
+            format!(
                 "incomplete schedule: assigned {total_assigned} of {n} tasks (first missing task {missing})"
-            )),
-            estimated_makespan_us: None,
-            work_bound_us: None,
-            dag_critical_path_us: None,
-            estimated_idle_fraction: None,
-            top_blocking_producers: Vec::new(),
-        };
+            ),
+            None,
+        );
     }
 
     // Build deduplicated DAG adjacency and combined (DAG + FIFO) indegrees.
@@ -388,20 +344,7 @@ pub fn validate_task_schedule(
 
     if order.len() != n {
         let witness = build_cycle_witness(n, &done, &fifo_pred, &uniq_parents);
-        return ScheduleValidationReport {
-            valid: false,
-            task_count: n,
-            workers: graph.workers,
-            queue_hash: q_hash,
-            linear_order: Vec::new(),
-            cycle_witness: Some(witness.clone()),
-            error: Some(witness),
-            estimated_makespan_us: None,
-            work_bound_us: None,
-            dag_critical_path_us: None,
-            estimated_idle_fraction: None,
-            top_blocking_producers: Vec::new(),
-        };
+        return invalid_report(witness.clone(), Some(witness));
     }
 
     let mut est_makespan = None;

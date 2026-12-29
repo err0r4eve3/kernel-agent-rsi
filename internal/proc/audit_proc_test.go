@@ -12,8 +12,7 @@ import (
 func TestRunIsolatedConcurrentLineTeeNeverTearsJSONL(t *testing.T) {
 	t.Parallel()
 	var teeBuf bytes.Buffer
-	// Spawn a child that interleaves partial writes across stdout and stderr concurrently,
-	// plus a short background descendant holding the pipe across child exit to exercise WaitDelay/flush safety.
+	// Spawn a child that interleaves partial writes across stdout and stderr concurrently.
 	script := `python3 -c '
 import os, sys, threading, time
 def emit(stream, name):

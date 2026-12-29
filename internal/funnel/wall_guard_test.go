@@ -138,52 +138,7 @@ print(json.dumps({
 func TestExtractELFTextHashIncludesBothHostTextAndFatbin(t *testing.T) {
 	dir := t.TempDir()
 	buildELF := func(name string, textBytes, fatbinBytes []byte) string {
-		// Minimal valid 64-bit little-endian ELF with 4 sections: NULL, .text, .mc_fatbin, .shstrtab.
-		shstr := []byte("\x00.text\x00.mc_fatbin\x00.shstrtab\x00")
-		hdrSize := 64
-		offText := hdrSize
-		offFat := offText + len(textBytes)
-		offStr := offFat + len(fatbinBytes)
-		offShdr := (offStr + len(shstr) + 7) &^ 7
-		buf := make([]byte, offShdr+4*64)
-		// e_ident
-		copy(buf[0:4], []byte{0x7f, 'E', 'L', 'F'})
-		buf[4] = 2 // ELFCLASS64
-		buf[5] = 1 // ELFDATA2LSB
-		buf[6] = 1 // EV_CURRENT
-		put16 := func(off int, v uint16) { buf[off] = byte(v); buf[off+1] = byte(v >> 8) }
-		put32 := func(off int, v uint32) {
-			buf[off] = byte(v)
-			buf[off+1] = byte(v >> 8)
-			buf[off+2] = byte(v >> 16)
-			buf[off+3] = byte(v >> 24)
-		}
-		put64 := func(off int, v uint64) {
-			put32(off, uint32(v))
-			put32(off+4, uint32(v>>32))
-		}
-		put16(16, 2) // ET_EXEC
-		put16(18, 62)
-		put32(20, 1)
-		put64(40, uint64(offShdr))
-		put16(52, 64)
-		put16(58, 64)
-		put16(60, 4) // e_shnum
-		put16(62, 3) // e_shstrndx
-		copy(buf[offText:], textBytes)
-		copy(buf[offFat:], fatbinBytes)
-		copy(buf[offStr:], shstr)
-		writeShdr := func(idx int, nameOff, shType uint32, flags, off, size uint64) {
-			base := offShdr + idx*64
-			put32(base+0, nameOff)
-			put32(base+4, shType)
-			put64(base+8, flags)
-			put64(base+24, off)
-			put64(base+32, size)
-		}
-		writeShdr(1, 1, 1 /* SHT_PROGBITS */, 6 /* SHF_ALLOC|SHF_EXECINSTR */, uint64(offText), uint64(len(textBytes)))
-		writeShdr(2, 7, 1 /* SHT_PROGBITS */, 2 /* SHF_ALLOC */, uint64(offFat), uint64(len(fatbinBytes)))
-		writeShdr(3, 18, 3 /* SHT_STRTAB */, 0, uint64(offStr), uint64(len(shstr)))
+		buf := buildTestELF64(2, true, textBytes, ".mc_fatbin", 2, fatbinBytes)
 		p := filepath.Join(dir, name)
 		if err := os.WriteFile(p, buf, 0o755); err != nil {
 			t.Fatal(err)

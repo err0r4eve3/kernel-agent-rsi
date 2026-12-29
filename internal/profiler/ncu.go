@@ -325,11 +325,7 @@ func parseNCURaw(rows [][]string, headerLow []string, prof RawProfile) (RawProfi
 			if i >= len(rows[0]) {
 				break
 			}
-			unit := ""
-			if i < len(units) {
-				unit = units[i]
-			}
-			applyNCUMetric(&k, &smt, rows[0][i], unit, val)
+			applyNCUMetric(&k, &smt, rows[0][i], units[i], val)
 		}
 		smt.apply(&k)
 		if k.Name == "" && len(k.RawMetrics) == 0 && k.GridCTAs == nil && k.ThreadsPerBlock == nil {

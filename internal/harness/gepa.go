@@ -2,6 +2,7 @@ package harness
 
 import (
 	"fmt"
+	"maps"
 	"regexp"
 	"sort"
 	"strings"
@@ -196,10 +197,7 @@ func ValidateAndPromoteRules(existing, proposed []VerifierRule, replaySuite []Ru
 		existingIdx[r.ID] = i
 		fullMerged = append(fullMerged, r)
 	}
-	fullByID := make(map[string]int, len(existing)+len(proposed))
-	for i, r := range fullMerged {
-		fullByID[r.ID] = i
-	}
+	fullByID := maps.Clone(existingIdx)
 	for _, r := range proposed {
 		if idx, ok := fullByID[r.ID]; ok {
 			fullMerged[idx] = r
@@ -267,15 +265,13 @@ func ValidateAndPromoteRules(existing, proposed []VerifierRule, replaySuite []Ru
 		}
 		seenNewID[r.ID] = true
 		re := netNewCompiled[i]
-		marginal := 0
 		var newlyCovered []int
 		for idx, tc := range replaySuite {
 			if tc.ExpectHit && !coveredBad[idx] && re.hits(tc) {
-				marginal++
 				newlyCovered = append(newlyCovered, idx)
 			}
 		}
-		if marginal > 0 {
+		if len(newlyCovered) > 0 {
 			merged = append(merged, r)
 			for _, idx := range newlyCovered {
 				coveredBad[idx] = true

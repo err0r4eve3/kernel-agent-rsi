@@ -9,7 +9,6 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/evo"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
-	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
 // longHorizonEngine wires the existing L1 evo population/behavior grid/PUCT and
@@ -195,8 +194,7 @@ func undecided(c Candidate) bool {
 func (lh *longHorizonEngine) Observe(
 	ctx context.Context,
 	cand Candidate,
-	parentSrc, candSrc, failClass string,
-	diag *verify.CompilerDiagReport,
+	failClass string,
 	sum *OptimizeSummary,
 ) {
 	if lh == nil {
@@ -339,13 +337,8 @@ func (lh *longHorizonEngine) RecallForMode(ctx context.Context, bottleneck, mode
 		return ""
 	}
 	if strings.TrimSpace(ctxRes.Rendered) == "" && lh.campaignID != "" && lh.archTag != "" {
-		crossReq := datarsi.NewActiveContextRequest(lh.rsiDir, "", "global", lh.archTag, bottleneck, lh.holdoutTask, nil, activeHintMaxBytes)
-		crossReq.WaveWidth = lh.waveWidth
-		crossReq.RetrievalMode = mode
-		crossReq.StrictHardwareVeto = true
-		crossReq.MaxPairs = 3
-		crossReq.MaxPitfalls = 4
-		crossReq.MaxBullets = 5
+		crossReq := req
+		crossReq.CampaignID = ""
 		if crossRes, cerr := lh.storeDB.AssembleActiveContext(ctx, crossReq); cerr == nil && strings.TrimSpace(crossRes.Rendered) != "" {
 			ctxRes = crossRes
 		}

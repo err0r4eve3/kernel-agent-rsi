@@ -110,8 +110,6 @@ func ClassifyFailure(verdict, trace, summary, diff string) (failClass, signature
 		return "numerical_mismatch", "numerical correctness or memory error"
 	case v == "CHECK_MEASUREMENT" || v == "REJECTED_T0" || v == "SUSPICIOUS_TOO_FAST":
 		return "measurement_invalid", "invalid measurement or T0 gate rejection"
-	case v == "REGRESSION" || v == "REGRESSION_VS_PARENT" || v == "REJECTED_T1":
-		return "regression", "candidate slower than baseline"
 	default:
 		return "other_failure", strings.ToLower(v)
 	}
@@ -286,7 +284,6 @@ func computeChainReturns(trajs []Trajectory, gamma float64) (chainsLinked, compi
 		}
 		cur := t.EpisodeID
 		depth := 0
-		firstBranch := t.EpisodeID
 		seen := map[string]bool{cur: true}
 		for {
 			p := parentOf[cur]
@@ -294,28 +291,21 @@ func computeChainReturns(trajs []Trajectory, gamma float64) (chainsLinked, compi
 				if p == "root" || isRootRow[p] {
 					depth++
 				}
-				firstBranch = cur
-				break
+				return cur, depth
 			}
 			depth++
 			if seen[p] {
-				firstBranch = cur
-				break
+				return cur, depth
 			}
 			seen[p] = true
 			if _, known := parentOf[p]; !known {
-				// Parent exists outside this batch: anchor at firstBranch (cur) so independent
+				// Parent exists outside this batch: anchor at cur so independent
 				// siblings forked from the same external parent stay in separate chains while
 				// multi-step descendants [A->ext, A2->A] still link together under A.
-				firstBranch = cur
-				break
+				return cur, depth
 			}
 			cur = p
 		}
-		if depth == 0 && firstBranch != t.EpisodeID {
-			depth = 1
-		}
-		return firstBranch, depth
 	}
 
 	chains := make(map[string]bool)

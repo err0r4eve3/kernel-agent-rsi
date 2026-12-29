@@ -2,6 +2,8 @@ package search
 
 import (
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 	"unicode"
 
@@ -246,18 +248,6 @@ func lexCodeWithoutComments(src string) []lexTok {
 	return toks
 }
 
-func sameTokens(a, b []lexTok) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
-}
-
 func normalizeSkeleton(toks []lexTok) []string {
 	out := make([]string, len(toks))
 	ren := make(map[string]string)
@@ -290,24 +280,12 @@ func normalizeSkeleton(toks []lexTok) []string {
 	return out
 }
 
-func sameStrings(a, b []string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
-}
-
 // CheckTrivialDiff rejects comment/whitespace-only edits and pure local variable renames
 // before spending compile or GPU time.
 func CheckTrivialDiff(parent, candidate string) TrivialCheckResult {
 	pToks := lexCodeWithoutComments(parent)
 	cToks := lexCodeWithoutComments(candidate)
-	if sameTokens(pToks, cToks) {
+	if slices.Equal(pToks, cToks) {
 		return TrivialCheckResult{
 			Trivial: true,
 			Reason:  "COMMENT_OR_WHITESPACE_ONLY",
@@ -316,7 +294,7 @@ func CheckTrivialDiff(parent, candidate string) TrivialCheckResult {
 	}
 	pSkel := normalizeSkeleton(pToks)
 	cSkel := normalizeSkeleton(cToks)
-	if sameStrings(pSkel, cSkel) {
+	if slices.Equal(pSkel, cSkel) {
 		return TrivialCheckResult{
 			Trivial: true,
 			Reason:  "NO_SEMANTIC_TOKEN_CHANGE",
@@ -341,18 +319,6 @@ func extractHardwareSignature(src string) map[string]int {
 	return sig
 }
 
-func sameSigMap(a, b map[string]int) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for k, va := range a {
-		if b[k] != va {
-			return false
-		}
-	}
-	return true
-}
-
 // CheckBottleneckAlignment flags candidates that report zero resource change on the active
 // LDS/shared-memory or register/spill bottleneck and show no change in numeric/hardware tokens.
 func CheckBottleneckAlignment(parent, candidate, bottleneck string, rd *verify.ResourceDiffReport) TrivialCheckResult {
@@ -369,7 +335,7 @@ func CheckBottleneckAlignment(parent, candidate, bottleneck string, rd *verify.R
 	if rd.DeltaSmemBytes != 0 || rd.DeltaSpillBytes != 0 || !regsUnchanged {
 		return TrivialCheckResult{Trivial: false}
 	}
-	if sameSigMap(extractHardwareSignature(parent), extractHardwareSignature(candidate)) {
+	if maps.Equal(extractHardwareSignature(parent), extractHardwareSignature(candidate)) {
 		return TrivialCheckResult{
 			Trivial: true,
 			Reason:  "BOTTLENECK_MISALIGNED_NOOP",

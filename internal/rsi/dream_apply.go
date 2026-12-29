@@ -122,11 +122,6 @@ func RunDreamGateApply(st *memory.Store, cfg DreamApplyConfig) (DreamApplyResult
 		}
 		unlock = u
 	}
-	wm, err := CurrentDreamWatermark(st)
-	if err != nil {
-		return res, err
-	}
-	res.Watermark = wm
 	if cfg.OnlyIfWatermarkAdvanced {
 		shouldRun, curWM, serr := ShouldAutoDream(st)
 		if serr != nil {
@@ -138,6 +133,12 @@ func RunDreamGateApply(st *memory.Store, cfg DreamApplyConfig) (DreamApplyResult
 			res.SkipReason = "no new eligible episodes since last dream watermark"
 			return res, nil
 		}
+	} else {
+		wm, err := CurrentDreamWatermark(st)
+		if err != nil {
+			return res, err
+		}
+		res.Watermark = wm
 	}
 	dr, err := dreamLocked(st, cfg.RunID, nil)
 	if err != nil {
@@ -244,17 +245,11 @@ func LoadDefectClassSummary(repoRoot string) (*DefectClassSummary, error) {
 	if err := json.Unmarshal(b, &doc); err != nil {
 		return nil, err
 	}
-	reviewByID := make(map[string]struct {
-		Date     string
-		Findings int
-	}, len(doc.Reviews))
+	reviewByID := make(map[string]string, len(doc.Reviews))
 	latestID, latestDate := "", ""
 	latestFindings := 0
 	for _, r := range doc.Reviews {
-		reviewByID[r.ID] = struct {
-			Date     string
-			Findings int
-		}{Date: r.Date, Findings: r.Findings}
+		reviewByID[r.ID] = r.Date
 		if r.Date > latestDate || (r.Date == latestDate && r.ID > latestID) {
 			latestDate, latestID, latestFindings = r.Date, r.ID, r.Findings
 		}
@@ -275,11 +270,10 @@ func LoadDefectClassSummary(repoRoot string) (*DefectClassSummary, error) {
 			if occ.Status == "open" {
 				sum.OpenOccurrences++
 			}
-			rv := reviewByID[occ.Review]
 			if occ.Review == latestID {
 				latestKnown++
 			}
-			if c.Layer != "manual" && c.Since != "" && rv.Date > c.Since {
+			if c.Layer != "manual" && c.Since != "" && reviewByID[occ.Review] > c.Since {
 				sum.PostCheckEscapes++
 			}
 		}

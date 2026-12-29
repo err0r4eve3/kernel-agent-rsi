@@ -41,7 +41,7 @@ func (pr ProfilerReadiness) OrderedCandidates(platformHint string) []ProfilerCan
 	target := verify.InferBackendFromArch(platformHint)
 	var all []ProfilerCandidate
 	add := func(tier, binPath string) {
-		backend, plat, ok := classifyProfilerBinary(filepath.Base(binPath), tier)
+		backend, plat, ok := classifyProfilerBinary(filepath.Base(binPath))
 		if !ok {
 			return
 		}
@@ -63,13 +63,6 @@ func (pr ProfilerReadiness) OrderedCandidates(platformHint string) []ProfilerCan
 	for _, p := range pr.TimelineTracers {
 		add("timeline_tracer", p)
 	}
-	// On ROCm, rocprofv3 --stats --kernel-trace also acts as the Tier 2 timeline tracer in WSL2 /
-	// unprivileged containers where /dev/kfd hardware counters are unavailable.
-	for _, p := range pr.HardwarePMU {
-		if strings.EqualFold(filepath.Base(p), "rocprofv3") {
-			add("timeline_tracer", p)
-		}
-	}
 	if target == "" {
 		return all
 	}
@@ -82,7 +75,7 @@ func (pr ProfilerReadiness) OrderedCandidates(platformHint string) []ProfilerCan
 	return matched
 }
 
-func classifyProfilerBinary(base, tier string) (backend, platform string, ok bool) {
+func classifyProfilerBinary(base string) (backend, platform string, ok bool) {
 	b := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(base)), ".exe")
 	switch b {
 	case "ncu":
@@ -94,9 +87,6 @@ func classifyProfilerBinary(base, tier string) (backend, platform string, ok boo
 	case "mctracer":
 		return "mctracer", "maca", true
 	case "rocprofv3":
-		if tier == "timeline_tracer" {
-			return "rocprofv3", "rocm", true
-		}
 		return "rocprofv3", "rocm", true
 	default:
 		return "", "", false

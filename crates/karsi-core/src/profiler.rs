@@ -1506,11 +1506,9 @@ pub fn align_stage_trace(req: &StageTraceAlignRequest) -> Result<StageTraceAlign
         return Err("stage trace events must not be empty".into());
     }
 
-    let normalized_storage: StageTraceAlignRequest;
-    let mut effective_clock_mhz: Option<f64> = None;
-    let req = if req.time_unit.trim().eq_ignore_ascii_case("cycles") {
-        let mut max_raw = 0u64;
-        for ev in &req.events {
+    let max_event_ts = |events: &[StageTraceEvent]| -> u64 {
+        let mut max_ts = 0u64;
+        for ev in events {
             for ts in [
                 ev.dep_wait_begin_ns,
                 ev.dep_ready_ns,
@@ -1523,11 +1521,18 @@ pub fn align_stage_trace(req: &StageTraceAlignRequest) -> Result<StageTraceAlign
             .into_iter()
             .flatten()
             {
-                if ts > max_raw {
-                    max_raw = ts;
+                if ts > max_ts {
+                    max_ts = ts;
                 }
             }
         }
+        max_ts
+    };
+
+    let normalized_storage: StageTraceAlignRequest;
+    let mut effective_clock_mhz: Option<f64> = None;
+    let req = if req.time_unit.trim().eq_ignore_ascii_case("cycles") {
+        let max_raw = max_event_ts(&req.events);
         let raw_span = req.software_span_ns.unwrap_or(max_raw);
         if raw_span == 0 {
             return Err("stage trace with time_unit='cycles' must have span > 0 cycles".into());
@@ -1587,25 +1592,7 @@ pub fn align_stage_trace(req: &StageTraceAlignRequest) -> Result<StageTraceAlign
         req
     };
 
-    let mut max_ev_ns = 0u64;
-    for ev in &req.events {
-        for ts in [
-            ev.dep_wait_begin_ns,
-            ev.dep_ready_ns,
-            ev.controller_dispatch_ns,
-            ev.signal_publish_ns,
-            ev.page_wait_begin_ns,
-            ev.page_ready_ns,
-            ev.page_release_end_ns,
-        ]
-        .into_iter()
-        .flatten()
-        {
-            if ts > max_ev_ns {
-                max_ev_ns = ts;
-            }
-        }
-    }
+    let max_ev_ns = max_event_ts(&req.events);
     let span_ns = req.software_span_ns.unwrap_or(max_ev_ns);
     if span_ns == 0 {
         return Err("software trace span must be > 0 ns".into());

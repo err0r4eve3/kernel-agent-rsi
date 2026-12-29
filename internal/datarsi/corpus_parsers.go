@@ -114,7 +114,7 @@ func parseCampaignConfigHints(cfgJSON string) (arch, op, model string, kbHoldout
 	if strings.TrimSpace(cfgJSON) == "" {
 		return "", "", "", false
 	}
-	var doc struct {
+	type cfgHintFields struct {
 		KBHoldoutSameTask bool   `json:"kb_holdout_same_task"`
 		Model             string `json:"model"`
 		UnderscoreModel   string `json:"_model"`
@@ -126,19 +126,10 @@ func parseCampaignConfigHints(cfgJSON string) (arch, op, model string, kbHoldout
 		ArchSpec          struct {
 			Name string `json:"name"`
 		} `json:"arch_spec"`
-		Optimize struct {
-			KBHoldoutSameTask bool   `json:"kb_holdout_same_task"`
-			Model             string `json:"model"`
-			UnderscoreModel   string `json:"_model"`
-			Operator          string `json:"operator"`
-			UnderscoreOp      string `json:"_op"`
-			TaskID            string `json:"task_id"`
-			ControlPath       string `json:"control_path"`
-			HardwareProfileID string `json:"hardware_profile_id"`
-			ArchSpec          struct {
-				Name string `json:"name"`
-			} `json:"arch_spec"`
-		} `json:"optimize"`
+	}
+	var doc struct {
+		cfgHintFields
+		Optimize cfgHintFields `json:"optimize"`
 	}
 	if json.Unmarshal([]byte(cfgJSON), &doc) != nil {
 		return "", "", "", false
@@ -1156,14 +1147,17 @@ func (c *corpusCollector) ingestGenericExperimentJSONL(originPath string, objs [
 			SourceFile: originPath,
 		}
 	}
-	if pubCnt > 0 {
+	addRun := func(runID, vis string, cnt int) {
+		if cnt <= 0 {
+			return
+		}
 		c.upsertRunBundle(&runBundle{
 			run: CorpusRun{
 				Schema:            CorpusSchemaV1,
-				RunID:             baseRunID,
+				RunID:             runID,
 				RecordKind:        RecordKindTimingControl,
-				OriginRegime:      classifyOriginRegime(baseRunID, stem, originPath, pubCnt),
-				Visibility:        VisibilityPublic,
+				OriginRegime:      classifyOriginRegime(baseRunID, stem, originPath, cnt),
+				Visibility:        vis,
 				CompletenessTier:  CompletenessMetrics,
 				ArchTag:           baseArch,
 				Backend:           verify.InferBackendFromArch(baseArch),
@@ -1171,31 +1165,13 @@ func (c *corpusCollector) ingestGenericExperimentJSONL(originPath string, objs [
 				OperatorID:        inferOperatorName(stem, originPath),
 				State:             "closed",
 				Verdict:           "LOGGED",
-				MeasurementCount:  pubCnt,
+				MeasurementCount:  cnt,
 				ProvenanceSources: []string{originPath},
 			},
 		})
 	}
-	if privCnt > 0 {
-		c.upsertRunBundle(&runBundle{
-			run: CorpusRun{
-				Schema:            CorpusSchemaV1,
-				RunID:             baseRunID + "-private",
-				RecordKind:        RecordKindTimingControl,
-				OriginRegime:      classifyOriginRegime(baseRunID, stem, originPath, privCnt),
-				Visibility:        VisibilityPrivate,
-				CompletenessTier:  CompletenessMetrics,
-				ArchTag:           baseArch,
-				Backend:           verify.InferBackendFromArch(baseArch),
-				MachineID:         baseMachine,
-				OperatorID:        inferOperatorName(stem, originPath),
-				State:             "closed",
-				Verdict:           "LOGGED",
-				MeasurementCount:  privCnt,
-				ProvenanceSources: []string{originPath},
-			},
-		})
-	}
+	addRun(baseRunID, VisibilityPublic, pubCnt)
+	addRun(baseRunID+"-private", VisibilityPrivate, privCnt)
 }
 
 func (c *corpusCollector) harvestJSONBytes(originPath string, raw []byte) {

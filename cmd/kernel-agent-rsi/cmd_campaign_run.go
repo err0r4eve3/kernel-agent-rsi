@@ -78,8 +78,6 @@ type agentLauncher struct {
 	snapshot      string // optional compact turn-1 snapshot rendered right before launching a session
 }
 
-// sessionRecord is one line of sessions/sessions.jsonl in the campaign directory.
-
 func (l *agentLauncher) liveSurface() harness.Tree {
 	dir := strings.TrimSpace(l.harnessDir)
 	if dir == "" && l.service != nil {
@@ -495,7 +493,6 @@ func (l *agentLauncher) runParallelWorkers(ctx context.Context) error {
 	if total <= 1 {
 		l.workers = 1
 		single := *l
-		single.workers = 1
 		single.workerID = 0
 		return single.runSingleWorker(ctx, 1)
 	}

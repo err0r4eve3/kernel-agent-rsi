@@ -61,7 +61,7 @@ func TestMicroCardQueryNamesSpills(t *testing.T) {
 	ask := func(family, result string) (string, []kb.SearchHit) {
 		sub := store.Submission{Family: family, Purpose: campaign.PurposeQuick, State: store.SubmissionDone, ResultJSON: result}
 		verdict, stage, diag := parseSubmissionDiag(sub)
-		q := microCardQuery(sub, verdict, stage, diag, nil)
+		q := microCardQuery(sub, verdict, stage, diag)
 		return q, kbs.SearchWithOptions(q, kb.SearchOptions{
 			Limit: 4, RequireArch: "gfx1100", HoldoutTask: "mla_paged_decode", Stage: "refine", DominantBound: "REGISTER_OR_SRAM_SPILL",
 			PreferBackends: []string{"triton", "rocm", "generic"}, ExcludeBackends: []string{"maca", "cuda"},

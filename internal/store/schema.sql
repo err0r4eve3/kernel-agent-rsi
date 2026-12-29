@@ -1,5 +1,3 @@
--- Unified SQLite coordination & search store for kernel-agent-rsi (SCHEMA_VERSION = 13).
-
 CREATE TABLE IF NOT EXISTS campaigns (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,

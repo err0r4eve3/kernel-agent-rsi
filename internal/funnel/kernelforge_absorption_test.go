@@ -1,7 +1,7 @@
 package funnel
 
 import (
-	"math"
+	"strings"
 	"testing"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
@@ -58,7 +58,6 @@ func TestVarianceDominantCheapCases(t *testing.T) {
 	if none := varianceDominantCheapCases(rows, verdicts); len(none) != 0 {
 		t.Fatalf("expected no variance-dominant top-up when decided, got %v", none)
 	}
-	_ = math.NaN()
 }
 
 func TestHotPathAllocsGate(t *testing.T) {
@@ -110,14 +109,7 @@ func TestTopUpFWERComparisonsMatchesReplaySubset(t *testing.T) {
 
 func containsAll(s string, subs ...string) bool {
 	for _, sub := range subs {
-		found := false
-		for i := 0; i+len(sub) <= len(s); i++ {
-			if s[i:i+len(sub)] == sub {
-				found = true
-				break
-			}
-		}
-		if !found {
+		if !strings.Contains(s, sub) {
 			return false
 		}
 	}

@@ -119,6 +119,38 @@ type MultiMeasureRequest struct {
 	Ablate      bool // see AblationStage
 }
 
+func (r *Runner) bridgeArgs(action, sourcePath, caseFlag, caseVal, mode string, seed int, cacheDir string, extra []string) []string {
+	args := append([]string{}, r.BridgeCmd[1:]...)
+	args = append(args, action)
+	if r.AdapterPath != "" {
+		args = append(args, "--adapter", r.AdapterPath)
+	}
+	args = append(args,
+		"--source", sourcePath,
+		caseFlag, caseVal,
+		"--mode", mode,
+		"--seed", strconv.Itoa(seed),
+	)
+	if cacheDir != "" {
+		args = append(args, "--cache-dir", cacheDir)
+	}
+	return append(args, extra...)
+}
+
+func measureExtraArgs(samples int, timingMode string, flushBytes int64, monitor string, deviceIndex int, ablate bool) []string {
+	extra := []string{
+		"--samples", strconv.Itoa(samples),
+		"--timing-mode", timingMode,
+		"--flush-bytes", strconv.FormatInt(flushBytes, 10),
+		"--monitor", monitor,
+		"--device-index", strconv.Itoa(deviceIndex),
+	}
+	if ablate {
+		extra = append(extra, "--ablate")
+	}
+	return extra
+}
+
 func (r *Runner) runMultiJSON(action string, req MultiMeasureRequest, extra []string) (map[int]MeasureResult, error) {
 	if len(r.BridgeCmd) == 0 {
 		return nil, fmt.Errorf("adapter BridgeCmd is empty")
@@ -132,21 +164,7 @@ func (r *Runner) runMultiJSON(action string, req MultiMeasureRequest, extra []st
 	for i, c := range req.Cases {
 		caseParts[i] = strconv.Itoa(c)
 	}
-	args := append([]string{}, r.BridgeCmd[1:]...)
-	args = append(args, action)
-	if r.AdapterPath != "" {
-		args = append(args, "--adapter", r.AdapterPath)
-	}
-	args = append(args,
-		"--source", req.SourcePath,
-		"--cases", strings.Join(caseParts, ","),
-		"--mode", req.Mode,
-		"--seed", strconv.Itoa(req.Seed),
-	)
-	if cacheDir != "" {
-		args = append(args, "--cache-dir", cacheDir)
-	}
-	args = append(args, extra...)
+	args := r.bridgeArgs(action, req.SourcePath, "--cases", strings.Join(caseParts, ","), req.Mode, req.Seed, cacheDir, extra)
 
 	call := bridgeCall{action: action, cases: len(req.Cases), samples: sampleCount(action, req.Samples), timingMode: req.TimingMode}
 	stdout, err := r.invoke(req.Ctx, req.Timeout, call, args)
@@ -247,17 +265,7 @@ func (r *Runner) PreflightMulti(req MultiMeasureRequest) (map[int]MeasureResult,
 }
 
 func (r *Runner) MeasureMulti(req MultiMeasureRequest) (map[int]MeasureResult, error) {
-	extra := []string{
-		"--samples", strconv.Itoa(req.Samples),
-		"--timing-mode", req.TimingMode,
-		"--flush-bytes", strconv.FormatInt(req.FlushBytes, 10),
-		"--monitor", req.Monitor,
-		"--device-index", strconv.Itoa(req.DeviceIndex),
-	}
-	if req.Ablate {
-		extra = append(extra, "--ablate")
-	}
-	return r.runMultiJSON("measure-multi", req, extra)
+	return r.runMultiJSON("measure-multi", req, measureExtraArgs(req.Samples, req.TimingMode, req.FlushBytes, req.Monitor, req.DeviceIndex, req.Ablate))
 }
 
 func SHA256File(path string) (string, error) {
@@ -290,22 +298,7 @@ func (r *Runner) runJSON(action string, req MeasureRequest, extra []string) (Mea
 		return MeasureResult{}, err
 	}
 	cacheDir := r.cacheDirFor(req.CacheRoot, sha)
-
-	args := append([]string{}, r.BridgeCmd[1:]...)
-	args = append(args, action)
-	if r.AdapterPath != "" {
-		args = append(args, "--adapter", r.AdapterPath)
-	}
-	args = append(args,
-		"--source", req.SourcePath,
-		"--case", strconv.Itoa(req.Case),
-		"--mode", req.Mode,
-		"--seed", strconv.Itoa(req.Seed),
-	)
-	if cacheDir != "" {
-		args = append(args, "--cache-dir", cacheDir)
-	}
-	args = append(args, extra...)
+	args := r.bridgeArgs(action, req.SourcePath, "--case", strconv.Itoa(req.Case), req.Mode, req.Seed, cacheDir, extra)
 
 	call := bridgeCall{action: action, cases: 1, samples: sampleCount(action, req.Samples), timingMode: req.TimingMode}
 	stdout, err := r.invoke(req.Ctx, req.Timeout, call, args)
@@ -331,15 +324,5 @@ func (r *Runner) Preflight(req MeasureRequest) (MeasureResult, error) {
 }
 
 func (r *Runner) Measure(req MeasureRequest) (MeasureResult, error) {
-	extra := []string{
-		"--samples", strconv.Itoa(req.Samples),
-		"--timing-mode", req.TimingMode,
-		"--flush-bytes", strconv.FormatInt(req.FlushBytes, 10),
-		"--monitor", req.Monitor,
-		"--device-index", strconv.Itoa(req.DeviceIndex),
-	}
-	if req.Ablate {
-		extra = append(extra, "--ablate")
-	}
-	return r.runJSON("measure", req, extra)
+	return r.runJSON("measure", req, measureExtraArgs(req.Samples, req.TimingMode, req.FlushBytes, req.Monitor, req.DeviceIndex, req.Ablate))
 }

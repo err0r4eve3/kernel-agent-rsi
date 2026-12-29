@@ -3,7 +3,6 @@ package search
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -49,10 +48,7 @@ for line in sys.stdin:
                 "error_stage": "corner_check",
                 "cache_dir": req.get("cache_dir") or "/tmp/corner-bad",
             }
-        # 4 cases with very different scales:
-        # Control: [20, 40, 100, 1000] us (total = 1160 us)
-        # Candidate: [8, 16, 40, 1010] us (total = 1074 us, wait: make candidate [5, 10, 25, 1150] -> total_time 1190 SLOWER than 1160,
-        # OR make all 4 cases faster in geomean: [8, 16, 50, 950] -> every case GAIN, geomean much higher than total_time!)
+        # 4 cases with very different scales (geomean gain ~48.2% vs total_time ~16.0%).
         ctrl_map = {1: 20.0, 2: 40.0, 3: 100.0, 4: 1000.0}
         cand_map = {1: 8.0, 2: 16.0, 3: 50.0, 4: 900.0}
         us = ctrl_map.get(cid, 50.0) if is_ctrl else cand_map.get(cid, 25.0)
@@ -187,7 +183,7 @@ func TestM2CampaignQuickAndScorePureGPUEventGeomeanMetadataSOLAndCorners(t *test
 		t.Fatalf("expected 4 SOL buckets in quick report, got %+v", quickRes["buckets"])
 	}
 
-	// 2. Corner failure (moe grouped routing fallback) is intercepted in both quick and score.
+	// 2. Corner failure (moe grouped routing fallback) is intercepted in score.
 	subCorner, _, err := l.Submit(context.Background(), campaign.SubmitRequest{
 		Path: candCornerBad, Purpose: campaign.PurposeScore, ParentID: "root", Family: "moe_routing",
 	})
@@ -206,7 +202,7 @@ func TestM2CampaignQuickAndScorePureGPUEventGeomeanMetadataSOLAndCorners(t *test
 		t.Fatalf("expected corner check rejection in score, got %+v", cornerScore)
 	}
 
-	// 3. Full-shape score promotes by pure-kernel gpu_event_us geomean (48.05% reduction vs 15.69% total_time reduction!).
+	// 3. Full-shape score promotes by pure-kernel gpu_event_us geomean.
 	subScore, _, err := l.Submit(context.Background(), campaign.SubmitRequest{
 		Path: candGood, Purpose: campaign.PurposeScore, ParentID: "root", Family: "fusion",
 	})
@@ -237,5 +233,4 @@ func TestM2CampaignQuickAndScorePureGPUEventGeomeanMetadataSOLAndCorners(t *test
 	if len(scoreRes.Buckets) != 4 || scoreRes.WeightedSOLPct <= 50.0 {
 		t.Fatalf("expected 4-bucket SOL%% > 50%% on ScoreOutcome, got %.2f%% (%+v)", scoreRes.WeightedSOLPct, scoreRes.Buckets)
 	}
-	_ = fmt.Sprint(scoreRes.GPUEventUs)
 }

@@ -164,7 +164,7 @@ func benchRoofline(c *verify.Client, o *benchOptions) error {
 				}
 			}
 		}
-		return benchAttentionRoofline(c, o)
+		return benchAttentionRoofline(c, o, trimmed)
 	}
 	if (o.flops > 0) != (o.peakGflops > 0) {
 		return fmt.Errorf("--flops and --peak-gflops go together: give both for a roofline, or neither for the byte floor")
@@ -286,11 +286,7 @@ func benchSchedulePlan(c *verify.Client, o *benchOptions) error {
 	return printJSON(res)
 }
 
-func benchAttentionRoofline(c *verify.Client, o *benchOptions) error {
-	raw, err := os.ReadFile(o.file)
-	if err != nil {
-		return err
-	}
+func benchAttentionRoofline(c *verify.Client, o *benchOptions, trimmed string) error {
 	arch, err := profiler.LoadArchSpec(o.archSpecPath)
 	if err != nil {
 		return err
@@ -298,7 +294,6 @@ func benchAttentionRoofline(c *verify.Client, o *benchOptions) error {
 	if arch == nil {
 		return fmt.Errorf("--arch-spec is required for attention-roofline")
 	}
-	trimmed := strings.TrimSpace(string(raw))
 	if strings.HasPrefix(trimmed, "[") {
 		var items []struct {
 			Name string `json:"name,omitempty"`

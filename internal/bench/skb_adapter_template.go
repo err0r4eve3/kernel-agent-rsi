@@ -416,21 +416,23 @@ def main(argv=None):
             json.dump({"host_ast_sha256": ast_sha, "kernels": bins}, af, sort_keys=True)
         return
 
-    if args.action == "reference":
-        wl = get_wl(args.case)
-        inp_a = make_seeded(wl, args.seed)
-        inp_b = make_seeded(wl, args.seed + qb_off)
+    def build_ref_bundle(wl, seed: int) -> dict:
+        inp_a = make_seeded(wl, seed)
+        inp_b = make_seeded(wl, seed + qb_off)
         try:
             with torch.no_grad():
-                torch.manual_seed(args.seed + 900001)
+                torch.manual_seed(seed + 900001)
                 out_a = [t.detach().cpu() for t in as_output_list(invoke_impl(source_fn, inp_a))]
-                torch.manual_seed(args.seed + qb_off + 900001)
+                torch.manual_seed(seed + qb_off + 900001)
                 out_b = [t.detach().cpu() for t in as_output_list(invoke_impl(source_fn, inp_b))]
                 torch.cuda.synchronize()
         except Exception as exc:
             handle_oom(exc, "reference")
             raise
-        torch.save({"A": out_a, "B": out_b}, args.out)
+        return {"A": out_a, "B": out_b}
+
+    if args.action == "reference":
+        torch.save(build_ref_bundle(get_wl(args.case), args.seed), args.out)
         return
 
     def check_case(cand_fn, cid: int, seed: int, ref_bundle: dict, oracle_out: str) -> list[str]:
@@ -533,8 +535,6 @@ def main(argv=None):
         inp_a = make_seeded(wl, seed)
         inp_b = make_seeded(wl, seed + qb_off)
         inp_w = make_seeded(wl, seed + wup_off)
-        times_us = []
-        wall_us = 0.0
         flushes = 0
         try:
             with torch.no_grad():
@@ -690,16 +690,7 @@ def main(argv=None):
         for cid in case_list():
             wl = get_wl(cid)
             cseed = args.seed + cid
-            inp_ref_a = make_seeded(wl, cseed)
-            inp_ref_b = make_seeded(wl, cseed + qb_off)
-            with torch.no_grad():
-                torch.manual_seed(cseed + 900001)
-                ref_a = [t.detach().cpu() for t in as_output_list(invoke_impl(source_fn, inp_ref_a))]
-                torch.manual_seed(cseed + qb_off + 900001)
-                ref_b = [t.detach().cpu() for t in as_output_list(invoke_impl(source_fn, inp_ref_b))]
-                torch.cuda.synchronize()
-            del inp_ref_a, inp_ref_b
-            errs = check_case(cand_fn, cid, cseed, {"A": ref_a, "B": ref_b}, "")
+            errs = check_case(cand_fn, cid, cseed, build_ref_bundle(wl, cseed), "")
             if errs:
                 all_ok = False
                 rows.append({"case": cid, "workload": getattr(wl, "name", str(cid)), "correct": False, "errors": errs})

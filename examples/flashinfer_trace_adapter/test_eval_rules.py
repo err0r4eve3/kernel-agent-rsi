@@ -10,7 +10,6 @@ import unittest
 
 from eval_rules import (
     alloc_canary_tensor,
-    bitwise_tensor_digest,
     buffer_storage_spans,
     build_corner_bucket_counts,
     build_high_logit_override,
@@ -461,7 +460,6 @@ class EvalRulesTest(unittest.TestCase):
         import contextlib
         import pickle
         import sys
-        import tempfile
         from pathlib import Path
         from types import SimpleNamespace
         from unittest import mock

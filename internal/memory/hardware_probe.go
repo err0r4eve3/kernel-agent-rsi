@@ -27,31 +27,8 @@ func (s *Store) ExportHardwareProfile(id, outPath string, publicDirs ...string) 
 	p.Public = true
 	p.Schema = HardwareProfileSchema
 	p.Fingerprint = normalizeFingerprint(p.Fingerprint)
-	for k, m := range p.Metrics {
-		if m.Notes != "" {
-			red, err := s.redactFreeText(m.Notes)
-			if err != nil {
-				return err
-			}
-			m.Notes = red
-		}
-		p.Metrics[k] = m
-	}
-	for i := range p.Findings {
-		if p.Findings[i].Summary != "" {
-			red, err := s.redactFreeText(p.Findings[i].Summary)
-			if err != nil {
-				return err
-			}
-			p.Findings[i].Summary = red
-		}
-		if p.Findings[i].Evidence != "" {
-			red, err := s.redactFreeText(p.Findings[i].Evidence)
-			if err != nil {
-				return err
-			}
-			p.Findings[i].Evidence = red
-		}
+	if err := s.redactHardwareProfileText(&p); err != nil {
+		return err
 	}
 	syncArchSpecFromMetrics(&p)
 	raw, err := json.MarshalIndent(p, "", "  ")

@@ -64,7 +64,3 @@ func CheckThreadCountGuard(before int) (after int, leaked bool, reason string) {
 	}
 	return cur, false, ""
 }
-
-func probeReadProcessThreads() (int, error) {
-	return probe.ReadProcessThreads()
-}

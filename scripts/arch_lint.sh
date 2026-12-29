@@ -90,7 +90,6 @@ run_lint() {
   fi
 
   # A1: Lower-triangular L0->L4 dependency check & complete registration.
-  a1_bad=0
   if (cd "$root" && go list -f '{{.ImportPath}} -> {{range .Imports}}{{.}} {{end}}' ./internal/... ./cmd/... > "$tmp_deps" 2>/dev/null); then
     a1_out=$(awk -v mod="$mod" '
       NR == FNR { lvl[$1] = $2; next }
@@ -116,7 +115,7 @@ run_lint() {
         }
       }
       END { exit (bad > 0 ? 1 : 0) }
-    ' "$tmp_layers" "$tmp_deps") || a1_bad=1
+    ' "$tmp_layers" "$tmp_deps") || true
     if [ -n "$a1_out" ]; then
       printf '%s\n' "$a1_out"
       n_a1=$(printf '%s\n' "$a1_out" | grep -c '^FAIL ' || true)
@@ -203,7 +202,6 @@ run_lint() {
   fi
 
   # A5: Zero orphan internal/* packages (each must have >=1 non-test importer in internal/ or cmd/).
-  a5_bad=0
   if [ -s "$tmp_deps" ]; then
     a5_out=$(awk -v mod="$mod" '
       {

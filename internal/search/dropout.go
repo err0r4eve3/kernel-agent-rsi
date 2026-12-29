@@ -46,9 +46,6 @@ func computeDiffHunks(parentSrc, candSrc string) ([]string, []string, []diffHunk
 	pLines := strings.Split(parentSrc, "\n")
 	cLines := strings.Split(candSrc, "\n")
 	n, m := len(pLines), len(cLines)
-	if n == 0 && m == 0 {
-		return pLines, cLines, nil
-	}
 	// Guard against huge files.
 	if n > maxDropoutLines || m > maxDropoutLines {
 		return pLines, cLines, nil
@@ -289,8 +286,7 @@ func (r *optimizeRun) runOptimizationDropout(ctx context.Context, best *Candidat
 			}
 		}
 	}
-	if dropped == 0 {
-		_ = pLines
+	recordDropout := func(verdict string, valid bool) {
 		r.mu.Lock()
 		r.sum.DropoutHunks = hunkAttrs
 		r.mu.Unlock()
@@ -299,11 +295,14 @@ func (r *optimizeRun) runOptimizationDropout(ctx context.Context, best *Candidat
 			StepID:       best.ID + dropoutSuffix,
 			ParentID:     best.ParentID,
 			MechanismTag: best.Family,
-			Verdict:      fmt.Sprintf("DROPPED_0_OF_%d", len(hunks)),
-			Valid:        true,
+			Verdict:      verdict,
+			Valid:        valid,
 			HunkCount:    len(hunks),
 			Hunks:        hunkAttrs,
 		})
+	}
+	if dropped == 0 {
+		recordDropout(fmt.Sprintf("DROPPED_0_OF_%d", len(hunks)), true)
 		return nil, false
 	}
 	outPath := filepath.Join(r.outDir, fmt.Sprintf("%s-dropout%s", best.ID, r.ext))
@@ -315,34 +314,10 @@ func (r *optimizeRun) runOptimizationDropout(ctx context.Context, best *Candidat
 		for i := range hunkAttrs {
 			hunkAttrs[i].Kept = true
 		}
-		r.mu.Lock()
-		r.sum.DropoutHunks = hunkAttrs
-		r.mu.Unlock()
-		r.appendAttribution(ctx, AttributionRecord{
-			Kind:         "dropout",
-			StepID:       best.ID + dropoutSuffix,
-			ParentID:     best.ParentID,
-			MechanismTag: best.Family,
-			Verdict:      "PAIRED_REJECTED_KEPT_ALL",
-			Valid:        false,
-			HunkCount:    len(hunks),
-			Hunks:        hunkAttrs,
-		})
+		recordDropout("PAIRED_REJECTED_KEPT_ALL", false)
 		return nil, false
 	}
-	r.mu.Lock()
-	r.sum.DropoutHunks = hunkAttrs
-	r.mu.Unlock()
-	r.appendAttribution(ctx, AttributionRecord{
-		Kind:         "dropout",
-		StepID:       best.ID + dropoutSuffix,
-		ParentID:     best.ParentID,
-		MechanismTag: best.Family,
-		Verdict:      fmt.Sprintf("DROPPED_%d_OF_%d", dropped, len(hunks)),
-		Valid:        true,
-		HunkCount:    len(hunks),
-		Hunks:        hunkAttrs,
-	})
+	recordDropout(fmt.Sprintf("DROPPED_%d_OF_%d", dropped, len(hunks)), true)
 	pruned := *best
 	pruned.ID = best.ID + dropoutSuffix
 	pruned.SourcePath = outPath

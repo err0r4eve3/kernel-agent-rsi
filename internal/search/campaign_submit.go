@@ -371,10 +371,6 @@ func inferBackendFilters(arch, controlPath string) (prefer []string, exclude []s
 	return prefer, exclude
 }
 
-func classifySubmissionBottleneck(resultJSON string) (bound string, roofPct float64, saturated []string) {
-	return ClassifySubmissionBottleneck(resultJSON)
-}
-
 // ClassifySubmissionBottleneck maps a submission result JSON to the prioritized
 // physical bottleneck label, effective roofline percentage, and saturated buckets.
 func ClassifySubmissionBottleneck(resultJSON string) (bound string, roofPct float64, saturated []string) {
@@ -466,7 +462,7 @@ func (o *openCampaign) computeInlineNextState(ctx context.Context, current store
 		ParentID:   "root",
 		ParentPath: o.baseline,
 	}
-	ns.DominantBound, ns.PhysicalRooflinePct, ns.SaturatedBuckets = classifySubmissionBottleneck(current.ResultJSON)
+	ns.DominantBound, ns.PhysicalRooflinePct, ns.SaturatedBuckets = ClassifySubmissionBottleneck(current.ResultJSON)
 	root := arch.byID["root"]
 	best := arch.Best()
 	if best != nil && best.ID != "" && best.ID != "root" {

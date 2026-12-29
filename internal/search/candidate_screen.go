@@ -239,7 +239,7 @@ func (r *optimizeRun) scoreCandidate(ctx context.Context, c *candidateEval) {
 // publishEvidence captures per-case verdicts, optional profiling, and bottleneck-alignment telemetry.
 func (r *optimizeRun) publishEvidence(ctx context.Context, c *candidateEval) {
 	if len(c.rep.Verdicts) > 0 {
-		_ = r.describeVerdicts(ctx, c)
+		r.describeVerdicts(ctx, c)
 	}
 	if c.rep.ResourceDiff != nil {
 		bn := c.fam + " " + r.cfg.ProfileSummary
@@ -253,7 +253,7 @@ func (r *optimizeRun) publishEvidence(ctx context.Context, c *candidateEval) {
 	}
 }
 
-func (r *optimizeRun) describeVerdicts(ctx context.Context, c *candidateEval) string {
+func (r *optimizeRun) describeVerdicts(ctx context.Context, c *candidateEval) {
 	line := fmt.Sprintf("%s (%s): total %+.2f%%", c.id, c.verdict, -c.gainPct)
 	for _, v := range c.rep.Verdicts {
 		if v.MeanReductionPct != nil {
@@ -297,5 +297,4 @@ func (r *optimizeRun) describeVerdicts(ctx context.Context, c *candidateEval) st
 	r.mu.Lock()
 	r.lastCandidateEvidence = line
 	r.mu.Unlock()
-	return line
 }

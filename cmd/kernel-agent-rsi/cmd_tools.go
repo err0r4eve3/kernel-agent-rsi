@@ -64,31 +64,31 @@ func cmdProfile(args []string) error {
 	if *archSpec == "" && hasCamp {
 		campArch = cctx.scope.ArchSpec
 	}
+	runCfg := profiler.RunConfig{
+		Backend:     *backend,
+		ProfilerBin: *profilerBin,
+		ParseFile:   *parseFile,
+		ArchSpec:    campArch,
+		Command:     fs.Args(),
+		CustomCmd:   customCmd,
+		ConfigPath:  *configPath,
+		Metrics:     *metrics,
+		KernelName:  *kernelName,
+		TimeoutSec:  *timeoutSec,
+		MemoryStore: st,
+		Verifier:    c,
+	}
 	if strings.EqualFold(strings.TrimSpace(*backend), "auto") {
-		arch := campArch
 		if *archSpec != "" {
-			var aerr error
-			arch, aerr = profiler.LoadArchSpec(*archSpec)
+			arch, aerr := profiler.LoadArchSpec(*archSpec)
 			if aerr != nil {
 				observeCLIError(cctx, hasCamp, "profile_analyze", aerr)
 				return aerr
 			}
+			runCfg.ArchSpec = arch
 		}
 		res := profiler.RunCascade(profiler.CascadeConfig{
-			Base: profiler.RunConfig{
-				Backend:     *backend,
-				ProfilerBin: *profilerBin,
-				ParseFile:   *parseFile,
-				ArchSpec:    arch,
-				Command:     fs.Args(),
-				CustomCmd:   customCmd,
-				ConfigPath:  *configPath,
-				Metrics:     *metrics,
-				KernelName:  *kernelName,
-				TimeoutSec:  *timeoutSec,
-				MemoryStore: st,
-				Verifier:    c,
-			},
+			Base:            runCfg,
 			ExplicitBackend: "auto",
 			CacheDir:        *cacheDir,
 			SearchRoots:     fs.Args(),
@@ -97,21 +97,8 @@ func cmdProfile(args []string) error {
 		return printJSON(res)
 	}
 
-	rep, err := profiler.Run(profiler.RunConfig{
-		Backend:      *backend,
-		ProfilerBin:  *profilerBin,
-		ParseFile:    *parseFile,
-		ArchSpec:     campArch,
-		ArchSpecPath: *archSpec,
-		Command:      fs.Args(),
-		CustomCmd:    customCmd,
-		ConfigPath:   *configPath,
-		Metrics:      *metrics,
-		KernelName:   *kernelName,
-		TimeoutSec:   *timeoutSec,
-		MemoryStore:  st,
-		Verifier:     c,
-	})
+	runCfg.ArchSpecPath = *archSpec
+	rep, err := profiler.Run(runCfg)
 	if err != nil {
 		observeCLIError(cctx, hasCamp, "profile_analyze", err)
 		return err

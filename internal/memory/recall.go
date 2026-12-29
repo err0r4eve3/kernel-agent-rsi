@@ -310,7 +310,7 @@ func (s *Store) RecallWithOptions(query string, opts RecallOptions) ([]RecallHit
 	if err != nil {
 		return nil, err
 	}
-	old := supersededIDs(eps)
+	old := SupersededIDs(eps)
 	epMap := make(map[string]Episode, len(eps))
 	for _, ep := range eps {
 		epMap[ep.ID] = ep
@@ -418,7 +418,7 @@ func (s *Store) ReadItem(id string, lineOffset, maxLines int, opts RecallOptions
 	if err != nil {
 		return MemoryReadResult{}, err
 	}
-	old := supersededIDs(eps)
+	old := SupersededIDs(eps)
 	epMap := make(map[string]Episode, len(eps))
 	for _, ep := range eps {
 		epMap[ep.ID] = ep
@@ -439,9 +439,9 @@ func (s *Store) ReadItem(id string, lineOffset, maxLines int, opts RecallOptions
 	if !wantEpOnly {
 		noteName := cleanID
 		if !strings.HasSuffix(noteName, ".md") {
-			noteName = safeID(noteName) + ".md"
+			noteName = SafeID(noteName) + ".md"
 		} else {
-			noteName = safeID(strings.TrimSuffix(noteName, ".md")) + ".md"
+			noteName = SafeID(strings.TrimSuffix(noteName, ".md")) + ".md"
 		}
 		notePath := filepath.Join(s.notesDir(), noteName)
 		if b, rerr := os.ReadFile(notePath); rerr == nil {
@@ -717,7 +717,7 @@ func (s *Store) rankedActiveNotes(opts RecallOptions, checkScope bool) ([]ranked
 	if err != nil {
 		return nil, err
 	}
-	old := supersededIDs(eps)
+	old := SupersededIDs(eps)
 	epMap := make(map[string]Episode, len(eps))
 	for _, ep := range eps {
 		epMap[ep.ID] = ep

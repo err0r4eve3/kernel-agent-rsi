@@ -67,12 +67,7 @@ func findProtectedMarkerSpans(src, begin, end string) []byteSpan {
 		}
 		s := off + i
 		// Extend backward to start of marker line when marker is on a comment line.
-		lineStart := s
-		if nl := strings.LastIndexByte(src[:s], '\n'); nl >= 0 {
-			lineStart = nl + 1
-		} else {
-			lineStart = 0
-		}
+		lineStart := strings.LastIndexByte(src[:s], '\n') + 1
 		j := strings.Index(src[s:], end)
 		if j < 0 {
 			out = append(out, byteSpan{lineStart, len(src)})
@@ -119,8 +114,6 @@ func lineIsProtected(lines []string, lineIdx int) bool {
 	return false
 }
 
-// canInsertOutsideEditable returns false when KARSI-EDITABLE markers exist, because
-// CheckProtected forbids any byte change outside those markers.
 func hasEditableMarkers(src string) bool {
 	return strings.Contains(src, markerEditableBegin) && strings.Contains(src, markerEditableEnd)
 }
@@ -369,8 +362,7 @@ func autofixMissingHeadersAndGuards(src string, opts AutofixOptions, diag string
 		strings.Contains(diagLower, "unknown type") ||
 		strings.Contains(diagLower, "not a member of") ||
 		strings.Contains(diagLower, "implicit declaration") ||
-		strings.Contains(diagLower, "incomplete type") ||
-		strings.Contains(diagLower, "was not declared")
+		strings.Contains(diagLower, "incomplete type")
 
 	var neededHeaders []string
 	seenHeader := make(map[string]bool)

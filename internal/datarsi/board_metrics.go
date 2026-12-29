@@ -380,9 +380,6 @@ func classifyCampaignStatus(cb CampaignBoard, audit CampaignTrajectoryAudit, tot
 	if audit.Funnel.AgentStallAlert || cb.OpenFrictions > 0 {
 		return BoardStatusStall
 	}
-	if cb.ConfirmStatus == "CONFIRMED" {
-		return BoardStatusConfirmed
-	}
 	return BoardStatusDone
 }
 

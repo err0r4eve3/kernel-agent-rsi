@@ -101,24 +101,24 @@ func (d *DB) ListProbeEvents(ctx context.Context, kind string, limit int) ([]Pro
 	if len(cols) == 0 || cols["submission_id"] {
 		sExpr = "submission_id"
 	}
-	var (
-		rows *sql.Rows
-		err  error
-	)
-	if strings.TrimSpace(kind) != "" {
-		rows, err = d.sql.QueryContext(ctx, fmt.Sprintf(`
-SELECT id, %s, %s, probe_id, kind, status, coverage, metrics_json, reasons_json, artifact_ref, duration_ms, created_at
-FROM probe_events WHERE kind = ? ORDER BY id DESC LIMIT ?`, cExpr, sExpr), strings.TrimSpace(kind), limit)
-	} else {
-		rows, err = d.sql.QueryContext(ctx, fmt.Sprintf(`
-SELECT id, %s, %s, probe_id, kind, status, coverage, metrics_json, reasons_json, artifact_ref, duration_ms, created_at
-FROM probe_events ORDER BY id DESC LIMIT ?`, cExpr, sExpr), limit)
+	where := ""
+	args := []any{}
+	if k := strings.TrimSpace(kind); k != "" {
+		where = "WHERE kind = ? "
+		args = append(args, k)
 	}
+	args = append(args, limit)
+	rows, err := d.sql.QueryContext(ctx, fmt.Sprintf(`
+SELECT id, %s, %s, probe_id, kind, status, coverage, metrics_json, reasons_json, artifact_ref, duration_ms, created_at
+FROM probe_events %sORDER BY id DESC LIMIT ?`, cExpr, sExpr, where), args...)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	return scanProbeEvents(rows)
+}
 
+func scanProbeEvents(rows *sql.Rows) ([]ProbeEvent, error) {
+	defer rows.Close()
 	var out []ProbeEvent
 	for rows.Next() {
 		var ev ProbeEvent
@@ -256,19 +256,16 @@ func (d *DB) ListSchedulerJobs(ctx context.Context, campaignID string, limit int
 	if limit <= 0 {
 		limit = 50
 	}
-	var (
-		rows *sql.Rows
-		err  error
-	)
-	if strings.TrimSpace(campaignID) != "" {
-		rows, err = d.sql.QueryContext(ctx, `
-SELECT job_id, campaign_id, kind, slot, state, preflight_status, error_text, duration_ms, created_at, updated_at
-FROM scheduler_jobs WHERE campaign_id = ? ORDER BY updated_at DESC, job_id DESC LIMIT ?`, strings.TrimSpace(campaignID), limit)
-	} else {
-		rows, err = d.sql.QueryContext(ctx, `
-SELECT job_id, campaign_id, kind, slot, state, preflight_status, error_text, duration_ms, created_at, updated_at
-FROM scheduler_jobs ORDER BY updated_at DESC, job_id DESC LIMIT ?`, limit)
+	where := ""
+	args := []any{}
+	if cid := strings.TrimSpace(campaignID); cid != "" {
+		where = "WHERE campaign_id = ? "
+		args = append(args, cid)
 	}
+	args = append(args, limit)
+	rows, err := d.sql.QueryContext(ctx, `
+SELECT job_id, campaign_id, kind, slot, state, preflight_status, error_text, duration_ms, created_at, updated_at
+FROM scheduler_jobs `+where+`ORDER BY updated_at DESC, job_id DESC LIMIT ?`, args...)
 	if err != nil {
 		return nil, err
 	}

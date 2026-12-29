@@ -9,10 +9,6 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 )
 
-func lockFile(ctx context.Context, path string) (func(), error) {
-	return proc.LockFile(ctx, path)
-}
-
 // HeldEnv tells child processes which devices are already locked on their behalf.
 func HeldEnv(ctx context.Context) []string {
 	return proc.HeldSlotsEnv(ctx)

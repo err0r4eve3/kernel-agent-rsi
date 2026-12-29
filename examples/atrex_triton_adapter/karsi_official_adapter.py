@@ -886,11 +886,10 @@ def _corner_specs_for_operator(op_name: str, device: str):
             return {"a": aq, "b": bq, "a_scales": asc, "b_scales": bsc}
         corners.append(("unaligned_m19_n256_k256_g128", {"group_n": 128, "group_k": 128}, _mk_bsmm_odd, ("aten::bmm",)))
     elif op_name == "fp8_blockscale_fused_moe":
-        def _mk_fp8_fmoe_unrouted():
-            torch.manual_seed(20261247)
+        def _mk_fp8_fmoe(seed, T, H, I, E, K, make_topk_ids):
+            torch.manual_seed(seed)
             dt = torch.float8_e4m3fnuz
             fmax = torch.finfo(dt).max
-            T, H, I, E, K = 5, 256, 128, 16, 2
             h_bf = torch.randn(T, H, dtype=torch.bfloat16, device=device) * 0.03
             hb = h_bf.float().view(T, H // 128, 128)
             hs = hb.abs().amax(dim=-1, keepdim=True).clamp(min=1e-12) / fmax
@@ -903,55 +902,31 @@ def _corner_specs_for_operator(op_name: str, device: str):
             w2b = w2f.view(E, H // 128, 128, I // 128, 128)
             w2s = w2b.abs().amax(dim=(2, 4), keepdim=True).clamp(min=1e-12) / fmax
             w2q = (w2b / w2s).clamp(-fmax, fmax).to(dt).view(E, H, I)
+            ti = make_topk_ids(T, E, K)
+            tw = torch.softmax(torch.randn(T, K, device=device), dim=-1).to(torch.float32)
+            return {
+                "hidden_states": hq,
+                "w1": w1q,
+                "w2": w2q,
+                "topk_weights": tw,
+                "topk_ids": ti,
+                "a_scale": hs.squeeze(-1).to(torch.float32),
+                "fc1_scale": w1s.squeeze(2).squeeze(-1).to(torch.float32),
+                "fc2_scale": w2s.squeeze(2).squeeze(-1).to(torch.float32),
+            }
+
+        def _mk_unrouted_ids(T, E, K):
             logits = torch.rand(T, E, device=device)
             logits[:, 0] = -1e9
             logits[:, 7] = -1e9
-            ti = torch.topk(logits, K, dim=1).indices.to(torch.int32)
-            tw = torch.softmax(torch.randn(T, K, device=device), dim=-1).to(torch.float32)
-            return {
-                "hidden_states": hq,
-                "w1": w1q,
-                "w2": w2q,
-                "topk_weights": tw,
-                "topk_ids": ti,
-                "a_scale": hs.squeeze(-1).to(torch.float32),
-                "fc1_scale": w1s.squeeze(2).squeeze(-1).to(torch.float32),
-                "fc2_scale": w2s.squeeze(2).squeeze(-1).to(torch.float32),
-            }
-        corners.append(("unrouted_experts_T5_E16_I128", {"num_experts": 16, "intermediate_size": 128, "top_k": 2}, _mk_fp8_fmoe_unrouted, ()))
+            return torch.topk(logits, K, dim=1).indices.to(torch.int32)
 
-        def _mk_fp8_fmoe_zipf():
-            torch.manual_seed(20261265)
-            dt = torch.float8_e4m3fnuz
-            fmax = torch.finfo(dt).max
-            T, H, I, E, K = 32, 256, 128, 32, 4
-            h_bf = torch.randn(T, H, dtype=torch.bfloat16, device=device) * 0.03
-            hb = h_bf.float().view(T, H // 128, 128)
-            hs = hb.abs().amax(dim=-1, keepdim=True).clamp(min=1e-12) / fmax
-            hq = (hb / hs).clamp(-fmax, fmax).to(dt).view(T, H)
-            w1f = torch.randn(E, 2 * I, H, dtype=torch.float32, device=device)
-            w1b = w1f.view(E, (2 * I) // 128, 128, H // 128, 128)
-            w1s = w1b.abs().amax(dim=(2, 4), keepdim=True).clamp(min=1e-12) / fmax
-            w1q = (w1b / w1s).clamp(-fmax, fmax).to(dt).view(E, 2 * I, H)
-            w2f = torch.randn(E, H, I, dtype=torch.float32, device=device)
-            w2b = w2f.view(E, H // 128, 128, I // 128, 128)
-            w2s = w2b.abs().amax(dim=(2, 4), keepdim=True).clamp(min=1e-12) / fmax
-            w2q = (w2b / w2s).clamp(-fmax, fmax).to(dt).view(E, H, I)
+        def _mk_zipf_ids(T, E, K):
             rows = build_zipfian_topk_ids(T, E, K, alpha=1.30, seed=20261265, empty_expert_fraction=0.25)
-            ti = torch.tensor(rows, dtype=torch.int32, device=device)
-            tw = torch.softmax(torch.randn(T, K, device=device), dim=-1).to(torch.float32)
-            return {
-                "hidden_states": hq,
-                "w1": w1q,
-                "w2": w2q,
-                "topk_weights": tw,
-                "topk_ids": ti,
-                "a_scale": hs.squeeze(-1).to(torch.float32),
-                "fc1_scale": w1s.squeeze(2).squeeze(-1).to(torch.float32),
-                "fc2_scale": w2s.squeeze(2).squeeze(-1).to(torch.float32),
-            }
+            return torch.tensor(rows, dtype=torch.int32, device=device)
 
-        corners.append(("zipf_a1p30_hot_empty_e32", {"num_experts": 32, "intermediate_size": 128, "top_k": 4}, _mk_fp8_fmoe_zipf, ()))
+        corners.append(("unrouted_experts_T5_E16_I128", {"num_experts": 16, "intermediate_size": 128, "top_k": 2}, lambda: _mk_fp8_fmoe(20261247, 5, 256, 128, 16, 2, _mk_unrouted_ids), ()))
+        corners.append(("zipf_a1p30_hot_empty_e32", {"num_experts": 32, "intermediate_size": 128, "top_k": 4}, lambda: _mk_fp8_fmoe(20261265, 32, 256, 128, 32, 4, _mk_zipf_ids), ()))
     elif op_name == "glm53_prefill_dense" and hasattr(torch, "float8_e4m3fn"):
         def _mk_glm53_unaligned():
             torch.manual_seed(20261250)
@@ -1244,7 +1219,6 @@ def main(argv=None):
     _EVENT = torch.cuda.Event
     _RECORD = torch.cuda.Event.record
     _ELAPSED = torch.cuda.Event.elapsed_time
-    _EV_SYNC = torch.cuda.Event.synchronize
     _SYNC = torch.cuda.synchronize
     DEVICE = "cuda"
 
@@ -1419,27 +1393,9 @@ def main(argv=None):
         return sid, init_kw, inputs_a
 
     def build_inputs(prob, case, seed, workload_profile=None, zipf_alpha=None):
-        prof = workload_profile or args.workload_profile
-        alpha = float(args.zipf_alpha if zipf_alpha is None else zipf_alpha)
-        sid = _sid_for_case(prob, case)
-        spec = prob["shapes"][sid]
-        init_kw = spec.get("init_kwargs") or {}
-        inp_kw = spec.get("input_kwargs") or {}
-        try:
-            torch.manual_seed(seed)
-            torch.cuda.manual_seed_all(seed)
-            inputs_a = prob["make_inputs"](**inp_kw)
-            _apply_official_skew_override(prob, init_kw, inputs_a, seed, profile=prof, alpha=alpha)
-            qb = int(os.environ.get("KARSI_QUERY_B_SEED_OFFSET", "7919"))
-            torch.manual_seed(seed + qb)
-            torch.cuda.manual_seed_all(seed + qb)
-            inputs_b = prob["make_inputs"](**inp_kw)
-            _apply_official_skew_override(prob, init_kw, inputs_b, seed + qb, profile=prof, alpha=alpha)
-        except Exception as exc:
-            is_oom, _, oom_msg = classify_oom_exc(exc, "inputs")
-            if is_oom:
-                die(oom_msg)
-            raise
+        sid, init_kw, inputs_a = build_single_input(prob, case, seed, workload_profile, zipf_alpha)
+        qb = int(os.environ.get("KARSI_QUERY_B_SEED_OFFSET", "7919"))
+        _, _, inputs_b = build_single_input(prob, case, seed + qb, workload_profile, zipf_alpha)
         return sid, init_kw, inputs_a, inputs_b
 
     def load_candidate_mod(path):
@@ -1638,8 +1594,8 @@ def main(argv=None):
         _ref_alias_cache[key] = allowed
         return allowed
 
-    def cmd_reference(prob):
-        _, init_kw, inputs_a, inputs_b = build_inputs(prob, args.case, args.seed)
+    def _build_reference_doc(prob, case, seed):
+        _, init_kw, inputs_a, inputs_b = build_inputs(prob, case, seed)
         ref_m = prob["ref_cls"](**init_kw).eval()
         try:
             with torch.no_grad():
@@ -1656,7 +1612,10 @@ def main(argv=None):
             if is_oom:
                 die(oom_msg)
             raise
-        torch.save({"A": outs_a, "B": outs_b, "allowed_alias_a": allowed_a, "allowed_alias_b": allowed_b}, args.out)
+        return {"A": outs_a, "B": outs_b, "allowed_alias_a": allowed_a, "allowed_alias_b": allowed_b}
+
+    def cmd_reference(prob):
+        torch.save(_build_reference_doc(prob, args.case, args.seed), args.out)
 
     def cmd_reference_multi(prob):
         cases = case_list()
@@ -1669,27 +1628,9 @@ def main(argv=None):
             out_path = os.path.join(args.ref_dir, f"ref_case_{case}_{args.mode}_seed_{c_seed}{psuf}.bin")
             if os.path.exists(out_path) and os.path.getsize(out_path) > 0:
                 continue
-            _, init_kw, inputs_a, inputs_b = build_inputs(prob, case, c_seed)
-            ref_m = prob["ref_cls"](**init_kw).eval()
-            try:
-                with torch.no_grad():
-                    raw_a = as_tuple(ref_m(**inputs_a))
-                    allowed_a = sorted(detect_overlapping_output_indices(raw_a, inputs_a))
-                    outs_a = [t.detach().cpu() for t in raw_a]
-                    del raw_a
-                    raw_b = as_tuple(ref_m(**inputs_b))
-                    allowed_b = sorted(detect_overlapping_output_indices(raw_b, inputs_b))
-                    outs_b = [t.detach().cpu() for t in raw_b]
-                    del raw_b
-            except Exception as exc:
-                is_oom, _, oom_msg = classify_oom_exc(exc, "reference")
-                if is_oom:
-                    die(oom_msg)
-                raise
             tmp_path = f"{out_path}.{os.getpid()}.tmp"
-            torch.save({"A": outs_a, "B": outs_b, "allowed_alias_a": allowed_a, "allowed_alias_b": allowed_b}, tmp_path)
+            torch.save(_build_reference_doc(prob, case, c_seed), tmp_path)
             os.replace(tmp_path, out_path)
-            del inputs_a, inputs_b
 
     def _check_one(prob, mod, case, seed, ref, oracle_path):
         _, init_kw, inputs_a, inputs_b = build_inputs(prob, case, seed)
@@ -1963,15 +1904,6 @@ def main(argv=None):
         replay_out_cpu_bytes = [0]
         max_replay_out_cpu_bytes = 8192 * 1024 * 1024
 
-        def _tensors_nbytes(obj) -> int:
-            if torch.is_tensor(obj):
-                return int(obj.numel() * obj.element_size())
-            if isinstance(obj, dict):
-                return sum(_tensors_nbytes(v) for v in obj.values())
-            if isinstance(obj, (list, tuple)):
-                return sum(_tensors_nbytes(v) for v in obj)
-            return 0
-
         def _case_cache_key(case, seed_val, prof, alpha):
             return (case, seed_val, prof, float(alpha)) if prof != "standard" else (case, seed_val)
 
@@ -1986,7 +1918,7 @@ def main(argv=None):
                 iw, chk, eb = warm_cache[key]
                 return iw, chk, eb, False
             _, _, inputs_warm = build_single_input(prob, case, w_seed, workload_profile=prof, zipf_alpha=alpha)
-            entry_bytes = _tensors_nbytes(inputs_warm)
+            entry_bytes = _estimate_tensor_bytes(inputs_warm)
             chk = {k: checksum(v) for k, v in inputs_warm.items() if torch.is_tensor(v)}
             if entry_bytes > max_warm_bytes:
                 return inputs_warm, chk, entry_bytes, True
@@ -2020,13 +1952,13 @@ def main(argv=None):
                     return out
 
                 want_rep, _ = load_or_cache_replay_outputs(args.problem_dir, case, rep_seed, _compute_resident_replay, profile_suffix=profile_ref_suffix(prof, alpha))
-                out_cpu_b = _tensors_nbytes(want_rep)
+                out_cpu_b = _estimate_tensor_bytes(want_rep)
                 while len(replay_out_cpu_cache) >= 1 and (replay_out_cpu_bytes[0] + out_cpu_b > max_replay_out_cpu_bytes):
                     _, (_, old_cb) = replay_out_cpu_cache.popitem(last=False)
                     replay_out_cpu_bytes[0] = max(0, replay_out_cpu_bytes[0] - old_cb)
                 replay_out_cpu_cache[key] = (want_rep, out_cpu_b)
                 replay_out_cpu_bytes[0] += out_cpu_b
-            entry_bytes = _tensors_nbytes(rep_inputs)
+            entry_bytes = _estimate_tensor_bytes(rep_inputs)
             rep_chk = {k: checksum(v) for k, v in rep_inputs.items() if torch.is_tensor(v)}
             if entry_bytes > max_replay_bytes:
                 return rep_inputs, want_rep, rep_chk, True
@@ -2047,7 +1979,7 @@ def main(argv=None):
                 case_io, _ = data_cache[key]
             else:
                 case_io = build_inputs(prob, case, seed, workload_profile=prof, zipf_alpha=alpha)
-                entry_b = _tensors_nbytes(case_io[2]) + _tensors_nbytes(case_io[3])
+                entry_b = _estimate_tensor_bytes(case_io[2]) + _estimate_tensor_bytes(case_io[3])
                 evicted = False
                 while len(data_cache) >= 1 and (data_bytes[0] + entry_b > max_data_bytes):
                     _, (_, old_b) = data_cache.popitem(last=False)
@@ -2066,7 +1998,7 @@ def main(argv=None):
                     except Exception:
                         pass
                 _, init_kw, ia, ib = case_io
-                if (_tensors_nbytes(ia) + _tensors_nbytes(ib)) >= (512 << 20):
+                if (_estimate_tensor_bytes(ia) + _estimate_tensor_bytes(ib)) >= (512 << 20):
                     warm_cache.clear()
                     warm_bytes[0] = 0
                     replay_cache.clear()
@@ -2112,7 +2044,7 @@ def main(argv=None):
                     with torch.no_grad():
                         sample_outs = as_tuple(fn(**ia))
                         _SYNC()
-                        full_io_bytes = _tensors_nbytes(ia) + _tensors_nbytes(sample_outs)
+                        full_io_bytes = _estimate_tensor_bytes(ia) + _estimate_tensor_bytes(sample_outs)
                         del sample_outs
                         event_pairs = [(_EVENT(enable_timing=True), _EVENT(enable_timing=True)) for _ in range(15)]
                         for e0, e1 in event_pairs:
@@ -2249,7 +2181,7 @@ def main(argv=None):
                                 errors.extend(compare_output_list(f"case{case}[B]", ob, ref["B"], prob["atol"], prob["rtol"]))
                                 eb_s, gb_s, inf_bad_b = sample_oracle_outputs(ref["B"], ob)
                             del ob
-                            if (_tensors_nbytes(ia) + _tensors_nbytes(ib)) >= (256 << 20):
+                            if (_estimate_tensor_bytes(ia) + _estimate_tensor_bytes(ib)) >= (256 << 20):
                                 torch.cuda.empty_cache()
                     except Exception as exc:
                         res_cache.evict_on_mutation(
@@ -2353,7 +2285,7 @@ def main(argv=None):
                 if flush_buf[0] is None or flush_buf[1] != need:
                     flush_buf[0] = alloc_clean_l2_flush(max(flush_bytes, 4096), device=DEVICE, torch_mod=torch)
                     flush_buf[1] = need
-                heavy_case = (_tensors_nbytes(ia) + _tensors_nbytes(ib)) >= (256 << 20)
+                heavy_case = (_estimate_tensor_bytes(ia) + _estimate_tensor_bytes(ib)) >= (256 << 20)
                 if heavy_case:
                     torch.cuda.empty_cache()
                 times, rep_errs, wall_med = _bench_one(

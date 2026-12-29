@@ -79,9 +79,6 @@ type LintAndRSITopology struct {
 func DescribeTopology(root, kbDir, hwDir string) StorageTopology {
 	r := ResolveRoot(root)
 	rsiDir := RSIDir(r)
-	if strings.TrimSpace(kbDir) == "" {
-		kbDir = "kb"
-	}
 	return StorageTopology{
 		RuntimeRoot: r,
 		Records: RecordsTopology{
@@ -281,7 +278,7 @@ func KBEvidencePath(kbDir string) string {
 // PublicHardwarePoliciesDir derives the canonical hardware/policies directory from a public hardware/profiles dir.
 func PublicHardwarePoliciesDir(hwProfilesDir string) string {
 	clean := filepath.Clean(strings.TrimSpace(hwProfilesDir))
-	if clean == "" || clean == "." {
+	if clean == "." {
 		return filepath.Join("hardware", "policies")
 	}
 	if filepath.Base(clean) == "profiles" {

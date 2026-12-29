@@ -1,25 +1,12 @@
 package memory
 
 import (
-	"path/filepath"
 	"strings"
 	"testing"
-
-	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
 func TestScopeConstantsAndConditionalReopen(t *testing.T) {
-	c, err := verify.NewClient("")
-	if err != nil {
-		t.Fatalf("verify.NewClient: %v", err)
-	}
-	defer c.Close()
-
-	st, err := Open(filepath.Join(t.TempDir(), "mem"), c)
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
-	defer st.Close()
+	st := openTestMemoryStore(t)
 
 	parentSrc := `
 #define BLOCK_M 64
@@ -87,16 +74,7 @@ func TestScopeConstantsAndConditionalReopen(t *testing.T) {
 }
 
 func TestClosedIndexBlobRecoveryManyConstantsAndIsolation(t *testing.T) {
-	c, err := verify.NewClient("")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer c.Close()
-	st, err := Open(filepath.Join(t.TempDir(), "mem"), c)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer st.Close()
+	st := openTestMemoryStore(t)
 
 	// Legacy episode without MetaHeldFixed must recover constants from BlobControlSrc ("control.src").
 	// Include >12 constants so STAGES (sorted past index 12) is not truncated.

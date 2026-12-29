@@ -426,28 +426,9 @@ func (d *DB) ReserveSubmission(ctx context.Context, s Submission) (out Submissio
 		s.State = SubmissionQueued
 		s.CreatedAt = nowUTC()
 		s.ResultJSON = "{}"
-		quotaExemptInt := 0
-		if s.QuotaExempt {
-			quotaExemptInt = 1
-		}
-		evJSON := "[]"
-		if len(s.EvidenceRefs) > 0 {
-			if b, merr := json.Marshal(s.EvidenceRefs); merr == nil {
-				evJSON = string(b)
-			}
-		}
-		cpJSON := "[]"
-		if len(s.ConstituentParents) > 0 {
-			if b, merr := json.Marshal(s.ConstituentParents); merr == nil {
-				cpJSON = string(b)
-			}
-		}
-		injJSON := "[]"
-		if len(s.InjectedContext) > 0 {
-			if b, merr := json.Marshal(s.InjectedContext); merr == nil {
-				injJSON = string(b)
-			}
-		}
+		evJSON := marshalJSONArray(s.EvidenceRefs)
+		cpJSON := marshalJSONArray(s.ConstituentParents)
+		injJSON := marshalJSONArray(s.InjectedContext)
 		_, err = conn.ExecContext(ctx, `
 			INSERT INTO campaign_submissions (id, campaign_id, seq, dedup_key, attempt, purpose, parent_id, parent_sha256,
 				source_sha256, source_ext, family, hypothesis, evidence_refs_json, constituent_parents_json, pruned_source_sha256,
@@ -455,7 +436,7 @@ func (d *DB) ReserveSubmission(ctx context.Context, s Submission) (out Submissio
 			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			s.ID, s.CampaignID, s.Seq, s.DedupKey, s.Attempt, s.Purpose, s.ParentID, s.ParentSHA256,
 			s.SourceSHA256, s.SourceExt, s.Family, s.Hypothesis, evJSON, cpJSON, s.PrunedSourceSHA256,
-			injJSON, s.CasesJSON, s.State, quotaExemptInt, s.ExemptReason, s.CreatedAt)
+			injJSON, s.CasesJSON, s.State, boolToInt(s.QuotaExempt), s.ExemptReason, s.CreatedAt)
 		out, created = s, err == nil
 		return err
 	})
@@ -562,6 +543,29 @@ func (d *DB) submissionSelectCols(ctx context.Context) string {
 	return formatSubmissionCols(queryTableHasCols(ctx, d.sql))
 }
 
+func marshalJSONArray[T any](items []T) string {
+	if len(items) == 0 {
+		return "[]"
+	}
+	if b, err := json.Marshal(items); err == nil {
+		return string(b)
+	}
+	return "[]"
+}
+
+func scanSubmissions(rows *sql.Rows) ([]Submission, error) {
+	defer rows.Close()
+	var out []Submission
+	for rows.Next() {
+		s, err := scanSubmission(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, s)
+	}
+	return out, rows.Err()
+}
+
 // ListCampaignIDs lists all campaign IDs present in campaigns or campaign_submissions in chronological order.
 func (d *DB) ListCampaignIDs(ctx context.Context) ([]string, error) {
 	rows, err := d.sql.QueryContext(ctx, `SELECT id FROM campaigns ORDER BY created_at ASC, id ASC`)
@@ -569,15 +573,13 @@ func (d *DB) ListCampaignIDs(ctx context.Context) ([]string, error) {
 		return nil, err
 	}
 	defer rows.Close()
-	seen := make(map[string]bool)
 	var out []string
 	for rows.Next() {
 		var id string
 		if err := rows.Scan(&id); err != nil {
 			return nil, err
 		}
-		if id != "" && !seen[id] {
-			seen[id] = true
+		if id != "" {
 			out = append(out, id)
 		}
 	}
@@ -594,8 +596,7 @@ func (d *DB) ListCampaignIDs(ctx context.Context) ([]string, error) {
 	defer srows.Close()
 	for srows.Next() {
 		var id string
-		if err := srows.Scan(&id); err == nil && id != "" && !seen[id] {
-			seen[id] = true
+		if err := srows.Scan(&id); err == nil && id != "" {
 			out = append(out, id)
 		}
 	}
@@ -612,16 +613,7 @@ func (d *DB) ListSubmissions(ctx context.Context, campaignID, state string) ([]S
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var out []Submission
-	for rows.Next() {
-		s, err := scanSubmission(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, s)
-	}
-	return out, rows.Err()
+	return scanSubmissions(rows)
 }
 
 // ListQueuedByPriority returns queued submissions for campaignID ordered by the same decision
@@ -635,16 +627,7 @@ func (d *DB) ListQueuedByPriority(ctx context.Context, campaignID string) ([]Sub
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var out []Submission
-	for rows.Next() {
-		s, err := scanSubmission(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, s)
-	}
-	return out, rows.Err()
+	return scanSubmissions(rows)
 }
 
 // ActiveCampaigns lists the externally driven campaigns that still accept work, newest first.

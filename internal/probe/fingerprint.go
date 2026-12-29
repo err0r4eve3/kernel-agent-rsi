@@ -323,8 +323,6 @@ func probeGPUIdentity(ctx context.Context, backend string, deviceIdx int, timeou
 func probeCompilerVersion(ctx context.Context, backend string, timeout time.Duration) (string, string) {
 	var candidates [][]string
 	switch backend {
-	case "maca":
-		candidates = [][]string{{"mxcc", "--version"}, {"/opt/maca/mxgpu_llvm/bin/mxcc", "--version"}, {"nvcc", "--version"}, {"hipcc", "--version"}}
 	case "cuda":
 		candidates = [][]string{{"nvcc", "--version"}}
 	case "rocm":

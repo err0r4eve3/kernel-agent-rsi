@@ -579,15 +579,7 @@ func (c *Client) CalibrateCRC(losses [][]float64, alpha float64, useMix bool, se
 }
 
 func (c *Client) ByteFloor(measuredUs float64, requiredBytes uint64, bandwidthGbps, launchUs, tolerance float64) (ByteFloorResult, error) {
-	var out ByteFloorResult
-	err := c.Call("byte_floor", map[string]any{
-		"measured_us":         measuredUs,
-		"required_bytes":      requiredBytes,
-		"copy_bandwidth_gbps": bandwidthGbps,
-		"launch_floor_us":     launchUs,
-		"tolerance":           tolerance,
-	}, &out)
-	return out, err
+	return c.ByteFloorDirectional(measuredUs, requiredBytes, nil, nil, bandwidthGbps, 0, 0, launchUs, tolerance)
 }
 
 func (c *Client) ByteFloorDirectional(measuredUs float64, requiredBytes uint64, readBytes, writeBytes *uint64, copyBwGbps, readBwGbps, writeBwGbps, launchUs, tolerance float64) (ByteFloorResult, error) {
@@ -616,16 +608,7 @@ func (c *Client) ByteFloorDirectional(measuredUs float64, requiredBytes uint64, 
 }
 
 func (c *Client) Roofline(measuredUs, flops, bytesVal, peakGflops, bandwidthGbps, launchUs float64) (RooflineResult, error) {
-	var out RooflineResult
-	err := c.Call("roofline", map[string]any{
-		"measured_us":    measuredUs,
-		"flops":          flops,
-		"bytes":          bytesVal,
-		"peak_gflops":    peakGflops,
-		"bandwidth_gbps": bandwidthGbps,
-		"launch_us":      launchUs,
-	}, &out)
-	return out, err
+	return c.RooflineDirectional(measuredUs, flops, bytesVal, nil, nil, peakGflops, bandwidthGbps, 0, 0, launchUs)
 }
 
 func (c *Client) RooflineDirectional(measuredUs, flops, bytesVal float64, readBytes, writeBytes *float64, peakGflops, copyBwGbps, readBwGbps, writeBwGbps, launchUs float64) (RooflineResult, error) {
@@ -852,20 +835,6 @@ func (c *Client) AnalyzeProfile(req ProfileAnalyzeRequest) (ProfileAnalysisRepor
 	if req.Kernels == nil {
 		req.Kernels = []ProfileKernelInput{}
 	}
-	for i := range req.Kernels {
-		if req.Kernels[i].StallTop == nil {
-			req.Kernels[i].StallTop = []StallSample{}
-		}
-		if req.Kernels[i].RawMetrics == nil {
-			req.Kernels[i].RawMetrics = map[string]float64{}
-		}
-	}
-	if req.CollectorMissingDimensions == nil {
-		req.CollectorMissingDimensions = []string{}
-	}
-	if req.CollectorWarnings == nil {
-		req.CollectorWarnings = []string{}
-	}
 	var out ProfileAnalysisReport
 	err := c.Call("analyze_profile", req, &out)
 	return out, err
@@ -1047,23 +1016,10 @@ func PhysicsSpecFromAttentionWorkload(spec AttentionWorkloadSpec) (CasePhysicsSp
 	op := strings.ToLower(strings.TrimSpace(spec.OpType))
 	var effKV float64
 	switch op {
-	case "sparse_attn":
-		if spec.TopK != nil {
-			k := *spec.TopK
-			if k > spec.SeqKV {
-				k = spec.SeqKV
-			}
-			if k < 1 {
-				k = 1
-			}
-			effKV = float64(k)
+	case "sparse_attn", "flash_mla", "flash_attn":
+		if op == "sparse_attn" && spec.TopK != nil {
+			effKV = float64(max(uint64(1), min(*spec.TopK, spec.SeqKV)))
 		} else if spec.Causal && spec.SeqQ > 1 {
-			effKV = max(1.0, float64(spec.SeqKV)*0.5)
-		} else {
-			effKV = float64(spec.SeqKV)
-		}
-	case "flash_mla", "flash_attn":
-		if spec.Causal && spec.SeqQ > 1 {
 			effKV = max(1.0, float64(spec.SeqKV)*0.5)
 		} else {
 			effKV = float64(spec.SeqKV)
@@ -1119,17 +1075,15 @@ func PhysicsSpecFromAttentionWorkload(spec AttentionWorkloadSpec) (CasePhysicsSp
 		mlaKVBytes = b * effKV * dqk * kvDB
 	}
 	splitHalf := 0.5 * splitOverhead
-	var readHBM, writeHBM float64
+	writeHBM := oBytes + splitHalf
+	var readHBM float64
 	switch op {
 	case "flash_mla":
 		readHBM = qBytes + mlaKVBytes + splitHalf
-		writeHBM = oBytes + splitHalf
 	case "flash_attn":
 		readHBM = qBytes + (b * hkv * effKV * (dqk + dv) * kvDB) + splitHalf
-		writeHBM = oBytes + splitHalf
 	case "sparse_attn":
 		readHBM = qBytes + (b * hkv * effKV * (dqk + dv) * kvDB * gatherAmp) + (4.0 * b * sq * effKV) + splitHalf
-		writeHBM = oBytes + splitHalf
 	}
 	tol := 0.05
 	if spec.Tolerance != nil && !math.IsNaN(*spec.Tolerance) && !math.IsInf(*spec.Tolerance, 0) && *spec.Tolerance > 0 && *spec.Tolerance < 1.0 {

@@ -196,26 +196,8 @@ func TestMultiStartHalvingPauseExtendAbandonAndAudit(t *testing.T) {
 	dir := t.TempDir()
 	root := filepath.Join(dir, "campaigns")
 	dev := 2400 + int(lifecycleDevice.Add(1))
-	sh := filepath.Join(dir, "harness.sh")
-	mustWrite(t, sh, `#!/bin/sh
-case "$1" in
-compile) cp "$2" "$3" ;;
-check) true ;;
-bench) sed -n 's/.*latency_us = \([0-9]*\).*/[\1.0, \1.0, \1.0, \1.0]/p' "$2" ;;
-inspect) echo '{"available":true,"cases":[{"case":1,"tensors":[{"name":"x","shape":[256],"dtype":"float32","numel":256}]},{"case":2,"tensors":[{"name":"x","shape":[512],"dtype":"float32","numel":512}]}]}' ;;
-esac
-`)
-	if err := os.Chmod(sh, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	specPath := filepath.Join(dir, "spec.json")
-	specJSON, _ := json.Marshal(adapter.CmdAdapterSpec{
-		CompileCmd: []string{sh, "compile", "{source}", "{artifact}"},
-		CheckCmd:   []string{sh, "check", "{source}"},
-		BenchCmd:   []string{sh, "bench", "{source}"},
-		InspectCmd: []string{sh, "inspect", "{cases}"},
-	})
-	mustWrite(t, specPath, string(specJSON))
+	sh, specPath := writeLatencyShellAdapterSpec(t, dir, "",
+		`{"available":true,"cases":[{"case":1,"tensors":[{"name":"x","shape":[256],"dtype":"float32","numel":256}]},{"case":2,"tensors":[{"name":"x","shape":[512],"dtype":"float32","numel":512}]}]}`)
 
 	base := filepath.Join(dir, "base_op.c")
 	mustWrite(t, base, "static const int latency_us = 100;\nint op(int x) { return x + latency_us; }\n")

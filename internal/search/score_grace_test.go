@@ -36,7 +36,7 @@ func activeQueueJobID(t *testing.T, root, camp string) string {
 }
 
 func TestInFlightAutoPromoteAndPreFinishQuickSurviveWallExpiry(t *testing.T) {
-	t.Parallel()
+	// Not parallel: sub-second wall-budget crossover requires unloaded T1 quick startup before T2 score crosses deadline.
 	dir := t.TempDir()
 	slowCounterFile := filepath.Join(dir, "slow_calls.cnt")
 	// newLongEffTestService runs SearchResidentT2=true: the first 2 resident calls for SLOW_SCORE_WIN
@@ -59,7 +59,7 @@ def _inc_slow():
 def eval_latency_for_case(src, c):
     if "SLOW_SCORE_WIN" in src:
         if _inc_slow() >= 3:
-            time.sleep(0.18)
+            time.sleep(0.24)
         return 40.0
     if "QUICK_ONLY_WIN" in src:
         return 45.0
@@ -95,8 +95,8 @@ def eval_latency_for_case(src, c):
 	if err := os.WriteFile(candInflight, []byte(strings.ReplaceAll(string(srcBytes), "return x\n", "return x + 0  # SLOW_SCORE_WIN\n")+"\nSLOW_SCORE_WIN = 1\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	setCampaignLeft("camp-inflight", 750*time.Millisecond)
-	wallDeadline := time.Now().UTC().Add(750 * time.Millisecond)
+	setCampaignLeft("camp-inflight", 1200*time.Millisecond)
+	wallDeadline := time.Now().UTC().Add(1200 * time.Millisecond)
 	submitAutoPromoteAndPump(t, ctx, svc, "camp-inflight", candInflight, "wall expiry")
 	if !time.Now().UTC().After(wallDeadline) {
 		t.Fatalf("precondition failed: auto-promoted score finished BEFORE wallDeadline (%v); did not actually cross wall expiry", wallDeadline)
@@ -206,7 +206,7 @@ func finishQuickOnlyRescue(t *testing.T, ctx context.Context, svc *CampaignServi
 }
 
 func TestInFlightAutoPromoteAndPreFinishQuickSurviveGPUBudgetExpiry(t *testing.T) {
-	t.Parallel()
+	// Not parallel: sub-second GPU-budget crossover requires unloaded T1 quick startup before T2 score crosses cap.
 	dir := t.TempDir()
 	svc, base := newLongEffTestService(t, dir, `
 import time

@@ -291,6 +291,106 @@ def build_masked_neginf_override(inputs: dict):
     return None
 
 
+def build_masked_kv_nan_hole_override(inputs: dict):
+    """Poison unreferenced / -inf-masked KV-cache hole slots with NaN (-kvu slot-recycling class).
+
+    Catches FP16/BF16/FP32 attention kernels (especially Tensor/Matrix Core P @ V paths and
+    branchless -1 -> 0 index clamps) that set masked score = -inf (P = 0.0) without skipping
+    or zeroing/sanitizing masked V lanes, triggering IEEE-754 ``0.0 * NaN = NaN``.
+    """
+    import torch
+
+    # Pattern A: Sparse indexed KV cache (e.g. DSA sparse_indices + ckv_cache / kv_cache / k_cache / v_cache).
+    sp = inputs.get("sparse_indices")
+    if (
+        torch.is_tensor(sp)
+        and sp.dtype in (torch.int32, torch.int64)
+        and sp.dim() == 2
+        and sp.shape[0] >= 1
+        and sp.shape[1] >= 2
+    ):
+        cache_items = [
+            (k, v)
+            for k, v in inputs.items()
+            if torch.is_tensor(v) and v.is_floating_point() and v.dim() >= 2 and "cache" in k.lower()
+        ]
+        if cache_items:
+            c0 = cache_items[0][1]
+            # Support both paged [num_pages, page_size, ...] and flat [num_slots, ...] KV caches.
+            max_sp = int(sp.max().item()) if sp.numel() > 0 else 0
+            is_paged = c0.dim() >= 3 and (max_sp >= int(c0.shape[0]) or int(c0.shape[0]) * int(c0.shape[1]) > max_sp)
+            total_slots = int(c0.shape[0]) * int(c0.shape[1]) if is_paged else int(c0.shape[0])
+            if total_slots >= 2:
+                sp_mod = sp.detach().clone()
+                sp_mod = torch.where(sp_mod == 0, torch.ones_like(sp_mod), sp_mod)
+                sp_mod[:, -1] = -1
+                ov = {"sparse_indices": sp_mod}
+                for ck, cv in cache_items:
+                    c_clone = cv.detach().clone()
+                    if c_clone.dim() >= 3 and is_paged:
+                        c_clone[0, 0] = float("nan")
+                    else:
+                        c_clone[0] = float("nan")
+                    ov[ck] = c_clone
+                return ov
+
+    # Pattern B: Paged CSR KV cache (indptr/offsets + indices + *_cache).
+    p_name, i_name = find_csr_pair(inputs)
+    if p_name and i_name:
+        indptr = inputs[p_name]
+        indices = inputs[i_name]
+        cache_items = [
+            (k, v)
+            for k, v in inputs.items()
+            if torch.is_tensor(v)
+            and v.is_floating_point()
+            and v.dim() >= 2
+            and "cache" in k.lower()
+            and int(v.shape[0]) >= 2
+        ]
+        total = int(indptr[-1].item())
+        if cache_items and 1 <= total <= int(indices.numel()):
+            num_pages = min(int(v.shape[0]) for _, v in cache_items)
+            if num_pages >= 2:
+                idx_mod = indices.detach().clone()
+                active = idx_mod[:total]
+                idx_mod[:total] = torch.where(active == 0, torch.ones_like(active), active)
+                ov = {i_name: idx_mod}
+                for ck, cv in cache_items:
+                    c_clone = cv.detach().clone()
+                    c_clone[0] = float("nan")
+                    ov[ck] = c_clone
+                return ov
+
+    # Pattern C: Explicit additive attention mask/bias + dense K/V tensors.
+    for mkey in ("attn_mask", "attn_bias", "mask"):
+        mt = inputs.get(mkey)
+        if not (torch.is_tensor(mt) and mt.is_floating_point() and mt.dim() >= 2 and int(mt.shape[-1]) >= 2):
+            continue
+        seq_kv = int(mt.shape[-1])
+        kv_matches = []
+        for kname in ("v", "value", "k", "key", "kv"):
+            kt = inputs.get(kname)
+            if torch.is_tensor(kt) and kt.is_floating_point() and kt.dim() >= 2:
+                for ax in range(kt.dim() - 1):
+                    if int(kt.shape[ax]) == seq_kv:
+                        kv_matches.append((kname, kt, ax))
+                        break
+        if any(kn in ("v", "value", "kv") for kn, _, _ in kv_matches):
+            m_clone = mt.detach().clone()
+            m_clone[..., -1] = -float("inf")
+            ov = {mkey: m_clone}
+            for kn, kt, ax in kv_matches:
+                k_clone = kt.detach().clone()
+                sl = [slice(None)] * k_clone.dim()
+                sl[ax] = -1
+                k_clone[tuple(sl)] = float("nan")
+                ov[kn] = k_clone
+            return ov
+
+    return None
+
+
 def build_strided_view_override(
     inputs: dict,
     max_numel: int = 4_194_304,

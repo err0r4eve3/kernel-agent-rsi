@@ -9,7 +9,6 @@ import (
 	"os"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/campaign"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
@@ -17,7 +16,7 @@ import (
 )
 
 // slowFailure is how long an evaluation may run before a failure counts as wasted time.
-const slowFailure = 15 * time.Second
+const slowFailure = store.SlowFailureNetThreshold
 
 // submissionFrictions names what in the workflow went wrong with s. subs is the ledger in order; only what
 // came before s counts, so the answer does not depend on when it is asked.
@@ -52,7 +51,7 @@ func submissionFrictions(subs []store.Submission, s store.Submission) []store.Fr
 		}
 		add("tool-failure", "noisy-timing", msg)
 	case failedVerdict(verdict):
-		if took := ranFor(s); took >= slowFailure {
+		if took := evalDuration(s); took >= slowFailure {
 			add("wasted-effort", "slow-failure:"+strings.ToLower(verdict),
 				fmt.Sprintf("%s came only after %.0f s of evaluation%s.", verdict, took.Seconds(), atStage(stage)))
 		}
@@ -156,15 +155,6 @@ func atStage(stage string) string {
 		return ""
 	}
 	return " at stage " + stage
-}
-
-func ranFor(s store.Submission) time.Duration {
-	start, err1 := time.Parse(time.RFC3339Nano, s.StartedAt)
-	end, err2 := time.Parse(time.RFC3339Nano, s.FinishedAt)
-	if errors.Join(err1, err2) != nil {
-		return 0
-	}
-	return end.Sub(start)
 }
 
 // observeSubmission records the frictions of a finished submission. It returns the question for the first new one.

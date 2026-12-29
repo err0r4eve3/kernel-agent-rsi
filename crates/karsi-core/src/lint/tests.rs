@@ -2029,3 +2029,81 @@ def run(x):
         "unused @triton.jit helper alongside combine_fn must still fail KP21: {rep_dead:?}"
     );
 }
+
+#[test]
+fn test_kp40_maca_wmma_dp4a_and_kp09_empty_compiler_fence() {
+    let maca_pol = PreflightPolicy {
+        language: "maca".into(),
+        target_backend: Some("maca".into()),
+        target_warp_size: Some(64),
+        ..PreflightPolicy::default()
+    };
+
+    let bad_wmma = "#include <mma.h>\n__global__ void k() { nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, half, nvcuda::wmma::row_major> a; }\n";
+    let rep_wmma = lint_kernel_source(bad_wmma, &maca_pol);
+    assert!(
+        !rep_wmma.passed
+            && rep_wmma
+                .diagnostics
+                .iter()
+                .any(|d| d.rule_id == "KP40" && d.message.contains("__builtin_mxc_mma_")),
+        "expected KP40 error on <mma.h> / nvcuda::wmma under MACA: {rep_wmma:?}"
+    );
+
+    let bad_dp4a = "__global__ void k(int a, int b, int* out) { *out = __dp4a(a, b, 0); }\n";
+    let rep_dp4a = lint_kernel_source(bad_dp4a, &maca_pol);
+    assert!(
+        !rep_dp4a.passed
+            && rep_dp4a
+                .diagnostics
+                .iter()
+                .any(|d| d.rule_id == "KP40" && d.message.contains("__mckl_sdot4")),
+        "expected KP40 error on __dp4a under MACA: {rep_dp4a:?}"
+    );
+
+    // ROCm HIP Wave64 and standard CUDA must not trigger KP40.
+    let hip_pol = PreflightPolicy {
+        language: "hip".into(),
+        target_backend: Some("rocm".into()),
+        target_warp_size: Some(64),
+        ..PreflightPolicy::default()
+    };
+    let rep_hip = lint_kernel_source(bad_dp4a, &hip_pol);
+    assert!(
+        !rep_hip.diagnostics.iter().any(|d| d.rule_id == "KP40"),
+        "ROCm HIP Wave64 must not trigger MACA-only KP40: {rep_hip:?}"
+    );
+
+    // Pure empty compiler memory fence asm volatile("" ::: "memory") passes KP09 on CUDA and MACA,
+    // while non-empty asm volatile instructions remain blocked by KP09.
+    let cuda_pol = PreflightPolicy {
+        language: "cuda".into(),
+        ..PreflightPolicy::default()
+    };
+    let fence_ok = "__global__ void k(float* out, const float* x) {\n    float v = x[0];\n    asm volatile(\"\" ::: \"memory\");\n    out[0] = v;\n}\n";
+    let rep_fence_maca = lint_kernel_source(fence_ok, &maca_pol);
+    let rep_fence_cuda = lint_kernel_source(fence_ok, &cuda_pol);
+    assert!(
+        rep_fence_maca.passed
+            && !rep_fence_maca
+                .diagnostics
+                .iter()
+                .any(|d| d.rule_id == "KP09"),
+        "empty compiler memory fence must pass KP09 on MACA: {rep_fence_maca:?}"
+    );
+    assert!(
+        rep_fence_cuda.passed
+            && !rep_fence_cuda
+                .diagnostics
+                .iter()
+                .any(|d| d.rule_id == "KP09"),
+        "empty compiler memory fence must pass KP09 on CUDA: {rep_fence_cuda:?}"
+    );
+
+    let asm_bad = "__global__ void k(unsigned long long* out) {\n    unsigned long long t = 0;\n    asm volatile(\"mov.u64 %0, %%globaltimer;\" : \"=l\"(t));\n    out[0] = t;\n}\n";
+    let rep_asm_bad = lint_kernel_source(asm_bad, &cuda_pol);
+    assert!(
+        !rep_asm_bad.passed && rep_asm_bad.diagnostics.iter().any(|d| d.rule_id == "KP09"),
+        "non-empty inline PTX asm volatile must still fail KP09: {rep_asm_bad:?}"
+    );
+}

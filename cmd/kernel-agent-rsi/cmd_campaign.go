@@ -237,6 +237,28 @@ func cmdCampaign(args []string) error {
 	fs := flag.NewFlagSet("campaign "+sub, flag.ExitOnError)
 	root := fs.String("root", defaultCampaignRoot(), "directory of all campaigns (env KARSI_CAMPAIGN_ROOT)")
 	id := fs.String("campaign", "", "campaign ID (default: the only active one)")
+	var pathFlag, parentFlag, casesFlag, outFlag, submissionFlag string
+	var waitFlag bool
+	var waitSecFlag int
+	if slices.Contains([]string{"submit", "sweep", "restore-parent"}, sub) {
+		fs.StringVar(&pathFlag, "path", "", "kernel source file")
+		fs.StringVar(&parentFlag, "parent", map[string]string{"restore-parent": "best"}[sub], "parent candidate ID, best, or root")
+	}
+	if slices.Contains([]string{"start", "submit"}, sub) {
+		fs.StringVar(&casesFlag, "cases", "", "comma-separated case IDs")
+	}
+	if slices.Contains([]string{"sweep", "export", "trace"}, sub) {
+		fs.StringVar(&outFlag, "out", "", "optional destination file path")
+	}
+	if slices.Contains([]string{"submit", "sweep"}, sub) {
+		fs.BoolVar(&waitFlag, "wait", false, "wait for the result")
+	}
+	if slices.Contains([]string{"submit", "result", "finish"}, sub) {
+		fs.IntVar(&waitSecFlag, "wait-seconds", map[string]int{"result": 90, "finish": int(maxCLIWait / time.Second)}[sub], "seconds to wait for the result")
+	}
+	if slices.Contains([]string{"result", "friction"}, sub) {
+		fs.StringVar(&submissionFlag, "submission", "", "submission ID")
+	}
 	ctx, stop := interruptContext()
 	defer stop()
 
@@ -252,7 +274,6 @@ func cmdCampaign(args []string) error {
 		fs.StringVar(&a.Config, "config", "", "evaluation config see examples/flash_mla_playbook/optimize-config.slow-llm.json")
 		fs.StringVar(&a.ArchSpec, "arch-spec", "", "hardware spec JSON")
 		fs.StringVar(&a.LintPolicy, "lint-policy", "", "lint policy JSON")
-		cases := fs.String("cases", "", "comma-separated case IDs (default: the config's cases)")
 		budgets := map[string]*int64{
 			"max-submissions":  fs.Int64("max-submissions", 0, "submission budget (default: no limit)"),
 			"max-gpu-seconds":  fs.Int64("max-gpu-seconds", 0, "evaluation time budget (default: no limit)"),
@@ -261,7 +282,7 @@ func cmdCampaign(args []string) error {
 		synthetic := fs.Bool("allow-synthetic", false, "accept the built-in fake adapter (tests and demos)")
 		call = func(s *search.CampaignService) (any, error) {
 			var err error
-			if a.Cases, err = parseCaseList(*cases); err != nil {
+			if a.Cases, err = parseCaseList(casesFlag); err != nil {
 				return nil, fmt.Errorf("invalid --cases: %w", err)
 			}
 			a.Campaign = *id
@@ -284,8 +305,6 @@ func cmdCampaign(args []string) error {
 		}
 	case "submit":
 		var a tools.CampaignSubmitArgs
-		fs.StringVar(&a.Path, "path", "", "kernel source file")
-		fs.StringVar(&a.Parent, "parent", "", "candidate ID that was edited, or root")
 		fs.StringVar(&a.Purpose, "purpose", "score", "quick|score|ablate")
 		fs.StringVar(&a.Family, "family", "", "direction of the change")
 		fs.StringVar(&a.Hypothesis, "hypothesis", "", "what should get faster, and why")
@@ -293,14 +312,13 @@ func cmdCampaign(args []string) error {
 		fs.StringVar(&a.Friction, "friction", "", "optional workflow friction note encountered while preparing this submission")
 		fs.StringVar(&a.Patch, "patch", "", "optional inline SEARCH/REPLACE patch fused into submit before evaluation")
 		patchFile := fs.String("patch-file", "", "optional SEARCH/REPLACE patch file fused into submit before evaluation")
-		cases := fs.String("cases", "", "subset of the cases (quick and ablate)")
 		profileCases := fs.String("profile-cases", "", "optional case IDs to profile when --profile is set")
 		fs.BoolVar(&a.Profile, "profile", false, "capture on-demand profiler hotspot & lowered-IR diagnosis on the slowest/selected case")
 		fs.StringVar(&a.ProfilerBackend, "profiler-backend", "", "optional profiler backend override (auto|ncu|nsys|mcprofiler|mctracer|rocprofv3|resident)")
-		wait := fs.Bool("wait", false, "wait for the result")
-		waitSec := fs.Int("wait-seconds", 0, "optional seconds to wait inside submit")
 		fs.BoolVar(&a.AutoPromote, "auto-promote", false, "on purpose=quick, automatically promote a winner to free purpose=score in one call")
 		call = func(s *search.CampaignService) (any, error) {
+			a.Path = pathFlag
+			a.Parent = parentFlag
 			if a.Patch == "" && strings.TrimSpace(*patchFile) != "" {
 				pb, perr := os.ReadFile(*patchFile)
 				if perr != nil {
@@ -314,7 +332,7 @@ func cmdCampaign(args []string) error {
 				}
 			}
 			var err error
-			if a.Cases, err = parseCaseList(*cases); err != nil {
+			if a.Cases, err = parseCaseList(casesFlag); err != nil {
 				return nil, fmt.Errorf("invalid --cases: %w", err)
 			}
 			if a.ProfileCases, err = parseCaseList(*profileCases); err != nil {
@@ -322,16 +340,16 @@ func cmdCampaign(args []string) error {
 			}
 			fs.Visit(func(f *flag.Flag) {
 				if f.Name == "wait-seconds" {
-					a.WaitSeconds = waitSec
+					a.WaitSeconds = &waitSecFlag
 				}
 			})
-			if *wait && a.WaitSeconds == nil {
+			if waitFlag && a.WaitSeconds == nil {
 				sec := int(maxCLIWait / time.Second)
 				a.WaitSeconds = &sec
 			}
 			a.Campaign = *id
 			out, err := s.Submit(ctx, a)
-			if err != nil || !*wait {
+			if err != nil || !waitFlag {
 				return out, err
 			}
 			rep := out.(search.SubmissionReply)
@@ -364,16 +382,15 @@ func cmdCampaign(args []string) error {
 	case "sweep":
 		var a tools.CampaignSweepArgs
 		fs.StringVar(&a.Mode, "mode", "auto", "auto|knobs|synthesize")
-		fs.StringVar(&a.Path, "path", "", "optional candidate source file to sweep")
-		fs.StringVar(&a.Parent, "parent", "", "parent candidate ID or root")
-		fs.StringVar(&a.OutPath, "out", "", "optional output path for winning swept/synthesized source")
 		fs.BoolVar(&a.Promote, "promote", false, "submit verified winner for full paired T2 score")
-		wait := fs.Bool("wait", false, "when --promote is set, wait for the promoted score submission to finish")
 		paramsJSON := fs.String("params", "", "optional JSON object of knob arrays, e.g. '{\"BLOCK\":[\"128\",\"256\"]}'")
 		candsCSV := fs.String("candidates", "", "optional comma-separated candidate/submission IDs for synthesis")
 		maxTrials := fs.Int("max-trials", 8, "maximum knob trials to evaluate (1..24)")
 		call = func(s *search.CampaignService) (any, error) {
 			a.Campaign = *id
+			a.Path = pathFlag
+			a.Parent = parentFlag
+			a.OutPath = outFlag
 			a.MaxTrials = maxTrials
 			if strings.TrimSpace(*paramsJSON) != "" {
 				if err := json.Unmarshal([]byte(*paramsJSON), &a.Params); err != nil {
@@ -386,7 +403,7 @@ func cmdCampaign(args []string) error {
 				}
 			}
 			out, err := s.Sweep(ctx, a)
-			if err != nil || !*wait {
+			if err != nil || !waitFlag {
 				return out, err
 			}
 			if srep, ok := out.(search.CampaignSweepReply); ok && srep.PromotedSubmission != nil {
@@ -413,29 +430,21 @@ func cmdCampaign(args []string) error {
 			return out, nil
 		}
 	case "restore-parent":
-		var a tools.CampaignRestoreArgs
-		fs.StringVar(&a.Path, "path", "", "working kernel file to overwrite atomically")
-		fs.StringVar(&a.Parent, "parent", "best", "best, root, or an archived candidate ID")
 		call = func(s *search.CampaignService) (any, error) {
-			a.Campaign = *id
-			return s.RestoreParent(ctx, a)
+			return s.RestoreParent(ctx, tools.CampaignRestoreArgs{Campaign: *id, Path: pathFlag, Parent: parentFlag})
 		}
 	case "result":
-		a := tools.CampaignResultArgs{WaitSeconds: fs.Int("wait-seconds", 90, "how long to wait for the result")}
-		fs.StringVar(&a.Submission, "submission", "", "submission ID (default: the latest)")
 		call = func(s *search.CampaignService) (any, error) {
-			a.Campaign = *id
-			return s.Result(ctx, a)
+			return s.Result(ctx, tools.CampaignResultArgs{Campaign: *id, Submission: submissionFlag, WaitSeconds: &waitSecFlag})
 		}
 	case "finish":
 		var a tools.CampaignFinishArgs
 		fs.BoolVar(&a.Stop, "stop", false, "cancel waiting and running submissions first")
 		fs.BoolVar(&a.Abandon, "abandon", false, "close without the re-test")
-		waitSec := fs.Int("wait-seconds", int(maxCLIWait/time.Second), "how long to wait for the re-test before returning progress")
 		call = func(s *search.CampaignService) (any, error) {
 			fs.Visit(func(f *flag.Flag) {
 				if f.Name == "wait-seconds" {
-					a.WaitSeconds = waitSec
+					a.WaitSeconds = &waitSecFlag
 				}
 			})
 			a.Campaign = *id
@@ -450,12 +459,12 @@ func cmdCampaign(args []string) error {
 		fs.StringVar(&a.Tried, "tried", "", "optional exact call or action tried (what_i_tried)")
 		fs.StringVar(&a.Workaround, "workaround", "", "optional temporary workaround used")
 		fs.Int64Var(&a.About, "about", 0, "number of the friction that this explains")
-		fs.StringVar(&a.Submission, "submission", "", "submission ID it concerns")
 		list := fs.Bool("list", false, "list the frictions instead of reporting one")
 		resolve := fs.Int64("resolve", 0, "close the friction with this number; needs --resolution")
 		resolution := fs.String("resolution", "", "the fix, or the check that proves it")
 		call = func(s *search.CampaignService) (any, error) {
 			a.Campaign = *id
+			a.Submission = submissionFlag
 			if !*list && *resolve == 0 {
 				return s.Friction(ctx, a)
 			}
@@ -475,9 +484,8 @@ func cmdCampaign(args []string) error {
 			return map[string]any{"frictions": append([]store.Friction{}, rows...)}, err
 		}
 	case "export":
-		outPath := fs.String("out", "", "destination file path for the CONFIRMED winning kernel")
 		call = func(s *search.CampaignService) (any, error) {
-			return s.Export(ctx, *id, *outPath)
+			return s.Export(ctx, *id, outFlag)
 		}
 	case "audit":
 		call = func(s *search.CampaignService) (any, error) {
@@ -495,17 +503,16 @@ func cmdCampaign(args []string) error {
 		}
 	case "trace":
 		format := fs.String("format", "otlp", "trace export format (otlp|chrome|summary)")
-		outPath := fs.String("out", "", "optional destination file path (prints JSON to stdout when omitted)")
 		call = func(s *search.CampaignService) (any, error) {
 			bundle, raw, terr := s.Trace(ctx, *id, *format)
 			if terr != nil {
 				return nil, terr
 			}
-			if strings.TrimSpace(*outPath) != "" {
-				if err := os.MkdirAll(filepath.Dir(*outPath), 0o755); err != nil {
+			if strings.TrimSpace(outFlag) != "" {
+				if err := os.MkdirAll(filepath.Dir(outFlag), 0o755); err != nil {
 					return nil, err
 				}
-				if err := os.WriteFile(*outPath, raw, 0o644); err != nil {
+				if err := os.WriteFile(outFlag, raw, 0o644); err != nil {
 					return nil, err
 				}
 				return map[string]any{
@@ -513,7 +520,7 @@ func cmdCampaign(args []string) error {
 					"trace_id": bundle.TraceID,
 					"format":   *format,
 					"spans":    bundle.Summary.TotalSpans,
-					"out":      *outPath,
+					"out":      outFlag,
 				}, nil
 			}
 			_, err := os.Stdout.Write(append(raw, '\n'))

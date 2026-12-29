@@ -190,6 +190,7 @@ func (s *CampaignService) tryPreFinishBestQuickPromote(ctx context.Context, o *o
 		return false
 	}
 	scoredSHAs := make(map[string]bool)
+	bestScoredSpeedup := 0.0
 	for _, sub := range subs {
 		if sub.Purpose == store.PurposeConfirm {
 			return false
@@ -197,10 +198,21 @@ func (s *CampaignService) tryPreFinishBestQuickPromote(ctx context.Context, o *o
 		if sub.Purpose == campaign.PurposeScore && sub.State == store.SubmissionDone {
 			scoredSHAs[sub.SourceSHA256] = true
 			var res struct {
-				Accepted bool `json:"accepted"`
+				Accepted       bool    `json:"accepted"`
+				Verdict        string  `json:"verdict"`
+				GainPct        float64 `json:"gain_vs_baseline_pct"`
+				GeomeanSpeedup float64 `json:"geomean_speedup"`
 			}
-			if json.Unmarshal([]byte(sub.ResultJSON), &res) == nil && res.Accepted {
-				return false
+			if json.Unmarshal([]byte(sub.ResultJSON), &res) == nil && (res.Accepted || res.Verdict == "GAIN") {
+				spd := res.GeomeanSpeedup
+				if spd <= 0 {
+					if rSpd, ok := memory.SpeedupFromReductionPct(res.GainPct); ok {
+						spd = rSpd
+					}
+				}
+				if spd > bestScoredSpeedup {
+					bestScoredSpeedup = spd
+				}
 			}
 		}
 	}
@@ -208,13 +220,17 @@ func (s *CampaignService) tryPreFinishBestQuickPromote(ctx context.Context, o *o
 	if err != nil {
 		return false
 	}
-	hasBest := r.arch.Best() != nil && r.arch.Best().ID != "" && r.arch.Best().ID != "root"
-	closeAll()
-	if hasBest {
-		return false
+	if best := r.arch.Best(); best != nil && best.ID != "" && best.ID != "root" {
+		if rSpd, ok := memory.SpeedupFromReductionPct(best.SpeedupPct); ok && rSpd > bestScoredSpeedup {
+			bestScoredSpeedup = rSpd
+		}
 	}
+	closeAll()
 	var bestSub *store.Submission
 	bestGeo := 1.0
+	if bestScoredSpeedup > 0 {
+		bestGeo = max(1.0, bestScoredSpeedup*1.01)
+	}
 	for i := range subs {
 		sub := &subs[i]
 		if sub.Purpose != campaign.PurposeQuick || sub.State != store.SubmissionDone || sub.ZeroGPUT0 || scoredSHAs[sub.SourceSHA256] {
@@ -228,7 +244,12 @@ func (s *CampaignService) tryPreFinishBestQuickPromote(ctx context.Context, o *o
 		if json.Unmarshal([]byte(sub.ResultJSON), &res) != nil {
 			continue
 		}
-		eligible := res.AllCases && (res.Verdict == "PASS_FASTER" || (res.Verdict == "PASS_SLOWER_ON_TAIL" && res.GeomeanSpeedup >= 1.05))
+		eligible := false
+		if bestScoredSpeedup <= 0 {
+			eligible = res.AllCases && (res.Verdict == "PASS_FASTER" || (res.Verdict == "PASS_SLOWER_ON_TAIL" && res.GeomeanSpeedup >= 1.05))
+		} else {
+			eligible = res.AllCases && res.Verdict == "PASS_FASTER"
+		}
 		if !eligible || res.GeomeanSpeedup <= bestGeo {
 			continue
 		}

@@ -38,6 +38,95 @@ func (s *screenRun) loadBaseline() (bool, error) {
 	return false, nil
 }
 
+// precompileBeforeLock runs pure CPU compilation outside the exclusive GPU device lock when the
+// adapter exposes a standalone compile_cmd, so concurrent campaigns compile in parallel on CPU
+// and broken candidates fail fast with zero GPU lock acquisition.
+func (s *screenRun) precompileBeforeLock() (bool, error) {
+	cfg, rep := &s.cfg, &s.rep
+	if cfg.CompileOnly || cfg.T1Resident != nil || cfg.Adapter == nil || !cfg.Adapter.CanPrecompile() || len(cfg.Cases) == 0 {
+		return false, nil
+	}
+	var uncachedCtrl []int
+	for _, cid := range cfg.Cases {
+		key := CacheKey(s.ctrlSHA, cid, cfg.Mode, cfg.Seed+cid, cfg.TimingMode, cfg.FlushBytes, s.envFP)
+		if ent, ok := s.cache.Entries[key]; !ok || ent.NativeSignature == nil || *ent.NativeSignature == "" {
+			uncachedCtrl = append(uncachedCtrl, cid)
+		}
+	}
+	if len(uncachedCtrl) > 0 {
+		cRes, calls, cerr := cfg.Adapter.CompileResults(adapter.MultiMeasureRequest{
+			Ctx:         cfg.Ctx,
+			DeviceIndex: cfg.DeviceIndex,
+			SourcePath:  cfg.ControlPath,
+			Cases:       uncachedCtrl,
+			Mode:        cfg.Mode,
+			Seed:        cfg.Seed,
+			CacheRoot:   s.cacheRoot,
+		})
+		rep.AdapterCalls += calls
+		if cerr != nil {
+			return false, s.controlCall(cerr)
+		}
+		for _, cid := range uncachedCtrl {
+			cr := cRes[cid]
+			if cr.CompileOK != nil && !*cr.CompileOK {
+				return false, fmt.Errorf("%w: control failed compile on case=%d: %s", adapter.ErrInfra, cid, cr.CompileStderr)
+			}
+		}
+		s.precompiledCtrl = cRes
+	}
+	dRes, calls, derr := cfg.Adapter.CompileResults(adapter.MultiMeasureRequest{
+		Ctx:         cfg.Ctx,
+		DeviceIndex: cfg.DeviceIndex,
+		SourcePath:  cfg.CandidatePath,
+		Cases:       cfg.Cases,
+		Mode:        cfg.Mode,
+		Seed:        cfg.Seed,
+		CacheRoot:   s.cacheRoot,
+	})
+	rep.AdapterCalls += calls
+	if derr != nil {
+		return false, derr
+	}
+	for _, cid := range cfg.Cases {
+		dr, ok := dRes[cid]
+		if !ok {
+			continue
+		}
+		if (dr.CompileOK != nil && !*dr.CompileOK) || dr.ErrorStage == "candidate_oom" {
+			var ctrlLog string
+			key := CacheKey(s.ctrlSHA, cid, cfg.Mode, cfg.Seed+cid, cfg.TimingMode, cfg.FlushBytes, s.envFP)
+			if ent, ok := s.cache.Entries[key]; ok {
+				ctrlLog = ent.CompileLog
+			} else if cr, ok := s.precompiledCtrl[cid]; ok {
+				ctrlLog = firstCompilerLog(cr)
+			}
+			s.t1Diagnose(dr, ctrlLog)
+			if dr.ErrorStage == "candidate_oom" {
+				s.t1Rejected = true
+				rep.ErrorStage = "candidate_oom"
+				rep.DiagnosticTrace = dr.CompileStderr
+				if rep.DiagnosticTrace == "" {
+					rep.DiagnosticTrace = dr.CheckStderr
+				}
+				rep.PromotionStats.T1Incorrect = 1
+				s.t1RejectReason = fmt.Sprintf("T1 compile OOM on case=%d", cid)
+			} else {
+				s.t1CheckCandidate(cid, dr)
+			}
+			if s.t1Rejected && !cfg.AuditAllRejected {
+				rep.StageReached = "T1"
+				rep.Reason = s.t1RejectReason
+				recordEpisodeIfEnabled(cfg, rep, string(s.ctrlBytes), string(s.candBytes), nil)
+				return true, nil
+			}
+			return false, nil
+		}
+	}
+	s.precompiledCand = dRes
+	return false, nil
+}
+
 // shortCircuitIdentical stops with zero GPU timing when the candidate's native binary or canonical ISA
 // equals the control's, or when compiler resource diagnostics show a hard spill/SMEM cliff.
 func (s *screenRun) shortCircuitIdentical() (bool, error) {
@@ -52,7 +141,9 @@ func (s *screenRun) shortCircuitIdentical() (bool, error) {
 		return false, nil
 	}
 	check := s.identicalPerCase
-	if cfg.Adapter.SupportsMultiCase && len(cfg.Cases) > 1 {
+	if s.precompiledCand != nil {
+		check = s.identicalFromPrecompiled
+	} else if cfg.Adapter.SupportsMultiCase && len(cfg.Cases) > 1 {
 		check = s.identicalMultiCase
 	}
 	res, err := check()
@@ -303,6 +394,83 @@ func (s *screenRun) identicalMultiCase() (preflightCompare, error) {
 	return out, nil
 }
 
+func (s *screenRun) identicalFromPrecompiled() (preflightCompare, error) {
+	cfg := &s.cfg
+	cache, ctrlSHA, envFP, cacheRoot := s.cache, s.ctrlSHA, s.envFP, s.cacheRoot
+	out := preflightCompare{
+		allBinarySame: len(cfg.Cases) > 0,
+		allISASame:    !cfg.DisableISAGate && len(cfg.Cases) > 0,
+		compileOKBoth: true,
+		ctrlLogs:      make(map[int]string, len(cfg.Cases)),
+		candLogs:      make(map[int]string, len(cfg.Cases)),
+	}
+	var sharedCHK *ISACaseCheck
+	for _, cid := range cfg.Cases {
+		var a *string
+		var ctrlDir string
+		key := CacheKey(ctrlSHA, cid, cfg.Mode, cfg.Seed+cid, cfg.TimingMode, cfg.FlushBytes, envFP)
+		if ent, ok := cache.Entries[key]; ok && ent.NativeSignature != nil && *ent.NativeSignature != "" {
+			sig := *ent.NativeSignature
+			a = &sig
+			if ent.CompileLog != "" {
+				out.ctrlLogs[cid] = ent.CompileLog
+			}
+			if cacheRoot != "" && ctrlSHA != "" {
+				ctrlDir = filepath.Join(cacheRoot, "cache-"+ctrlSHA[:min(16, len(ctrlSHA))])
+			}
+		} else if cr, ok := s.precompiledCtrl[cid]; ok {
+			a = cr.NativeSignature
+			ctrlDir = cr.CacheDir
+			if log := firstCompilerLog(cr); log != "" {
+				out.ctrlLogs[cid] = log
+			}
+		}
+		dr := s.precompiledCand[cid]
+		if dr.CompileOK != nil && !*dr.CompileOK {
+			out.compileOKBoth = false
+			out.allBinarySame = false
+			out.allISASame = false
+			break
+		}
+		if log := firstCompilerLog(dr); log != "" {
+			out.candLogs[cid] = log
+		}
+		b := dr.NativeSignature
+		if a != nil && b != nil && *a != "" && *a == *b {
+			out.sig = *a
+			out.isaRows = append(out.isaRows, ISACaseCheck{
+				Case: cid, Comparable: true, CanonicalSame: true,
+				Method: "native_signature", ControlHash: *a, CandidateHash: *b,
+			})
+			continue
+		}
+		out.allBinarySame = false
+		if cfg.DisableISAGate || ctrlDir == "" {
+			out.allISASame = false
+			continue
+		}
+		var chk ISACaseCheck
+		if dr.SharedArtifact && sharedCHK != nil {
+			chk = *sharedCHK
+			chk.Case = cid
+		} else {
+			chk = CompareCaseArtifacts(ctrlDir, dr.CacheDir, cid, cfg.ISAGate)
+			if dr.SharedArtifact {
+				chkCopy := chk
+				sharedCHK = &chkCopy
+			}
+		}
+		out.isaRows = append(out.isaRows, chk)
+		if !chk.Comparable || !chk.CanonicalSame {
+			out.allISASame = false
+		} else {
+			out.isaHash = chk.CandidateHash
+			out.isaMethod = chk.Method
+		}
+	}
+	return out, nil
+}
+
 func (s *screenRun) identicalPerCase() (preflightCompare, error) {
 	cfg, rep := &s.cfg, &s.rep
 	cache, ctrlSHA, envFP, cacheRoot := s.cache, s.ctrlSHA, s.envFP, s.cacheRoot
@@ -378,6 +546,21 @@ func (s *screenRun) identicalPerCase() (preflightCompare, error) {
 				Case: caseID, Comparable: true, CanonicalSame: true,
 				Method: "native_signature", ControlHash: *a, CandidateHash: *b,
 			})
+			if r.SharedArtifact {
+				for _, restID := range cfg.Cases {
+					if restID == caseID {
+						continue
+					}
+					if log := firstCompilerLog(r); log != "" {
+						out.candLogs[restID] = log
+					}
+					out.isaRows = append(out.isaRows, ISACaseCheck{
+						Case: restID, Comparable: true, CanonicalSame: true,
+						Method: "native_signature", ControlHash: *a, CandidateHash: *b,
+					})
+				}
+				break
+			}
 			continue
 		}
 		out.allBinarySame = false
@@ -393,6 +576,20 @@ func (s *screenRun) identicalPerCase() (preflightCompare, error) {
 		}
 		out.isaHash = chk.CandidateHash
 		out.isaMethod = chk.Method
+		if r.SharedArtifact {
+			for _, restID := range cfg.Cases {
+				if restID == caseID {
+					continue
+				}
+				if log := firstCompilerLog(r); log != "" {
+					out.candLogs[restID] = log
+				}
+				restChk := chk
+				restChk.Case = restID
+				out.isaRows = append(out.isaRows, restChk)
+			}
+			break
+		}
 	}
 	return out, nil
 }

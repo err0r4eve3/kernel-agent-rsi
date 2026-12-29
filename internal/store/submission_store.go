@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"time"
 )
 
 // Submission states. An infra submission failed for a reason that is not the candidate's fault, so it
@@ -87,6 +88,24 @@ type Submission struct {
 // Terminal reports whether the submission can no longer change.
 func (s Submission) Terminal() bool {
 	return s.State != SubmissionQueued && s.State != SubmissionRunning
+}
+
+// SlowFailureNetThreshold is the net evaluation duration (excluding GPU lock wait)
+// above which a failed submission counts as a slow-failure workflow friction.
+const SlowFailureNetThreshold = 15 * time.Second
+
+// NetEvalDuration returns the finished submission's active evaluation duration
+// (FinishedAt - StartedAt minus GPULockWaitMillis), clamped to >= 0.
+func (s Submission) NetEvalDuration() time.Duration {
+	start, err := time.Parse(time.RFC3339Nano, s.StartedAt)
+	if err != nil {
+		return 0
+	}
+	end, err := time.Parse(time.RFC3339Nano, s.FinishedAt)
+	if err != nil {
+		return 0
+	}
+	return max(0, end.Sub(start)-time.Duration(s.GPULockWaitMillis)*time.Millisecond)
 }
 
 // MaxFreeAblations is how many ablations of a campaign cost no submission. They diagnose and can never win.

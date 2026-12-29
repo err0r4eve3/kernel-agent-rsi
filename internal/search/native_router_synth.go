@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -46,20 +47,27 @@ func fallbackNativeWorkloadCases(cases []int, attn []verify.AttentionWorkloadSpe
 				return nil
 			}
 			prod := 1.0
-			for _, f := range feats[i] {
-				if f <= 0 {
+			axes := make(map[string]any, len(feats[i])+3)
+			axes["_feat_cols"] = int64(len(feats[i]))
+			for colIdx, f := range feats[i] {
+				if f < 0 {
 					return nil
 				}
-				prod *= f
+				axes[fmt.Sprintf("feat_%d", colIdx)] = int64(math.Round(f))
+				if f > 0 {
+					prod *= f
+				}
 			}
 			n := int64(math.Round(prod))
 			if n <= 0 {
 				return nil
 			}
 			d0 := int64(math.Round(feats[i][0]))
+			axes["n"] = n
+			axes["m"] = d0
 			out = append(out, adapter.WorkloadCase{
 				Case:    cid,
-				Axes:    map[string]any{"n": n, "m": d0},
+				Axes:    axes,
 				Tensors: []adapter.WorkloadTensor{{Name: "in", Shape: []int64{d0}, NumEl: n}},
 			})
 		}
@@ -94,12 +102,12 @@ type nativeParam struct {
 }
 
 type nativeEntrySig struct {
-	externC   bool
-	retType   string
-	name      string
-	rawParams string
-	params    []nativeParam
-	sizeParam string
+	externC     bool
+	retType     string
+	name        string
+	rawParams   string
+	params      []nativeParam
+	sizeIndices []int
 }
 
 var cControlKeywords = map[string]bool{
@@ -118,7 +126,6 @@ func parseNativeParams(raw string) ([]nativeParam, bool) {
 		if p == "" {
 			return nil, false
 		}
-		// Strip default value or array brackets when extracting identifier name.
 		decl := p
 		if eq := strings.IndexByte(decl, '='); eq >= 0 {
 			decl = strings.TrimSpace(decl[:eq])
@@ -147,7 +154,7 @@ func extractNativeFunctionsAndEntry(src string) (allFns []string, entry nativeEn
 	for _, m := range matches {
 		prefix := strings.TrimSpace(m[1])
 		fnName := strings.TrimSpace(m[2])
-		rawParams := strings.TrimSpace(m[3])
+		rawParams := strings.Join(strings.Fields(m[3]), " ")
 		if cControlKeywords[fnName] || fnName == "main" {
 			continue
 		}
@@ -171,23 +178,22 @@ func extractNativeFunctionsAndEntry(src string) (allFns []string, entry nativeEn
 		if ret == "" {
 			continue
 		}
-		sizeParam := ""
-		for _, p := range params {
+		var sizeIndices []int
+		for idx, p := range params {
 			if p.isSize {
-				sizeParam = p.name
-				break
+				sizeIndices = append(sizeIndices, idx)
 			}
 		}
-		if sizeParam == "" {
+		if len(sizeIndices) == 0 {
 			continue
 		}
 		entry = nativeEntrySig{
-			externC:   externC,
-			retType:   ret,
-			name:      fnName,
-			rawParams: rawParams,
-			params:    params,
-			sizeParam: sizeParam,
+			externC:     externC,
+			retType:     ret,
+			name:        fnName,
+			rawParams:   rawParams,
+			params:      params,
+			sizeIndices: sizeIndices,
 		}
 		haveEntry = true
 	}
@@ -210,7 +216,7 @@ func anyToInt64(v any) (int64, bool) {
 	}
 }
 
-func extractCaseScaleForParam(cases []int, workloads []adapter.WorkloadCase, paramName string) (map[int]int64, bool) {
+func extractCaseScaleForParamNamed(cases []int, workloads []adapter.WorkloadCase, paramName string, allowTensorFallback bool) (map[int]int64, bool) {
 	byCase := make(map[int]adapter.WorkloadCase, len(workloads))
 	for _, w := range workloads {
 		byCase[w.Case] = w
@@ -225,26 +231,32 @@ func extractCaseScaleForParam(cases []int, workloads []adapter.WorkloadCase, par
 		if !ok {
 			return nil, false
 		}
+		found := false
 		var val int64
 		for _, m := range []map[string]any{w.Axes, w.Scalars} {
 			for k, rawV := range m {
-				if strings.EqualFold(k, paramName) || (pLow == "n" && (strings.EqualFold(k, "numel") || strings.EqualFold(k, "elements"))) {
-					if iv, ok := anyToInt64(rawV); ok && iv > 0 {
+				exact := strings.EqualFold(k, paramName)
+				nAlias := pLow == "n" && (strings.EqualFold(k, "numel") || strings.EqualFold(k, "elements"))
+				if exact || nAlias {
+					if iv, ok := anyToInt64(rawV); ok && ((exact && iv >= 0) || iv > 0) {
 						val = iv
+						found = true
 						break
 					}
 				}
 			}
-			if val > 0 {
+			if found {
 				break
 			}
 		}
-		if val <= 0 && len(w.Tensors) > 0 {
+		if !found && allowTensorFallback && len(w.Tensors) > 0 {
 			t0 := w.Tensors[0]
-			if (pLow == "m" || pLow == "rows" || pLow == "batch" || pLow == "b") && len(t0.Shape) > 0 {
+			if (pLow == "m" || pLow == "rows" || pLow == "batch" || pLow == "b") && len(t0.Shape) > 0 && t0.Shape[0] > 0 {
 				val = t0.Shape[0]
+				found = true
 			} else if t0.NumEl > 0 {
 				val = t0.NumEl
+				found = true
 			} else if len(t0.Shape) > 0 {
 				prod := int64(1)
 				for _, d := range t0.Shape {
@@ -254,10 +266,13 @@ func extractCaseScaleForParam(cases []int, workloads []adapter.WorkloadCase, par
 					}
 					prod *= d
 				}
-				val = prod
+				if prod > 0 {
+					val = prod
+					found = true
+				}
 			}
 		}
-		if val <= 0 {
+		if !found {
 			return nil, false
 		}
 		scales[cid] = val
@@ -265,7 +280,7 @@ func extractCaseScaleForParam(cases []int, workloads []adapter.WorkloadCase, par
 	return scales, true
 }
 
-func rewriteNativeSpecialist(src string, idx int, allFns []string, entryName string) (includes []string, body string) {
+func rewriteNativeSpecialist(src string, idx int, allFns []string, entryName string, useNamespace bool) (includes []string, body string) {
 	var bodyLines []string
 	var macros []string
 	seenMacro := make(map[string]bool)
@@ -293,9 +308,13 @@ func rewriteNativeSpecialist(src string, idx int, allFns []string, entryName str
 		rewritten = idRe.ReplaceAllString(rewritten, pref+fn)
 	}
 
-	// Mark renamed external entry static so multiple specialists never export duplicate symbols.
+	// Mark renamed external entry static (or namespace-internal) so multiple specialists never export duplicate symbols.
 	entryDeclRe := regexp.MustCompile(`(?m)^([ \t]*)(?:extern\s+"C"\s+)?([A-Za-z_][A-Za-z0-9_:\s\*&]*?\b` + regexp.QuoteMeta(pref+entryName) + `\s*\()`)
-	rewritten = entryDeclRe.ReplaceAllString(rewritten, "${1}static ${2}")
+	if useNamespace {
+		rewritten = entryDeclRe.ReplaceAllString(rewritten, "${1}${2}")
+	} else {
+		rewritten = entryDeclRe.ReplaceAllString(rewritten, "${1}static ${2}")
+	}
 
 	if len(macros) > 0 {
 		var undefs strings.Builder
@@ -305,7 +324,102 @@ func rewriteNativeSpecialist(src string, idx int, allFns []string, entryName str
 		}
 		rewritten += undefs.String()
 	}
+	if useNamespace {
+		rewritten = fmt.Sprintf("namespace _karsi_ns%d {\n%s\n} // namespace _karsi_ns%d", idx, strings.TrimSpace(rewritten), idx)
+	}
 	return includes, rewritten
+}
+
+type nativeParsedSpec struct {
+	sp    PythonSpecialist
+	fns   []string
+	entry nativeEntrySig
+}
+
+type nativeScaleCandidate struct {
+	expr   string
+	scales map[int]int64
+}
+
+type nativeRegime struct {
+	specIdx  int
+	maxScale int64
+	minScale int64
+	cases    []int
+}
+
+func buildNativeScaleCandidates(cases []int, workloads []adapter.WorkloadCase, common nativeEntrySig, valid []nativeParsedSpec) []nativeScaleCandidate {
+	var cands []nativeScaleCandidate
+	var namedAxes []nativeScaleCandidate
+	multiSize := len(common.sizeIndices) > 1
+
+	for ordIdx, paramPos := range common.sizeIndices {
+		canonName := common.params[paramPos].name
+		aliases := []string{canonName}
+		for _, v := range valid {
+			if paramPos < len(v.entry.params) {
+				an := v.entry.params[paramPos].name
+				if !slices.Contains(aliases, an) {
+					aliases = append(aliases, an)
+				}
+			}
+		}
+		var matched map[int]int64
+		for _, al := range aliases {
+			// When there are multiple integer parameters (e.g. n_mats, K, ncols_dst), require exact
+			// named axis match first so every parameter does not collapse onto the same tensor NumEl fallback.
+			if sc, ok := extractCaseScaleForParamNamed(cases, workloads, al, !multiSize); ok {
+				matched = sc
+				break
+			}
+		}
+		if matched != nil {
+			sc := nativeScaleCandidate{expr: fmt.Sprintf("(long long)(%s)", canonName), scales: matched}
+			cands = append(cands, sc)
+			namedAxes = append(namedAxes, sc)
+			continue
+		}
+		// Positional feature fallback when case_features columns match integer parameter count.
+		if len(workloads) > 0 {
+			if cols, ok := anyToInt64(workloads[0].Axes["_feat_cols"]); ok && int(cols) == len(common.sizeIndices) {
+				if sc, ok := extractCaseScaleForParamNamed(cases, workloads, fmt.Sprintf("feat_%d", ordIdx), false); ok {
+					cands = append(cands, nativeScaleCandidate{expr: fmt.Sprintf("(long long)(%s)", canonName), scales: sc})
+				}
+			}
+		}
+	}
+
+	// Pairwise integer product scales (e.g. T * S or n_tokens * top_k) when >=2 named integer axes matched.
+	for i := 0; i < len(namedAxes); i++ {
+		for j := i + 1; j < len(namedAxes); j++ {
+			prod := make(map[int]int64, len(cases))
+			okProd := true
+			for _, cid := range cases {
+				a, b := namedAxes[i].scales[cid], namedAxes[j].scales[cid]
+				if a <= 0 || b <= 0 || a > math.MaxInt64/b {
+					okProd = false
+					break
+				}
+				prod[cid] = a * b
+			}
+			if okProd {
+				cands = append(cands, nativeScaleCandidate{
+					expr:   fmt.Sprintf("(%s * %s)", namedAxes[i].expr, namedAxes[j].expr),
+					scales: prod,
+				})
+			}
+		}
+	}
+
+	// Final fallback for multi-size signatures whose workloads only carry tensor shapes (no named axes):
+	// allow the first integer parameter to fall back to tensor NumEl/dim0 as before.
+	if len(cands) == 0 && len(common.sizeIndices) > 0 {
+		first := common.params[common.sizeIndices[0]].name
+		if sc, ok := extractCaseScaleForParamNamed(cases, workloads, first, true); ok {
+			cands = append(cands, nativeScaleCandidate{expr: fmt.Sprintf("(long long)(%s)", first), scales: sc})
+		}
+	}
+	return cands
 }
 
 // synthesizeNativeBucketRouter synthesizes a single standalone T0-compliant C/CUDA/HIP/MACA source
@@ -322,12 +436,7 @@ func synthesizeNativeBucketRouter(
 		return PythonRouterResult{}, false, nil
 	}
 
-	type parsedSpec struct {
-		sp    PythonSpecialist
-		fns   []string
-		entry nativeEntrySig
-	}
-	var valid []parsedSpec
+	var valid []nativeParsedSpec
 	seenSig := make(map[string]bool)
 	var commonEntry nativeEntrySig
 	for _, sp := range specialists {
@@ -343,88 +452,18 @@ func synthesizeNativeBucketRouter(
 		}
 		if len(valid) == 0 {
 			commonEntry = entry
-		} else if entry.name != commonEntry.name || len(entry.params) != len(commonEntry.params) || entry.sizeParam != commonEntry.sizeParam {
+		} else if entry.name != commonEntry.name || len(entry.params) != len(commonEntry.params) || !slices.Equal(entry.sizeIndices, commonEntry.sizeIndices) {
 			continue
 		}
 		if sp.NativeSignature != "" {
 			seenSig[sp.NativeSignature] = true
 		}
-		valid = append(valid, parsedSpec{sp: sp, fns: fns, entry: entry})
+		valid = append(valid, nativeParsedSpec{sp: sp, fns: fns, entry: entry})
 	}
 	if len(valid) < 2 {
 		return PythonRouterResult{}, false, nil
 	}
 
-	scales, ok := extractCaseScaleForParam(cases, workloads, commonEntry.sizeParam)
-	if !ok {
-		return PythonRouterResult{}, false, nil
-	}
-
-	type casePick struct {
-		cid     int
-		scale   int64
-		bestIdx int
-		bestUs  float64
-	}
-	picks := make([]casePick, 0, len(cases))
-	distinctPicked := make(map[int]bool)
-	for _, cid := range cases {
-		bestIdx := -1
-		bestUs := math.MaxFloat64
-		for i, v := range valid {
-			us := v.sp.CaseLatenciesUs[cid]
-			if us > 0 && us < bestUs {
-				bestUs = us
-				bestIdx = i
-			}
-		}
-		if bestIdx < 0 {
-			return PythonRouterResult{}, false, nil
-		}
-		distinctPicked[bestIdx] = true
-		picks = append(picks, casePick{cid: cid, scale: scales[cid], bestIdx: bestIdx, bestUs: bestUs})
-	}
-	if len(distinctPicked) < 2 {
-		return PythonRouterResult{}, false, nil
-	}
-
-	// Sort by physical scale ascending and enforce strictly non-overlapping monotonic regimes (<=3 regimes).
-	sort.Slice(picks, func(i, j int) bool {
-		if picks[i].scale != picks[j].scale {
-			return picks[i].scale < picks[j].scale
-		}
-		return picks[i].cid < picks[j].cid
-	})
-	for i := 1; i < len(picks); i++ {
-		if picks[i].scale == picks[i-1].scale && picks[i].bestIdx != picks[i-1].bestIdx {
-			return PythonRouterResult{}, false, nil
-		}
-	}
-
-	type regime struct {
-		specIdx  int
-		maxScale int64
-		minScale int64
-		cases    []int
-	}
-	var regimes []regime
-	for _, p := range picks {
-		if len(regimes) == 0 || regimes[len(regimes)-1].specIdx != p.bestIdx {
-			regimes = append(regimes, regime{specIdx: p.bestIdx, minScale: p.scale, maxScale: p.scale, cases: []int{p.cid}})
-		} else {
-			last := &regimes[len(regimes)-1]
-			if p.scale > last.maxScale {
-				last.maxScale = p.scale
-			}
-			last.cases = append(last.cases, p.cid)
-		}
-	}
-	// Reject saw-tooth >3 regimes (at most 2 physical scale transitions).
-	if len(regimes) < 2 || len(regimes) > 3 {
-		return PythonRouterResult{}, false, nil
-	}
-
-	// Verify theoretical composite geomean beats every individual specialist by >= 1.5%.
 	bestSingleGeo := 0.0
 	bestSingleID := ""
 	for _, v := range valid {
@@ -434,17 +473,103 @@ func synthesizeNativeBucketRouter(
 			bestSingleID = v.sp.ID
 		}
 	}
-	compLats := make(map[int]float64, len(cases))
-	routing := make(map[int]string, len(cases))
-	for _, rg := range regimes {
-		vid := valid[rg.specIdx].sp.ID
-		for _, cid := range rg.cases {
-			compLats[cid] = valid[rg.specIdx].sp.CaseLatenciesUs[cid]
-			routing[cid] = vid
+
+	scaleCands := buildNativeScaleCandidates(cases, workloads, commonEntry, valid)
+	if len(scaleCands) == 0 {
+		return PythonRouterResult{}, false, nil
+	}
+
+	type casePick struct {
+		cid     int
+		scale   int64
+		bestIdx int
+		bestUs  float64
+	}
+	var (
+		winExpr    string
+		winRegimes []nativeRegime
+		winRouting map[int]string
+		winGeo     float64
+	)
+
+	for _, sc := range scaleCands {
+		picks := make([]casePick, 0, len(cases))
+		distinctPicked := make(map[int]bool)
+		complete := true
+		for _, cid := range cases {
+			bestIdx := -1
+			bestUs := math.MaxFloat64
+			for i, v := range valid {
+				us := v.sp.CaseLatenciesUs[cid]
+				if us > 0 && us < bestUs {
+					bestUs = us
+					bestIdx = i
+				}
+			}
+			if bestIdx < 0 {
+				complete = false
+				break
+			}
+			distinctPicked[bestIdx] = true
+			picks = append(picks, casePick{cid: cid, scale: sc.scales[cid], bestIdx: bestIdx, bestUs: bestUs})
+		}
+		if !complete || len(distinctPicked) < 2 {
+			continue
+		}
+		sort.Slice(picks, func(i, j int) bool {
+			if picks[i].scale != picks[j].scale {
+				return picks[i].scale < picks[j].scale
+			}
+			return picks[i].cid < picks[j].cid
+		})
+		tieConflict := false
+		for i := 1; i < len(picks); i++ {
+			if picks[i].scale == picks[i-1].scale && picks[i].bestIdx != picks[i-1].bestIdx {
+				tieConflict = true
+				break
+			}
+		}
+		if tieConflict {
+			continue
+		}
+		var regimes []nativeRegime
+		for _, p := range picks {
+			if len(regimes) == 0 || regimes[len(regimes)-1].specIdx != p.bestIdx {
+				regimes = append(regimes, nativeRegime{specIdx: p.bestIdx, minScale: p.scale, maxScale: p.scale, cases: []int{p.cid}})
+			} else {
+				last := &regimes[len(regimes)-1]
+				if p.scale > last.maxScale {
+					last.maxScale = p.scale
+				}
+				last.cases = append(last.cases, p.cid)
+			}
+		}
+		// Reject saw-tooth >3 regimes (at most 2 physical scale transitions).
+		if len(regimes) < 2 || len(regimes) > 3 {
+			continue
+		}
+		compLats := make(map[int]float64, len(cases))
+		routing := make(map[int]string, len(cases))
+		for _, rg := range regimes {
+			vid := valid[rg.specIdx].sp.ID
+			for _, cid := range rg.cases {
+				compLats[cid] = valid[rg.specIdx].sp.CaseLatenciesUs[cid]
+				routing[cid] = vid
+			}
+		}
+		compGeo := computeCachedGeomean(cases, baselineUs, compLats)
+		if bestSingleGeo > 0 && compGeo <= bestSingleGeo*1.015 {
+			continue
+		}
+		if compGeo > winGeo+1e-9 || (math.Abs(compGeo-winGeo) <= 1e-9 && winGeo > 0 && len(regimes) < len(winRegimes)) {
+			winExpr = sc.expr
+			winRegimes = regimes
+			winRouting = routing
+			winGeo = compGeo
 		}
 	}
-	compGeo := computeCachedGeomean(cases, baselineUs, compLats)
-	if bestSingleGeo > 0 && compGeo <= bestSingleGeo*1.015 {
+
+	if winExpr == "" || len(winRegimes) < 2 {
 		return PythonRouterResult{}, false, nil
 	}
 
@@ -452,7 +577,7 @@ func synthesizeNativeBucketRouter(
 	origToLocal := make(map[int]int)
 	var selectedOrig []int
 	var selectedIDs []string
-	for _, rg := range regimes {
+	for _, rg := range winRegimes {
 		if _, exists := origToLocal[rg.specIdx]; !exists {
 			origToLocal[rg.specIdx] = len(selectedOrig)
 			selectedOrig = append(selectedOrig, rg.specIdx)
@@ -460,12 +585,13 @@ func synthesizeNativeBucketRouter(
 		}
 	}
 
+	useNamespace := !strings.EqualFold(strings.TrimSpace(ext), ".c")
 	var allIncludes []string
 	seenInc := make(map[string]bool)
 	var blocks []string
 	for localIdx, origIdx := range selectedOrig {
 		v := valid[origIdx]
-		incs, body := rewriteNativeSpecialist(v.sp.Source, localIdx, v.fns, commonEntry.name)
+		incs, body := rewriteNativeSpecialist(v.sp.Source, localIdx, v.fns, commonEntry.name, useNamespace)
 		for _, inc := range incs {
 			if !seenInc[inc] {
 				seenInc[inc] = true
@@ -481,6 +607,12 @@ func synthesizeNativeBucketRouter(
 	}
 	callArgs := strings.Join(argNames, ", ")
 	isVoid := commonEntry.retType == "void"
+	callSpec := func(localIdx int) string {
+		if useNamespace {
+			return fmt.Sprintf("_karsi_ns%d::_karsi_sp%d_%s(%s)", localIdx, localIdx, commonEntry.name, callArgs)
+		}
+		return fmt.Sprintf("_karsi_sp%d_%s(%s)", localIdx, commonEntry.name, callArgs)
+	}
 
 	var sb strings.Builder
 	sb.WriteString("/* Auto-synthesized monotonic physical bucket router (kernel-agent-rsi). */\n")
@@ -498,22 +630,22 @@ func synthesizeNativeBucketRouter(
 		sb.WriteString(`extern "C" `)
 	}
 	fmt.Fprintf(&sb, "%s %s(%s) {\n", commonEntry.retType, commonEntry.name, commonEntry.rawParams)
-	for i := 0; i < len(regimes)-1; i++ {
-		thresh := regimes[i].maxScale + (regimes[i+1].minScale-regimes[i].maxScale)/2
-		localIdx := origToLocal[regimes[i].specIdx]
-		fmt.Fprintf(&sb, "    if ((long long)(%s) <= %dLL) {\n", commonEntry.sizeParam, thresh)
+	for i := 0; i < len(winRegimes)-1; i++ {
+		thresh := winRegimes[i].maxScale + (winRegimes[i+1].minScale-winRegimes[i].maxScale)/2
+		localIdx := origToLocal[winRegimes[i].specIdx]
+		fmt.Fprintf(&sb, "    if (%s <= %dLL) {\n", winExpr, thresh)
 		if isVoid {
-			fmt.Fprintf(&sb, "        _karsi_sp%d_%s(%s);\n        return;\n", localIdx, commonEntry.name, callArgs)
+			fmt.Fprintf(&sb, "        %s;\n        return;\n", callSpec(localIdx))
 		} else {
-			fmt.Fprintf(&sb, "        return _karsi_sp%d_%s(%s);\n", localIdx, commonEntry.name, callArgs)
+			fmt.Fprintf(&sb, "        return %s;\n", callSpec(localIdx))
 		}
 		sb.WriteString("    }\n")
 	}
-	lastLocal := origToLocal[regimes[len(regimes)-1].specIdx]
+	lastLocal := origToLocal[winRegimes[len(winRegimes)-1].specIdx]
 	if isVoid {
-		fmt.Fprintf(&sb, "    _karsi_sp%d_%s(%s);\n", lastLocal, commonEntry.name, callArgs)
+		fmt.Fprintf(&sb, "    %s;\n", callSpec(lastLocal))
 	} else {
-		fmt.Fprintf(&sb, "    return _karsi_sp%d_%s(%s);\n", lastLocal, commonEntry.name, callArgs)
+		fmt.Fprintf(&sb, "    return %s;\n", callSpec(lastLocal))
 	}
 	sb.WriteString("}\n")
 
@@ -521,5 +653,5 @@ func synthesizeNativeBucketRouter(
 	if len(selectedIDs) > 0 {
 		defaultID = selectedIDs[0]
 	}
-	return newBucketRouterResult(sb.String(), selectedIDs, routing, defaultID, compGeo, bestSingleGeo, bestSingleID), true, nil
+	return newBucketRouterResult(sb.String(), selectedIDs, winRouting, defaultID, winGeo, bestSingleGeo, bestSingleID), true, nil
 }

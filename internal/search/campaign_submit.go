@@ -826,6 +826,18 @@ func (s *CampaignService) submitWithOpts(ctx context.Context, a tools.CampaignSu
 		recordEngineRSIFailure(ctx, o.DB, o.ID, "rsi:session_attribution_failed", cerr)
 	}
 	gateSig := activeGateSignature(o)
+	if !internalQuotaExempt && a.Purpose == campaign.PurposeQuick && a.AutoPromote && len(a.Cases) == 0 {
+		if tailNote, ok := o.shouldUpgradeTailQuickToDirectScore(ctx); ok {
+			a.Purpose = campaign.PurposeScore
+			a.AutoPromote = false
+			iopts.exemptReason = store.ExemptAutoPromoteQuick
+			if economyHint != "" {
+				economyHint = tailNote + "; " + economyHint
+			} else {
+				economyHint = tailNote
+			}
+		}
+	}
 	if !strings.Contains(gateSig, ":guardrail:") {
 		subs, serr := o.DB.ListSubmissions(ctx, o.ID, "")
 		if serr == nil && candSHA != "" {

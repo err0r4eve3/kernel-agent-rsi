@@ -18,25 +18,31 @@ import (
 
 // benchOptions holds the flags shared by all `bench` subcommands.
 type benchOptions struct {
-	file         string
-	measuredUs   float64
-	flops        float64
-	bytesVal     float64
-	peakGflops   float64
-	bwGbps       float64
-	launchUs     float64
-	budget       int
-	totalBudget  int
-	topK         int
-	archSpecPath string
-	emitHeader   string
-	outDir       string
-	archFilter   string
-	query        string
+	file           string
+	baselineFile   string
+	passes         int
+	baselinePasses int
+	measuredUs     float64
+	flops          float64
+	bytesVal       float64
+	peakGflops     float64
+	bwGbps         float64
+	launchUs       float64
+	budget         int
+	totalBudget    int
+	topK           int
+	archSpecPath   string
+	emitHeader     string
+	outDir         string
+	archFilter     string
+	query          string
 }
 
 func defineBenchFlags(fs *flag.FlagSet, o *benchOptions) {
 	fs.StringVar(&o.file, "file", "", "input JSON/CSV file or SWE-kernel-bench path")
+	fs.StringVar(&o.baselineFile, "baseline-file", "", "optional baseline trace JSON/CSV for bench amdahl per-pass comparison")
+	fs.IntVar(&o.passes, "passes", 1, "number of forward passes captured in --file for bench amdahl per-pass normalization")
+	fs.IntVar(&o.baselinePasses, "baseline-passes", 1, "number of forward passes captured in --baseline-file for bench amdahl comparison")
 	fs.Float64Var(&o.measuredUs, "measured-us", 0, "measured latency in us")
 	fs.Float64Var(&o.flops, "flops", 0, "FLOPs")
 	fs.Float64Var(&o.bytesVal, "bytes", 0, "bytes transferred")
@@ -55,7 +61,7 @@ func defineBenchFlags(fs *flag.FlagSet, o *benchOptions) {
 
 // benchFlags lists the flags that each bench subcommand reads.
 var benchFlags = map[string]string{
-	"amdahl":            "file total-budget top-k",
+	"amdahl":            "file baseline-file passes baseline-passes total-budget top-k",
 	"roofline":          "file arch-spec measured-us flops bytes peak-gflops bandwidth-gbps launch-us",
 	"router":            "file budget emit-header",
 	"flashinfer-import": "file",
@@ -90,9 +96,29 @@ func cmdBench(args []string) error {
 		if err != nil {
 			return err
 		}
+		if o.passes > 1 {
+			ops = bench.NormalizeAmdahlOpsPerPass(ops, o.passes)
+		}
 		rep, err := c.AmdahlRank(ops)
 		if err != nil {
 			return err
+		}
+		if strings.TrimSpace(o.baselineFile) != "" {
+			baseOps, berr := bench.LoadAmdahlOps(o.baselineFile)
+			if berr != nil {
+				return berr
+			}
+			baseOps = bench.NormalizeAmdahlOpsPerPass(baseOps, o.baselinePasses)
+			baseRep, rerr := c.AmdahlRank(baseOps)
+			if rerr != nil {
+				return rerr
+			}
+			cmp := bench.CompareAmdahlRanks(baseRep, rep, o.baselinePasses, o.passes)
+			if o.totalBudget > 0 {
+				plan := bench.AllocateAmdahlBudget(rep, o.totalBudget, o.topK)
+				cmp.CampaignPlan = &plan
+			}
+			return printJSON(cmp)
 		}
 		if o.totalBudget > 0 {
 			plan := bench.AllocateAmdahlBudget(rep, o.totalBudget, o.topK)

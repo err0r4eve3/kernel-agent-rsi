@@ -168,7 +168,7 @@ func (s *screenRun) t1Diagnose(candRes adapter.MeasureResult, ctrlLog string) {
 			rep.CornerChecksPassed = &v
 		}
 	}
-	if candRes.PtxasRaw != "" {
+	if candRes.PtxasRaw != "" && cfg.Verifier != nil {
 		if pr, perr := cfg.Verifier.ParsePtxas(candRes.PtxasRaw); perr == nil {
 			rep.PtxasReport = &pr
 		}
@@ -177,7 +177,7 @@ func (s *screenRun) t1Diagnose(candRes adapter.MeasureResult, ctrlLog string) {
 	if candCompileLog == "" {
 		candCompileLog = candRes.CompileStderr
 	}
-	if candCompileLog != "" {
+	if candCompileLog != "" && cfg.Verifier != nil {
 		if cd, derr := cfg.Verifier.ParseCompilerDiag(candCompileLog, 8); derr == nil {
 			rep.CompilerDiag = &cd
 		}

@@ -11,23 +11,54 @@ func (r *Runner) CanPrecompile() bool {
 	return ok && len(spec.CompileCmd) > 0
 }
 
-// Precompile fills req.CacheRoot with the binaries of one source. It runs only the compile step, so
-// later calls with the same source and cache root skip that step.
-func (r *Runner) Precompile(req MultiMeasureRequest) error {
+// CompileResults runs only the CPU compile step for req.Cases, reusing shared artifacts so
+// case-independent binaries compile in a single subprocess outside the GPU device lock.
+func (r *Runner) CompileResults(req MultiMeasureRequest) (map[int]MeasureResult, int, error) {
 	if r.SupportsMultiCase && len(req.Cases) > 1 {
 		all, err := r.runMultiJSON("compile-multi", req, deviceArgs(req.DeviceIndex))
 		if err != nil {
-			return err
+			return nil, 1, err
 		}
-		return compileFault(all[req.Cases[0]])
+		return all, 1, nil
 	}
-	for _, id := range req.Cases {
+	out := make(map[int]MeasureResult, len(req.Cases))
+	calls := 0
+	for i, id := range req.Cases {
+		calls++
 		res, err := r.runJSON("compile", MeasureRequest{
 			Ctx: req.Ctx, SourcePath: req.SourcePath, Case: id, Mode: req.Mode, Seed: req.Seed + id,
 			CacheRoot: req.CacheRoot, Timeout: req.Timeout,
 		}, deviceArgs(req.DeviceIndex))
 		if err != nil {
-			return err
+			return out, calls, err
+		}
+		out[id] = res
+		if (res.CompileOK != nil && !*res.CompileOK) || res.ErrorStage == "candidate_oom" {
+			break
+		}
+		if res.SharedArtifact {
+			for _, other := range req.Cases[i+1:] {
+				out[other] = res
+			}
+			break
+		}
+	}
+	return out, calls, nil
+}
+
+// Precompile fills req.CacheRoot with the binaries of one source. It runs only the compile step, so
+// later calls with the same source and cache root skip that step.
+func (r *Runner) Precompile(req MultiMeasureRequest) error {
+	all, _, err := r.CompileResults(req)
+	if err != nil {
+		return err
+	}
+	for _, id := range req.Cases {
+		res, ok := all[id]
+		if !ok {
+			if len(req.Cases) > 0 {
+				res = all[req.Cases[0]]
+			}
 		}
 		if err := compileFault(res); err != nil || res.SharedArtifact {
 			return err

@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
@@ -18,9 +19,11 @@ type screenRun struct {
 	ctrlBytes []byte
 	candBytes []byte
 
-	cache   *BaselineCache
-	ctrlSHA string
-	envFP   string
+	cache           *BaselineCache
+	ctrlSHA         string
+	envFP           string
+	precompiledCtrl map[int]adapter.MeasureResult
+	precompiledCand map[int]adapter.MeasureResult
 
 	t1Rejected     bool
 	t1RejectReason string
@@ -76,9 +79,11 @@ func RunScreen(cfg ScreenConfig) (rep ScreenReport, err error) {
 	for _, stage := range []func() (bool, error){
 		s.readSources,
 		s.lintT0,
-		s.lockDevice,
-		s.compileImpact,
 		s.loadBaseline,
+		s.precompileBeforeLock,
+		s.lockDevice,
+		s.loadBaseline,
+		s.compileImpact,
 		s.shortCircuitIdentical,
 		s.screenMicroT1,
 		s.screenT1,

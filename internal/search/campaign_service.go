@@ -338,6 +338,7 @@ func buildT0Redlines(cfg OptimizeConfig) []string {
 			lines = append(lines,
 				"[KP11-KP13/KP22-KP23] Wave64 target: use 64-bit masks (0xffffffffffffffffULL) and warpSize (64); read multiProcessorCount at runtime; explicitly memset >=2 MB accumulation buffers (MXMACA only auto-zeroes <2 MB).",
 				"[KP29-KP31] mxcc C++ hazards: never index 2D register double-buffers (LoadBuffer[2][N], BMma[2][N]) with runtime ks&1 (~10x local spill — unroll compile-time 0/1 literals); bracket partial __builtin_mxc_arrive_gvmcnt(N>0) with asm volatile(\"\") (STOP_REORDERING) and never mix synchronous scalar loads into async gvmcnt queues; pass only 1 arg to __launch_bounds__(maxThreads); preserve required snop 0 MMA-VALU hazard barriers.",
+				"[KP40] Native MACA Matrix Core & dp4a rule: <mma.h> / nvcuda::wmma and CUDA __dp4a() fail under standalone cu-bridge/mxcc — use Wave64 __builtin_mxc_mma_16x16x16{f16,bf16,i8}(b, a, c) (inverted (b, a, c) operand order, (Thr=(16,4), Val=4) layout, <=128 MTregs for >=4 waves/PEU), __mckl_sdot4, addr & ~15ULL + __builtin_mxc_byte_perm for 17B/34B odd-stride blocks, and zero/sanitize masked KV holes before FP16/BF16 P @ V MMA (0.0 * NaN = NaN).",
 				"[Eval/Graph] Preallocate all workspace/align/output tensors outside hot forward calls for poisoned Graph replay bitwise QA; treat tile padding-fill % and raw CTA occupancy as diagnostics rather than objectives (2-CTA register clamping without VALU||MMA dual-issue is net-negative).",
 			)
 		}

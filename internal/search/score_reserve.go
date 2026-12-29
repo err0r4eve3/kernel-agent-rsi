@@ -14,15 +14,7 @@ import (
 
 // evalDuration is the time a finished submission took from the budget: waiting for the GPU lock is not charged.
 func evalDuration(s store.Submission) time.Duration {
-	start, err := time.Parse(time.RFC3339Nano, s.StartedAt)
-	if err != nil {
-		return 0
-	}
-	end, err := time.Parse(time.RFC3339Nano, s.FinishedAt)
-	if err != nil {
-		return 0
-	}
-	return max(0, end.Sub(start)-time.Duration(s.GPULockWaitMillis)*time.Millisecond)
+	return s.NetEvalDuration()
 }
 
 // fastestAcceptedScore returns the shortest time an accepted score took in this campaign, or 0 without one.
@@ -102,4 +94,51 @@ func (o *openCampaign) hasScoreForRequest(ctx context.Context, sha, parentSHA st
 		}
 	}
 	return false
+}
+
+// shouldUpgradeTailQuickToDirectScore detects the tight tail window where remaining time budget
+// can fit one score evaluation (>= fastestScore) but cannot fit both an intermediate quick screen
+// and a follow-up score (< fastestScore + fastestQuick). Upgrading auto_promote quick directly to
+// score saves the duplicate quick GPU pass and prevents tail score truncation.
+func (o *openCampaign) shouldUpgradeTailQuickToDirectScore(ctx context.Context) (string, bool) {
+	if o == nil || o.DB == nil {
+		return "", false
+	}
+	left, bounded, err := o.TimeLeft(ctx, o.contract, campaign.PurposeScore)
+	if err != nil || !bounded || left <= 0 {
+		return "", false
+	}
+	subs, err := o.DB.ListSubmissions(ctx, o.ID, store.SubmissionDone)
+	if err != nil {
+		return "", false
+	}
+	fastScore := fastestAcceptedScore(subs)
+	if fastScore <= 0 {
+		for _, s := range subs {
+			if s.Purpose == campaign.PurposeScore && !s.ZeroGPUT0 {
+				if d := evalDuration(s); d > 0 && (fastScore == 0 || d < fastScore) {
+					fastScore = d
+				}
+			}
+		}
+	}
+	if fastScore <= 0 {
+		return "", false
+	}
+	var fastQuick time.Duration
+	for _, s := range subs {
+		if s.Purpose == campaign.PurposeQuick && !s.ZeroGPUT0 && (s.CasesJSON == "" || s.CasesJSON == "[]") {
+			if d := evalDuration(s); d > 0 && (fastQuick == 0 || d < fastQuick) {
+				fastQuick = d
+			}
+		}
+	}
+	if fastQuick <= 0 {
+		fastQuick = max(8*time.Second, fastScore/3)
+	}
+	if left >= fastScore && left < fastScore+fastQuick {
+		return fmt.Sprintf("tail-budget direct-score upgrade: %.1fs remaining fits score (%.1fs) without an intermediate quick (%.1fs)",
+			left.Seconds(), fastScore.Seconds(), fastQuick.Seconds()), true
+	}
+	return "", false
 }

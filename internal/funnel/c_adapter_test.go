@@ -134,8 +134,8 @@ func TestCCPUAdapterEndToEndWithRealCompiler(t *testing.T) {
 	if cr.StageReached != "PREFLIGHT" || cr.ErrorStage != "identical_binary" || cr.Passed {
 		t.Fatalf("expected identical-binary short-circuit, got stage=%s err=%s reason=%s", cr.StageReached, cr.ErrorStage, cr.Reason)
 	}
-	if cr.AdapterCalls != 4 {
-		t.Fatalf("short-circuit should cost only 2 preflights per case (4), got %d adapter calls", cr.AdapterCalls)
+	if cr.AdapterCalls != 2 {
+		t.Fatalf("shared-artifact short-circuit should cost only 2 compile calls (control + candidate), got %d adapter calls", cr.AdapterCalls)
 	}
 
 	// 4. A candidate that interposes the harness timer is rejected at T0 (KP15).

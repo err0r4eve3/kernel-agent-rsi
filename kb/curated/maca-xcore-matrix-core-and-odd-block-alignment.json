@@ -1,0 +1,66 @@
+{
+  "store": "gpu_wiki",
+  "wiki_id": "karsi::maca.xcore.mma-layout-and-odd-block-alignment",
+  "source": "kernel_wiki",
+  "schema_version": "karsi-kb-card/v1",
+  "type": "technique-card",
+  "stage": "q2_verified",
+  "bottleneck_tags": [
+    "COMPUTE_BOUND",
+    "MEM_BANDWIDTH_BOUND",
+    "OCCUPANCY_OR_SPILL_CLIFF"
+  ],
+  "cost_veto": "Never include <mma.h> / nvcuda::wmma or __dp4a under standalone MACA cu-bridge (KP40), never exceed 128 MTregisters (drops below 4 waves/PEU), and never feed unmasked NaN KV holes into FP16/BF16 Matrix Core P @ V (0.0 * NaN = NaN).",
+  "status": "measured_single",
+  "applies_to": {
+    "vendor": "maca",
+    "arch": [
+      "maca",
+      "xcore1020",
+      "xcore1000",
+      "xcore1500",
+      "n260"
+    ],
+    "wave_mode": "wave64",
+    "dsl": [
+      "maca",
+      "cuda"
+    ],
+    "operators": [
+      "moe",
+      "grouped_gemm",
+      "mxfp4_moe",
+      "q8_0_mmvq",
+      "mqa",
+      "sparse_attention",
+      "flash_attention"
+    ],
+    "dtypes": [
+      "int8",
+      "fp16",
+      "bf16",
+      "mxfp4",
+      "q8_0"
+    ],
+    "regimes": [
+      "prefill",
+      "decode",
+      "batched"
+    ]
+  },
+  "when_conditions": {
+    "when_narrow": "Native MACA / XCORE Wave64 C++ Matrix Core GEMM/MoE/MQA kernels or odd-stride block-quantized loads (17B block_mxfp4, 34B block_q8_0)",
+    "when_broad": "Unlocking XCORE Wave64 INT8/FP16/BF16 Matrix Core builtins, eliminating odd-byte quantization scalar fallbacks, and preventing unified KV-cache NaN propagation"
+  },
+  "index_summary": "On XCORE Wave64 (xcore1020/1000/1500), call __builtin_mxc_mma_16x16x16i8(b, a, c) and __builtin_mxc_mma_16x16x16f16(b, a, c) with inverted (b, a, c) operand order and (Thr=(16,4), Val=4) -> Stride=((1,64),16) layout (BM=16, BN=64 at 58 MTregs / 7 waves/PEU cuts 40-layer MXFP4 MoE 233.8->62.35 ms; BR=4 1-wave/query FP16 MMA cuts 20-layer MQA256 123.4->47.55 ms), align 17B/34B odd-stride blocks via addr & ~15ULL uint4 loads + __builtin_mxc_byte_perm, and zero/sanitize masked KV slots before P @ V MMA.",
+  "payload": {
+    "failure_category": "wmma_bridge_compile_failure_odd_stride_scalar_fallback_and_masked_nan_mma",
+    "symptom_or_when_to_use": "Candidates fail T1 compilation/checks when using <mma.h>/nvcuda::wmma/__dp4a or naive (a, b, c) builtin order; 17B MXFP4 or 34B Q8_0 dequantization drops to ~50 GB/s (3.5% HBM BW); large tiles (128x64, 162 MTregs) collapse to 1 wave/PEU; or recycled unified KV-cache slots emit NaN logits in multi-turn concurrency.",
+    "mechanism": "XCORE Wave64 16x16x16 Matrix Core intrinsics take (b, a, c) where row/col = lane & 15 and k_group = (lane >> 4) * 4 + v (v=0..3). Unpacking 4 bytes qs[4*(lane>>4)..+3] of block_mxfp4 via a 16-entry LUT directly matches the INT8 A fragment bit-for-bit with zero permutation. Odd-sized 17B/34B quantization structs break 16B alignment on alternating rows unless loaded via addr & ~15ULL into LDS and shifted by __builtin_mxc_byte_perm. In IEEE-754 FP16/BF16 MMA, masked softmax weight 0.0 multiplied by uninitialized recycled KV memory NaN evaluates to NaN.",
+    "procedure_or_alternative": "1) Use __builtin_mxc_mma_16x16x16{i8,f16,bf16}(b, a, c) with m_or_n = lane & 15, k_slice = (lane >> 4) * 4, and keep MTregisters <= 128 (>= 4 waves/PEU; e.g. BM=16, BN=64). For integer dot-product SIMT paths use __mckl_sdot4 and empty compiler fence asm volatile(\"\" ::: \"memory\") to preserve register double-buffering without __syncwarp() stalls. 2) Load 17B/34B rows from (addr & ~15ULL) as uint4 vectors into padded LDS and shift by (addr & 15U) with __builtin_mxc_byte_perm. 3) Skip all-masked KV tiles and zero/sanitize non-finite FP16/BF16 V lanes on partially masked tiles before P @ V MMA.",
+    "memory_and_do_no_harm_contract": "Verify 256-element standalone MMA fragment mapping against FP64/INT32 reference (0 integer error) and test attention kernels with NaN-poisoned masked KV holes before production deployment."
+  },
+  "provenance": {
+    "source_ref": "docs/dataset-catalog.json"
+  }
+}

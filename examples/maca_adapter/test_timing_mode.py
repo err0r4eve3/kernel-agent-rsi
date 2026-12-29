@@ -122,6 +122,41 @@ class TimingModeTest(unittest.TestCase):
                 else:
                     self.assertGreaterEqual(fake_torch.sum.call_count, 3)
 
+    def test_maca_op_probes_header_f32_to_f16_exponent_carry_and_nan_poison(self):
+        import shutil
+        import subprocess
+
+        cxx = shutil.which("c++") or shutil.which("clang++") or shutil.which("g++")
+        self.assertIsNotNone(cxx, "host C++ compiler required to verify karsi_maca_op_probes.cuh")
+        hdr = os.path.join(os.path.dirname(os.path.abspath(__file__)), "probes", "karsi_maca_op_probes.cuh")
+        prog = r"""
+#include <cassert>
+#include <cmath>
+#include <cstdint>
+#include "karsi_maca_op_probes.cuh"
+int main() {
+    // 0.99975586f (0x3F7FF000, exp=14, mant=0x7FF000) rounds mantissa 0x3FF -> 0x400,
+    // which MUST carry into exponent 15 -> 0x3C00 (1.0 in FP16), NOT 0x3800|0x400 = 0x3C00/0x3BFF corruption!
+    // And 1.9995117f (0x3FFFF000, exp=15 (0x3C00), mant=0x7FF000 -> rounded_mant=0x400):
+    // buggy '|' computes (15 << 10) | 0x400 = 0x3C00 (1.0, off by 1.0!), whereas '+' computes 0x4000 (2.0)!
+    float near_two = std::ldexp(2.0f - std::ldexp(1.0f, -11), 0); // 1.99951171875f -> rounds to 2.0f (0x4000)
+    assert(karsi_f32_to_f16_rn(near_two) == 0x4000u);
+    assert(karsi_f32_to_f16_rn(-near_two) == 0xC000u);
+    assert(karsi_f32_to_f16_rn(0.99975586f) == 0x3C00u);
+    uint16_t holes[4] = {0, 0, 0, 0};
+    karsi_poison_f16_nan_holes(holes, 4);
+    for (int i = 0; i < 4; ++i) assert((holes[i] & 0x7C00u) == 0x7C00u && (holes[i] & 0x03FFu) != 0u);
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as td:
+            src = os.path.join(td, "check_probes.cpp")
+            exe = os.path.join(td, "check_probes")
+            with open(src, "w", encoding="utf-8") as f:
+                f.write(prog)
+            subprocess.run([cxx, "-std=c++17", "-Werror", "-I", os.path.dirname(hdr), src, "-o", exe], check=True)
+            subprocess.run([exe], check=True)
+
 
 if __name__ == "__main__":
     unittest.main()

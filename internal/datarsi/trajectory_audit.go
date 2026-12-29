@@ -105,6 +105,7 @@ type FunnelEfficiencyStats struct {
 	ConfirmCount                   int      `json:"confirm_count"`
 	VoidOrInfraCount               int      `json:"void_or_infra_count"`
 	TotalGPUSeconds                float64  `json:"total_gpu_seconds"`
+	TotalLockWaitSeconds           float64  `json:"total_lock_wait_seconds,omitempty"`
 	EvalWallSeconds                float64  `json:"eval_wall_seconds"`
 	CampaignSpanSeconds            float64  `json:"campaign_span_seconds"`
 	GPUUtilizationPct              float64  `json:"gpu_utilization_pct"`

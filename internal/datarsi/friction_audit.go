@@ -42,7 +42,22 @@ type FrictionGroup struct {
 type frictionGroups map[string]*FrictionGroup
 
 func verifyFrictionTrace(f store.Friction, subByID map[string]store.Submission) bool {
-	if f.Source != store.FrictionAgent || len(f.Submissions) == 0 || subByID == nil {
+	if len(f.Submissions) == 0 || subByID == nil {
+		return true
+	}
+	if f.Source == store.FrictionEngine && strings.HasPrefix(f.Signature, "slow-failure:") {
+		for _, sid := range f.Submissions {
+			sub, ok := subByID[sid]
+			if !ok {
+				return true
+			}
+			if sub.NetEvalDuration() >= store.SlowFailureNetThreshold {
+				return true
+			}
+		}
+		return false
+	}
+	if f.Source != store.FrictionAgent {
 		return true
 	}
 	for _, sid := range f.Submissions {

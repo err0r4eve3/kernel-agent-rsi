@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,6 +14,7 @@ func TestSubcommandsRefuseFlagsTheyDoNotRead(t *testing.T) {
 	for _, args := range [][]string{
 		{"memory", "verify", "--query", "x"},
 		{"memory", "recall", "--rebuild"},
+		{"bench", "roofline", "--baseline-file", "x"},
 	} {
 		c := (&campaignFixture{t: t, dir: dir, bin: testCLIBin(t)}).command(args...)
 		if out, err := c.CombinedOutput(); err == nil || !strings.Contains(string(out), "not defined") {
@@ -45,5 +47,45 @@ func TestMemoryVerifyChangesNothing(t *testing.T) {
 	}
 	if after := snapshot(); after != before {
 		t.Errorf("verify wrote files:\nbefore\n%s\nafter\n%s", before, after)
+	}
+}
+
+func TestBenchAmdahlBaselineCompareSubprocessCLI(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	f := &campaignFixture{t: t, dir: dir, bin: testCLIBin(t)}
+	f.verify, _ = filepath.Abs("../../target/release/karsi-verify")
+
+	baseFile := filepath.Join(dir, "base_2pass.json")
+	candFile := filepath.Join(dir, "cand_4pass.json")
+	if err := os.WriteFile(baseFile, []byte(`[{"name":"dequant_mxfp4","duration_us":600},{"name":"grouped_moe_small","duration_us":80}]`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(candFile, []byte(`[{"name":"dequant_mxfp4","duration_us":80},{"name":"grouped_moe_small","duration_us":360}]`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out, err := f.command("bench", "amdahl", "--file", candFile, "--baseline-file", baseFile, "--passes", "4", "--baseline-passes", "2", "--total-budget", "10", "--top-k", "2").CombinedOutput()
+	if err != nil {
+		t.Fatalf("bench amdahl --baseline-file failed: %v\n%s", err, string(out))
+	}
+	var doc struct {
+		BaselinePasses     int     `json:"baseline_passes"`
+		CandidatePasses    int     `json:"candidate_passes"`
+		BaselinePerPassUs  float64 `json:"baseline_per_pass_us"`
+		CandidatePerPassUs float64 `json:"candidate_per_pass_us"`
+		PerPassSpeedup     float64 `json:"per_pass_speedup"`
+		RegressedOps       []struct {
+			Name    string  `json:"name"`
+			DeltaUs float64 `json:"delta_us"`
+		} `json:"regressed_ops"`
+	}
+	if err := json.Unmarshal(out, &doc); err != nil {
+		t.Fatalf("invalid bench amdahl JSON: %v\n%s", err, string(out))
+	}
+	if doc.BaselinePasses != 2 || doc.CandidatePasses != 4 || doc.BaselinePerPassUs != 340 || doc.CandidatePerPassUs != 110 {
+		t.Fatalf("unexpected normalized per-pass summary: %+v", doc)
+	}
+	if len(doc.RegressedOps) != 1 || doc.RegressedOps[0].Name != "grouped_moe_small" || doc.RegressedOps[0].DeltaUs != 50 {
+		t.Fatalf("expected grouped_moe_small (+50us/pass) in regressed_ops, got %+v", doc.RegressedOps)
 	}
 }

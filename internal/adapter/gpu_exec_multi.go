@@ -58,7 +58,20 @@ func runCmdAdapterMulti(ctx context.Context, specPath, action string, args []str
 		return err
 	}
 	if r.action == "compile-multi" {
-		return r.emitSame(MeasureResult{CompileOK: r.compileOK, ArtifactReused: r.artifactReused, SharedArtifact: true})
+		return r.emitSame(MeasureResult{
+			SourceSHA256:    r.srcSHA,
+			NativeSignature: r.nativeSig,
+			CacheDir:        r.workCache,
+			CompileOK:       r.compileOK,
+			CompileStderr:   r.compileStderr,
+			PtxasRaw:        r.ptxasRaw,
+			NRegs:           r.nRegs,
+			NSpills:         r.nSpills,
+			SharedBytes:     r.sharedBytes,
+			ArtifactReused:  r.artifactReused,
+			SharedArtifact:  true,
+			HarnessSHA256:   r.harnessSHA,
+		})
 	}
 
 	if *r.ablate && r.action == "measure-multi" {

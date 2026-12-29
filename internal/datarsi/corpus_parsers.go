@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"math"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -1196,7 +1197,11 @@ func (c *corpusCollector) harvestJSONBytes(originPath string, raw []byte) {
 
 	var generic map[string]any
 	if json.Unmarshal(raw, &generic) != nil {
-		// Might be a JSON array or non-object fixture; ignore quietly unless it's a named report/abba file.
+		var arr []any
+		if json.Unmarshal(raw, &arr) == nil {
+			c.harvestJSONArray(originPath, base, arr)
+			return
+		}
 		if strings.HasPrefix(base, "abba_") || base == "op_report.json" || base == "report.json" {
 			c.unparsed = append(c.unparsed, fmt.Sprintf("%s: invalid json object", sanitizePublicPath(c.wsRoot, originPath)))
 		}
@@ -1229,6 +1234,172 @@ func (c *corpusCollector) harvestJSONBytes(originPath string, raw []byte) {
 			c.ingestProfilerJSON(originPath, generic)
 		}
 	}
+}
+
+func (c *corpusCollector) harvestJSONArray(originPath, base string, arr []any) {
+	objs := make([]map[string]any, 0, len(arr))
+	for _, item := range arr {
+		if m, ok := item.(map[string]any); ok {
+			objs = append(objs, m)
+		}
+	}
+	if len(objs) == 0 {
+		return
+	}
+	switch {
+	case base == "op_report.json" || hasKeys(objs[0], "campaign_id", "operator", "confirmation"):
+		for _, m := range objs {
+			c.ingestOpReportJSON(originPath, m)
+		}
+	case objs[0]["campaign"] != nil:
+		for _, m := range objs {
+			c.ingestCampaignReportJSON(originPath, m)
+		}
+	case objs[0]["schema"] == "karsi-evidence/v1":
+		for _, m := range objs {
+			c.ingestHardwareEvidenceJSON(originPath, m)
+		}
+	case strings.HasPrefix(base, "abba_"):
+		c.ingestABBARowArrayJSON(originPath, objs)
+	}
+}
+
+func (c *corpusCollector) ingestABBARowArrayJSON(originPath string, rows []map[string]any) {
+	stem := strings.TrimSuffix(filepath.Base(originPath), ".json")
+	archHint := stem
+	for _, r := range rows {
+		if gi := asString(r["gpu_info"]); gi != "" {
+			archHint += " " + gi
+			break
+		}
+	}
+	arch := verify.CanonicalArchTag(inferArchFromPath(originPath, archHint))
+	op := inferOperatorName(stem, originPath)
+	machine := inferMachineFromPath(originPath+" "+archHint, arch)
+	vis := classifyVisibility(arch, machine, op, originPath)
+	runID := stem + "-" + sha256HexBytes([]byte(originPath))[:8]
+
+	var logSpdSum, logTpsSum float64
+	var spdN, tpsN int
+	perBase := make(map[string]float64)
+	perCand := make(map[string]float64)
+	sanitizedRows := make([]map[string]any, 0, len(rows))
+	for idx, r := range rows {
+		caseID := asInt(r["case"])
+		if caseID <= 0 {
+			caseID = idx + 1
+		}
+		caseKey := strconv.Itoa(caseID)
+		spd := asFloat(r["speedup"])
+		bu := asFloat(r["baseline_us"])
+		cu := asFloat(r["candidate_us"])
+		if spd <= 0 && bu > 0 && cu > 0 {
+			spd = bu / cu
+		}
+		if bu > 0 {
+			perBase[caseKey] = bu
+		}
+		if cu > 0 {
+			perCand[caseKey] = cu
+		}
+		if spd > 0 {
+			logSpdSum += math.Log(spd)
+			spdN++
+		}
+		tps := asFloat(r["avg_ts"])
+		if tps > 0 {
+			logTpsSum += math.Log(tps)
+			tpsN++
+		}
+		// Keep strictly numeric / non-path benchmark telemetry so raw host model paths never leak.
+		clean := map[string]any{"row": idx + 1}
+		for _, k := range []string{"case", "n_prompt", "n_gen", "n_depth", "n_batch", "n_ubatch", "avg_ts", "stddev_ts", "avg_ns", "speedup", "baseline_us", "candidate_us"} {
+			if v, exists := r[k]; exists {
+				clean[k] = v
+			}
+		}
+		sanitizedRows = append(sanitizedRows, clean)
+	}
+	var gmSpd, gainPct, gmTps float64
+	if spdN > 0 {
+		gmSpd = math.Exp(logSpdSum / float64(spdN))
+		gainPct = memory.ReductionPctFromSpeedup(gmSpd)
+	}
+	if tpsN > 0 {
+		gmTps = math.Exp(logTpsSum / float64(tpsN))
+	}
+	verdict := "ABBA_MEASURED"
+	accepted := false
+	if spdN > 0 {
+		if gmSpd > 1.0 {
+			verdict = "ABBA_PASS"
+			accepted = true
+		} else {
+			verdict = "ABBA_REGRESSION"
+		}
+	}
+	t := true
+	measID := runID + ":0"
+	c.meas[measID] = CorpusMeasurement{
+		Schema:     CorpusSchemaV1,
+		MeasID:     measID,
+		RunID:      runID,
+		Visibility: vis,
+		Kind:       "abba_row_array",
+		ArchTag:    arch,
+		MachineID:  machine,
+		OperatorID: op,
+		Protocol:   "abba_array/v1",
+		Passed:     &t,
+		Metrics: map[string]any{
+			"row_count":          len(rows),
+			"geomean_speedup":    gmSpd,
+			"geomean_tok_per_s":  gmTps,
+			"sanitized_elements": sanitizedRows,
+		},
+		SourceFile: originPath,
+	}
+	step := CorpusStep{
+		Schema:           CorpusSchemaV1,
+		StepID:           measID,
+		RunID:            runID,
+		Seq:              1,
+		Purpose:          "standalone_abba",
+		State:            "done",
+		OriginRegime:     OriginAutonomousAgent,
+		Visibility:       vis,
+		CompletenessTier: CompletenessMetrics,
+		ArchTag:          arch,
+		OperatorID:       op,
+		Verdict:          verdict,
+		Accepted:         accepted,
+		SpeedupVsBase:    gmSpd,
+		GainVsBasePct:    gainPct,
+		PerCaseBaseUs:    perBase,
+		PerCaseCandUs:    perCand,
+	}
+	c.upsertRunBundle(&runBundle{
+		run: CorpusRun{
+			Schema:            CorpusSchemaV1,
+			RunID:             runID,
+			RecordKind:        RecordKindABBAJudge,
+			OriginRegime:      OriginAutonomousAgent,
+			Visibility:        vis,
+			CompletenessTier:  CompletenessMetrics,
+			ArchTag:           arch,
+			Backend:           verify.InferBackendFromArch(arch),
+			MachineID:         machine,
+			OperatorID:        op,
+			State:             "closed",
+			Verdict:           verdict,
+			SpeedupVsBase:     gmSpd,
+			GainVsBasePct:     gainPct,
+			SubmissionCount:   1,
+			MeasurementCount:  1,
+			ProvenanceSources: []string{originPath},
+		},
+		steps: []CorpusStep{step},
+	})
 }
 
 func (c *corpusCollector) ingestHardwareEvidenceJSON(originPath string, doc map[string]any) {

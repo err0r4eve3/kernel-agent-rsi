@@ -54,6 +54,49 @@ func TestLoadAmdahlOpsFromChromeTraceAndAllocateBudget(t *testing.T) {
 	if plan.Targets[0].RecommendedSubmissions <= plan.Targets[1].RecommendedSubmissions {
 		t.Fatalf("expected heavier op to receive more submissions: %+v", plan.Targets)
 	}
+
+	// Verify per-pass normalization (4 passes vs 2 passes) and operator regression detection.
+	baseTrace := `[
+  {"name":"dequant_mxfp4","duration_us":600},
+  {"name":"grouped_moe_small","duration_us":80},
+  {"name":"gdn_recurrence","duration_us":400}
+]` // 2 passes -> per-pass: dequant=300, moe_small=40, gdn=200 (total=540 us/pass)
+	candTrace := `[
+  {"name":"dequant_mxfp4","duration_us":80},
+  {"name":"grouped_moe_small","duration_us":360},
+  {"name":"gdn_recurrence","duration_us":400}
+]` // 4 passes -> per-pass: dequant=20, moe_small=90 (REGRESSED +50us!), gdn=100 (total=210 us/pass)
+	baseFile := filepath.Join(dir, "base_2pass.json")
+	candFile := filepath.Join(dir, "cand_4pass.json")
+	if err := os.WriteFile(baseFile, []byte(baseTrace), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(candFile, []byte(candTrace), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	bOps, err := LoadAmdahlOps(baseFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cOps, err := LoadAmdahlOps(candFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bRep, err := c.AmdahlRank(NormalizeAmdahlOpsPerPass(bOps, 2))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cRep, err := c.AmdahlRank(NormalizeAmdahlOpsPerPass(cOps, 4))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmp := CompareAmdahlRanks(bRep, cRep, 2, 4)
+	if cmp.BaselinePerPassUs != 540 || cmp.CandidatePerPassUs != 210 {
+		t.Fatalf("unexpected per-pass totals: base=%.1f cand=%.1f", cmp.BaselinePerPassUs, cmp.CandidatePerPassUs)
+	}
+	if len(cmp.RegressedOps) != 1 || cmp.RegressedOps[0].Name != "grouped_moe_small" || cmp.RegressedOps[0].DeltaUs != 50 {
+		t.Fatalf("expected grouped_moe_small (+50us/pass) flagged in RegressedOps, got %+v", cmp.RegressedOps)
+	}
 }
 
 func TestLoadAmdahlOpsFiltersNonPatchableAndMapsSources(t *testing.T) {

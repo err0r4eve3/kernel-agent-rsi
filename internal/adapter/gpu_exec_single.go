@@ -521,6 +521,7 @@ func (r *singleRun) result() MeasureResult {
 		HotPathAllocs:   r.hotPathAllocs,
 		ErrorStage:      r.errorStage,
 		ArtifactReused:  r.artifactReused,
+		SharedArtifact:  len(r.spec.CompileCmd) > 0 && !usesVar(r.spec.CompileCmd, "case"),
 		CheckCached:     r.checkCached,
 		HarnessSHA256:   r.harnessSHA,
 		OracleOutPath:   r.oracleOut,

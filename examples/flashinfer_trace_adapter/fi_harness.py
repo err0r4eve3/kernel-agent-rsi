@@ -31,6 +31,7 @@ from eval_rules import (  # noqa: E402
     bitwise_tensor_digest,
     build_corner_bucket_counts,
     build_high_logit_override,
+    build_masked_kv_nan_hole_override,
     build_masked_neginf_override,
     build_skewed_csr_override,
     build_skewed_moe_routing_override,
@@ -715,6 +716,15 @@ def _build_reference_bundle(defn, inputs, fresh, seed, ref_fn=None, fp32_fn=None
                 except Exception:
                     pass
 
+            mk_ov = build_masked_kv_nan_hole_override(inputs)
+            if mk_ov is not None:
+                try:
+                    outs_mk = [t.detach().cpu() for t in eval_with_override(ref_fn, defn, inputs, mk_ov)]
+                    if outs_mk and all((not t.is_floating_point()) or bool(torch.isfinite(t).all().item()) for t in outs_mk):
+                        bundle["masked_kv_nan"] = outs_mk
+                except Exception:
+                    pass
+
             st_ov, _ = build_strided_view_override(inputs)
             if st_ov:
                 try:
@@ -1051,6 +1061,7 @@ def _run_candidate_checks(defn, inputs, fresh, set_a, set_b, seed, fn, ref, big,
     outs_corner = None
     outs_hl = None
     outs_ni = None
+    outs_mk = None
     outs_st = None
     st_can = []
     corner = None
@@ -1116,6 +1127,15 @@ def _run_candidate_checks(defn, inputs, fresh, set_a, set_b, seed, fn, ref, big,
                     _SYNC()
                 except Exception as exc:
                     errors.append(f"{prefix}[neginf_mask] runtime error: {exc}")
+
+        if TL_PROBES_ENABLED and "masked_kv_nan" in ref:
+            mk_ov = build_masked_kv_nan_hole_override(inputs)
+            if mk_ov is not None:
+                try:
+                    outs_mk = [t.clone() for t in eval_with_override(fn, defn, inputs, mk_ov)]
+                    _SYNC()
+                except Exception as exc:
+                    errors.append(f"{prefix}[masked_kv_nan] runtime error: {exc}")
 
         if TL_PROBES_ENABLED and ref.get("strided_supported"):
             st_ov, st_can = build_strided_view_override(inputs)
@@ -1213,6 +1233,8 @@ def _run_candidate_checks(defn, inputs, fresh, set_a, set_b, seed, fn, ref, big,
             secondary_checks.append(("high_logit", outs_hl, ref["high_logit"]))
         if outs_ni is not None and "neginf_mask" in ref:
             secondary_checks.append(("neginf_mask", outs_ni, ref["neginf_mask"]))
+        if outs_mk is not None and "masked_kv_nan" in ref:
+            secondary_checks.append(("masked_kv_nan", outs_mk, ref["masked_kv_nan"]))
         if outs_st is not None and ref.get("strided_supported"):
             secondary_checks.append(("strided_view", outs_st, ref["A"]))
         if outs_skew is not None and "skew_probe" in ref:

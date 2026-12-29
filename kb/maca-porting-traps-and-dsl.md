@@ -2,7 +2,7 @@
 id: maca-porting-traps-and-dsl
 title: Hardware Constraint — CUDA/Triton/TileLang to MXMACA Traps (TRAP_01-12)
 backend: maca
-tags: [maca, tilelang, triton, flagtree, cu-bridge, trap, mcmalloc, interleave4, block_m=8, wave64, allreduce, swizzle_bytes, kp22, kp23, kp24, kp25, kp26, kp29, kp30, kp31, gvmcnt, launch_bounds]
+tags: [maca, tilelang, triton, flagtree, cu-bridge, trap, mcmalloc, interleave4, block_m=8, wave64, allreduce, swizzle_bytes, kp22, kp23, kp24, kp25, kp26, kp29, kp30, kp31, kp40, gvmcnt, launch_bounds, mxfp4, byte_perm]
 card_type: anti-strategy
 status: measured
 verified: 2026-12-26
@@ -29,6 +29,9 @@ Run static lint (`KP11–KP13`, `KP22–KP26`, `KP29–KP31`) before compiling o
 | `TRAP_10` | Runtime stage indexing (`ks & 1`, `step % 2`, `^ 1`) on 2D register double-buffers (`LoadBuffer[2][N]`, `BMma[2][N]`) | Forces full local-memory spill under `mxcc` (~10× slowdown) (`KP29`) | Unroll stages with compile-time `0`/`1` literals (macros or `#pragma unroll` prologue loops) |
 | `TRAP_11` | Partial `__builtin_mxc_arrive_gvmcnt(N>0)` in async `LDG_B*` pipeline without compiler barrier, or mixing scalar loads into the queue | Compiler reorders loads across `gvmcnt` wait counts, corrupting data (`KP30`) | Bracket with `STOP_REORDERING()` (`asm volatile("")`) and keep small scale loads synchronous outside the async queue |
 | `TRAP_12` | Two-argument `__launch_bounds__(maxThreads, minBlocks)` under `mxcc` / `cu-bridge` | Build failure under `-Werror,-Wmaca-min-blocks-per-multiprocessor` (`KP31`) | Pass only `maxThreadsPerBlock` to `__launch_bounds__` |
+| `TRAP_13` | `<mma.h>` / `nvcuda::wmma`, `__dp4a()`, or naive `(a, b, c)` operand order on `__builtin_mxc_mma_*` | Compile failure under standalone `cu-bridge` or transposed output checks (`KP40`) | Use `__builtin_mxc_mma_16x16x16{f16,bf16,i8}(b, a, c)` (inverted `(b, a, c)`, `row/col = lane & 15`, `k = (lane >> 4) * 4 + v`, `<= 128` MTregs for `>= 4` waves/PEU) and `__mckl_sdot4` |
+| `TRAP_14` | Direct 16B `uint4` cast on odd-stride quantization blocks (`17B` `block_mxfp4`, `34B` `block_q8_0`) | Misaligned trap or 16-lane byte-load fallback (`~50 GB/s`, 3.5% HBM BW) | Align base pointer `addr & ~15ULL` to stage `uint4` chunks into LDS and extract shifted bytes with `__builtin_mxc_byte_perm` |
+| `TRAP_15` | Multiplying `0.0` softmax weights against unmasked recycled KV-cache holes (`-kvu` / Paged KV) in FP16/BF16 MMA `P @ V` | Uninitialized `NaN` bit patterns trigger IEEE-754 `0.0 * NaN = NaN` and corrupt sampler `argmax` | Skip fully masked KV blocks and zero/sanitize non-finite FP16/BF16 `V` lanes on partially masked tiles before `P @ V` MMA |
 
 ## MACA DSL Priority (Autonomous Search)
 - **Stage 1 default**: target `FlagTree Triton/TLE` (also evaluate vendor `mcTriton` `pipeline="cpasync", scenario="mla"`).

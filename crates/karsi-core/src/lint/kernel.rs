@@ -332,6 +332,10 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
         }
     }
 
+    let re_empty_compiler_fence = Regex::new(
+        r#"^\s*(?:(?:#\s*define\s+[A-Za-z_][A-Za-z0-9_]*\s*\(\s*\)\s*)?(?:asm|__asm__)\s+(?:volatile|__volatile__)\s*\(\s*"(?:/\*[^*]*\*/)?"\s*(?::\s*:\s*(?::\s*(?:"memory")?\s*)?)?\)\s*;?\s*)$"#,
+    )
+    .unwrap();
     let re_maca_barrier_asm = Regex::new(
         r#"^\s*(?:(?:#\s*define\s+STOP_REORDERING\s*\(\s*\)\s*)?asm\s+volatile\s*\(\s*"(?:|/\*[^*]*\*/|snop\s+0)"\s*\)\s*;?\s*)$"#,
     )
@@ -463,11 +467,14 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
         }
 
         // KP09: C/C++/CUDA unsafe host, process, filesystem, or inline asm primitives
+        let raw_no_line_comment = line.split("//").next().unwrap_or(line);
+        let is_empty_compiler_fence =
+            is_cuda_cpp && re_empty_compiler_fence.is_match(raw_no_line_comment);
         let is_maca_barrier_asm = (policy.language.eq_ignore_ascii_case("maca")
             || policy.target_warp_size == Some(64))
-            && re_maca_barrier_asm.is_match(line.split("//").next().unwrap_or(line));
+            && re_maca_barrier_asm.is_match(raw_no_line_comment);
         for (tok, re) in &re_cuda_host {
-            if *tok == "asm volatile" && is_maca_barrier_asm {
+            if *tok == "asm volatile" && (is_empty_compiler_fence || is_maca_barrier_asm) {
                 continue;
             }
             if !allowed_cuda.contains(*tok) && re.is_match(code_part) {
@@ -1751,6 +1758,60 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
                     message: "maca-xcore1500-slow-direct-fp8-mma: unverified direct FP8 MMA builtin on MACA; default to Soft-FP8 byte_perm + pk_fma_bf16 + 16x16x16bf16 unless verified by a local Day-0 probe".into(),
                     excerpt: excerpt_of(orig),
                 });
+            }
+        }
+
+        // KP40: CUDA <mma.h> / nvcuda::wmma / __dp4a under explicit MACA target (fails standalone cu-bridge / mxcc).
+        let is_explicit_maca_backend = policy.language.eq_ignore_ascii_case("maca")
+            || policy.target_backend.as_deref().is_some_and(|b| {
+                let bl = b.trim().to_ascii_lowercase();
+                bl == "maca"
+                    || bl.starts_with("xcore")
+                    || bl.starts_with("metax")
+                    || bl.starts_with("c500")
+                    || bl.starts_with("c550")
+                    || bl.starts_with("c600")
+                    || bl.starts_with("n260")
+            });
+        if is_explicit_maca_backend {
+            let re_mma_header = Regex::new(r#"#\s*include\s*[<"]\s*mma\.h\s*[>"]"#).unwrap();
+            let re_nvcuda_wmma = Regex::new(r"\bnvcuda\s*::\s*wmma\b").unwrap();
+            let re_nvidia_dp4a = Regex::new(r"\b__dp4a\s*\(").unwrap();
+            for (idx, raw) in raw_lines.iter().enumerate() {
+                let before_comment = raw.split("//").next().unwrap_or(raw);
+                if re_mma_header.is_match(before_comment) {
+                    diags.push(LintDiagnostic {
+                        rule_id: "KP40".into(),
+                        severity: Severity::Error,
+                        line: idx + 1,
+                        message: "maca-incompatible-wmma-dp4a: <mma.h> / nvcuda::wmma fails on MACA cu-bridge / mxcc; use Wave64 __builtin_mxc_mma_16x16x16f16(b, a, c) / __builtin_mxc_mma_16x16x16bf16(b, a, c) / __builtin_mxc_mma_16x16x16i8(b, a, c) with inverted (b, a, c) operand order and (Thr=(16,4), Val=4) fragment layout".into(),
+                        excerpt: excerpt_of(raw),
+                    });
+                }
+            }
+            for (lineno, code_part) in &code_lines {
+                let orig = raw_lines
+                    .get(lineno.saturating_sub(1))
+                    .copied()
+                    .unwrap_or(code_part);
+                if re_nvcuda_wmma.is_match(code_part) {
+                    diags.push(LintDiagnostic {
+                        rule_id: "KP40".into(),
+                        severity: Severity::Error,
+                        line: *lineno,
+                        message: "maca-incompatible-wmma-dp4a: nvcuda::wmma fails on MACA cu-bridge / mxcc; use Wave64 __builtin_mxc_mma_16x16x16f16(b, a, c) / __builtin_mxc_mma_16x16x16bf16(b, a, c) / __builtin_mxc_mma_16x16x16i8(b, a, c) with inverted (b, a, c) operand order and (Thr=(16,4), Val=4) fragment layout".into(),
+                        excerpt: excerpt_of(orig),
+                    });
+                }
+                if re_nvidia_dp4a.is_match(code_part) {
+                    diags.push(LintDiagnostic {
+                        rule_id: "KP40".into(),
+                        severity: Severity::Error,
+                        line: *lineno,
+                        message: "maca-incompatible-wmma-dp4a: CUDA __dp4a() is unavailable under standalone MACA cu-bridge; use __mckl_sdot4 or unpacked int8 4-way dot product with __builtin_mxc_byte_perm".into(),
+                        excerpt: excerpt_of(orig),
+                    });
+                }
             }
         }
     }

@@ -89,6 +89,8 @@ func computeFunnelEfficiency(subs []store.Submission, parsed []rawTrajectoryResu
 			seenPurposeSHA[pk] = true
 		}
 		st.TotalGPUSeconds += float64(s.GPUMillis) / 1000.0
+		lockSec := max(0.0, float64(s.GPULockWaitMillis)/1000.0)
+		st.TotalLockWaitSeconds += lockSec
 
 		createdTS, okC := parseTS(s.CreatedAt)
 		startedTS, okS := parseTS(s.StartedAt)
@@ -99,26 +101,33 @@ func computeFunnelEfficiency(subs []store.Submission, parsed []rawTrajectoryResu
 		if okF && (lastFinished.IsZero() || finishedTS.After(lastFinished)) {
 			lastFinished = finishedTS
 		}
-		if okC && !prevFinished.IsZero() && createdTS.After(prevFinished) {
-			gap := createdTS.Sub(prevFinished).Seconds()
-			idleGaps = append(idleGaps, gap)
-			if gap > st.MaxAgentIdleGapSec {
-				st.MaxAgentIdleGapSec = gap
-				st.MaxAgentIdleBetween = prevID + " -> " + s.ID
+		// Engine-created closure submissions (confirm and pre-finish auto-promotions/synthesis)
+		// are stamped during campaign_finish after pruning or cross-campaign GPU lock waiting,
+		// so their CreatedAt gap is not an agent-side thinking/script stall.
+		isEngineClosing := s.Purpose == store.PurposeConfirm || s.IsPreFinishScore()
+		if !isEngineClosing {
+			if okC && !prevFinished.IsZero() && createdTS.After(prevFinished) {
+				gap := createdTS.Sub(prevFinished).Seconds()
+				idleGaps = append(idleGaps, gap)
+				if gap > st.MaxAgentIdleGapSec {
+					st.MaxAgentIdleGapSec = gap
+					st.MaxAgentIdleBetween = prevID + " -> " + s.ID
+				}
 			}
-		}
-		if okF {
-			prevFinished = finishedTS
-			prevID = s.ID
+			if okF {
+				prevFinished = finishedTS
+				prevID = s.ID
+			}
 		}
 		if okS && okF && finishedTS.After(startedTS) {
 			wall := finishedTS.Sub(startedTS).Seconds()
-			st.EvalWallSeconds += wall
+			netWall := max(0.0, wall-lockSec)
+			st.EvalWallSeconds += netWall
 			if s.Purpose == "score" && s.State == store.SubmissionDone {
-				scoreWallSum += wall
+				scoreWallSum += netWall
 				scoreWallN++
-				if wall > st.MaxScoreWallSec {
-					st.MaxScoreWallSec = wall
+				if netWall > st.MaxScoreWallSec {
+					st.MaxScoreWallSec = netWall
 					st.MaxScoreSubmissionID = s.ID
 				}
 			}
@@ -151,6 +160,7 @@ func computeFunnelEfficiency(subs []store.Submission, parsed []rawTrajectoryResu
 		st.MeanScoreWallSec = roundAudit(scoreWallSum / float64(scoreWallN))
 	}
 	st.TotalGPUSeconds = roundAudit(st.TotalGPUSeconds)
+	st.TotalLockWaitSeconds = roundAudit(st.TotalLockWaitSeconds)
 	st.EvalWallSeconds = roundAudit(st.EvalWallSeconds)
 	st.CampaignSpanSeconds = roundAudit(st.CampaignSpanSeconds)
 	st.MaxScoreWallSec = roundAudit(st.MaxScoreWallSec)

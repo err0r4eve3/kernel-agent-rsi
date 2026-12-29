@@ -13,6 +13,7 @@ from eval_rules import (
     buffer_storage_spans,
     build_corner_bucket_counts,
     build_high_logit_override,
+    build_masked_kv_nan_hole_override,
     build_masked_neginf_override,
     build_strided_view_override,
     check_double_run_determinism,
@@ -176,10 +177,57 @@ class EvalRulesTest(unittest.TestCase):
         self.assertIn("gating_output", hl_c)
         self.assertIsNone(build_high_logit_override({"x": torch.randn(4, 16), "weight": torch.randn(16)}))
 
-        # 3. Masked -inf leading tile override
+        # 3. Masked -inf leading tile override & masked KV-cache NaN-hole override (-kvu 0.0*NaN class)
         ni = build_masked_neginf_override({"gating_output": torch.randn(4, 16, dtype=torch.float32)})
         self.assertTrue(torch.isneginf(ni["gating_output"][0, :8]).all().item())
         self.assertTrue(torch.isfinite(ni["gating_output"][0, 8:]).all().item())
+
+        # 3b. Sparse indexed, paged CSR, and additive-mask KV NaN-hole probes
+        sp_in = {
+            "q": torch.randn(2, 4, 16, dtype=torch.float32),
+            "ckv_cache": torch.randn(4, 8, 16, dtype=torch.float32),
+            "sparse_indices": torch.tensor([[0, 1, 2, 3], [1, 2, 3, -1]], dtype=torch.int32),
+        }
+        mk_sp = build_masked_kv_nan_hole_override(sp_in)
+        self.assertIsNotNone(mk_sp)
+        self.assertTrue(torch.isnan(mk_sp["ckv_cache"][0, 0]).all().item())
+        self.assertFalse((mk_sp["sparse_indices"] == 0).any().item())
+        self.assertTrue((mk_sp["sparse_indices"][:, -1] == -1).all().item())
+
+        # Simulate unsafe branchless clamp (-1 -> 0) + unmasked P @ V vs safe V-zeroed gather:
+        flat_kv = mk_sp["ckv_cache"].reshape(-1, 16)
+        idx = mk_sp["sparse_indices"]
+        valid = idx >= 0
+        safe_idx = torch.where(valid, idx, torch.zeros_like(idx))
+        gathered_v = flat_kv[safe_idx.long()]  # [2, 4, 16]; slot 0 holds NaN!
+        p_weights = torch.where(valid, torch.full_like(idx, 0.25, dtype=torch.float32), torch.zeros_like(idx, dtype=torch.float32))
+        unsafe_out = (p_weights.unsqueeze(-1) * gathered_v).sum(dim=1)  # 0.0 * NaN -> NaN!
+        safe_v = torch.where(valid.unsqueeze(-1), gathered_v, torch.zeros_like(gathered_v))
+        safe_out = (p_weights.unsqueeze(-1) * safe_v).sum(dim=1)
+        self.assertTrue(torch.isnan(unsafe_out).any().item(), "unsafe 0.0 * NaN P@V must produce NaN")
+        self.assertTrue(torch.isfinite(safe_out).all().item(), "sanitized masked-V P@V must stay finite")
+
+        csr_in = {
+            "q": torch.randn(2, 16, dtype=torch.float32),
+            "kv_indptr": torch.tensor([0, 2, 4], dtype=torch.int32),
+            "kv_indices": torch.tensor([0, 2, 1, 3], dtype=torch.int32),
+            "kv_cache": torch.randn(6, 8, 16, dtype=torch.float32),
+        }
+        mk_csr = build_masked_kv_nan_hole_override(csr_in)
+        self.assertIsNotNone(mk_csr)
+        self.assertTrue(torch.isnan(mk_csr["kv_cache"][0]).all().item())
+        self.assertFalse((mk_csr["kv_indices"][:4] == 0).any().item())
+
+        dense_in = {
+            "q": torch.randn(1, 4, 8, dtype=torch.float32),
+            "k": torch.randn(1, 6, 8, dtype=torch.float32),
+            "v": torch.randn(1, 6, 8, dtype=torch.float32),
+            "attn_mask": torch.zeros(1, 4, 6, dtype=torch.float32),
+        }
+        mk_dense = build_masked_kv_nan_hole_override(dense_in)
+        self.assertIsNotNone(mk_dense)
+        self.assertTrue(torch.isneginf(mk_dense["attn_mask"][..., -1]).all().item())
+        self.assertTrue(torch.isnan(mk_dense["v"][:, -1, :]).all().item())
 
         # 4. Strided, non-16B-aligned NaN-canary view
         ov, canaries = build_strided_view_override({"x": q})

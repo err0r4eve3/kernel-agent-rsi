@@ -144,7 +144,11 @@ func (r *optimizeRun) routeAvailable(route measureRoute) bool {
 // resident route does not support this.
 func (r *optimizeRun) measureVia(ctx context.Context, route measureRoute, src string, cases []int, ablate bool) (caseMeasurements, error) {
 	out := caseMeasurements{route: route, missing: make(map[int]string)}
-	samples := max(2, r.cfg.PairedSamples)
+	samples := 4
+	if r.cfg.PairedSamples > 0 {
+		samples = max(2, r.cfg.PairedSamples)
+	}
+	effSeed := r.cfg.EffectiveSeed()
 	cacheRoot := r.sourceCacheDir(src)
 	effFlush := r.cfg.FlushBytes
 	if effFlush <= 0 && (r.cfg.TimingMode == "" || strings.EqualFold(strings.TrimSpace(r.cfg.TimingMode), "cold")) {
@@ -158,7 +162,7 @@ func (r *optimizeRun) measureVia(ctx context.Context, route measureRoute, src st
 			ranAny = true
 			mr, err := r.cfg.Adapter.Measure(adapter.MeasureRequest{
 				Ctx: ctx, DeviceIndex: r.defaultDev, SourcePath: src, Case: cid, Mode: "public",
-				Seed: r.cfg.Seed + cid, Samples: samples, TimingMode: r.cfg.TimingMode,
+				Seed: effSeed + cid, Samples: samples, TimingMode: r.cfg.TimingMode,
 				FlushBytes: effFlush, Monitor: r.cfg.Monitor, CacheRoot: cacheRoot, Ablate: ablate,
 			})
 			if err != nil {
@@ -186,7 +190,7 @@ func (r *optimizeRun) measureVia(ctx context.Context, route measureRoute, src st
 	}
 	req := adapter.MultiMeasureRequest{
 		Ctx: ctx, DeviceIndex: r.defaultDev, SourcePath: src, Cases: cases, Mode: "public",
-		Seed: r.cfg.Seed, Samples: samples, TimingMode: r.cfg.TimingMode,
+		Seed: effSeed, Samples: samples, TimingMode: r.cfg.TimingMode,
 		FlushBytes: effFlush, Monitor: r.cfg.Monitor, CacheRoot: cacheRoot, Ablate: ablate,
 	}
 	started := time.Now()

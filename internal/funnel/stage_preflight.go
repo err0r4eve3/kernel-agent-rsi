@@ -115,7 +115,8 @@ func (s *screenRun) shortCircuitIdentical() (bool, error) {
 		}
 	}
 	if res.compileOKBoth && !cfg.DisableISAGate && cfg.Verifier != nil && res.ctrlLog != "" && res.candLog != "" {
-		if rd, rerr := cfg.Verifier.DiffCompilerResources(res.ctrlLog, res.candLog, cfg.ArchSpec, cfg.ISAGate.ThreadsPerBlock, nil); rerr == nil {
+		tpb := InferThreadsPerBlock(string(candBytes), res.candLog, cfg.ArchSpec, cfg.ISAGate.ThreadsPerBlock)
+		if rd, rerr := cfg.Verifier.DiffCompilerResources(res.ctrlLog, res.candLog, cfg.ArchSpec, tpb, nil); rerr == nil {
 			rep.ResourceDiff = &rd
 			gateRep := EvaluateResourceCliff(&rd, cfg.ArchSpec, cfg.ISAGate)
 			gateRep.Cases = res.isaRows

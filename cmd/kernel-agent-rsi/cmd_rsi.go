@@ -166,7 +166,7 @@ func cmdRSI(args []string) error {
 	}
 	switch sub {
 	case "enforcers":
-		return cmdRSIEnforcers(o)
+		return cmdRSIEnforcers(o, flagWasSet(fs, "state-dir"))
 	case "dream":
 		return cmdRSIDream(o)
 	case "ingest":
@@ -196,12 +196,12 @@ func cmdRSI(args []string) error {
 	}
 }
 
-func cmdRSIEnforcers(o *rsiOptions) error {
+func cmdRSIEnforcers(o *rsiOptions, stateDirExplicit bool) error {
 	path := ""
 	switch {
 	case strings.TrimSpace(o.enforcerPath) != "":
 		path = o.enforcerPath
-	case strings.TrimSpace(o.stateDir) != "":
+	case stateDirExplicit && strings.TrimSpace(o.stateDir) != "":
 		path = filepath.Join(filepath.Clean(o.stateDir), "enforcers.json")
 	default:
 		clean := filepath.Clean(o.root)

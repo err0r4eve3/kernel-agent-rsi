@@ -41,7 +41,6 @@ type OptimizeConfig struct {
 	KBStore                 *kb.Store                      `json:"-"`
 	ArchSpec                *verify.ArchSpec               `json:"arch_spec,omitempty"`
 	HostGuard               *adapter.HostGuardConfig       `json:"host_guard,omitempty"`
-	RSIDreamInterval        int                            `json:"-"`
 	EnableAutoRouter        bool                           `json:"-"`
 	StateFile               string                         `json:"-"`
 	OutputDir               string                         `json:"-"`
@@ -139,6 +138,15 @@ func (c OptimizeConfig) EffectiveCaseSpecs() map[int]verify.CasePhysicsSpec {
 	return out
 }
 
+// EffectiveSeed returns c.Seed when non-zero, otherwise the canonical default seed (20260101)
+// shared by funnel.ScreenConfig, quick/sweep measureVia, and ResidentWorker profiling.
+func (c OptimizeConfig) EffectiveSeed() int {
+	if c.Seed == 0 {
+		return 20260101
+	}
+	return c.Seed
+}
+
 // BuildScreenConfig builds the canonical funnel.ScreenConfig from OptimizeConfig so every
 // CLI, orchestrator, and campaign entry point inherits identical physics specs, policy, and objective settings.
 func (c OptimizeConfig) BuildScreenConfig(ctx context.Context, candPath string) funnel.ScreenConfig {
@@ -153,7 +161,7 @@ func (c OptimizeConfig) BuildScreenConfig(ctx context.Context, candPath string) 
 	sc.CaseSpecs = c.EffectiveCaseSpecs()
 	sc.Policy = c.LintPolicy
 	sc.CaseWeights = c.CaseWeights
-	sc.Seed = c.Seed
+	sc.Seed = c.EffectiveSeed()
 	sc.SkipT0 = c.SkipT0
 	sc.TimingMode = c.TimingMode
 	sc.FlushBytes = c.FlushBytes
@@ -167,6 +175,13 @@ func (c OptimizeConfig) BuildScreenConfig(ctx context.Context, candPath string) 
 	sc.PromotionRule = c.PromotionRule
 	sc.GuardrailPct = c.GuardrailPct
 	sc.GuardrailMaxPairs = c.GuardrailMaxPairs
+	if len(c.DeviceIndices) > 0 {
+		sc.DeviceIndex = c.DeviceIndices[0]
+	}
+	if !c.DisableEarlyStop && (!c.EnableAutoRouter || len(c.Cases) <= 1) {
+		lam := 0.5
+		sc.EarlyStopLambda = &lam
+	}
 	return sc
 }
 
@@ -176,7 +191,7 @@ func DefaultCampaignOptimizeConfig() OptimizeConfig {
 		Strategy:                StrategyMAPElites,
 		MaxRepairAttempts:       3,
 		TimingMode:              "cold",
-		FlushBytes:              256 << 20,
+		FlushBytes:              0, // 0 triggers adaptive clamp(4*L2CacheBytes, 8 MiB, 256 MiB); falls back to 256 MiB when L2 is unknown
 		ObjectiveMode:           "geomean",
 		T1PruneMaxRegressionPct: -2.0,
 		T1PruneAuditRate:        0.10,

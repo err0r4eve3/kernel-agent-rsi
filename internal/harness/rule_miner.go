@@ -547,6 +547,13 @@ func EvolveVerifierRules(ctx context.Context, db *store.DB, cfg RuleEvolutionCon
 	if len(cfg.ProposedOverrides) > 0 {
 		proposed = append(proposed, cfg.ProposedOverrides...)
 	}
+	// Always sync default enforcers and record TierProse escalation evidence even when no new regex rule is mined.
+	if strings.TrimSpace(cfg.EnforcerPath) != "" {
+		if err := syncEnforcersWithEvidence(ctx, db, cfg.CampaignID, cfg.EnforcerPath, cfg.MinRepeats, nil, &rec); err != nil {
+			return rec, err
+		}
+	}
+
 	if len(proposed) == 0 {
 		rec.Approved = false
 		rec.Errors = []string{"no candidate rules mined from failure clusters"}
@@ -644,23 +651,70 @@ func EvolveVerifierRules(ctx context.Context, db *store.DB, cfg RuleEvolutionCon
 		rec.EscalatedIDs = append(rec.EscalatedIDs, cid)
 	}
 
-	if cfg.EnforcerPath != "" {
-		if reg, err := rsi.OpenEnforcerRegistry(cfg.EnforcerPath); err == nil {
-			rsi.SyncDefaultEnforcers(reg)
-			for _, r := range proposed {
-				_ = reg.Upsert(rsi.EnforcerEntry{
-					RuleID:           strings.ToLower(r.ID),
-					Title:            r.Description,
-					Tier:             rsi.TierLint,
-					Enforcer:         "verifier_rules.json:" + r.ID,
-					EvidenceEpisodes: r.SourceEpisodeIDs,
-				}, false)
-			}
-			for _, esc := range reg.FindEscalationCandidates(cfg.MinRepeats) {
-				rec.EscalatedIDs = append(rec.EscalatedIDs, "escalate:"+esc.RuleID)
-			}
-			_ = reg.Save()
+	if strings.TrimSpace(cfg.EnforcerPath) != "" {
+		if err := syncEnforcersWithEvidence(ctx, db, cfg.CampaignID, cfg.EnforcerPath, cfg.MinRepeats, proposed, &rec); err != nil {
+			return rec, err
 		}
 	}
 	return rec, nil
+}
+
+func syncEnforcersWithEvidence(ctx context.Context, db *store.DB, campaignID, enforcerPath string, minRepeats int, promoted []VerifierRule, rec *RuleEvolutionReceipt) error {
+	reg, err := rsi.OpenEnforcerRegistry(enforcerPath)
+	if err != nil {
+		return fmt.Errorf("open enforcer registry %s: %w", enforcerPath, err)
+	}
+	dirty := rsi.SyncDefaultEnforcers(reg)
+	if db != nil && campaignID != "" {
+		if subs, serr := db.ListSubmissions(ctx, campaignID, store.SubmissionDone); serr == nil {
+			var multiVarIDs []string
+			for _, sub := range subs {
+				low := strings.ToLower(sub.ResultJSON)
+				if strings.Contains(low, "single-variable") || strings.Contains(low, "multi_hunk") || strings.Contains(low, "isolated_failures") {
+					if strings.Contains(low, `"fail"`) || strings.Contains(low, `"incorrect"`) || strings.Contains(low, `"regression`) {
+						multiVarIDs = append(multiVarIDs, sub.ID)
+					}
+				}
+			}
+			if len(multiVarIDs) > 0 {
+				if cur, ok := reg.Entries["single-variable-edit"]; ok {
+					merged := append([]string(nil), cur.EvidenceEpisodes...)
+					for _, id := range multiVarIDs {
+						if !slices.Contains(merged, id) {
+							merged = append(merged, id)
+							dirty = true
+						}
+					}
+					cur.EvidenceEpisodes = merged
+					if err := reg.Upsert(cur, false); err != nil {
+						return fmt.Errorf("record prose enforcer evidence: %w", err)
+					}
+				}
+			}
+		}
+	}
+	for _, r := range promoted {
+		if err := reg.Upsert(rsi.EnforcerEntry{
+			RuleID:           strings.ToLower(r.ID),
+			Title:            r.Description,
+			Tier:             rsi.TierLint,
+			Enforcer:         "verifier_rules.json:" + r.ID,
+			EvidenceEpisodes: r.SourceEpisodeIDs,
+		}, false); err != nil {
+			return fmt.Errorf("upsert enforcer %s: %w", r.ID, err)
+		}
+		dirty = true
+	}
+	for _, esc := range reg.FindEscalationCandidates(minRepeats) {
+		tag := "escalate:" + esc.RuleID
+		if rec != nil && !slices.Contains(rec.EscalatedIDs, tag) {
+			rec.EscalatedIDs = append(rec.EscalatedIDs, tag)
+		}
+	}
+	if dirty {
+		if err := reg.Save(); err != nil {
+			return fmt.Errorf("save enforcer registry %s: %w", enforcerPath, err)
+		}
+	}
+	return nil
 }

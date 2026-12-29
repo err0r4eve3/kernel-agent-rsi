@@ -129,7 +129,7 @@ func cliLintScope(cfg search.OptimizeConfig, cfgPath string) (*verify.PreflightP
 }
 
 func activeCLIVerifierRules(cctx cliCampaignCtx, ok bool) []harness.VerifierRule {
-	if ok && len(cctx.scope.EvolvedRules) > 0 {
+	if ok {
 		return cctx.scope.EvolvedRules
 	}
 	_, _, rules, err := harness.ResolveVerifierRules(defaultCampaignRoot(), "")

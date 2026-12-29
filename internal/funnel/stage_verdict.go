@@ -35,6 +35,7 @@ func (s *screenRun) judge() (Aggregate, error) {
 		return s.judgeGuardrail(opts)
 	}
 	s.usedOpts = opts
+	fwerDisabled := cfg.VerdictOpts.FWERComparisons < 0
 
 	vres, err := cfg.Verifier.Verdict(rows, opts)
 	if err != nil {
@@ -44,11 +45,14 @@ func (s *screenRun) judge() (Aggregate, error) {
 	rep.T2Rows = rows
 	rep.Verdicts = vres.Verdicts
 
+	verdictsMutated := false
 	if s.residentT2 {
 		downgradeResidentEnvJitterToNoisy(s.rows, vres.Verdicts)
+		verdictsMutated = true
 	}
 	agg := AggregateVerdictsWithMode(vres.Verdicts, cfg.CaseWeights, cfg.ObjectiveMode)
 	applyOrderBiasGuard(vres.Verdicts, s.schedule, opts.FloorPct)
+	verdictsMutated = true
 	agg = AggregateVerdictsWithMode(vres.Verdicts, cfg.CaseWeights, cfg.ObjectiveMode)
 	nUncertain := countUncertainVerdicts(vres.Verdicts)
 	if cfg.Confirmation && s.confirmFullProcs > s.effectiveProcs && !agg.HasBad && !unanimousHugeConfirmGain(vres.Verdicts, agg) {
@@ -63,6 +67,10 @@ func (s *screenRun) judge() (Aggregate, error) {
 		s.schedule = append(s.schedule, extraSched...)
 		s.buildRows()
 		rep.T2Rows = s.rows
+		if !fwerDisabled {
+			opts.FWERComparisons = TopUpFWERComparisons(opts.FWERComparisons, len(cfg.Cases))
+			s.usedOpts = opts
+		}
 		vres, err = cfg.Verifier.Verdict(s.rows, opts)
 		if err != nil {
 			return Aggregate{}, err
@@ -97,6 +105,10 @@ func (s *screenRun) judge() (Aggregate, error) {
 			}
 		}
 	}
+	if verdictsMutated {
+		vres.Markdown = renderVerdictMarkdown(vres.Verdicts, "VERDICT")
+	}
+	rep.Verdicts = vres.Verdicts
 	s.vres = vres
 	return agg, nil
 }
@@ -206,7 +218,11 @@ func (s *screenRun) topUpT2Cases(opts verify.VerdictOptions, vres verify.Verdict
 	rep.T2Rows = s.rows
 	// Account only for the additional second-look comparisons actually re-measured.
 	topUpOpts := opts
-	topUpOpts.FWERComparisons = TopUpFWERComparisons(topUpOpts.FWERComparisons, len(subsetCases))
+	if s.cfg.VerdictOpts.FWERComparisons >= 0 {
+		topUpOpts.FWERComparisons = TopUpFWERComparisons(topUpOpts.FWERComparisons, len(subsetCases))
+	} else {
+		topUpOpts.FWERComparisons = 0
+	}
 	s.usedOpts = topUpOpts
 	vres, err := s.cfg.Verifier.Verdict(s.rows, topUpOpts)
 	if err != nil {

@@ -355,8 +355,11 @@ func (c *LLMClient) resolveKey(p RoleProfile) (string, error) {
 
 // applyThinkingDialect asks for thinking at the given effort in the backend's own fields. No mode turns thinking off.
 func applyThinkingDialect(payload map[string]any, baseURL, model string, caps *CapabilityCache, dialect ThinkingDialect, mode ThinkingMode) {
-	if dialect == DialectNone || mode == ThinkingDefault {
+	if dialect == DialectNone {
 		return
+	}
+	if mode == ThinkingDefault {
+		mode = ThinkingMedium
 	}
 	accepts := func(param string) bool { return !caps.IsUnsupported(baseURL, model, param) }
 	setEffort := func() {
@@ -518,9 +521,13 @@ func detectRejectedParam(errBody string, payload map[string]any) string {
 			return p
 		}
 	}
-	// If error is generic unknown/unsupported param, strip highest-priority optional present field.
+	// If error is generic unknown/unsupported param, strip highest-priority optional present field,
+	// never silently stripping thinking controls unless the error explicitly named them above.
 	if strings.Contains(low, "unsupported") || strings.Contains(low, "unknown") || strings.Contains(low, "unrecognized") || strings.Contains(low, "extra inputs") || strings.Contains(low, "not permitted") {
 		for _, p := range optionalStripOrder {
+			if p == "thinking" || p == "chat_template_kwargs" || p == "reasoning_effort" {
+				continue
+			}
 			if _, present := payload[p]; present {
 				return p
 			}

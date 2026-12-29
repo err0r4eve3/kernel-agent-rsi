@@ -607,20 +607,40 @@ func (s *CampaignService) ActiveScope(ctx context.Context, campaignID string) (t
 	if err != nil {
 		return tools.CampaignScope{}, fmt.Errorf("verifier rules of campaign %q: %w", o.ID, err)
 	}
+	devIdx := 0
+	if len(cfg.DeviceIndices) > 0 {
+		devIdx = cfg.DeviceIndices[0]
+	}
 	return tools.CampaignScope{
-		CampaignID:        o.ID,
-		ArchSpec:          cfg.ArchSpec,
-		CaseSpecs:         cfg.EffectiveCaseSpecs(),
-		CaseWeights:       cfg.CaseWeights,
-		ObjectiveMode:     cfg.ObjectiveMode,
-		Seed:              cfg.Seed,
-		LintPolicy:        cfg.LintPolicy,
-		EvolvedRules:      rules,
-		ProtectedPatterns: cfg.ProtectedPatterns,
-		MemoryRoot:        cfg.MemoryRoot,
-		KBDir:             o.spec.KBDir,
-		HardwareDir:       cfg.HardwareDir,
-		TaskName:          memory.CanonicalTaskName(cfg.ControlPath),
+		CampaignID:              o.ID,
+		ArchSpec:                cfg.ArchSpec,
+		CaseSpecs:               cfg.EffectiveCaseSpecs(),
+		CaseWeights:             cfg.CaseWeights,
+		ObjectiveMode:           cfg.ObjectiveMode,
+		Seed:                    cfg.EffectiveSeed(),
+		TimingMode:              cfg.TimingMode,
+		FlushBytes:              cfg.FlushBytes,
+		Monitor:                 cfg.Monitor,
+		SkipT0:                  cfg.SkipT0,
+		ResidentT2:              cfg.SearchResidentT2,
+		PairedProcs:             cfg.PairedProcs,
+		PairedSamples:           cfg.PairedSamples,
+		AdaptiveT2:              cfg.AdaptiveT2,
+		PromotionRule:           cfg.PromotionRule,
+		GuardrailPct:            cfg.GuardrailPct,
+		GuardrailMaxPairs:       cfg.GuardrailMaxPairs,
+		T1PruneMaxRegressionPct: cfg.T1PruneMaxRegressionPct,
+		T1PruneAuditRate:        cfg.T1PruneAuditRate,
+		OracleConfig:            cfg.OracleConfig,
+		DeviceIndex:             devIdx,
+		DisableEarlyStop:        cfg.DisableEarlyStop,
+		LintPolicy:              cfg.LintPolicy,
+		EvolvedRules:            rules,
+		ProtectedPatterns:       cfg.ProtectedPatterns,
+		MemoryRoot:              cfg.MemoryRoot,
+		KBDir:                   o.spec.KBDir,
+		HardwareDir:             cfg.HardwareDir,
+		TaskName:                memory.CanonicalTaskName(cfg.ControlPath),
 	}, nil
 }
 

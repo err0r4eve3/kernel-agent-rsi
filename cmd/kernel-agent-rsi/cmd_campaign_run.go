@@ -59,7 +59,7 @@ type agentLauncher struct {
 	maxIdle              int     // stop after this many sessions in a row without a submission
 	maxThinkingTokens    int     // injected as MAX_THINKING_TOKENS for claude when unset (0 disables)
 	maxOutputTokens      int     // injected as CLAUDE_CODE_MAX_OUTPUT_TOKENS for claude when unset (0 disables)
-	cacheWriteReadRatio  float64 // SoL-Pi economic compaction/rollover ratio (default 12.5; <=0 disables)
+	cacheWriteReadRatio  float64 // SoL-Pi economic compaction/rollover ratio (default 43.75; <=0 disables)
 	workers              int     // parallel bucket-specialist workspaces (1..4, default 1)
 	workerID             int     // 1-indexed worker slot when workers > 1
 	bucketFocusCases     []int   // assigned shape bucket subset when workers > 1
@@ -717,6 +717,9 @@ func (l *agentLauncher) runSingleWorker(ctx context.Context, totalWorkers int) e
 			select {
 			case <-l.prefixLeadDone:
 			case <-ctx.Done():
+				if l.earlyWinHit != nil && l.earlyWinHit.Load() {
+					return nil
+				}
 				return ctx.Err()
 			case <-time.After(waitCap):
 			}
@@ -864,6 +867,9 @@ func (l *agentLauncher) runSingleWorker(ctx context.Context, totalWorkers int) e
 		}
 		select { // a failing login or endpoint would otherwise be hit without a pause
 		case <-ctx.Done():
+			if l.earlyWinHit != nil && l.earlyWinHit.Load() {
+				return nil
+			}
 			return ctx.Err()
 		case <-time.After(time.Duration(idle) * l.retryDelay):
 		}
@@ -885,7 +891,7 @@ func cmdCampaignRun(args []string) error {
 	l := &agentLauncher{
 		isolateAgentGPU:     true,
 		retryDelay:          retryDelay,
-		maxThinkingTokens:   0,
+		maxThinkingTokens:   32000,
 		maxOutputTokens:     65536,
 		cacheWriteReadRatio: defaultCacheWriteReadRatio,
 		earlyWinRooflinePct: 88.0,
@@ -947,9 +953,10 @@ func cmdCampaignRun(args []string) error {
 		return errors.Join(runErr, err)
 	}
 	if st.State == "active" && !st.Budget.Spent() {
-		if runErr == nil && l.workers > 1 && l.earlyWinRooflinePct > 0 && l.service != nil {
+		if (runErr == nil || errors.Is(runErr, context.Canceled)) && l.workers > 1 && l.earlyWinRooflinePct > 0 && l.service != nil {
 			if ew, ewErr := l.service.CheckEarlyWin(ctx, l.campaign, l.earlyWinRooflinePct); ewErr == nil && ew.Reached {
 				fmt.Fprintf(os.Stderr, "campaign %s converged via early-win (%s); running finish confirmation\n", l.campaign, ew.Reason)
+				runErr = nil
 				goto finishLoop
 			}
 		}

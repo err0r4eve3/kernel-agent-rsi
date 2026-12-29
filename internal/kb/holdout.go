@@ -66,6 +66,13 @@ func LoadRatchetFilter(rsiDir string) (evicted map[string]bool, multipliers map[
 	return evicted, multipliers
 }
 
+// RatchetOnlyOptions returns SearchOptions containing only global ratchet exclusions and multipliers,
+// used when no active campaign scope is present.
+func RatchetOnlyOptions(rsiDir string) SearchOptions {
+	evicted, mults := LoadRatchetFilter(rsiDir)
+	return SearchOptions{ExcludeCardIDs: evicted, RatchetMultipliers: mults}
+}
+
 // FormatIndexCatalog renders a strictly byte-bounded single-line index catalog of hits.
 
 // the file has a generic name.
@@ -202,6 +209,10 @@ func (s *Store) SelectLayeredEcosystemCards(arch, controlPath, sourceText string
 		if !ok || heldOut(card) || !cardMatchesStrictScope(card, opts) {
 			return false
 		}
+		// Skip stale/unreverified cards or persistently harmful cards in fixed ecosystem slots.
+		if card.Status == "stale_pending_probe_reverify" || (card.Harmful >= 3 && card.Helpful == 0) {
+			return false
+		}
 		seen[card.ID] = true
 		out = append(out, SearchHit{
 			ID: card.ID, Title: card.Title, Tags: card.Tags, Backend: card.Backend,
@@ -296,7 +307,7 @@ func cardMatchesStrictScope(card Card, opts SearchOptions) bool {
 	}
 	for _, a := range card.Arch {
 		al := strings.ToLower(strings.TrimSpace(a))
-		if al == "generic" || al == "any" || verify.SameArch(al, opts.RequireArch) {
+		if al == "generic" || al == "any" || verify.SameArch(al, opts.RequireArch) || verify.ArchFamilyCovers(al, opts.RequireArch) {
 			return true
 		}
 	}

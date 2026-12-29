@@ -83,7 +83,6 @@ func (r *optimizeRun) judgeCandidate(ctx context.Context, c *candidateEval) atte
 	if c.outcome.err != nil {
 		return attemptDone
 	}
-	r.learn(ctx, func(context.Context) { r.maybeDream() })
 	res := r.diagnoseFailure(c)
 	if res == attemptRepair {
 		r.isolateFailure(ctx, c)

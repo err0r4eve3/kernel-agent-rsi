@@ -279,7 +279,7 @@ func TestOptimizeConfigPublicJSONSurfaceBounded(t *testing.T) {
 		"StateFile": true, "OutputDir": true, "CacheFile": true, "SealRoot": true,
 		"EnableDropout": true, "ForbidWholeFile": true, "SkipChampionConfirm": true,
 		"BeamWidth": true, "NumIslands": true, "MigrationInterval": true,
-		"WallBudgetSec": true, "MaxRepairAttempts": true, "RSIDreamInterval": true,
+		"WallBudgetSec": true, "MaxRepairAttempts": true,
 		"EnableAutoRouter": true, "ShortBudget": true, "DdminMaxTests": true,
 	}
 	publicCount := 0

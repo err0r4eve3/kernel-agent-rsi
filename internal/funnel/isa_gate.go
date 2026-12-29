@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -43,6 +44,74 @@ func (c ISAGateConfig) normalized() ISAGateConfig {
 		c.OccupancyCliffDropPct = defaultOccupancyCliffDropPct
 	}
 	return c
+}
+
+var (
+	reLaunchBounds = regexp.MustCompile(`__launch_bounds__\(\s*(\d+)`)
+	reMaxNTID      = regexp.MustCompile(`\.maxntid\s+(\d+)(?:\s*,\s*(\d+))?(?:\s*,\s*(\d+))?`)
+	reNumWarps     = regexp.MustCompile(`num_warps\s*[=:]\s*(\d+)`)
+	reBlockThreads = regexp.MustCompile(`\bBLOCK_THREADS\s*[=:]\s*(\d+)`)
+)
+
+// InferThreadsPerBlock determines the CTA thread count used for compile-time occupancy cliff checks.
+// Precedence: explicit (>0) -> compilerLog/src directives -> standard 4-warp fallback when arch is known.
+func InferThreadsPerBlock(src, compilerLog string, arch *verify.ArchSpec, explicit *uint64) *uint64 {
+	if explicit != nil && *explicit > 0 {
+		v := *explicit
+		return &v
+	}
+	warpSize := uint64(32)
+	if arch != nil && arch.WarpSize != nil && *arch.WarpSize > 0 {
+		warpSize = *arch.WarpSize
+	}
+	parsePositive := func(s string) (uint64, bool) {
+		n, err := strconv.ParseUint(s, 10, 64)
+		return n, err == nil && n > 0
+	}
+	for _, text := range []string{compilerLog, src} {
+		if text == "" {
+			continue
+		}
+		if m := reMaxNTID.FindStringSubmatch(text); len(m) >= 2 {
+			total := uint64(1)
+			ok := true
+			for _, g := range m[1:] {
+				if g == "" {
+					continue
+				}
+				d, dok := parsePositive(g)
+				if !dok {
+					ok = false
+					break
+				}
+				total *= d
+			}
+			if ok && total > 0 {
+				return &total
+			}
+		}
+		if m := reLaunchBounds.FindStringSubmatch(text); len(m) >= 2 {
+			if n, ok := parsePositive(m[1]); ok {
+				return &n
+			}
+		}
+		if m := reBlockThreads.FindStringSubmatch(text); len(m) >= 2 {
+			if n, ok := parsePositive(m[1]); ok {
+				return &n
+			}
+		}
+		if m := reNumWarps.FindStringSubmatch(text); len(m) >= 2 {
+			if nw, ok := parsePositive(m[1]); ok {
+				n := nw * warpSize
+				return &n
+			}
+		}
+	}
+	if arch != nil {
+		v := 4 * warpSize
+		return &v
+	}
+	return nil
 }
 
 // ISACaseCheck captures per-case canonical instruction comparison between control and candidate.

@@ -3,14 +3,11 @@ package search
 import (
 	"context"
 	"fmt"
-	"path/filepath"
 	"strings"
-	"time"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/patch"
-	"github.com/err0r4eve3/kernel-agent-rsi/internal/rsi"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
@@ -272,39 +269,6 @@ func (r *optimizeRun) updateStagingLocked(c *candidateEval) {
 					c.outcome.staged = true
 				}
 			}
-		}
-	}
-}
-
-// maybeDream runs the periodic memory self-evolution via the unified Dream -> Gate -> Apply path.
-func (r *optimizeRun) maybeDream() {
-	r.episodesSinceDream++
-	if r.cfg.MemoryStore == nil || r.cfg.RSIDreamInterval <= 0 || r.episodesSinceDream < r.cfg.RSIDreamInterval {
-		return
-	}
-	r.episodesSinceDream = 0
-	rsiDir := ""
-	if r.cfg.StateFile != "" {
-		rsiDir = store.RSIDir(filepath.Dir(filepath.Dir(r.cfg.StateFile)))
-	}
-	res, err := rsi.RunDreamGateApply(r.cfg.MemoryStore, rsi.DreamApplyConfig{
-		RunID:               fmt.Sprintf("auto-%d", time.Now().UTC().UnixNano()),
-		RSIDir:              rsiDir,
-		RequireNoMemoryFail: true,
-		AcquireLock:         true,
-	})
-	if err != nil {
-		if r.cfg.Store != nil {
-			recordEngineRSIFailure(context.Background(), r.cfg.Store, r.campaignID, "rsi:auto_dream_failed", err)
-		}
-		return
-	}
-	if res.Applied {
-		r.sum.Telemetry.RSIGatesPassed++
-	}
-	if r.cfg.Store != nil && len(res.Events) > 0 {
-		if aerr := r.cfg.Store.AppendRSIEvents(context.Background(), res.Events...); aerr != nil {
-			recordEngineRSIFailure(context.Background(), r.cfg.Store, r.campaignID, "rsi:append_events_failed", aerr)
 		}
 	}
 }

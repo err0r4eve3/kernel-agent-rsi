@@ -77,26 +77,27 @@ func DefaultFrictionAltitude(kind, signature string) string {
 
 // Friction is one workflow problem of a campaign. Repeats with the same signature share one row.
 type Friction struct {
-	ID          int64    `json:"id"`
-	CampaignID  string   `json:"campaign,omitempty"`
-	Source      string   `json:"source"`
-	Kind        string   `json:"kind"`
-	RawKind     string   `json:"raw_kind,omitempty"`
-	PatternKey  string   `json:"pattern_key,omitempty"`
-	Signature   string   `json:"signature"`
-	Tool        string   `json:"tool,omitempty"`
-	Text        string   `json:"text"`
-	Evidence    string   `json:"evidence,omitempty"`
-	WhatITried  string   `json:"what_i_tried,omitempty"`
-	Workaround  string   `json:"workaround,omitempty"`
-	AboutID     int64    `json:"about,omitempty"` // the engine friction that this report explains
-	Submissions []string `json:"submissions,omitempty"`
-	Hits        int64    `json:"hits"`
-	Status      string   `json:"status"`
-	Resolution  string   `json:"resolution,omitempty"`
-	FirstSeen   string   `json:"first_seen"`
-	LastSeen    string   `json:"last_seen"`
-	ResolvedAt  string   `json:"resolved_at,omitempty"`
+	ID            int64    `json:"id"`
+	CampaignID    string   `json:"campaign,omitempty"`
+	Source        string   `json:"source"`
+	Kind          string   `json:"kind"`
+	RawKind       string   `json:"raw_kind,omitempty"`
+	PatternKey    string   `json:"pattern_key,omitempty"`
+	Signature     string   `json:"signature"`
+	Tool          string   `json:"tool,omitempty"`
+	Text          string   `json:"text"`
+	Evidence      string   `json:"evidence,omitempty"`
+	WhatITried    string   `json:"what_i_tried,omitempty"`
+	Workaround    string   `json:"workaround,omitempty"`
+	AboutID       int64    `json:"about,omitempty"` // the engine friction that this report explains
+	Submissions   []string `json:"submissions,omitempty"`
+	Hits          int64    `json:"hits"`
+	Status        string   `json:"status"`
+	Resolution    string   `json:"resolution,omitempty"`
+	FirstSeen     string   `json:"first_seen"`
+	LastSeen      string   `json:"last_seen"`
+	ResolvedAt    string   `json:"resolved_at,omitempty"`
+	CrossCampaign bool     `json:"cross_campaign,omitempty"` // derived during cross-campaign recurring aggregation
 }
 
 const maxFrictionText = 2000 // bytes of text and of evidence
@@ -364,6 +365,86 @@ func (d *DB) ListFrictions(ctx context.Context, campaignID string) ([]Friction, 
 		out = append(out, f)
 	}
 	return out, rows.Err()
+}
+
+// ListActiveRecurringFrictions aggregates open frictions across all campaigns by pattern_key (or signature)
+// so cross-campaign single-hit recurrences surface online with accurate total hits and campaign count.
+func (d *DB) ListActiveRecurringFrictions(ctx context.Context, campaignID string, minHits int) ([]Friction, error) {
+	if minHits <= 0 {
+		minHits = 2
+	}
+	all, err := d.ListFrictions(ctx, "")
+	if err != nil || len(all) == 0 {
+		return nil, err
+	}
+	type bucket struct {
+		best      Friction
+		totalHits int64
+		campaigns map[string]bool
+	}
+	buckets := make(map[string]*bucket)
+	for _, f := range all {
+		if f.Status != "open" {
+			continue
+		}
+		key := strings.TrimSpace(f.PatternKey)
+		if key == "" {
+			key = f.Signature
+		}
+		b, ok := buckets[key]
+		if !ok {
+			b = &bucket{best: f, campaigns: make(map[string]bool)}
+			buckets[key] = b
+		} else {
+			preferNew := (f.CampaignID == campaignID && b.best.CampaignID != campaignID) ||
+				((f.CampaignID == campaignID) == (b.best.CampaignID == campaignID) && f.LastSeen >= b.best.LastSeen)
+			if preferNew {
+				wa := b.best.Workaround
+				b.best = f
+				if strings.TrimSpace(b.best.Workaround) == "" {
+					b.best.Workaround = wa
+				}
+			} else if strings.TrimSpace(b.best.Workaround) == "" && strings.TrimSpace(f.Workaround) != "" {
+				b.best.Workaround = f.Workaround
+			}
+		}
+		b.totalHits += f.Hits
+		if f.CampaignID != "" {
+			b.campaigns[f.CampaignID] = true
+		}
+	}
+	var out []Friction
+	for _, b := range buckets {
+		if b.totalHits < int64(minHits) {
+			continue
+		}
+		item := b.best
+		item.Hits = b.totalHits
+		item.CrossCampaign = len(b.campaigns) >= 2
+		out = append(out, item)
+	}
+	slices.SortFunc(out, func(a, b Friction) int {
+		if a.CrossCampaign != b.CrossCampaign {
+			if a.CrossCampaign {
+				return -1
+			}
+			return 1
+		}
+		if a.Hits != b.Hits {
+			if a.Hits > b.Hits {
+				return -1
+			}
+			return 1
+		}
+		if a.LastSeen != b.LastSeen {
+			if a.LastSeen > b.LastSeen {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(a.Signature, b.Signature)
+	})
+	return out, nil
 }
 
 // ResolveFriction closes a friction. The resolution names the fix or the check that proves it.

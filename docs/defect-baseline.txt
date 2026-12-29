@@ -3,7 +3,7 @@
 # When you fix a line, run: go run ./scripts --classes --prune-baseline
 # To accept a new D1 or D3 violation, add a block at the end: a comment with the reason, then the line.
 # To accept a lost error (D2), put "// best-effort: <reason>" in the code.
-# legacy: 226
+# legacy: 225
 D1 adapter.MultiMeasureRequest.Timeout
 D1 adapter.Runner.AdapterPath
 D1 bench.SWEKernelImportConfig.SourceType
@@ -104,7 +104,6 @@ D2 funnel.screenRun.compileImpact -> WriteFile #2
 D2 funnel.screenRun.storeResult -> atomicLockedWrite
 D2 funnel.screenRun.writeVerdict -> WriteFile
 D2 gateway.Gateway.record -> OpenFile
-D2 harness.EvolveVerifierRules -> Save
 D2 harness.EvolveVerifierRules -> WriteFile
 D2 harness.NewShadowCampaignEvaluator -> WriteFile
 D2 harness.NewShadowCampaignEvaluator -> WriteFile #2
@@ -230,3 +229,8 @@ D3 verify.MemoryLintConfig.KnownEpisodeIDs @ memory.Store.AppendAdHocNote
 D3 verify.MemoryLintConfig.KnownEpisodeIDs @ memory.Store.WriteL0Index
 D3 verify.MemoryLintConfig.KnownEpisodeIDs @ rsi.Apply
 D3 verify.VerdictOptions.AllowIdenticalCases @ main.memoryAnalysisCmd
+
+# No active campaign scope exists when RatchetOnlyOptions runs, so campaign-derived signals and backend filters are intentionally absent.
+D3 kb.SearchOptions.ActiveSignals @ kb.RatchetOnlyOptions
+D3 kb.SearchOptions.ExcludeBackends @ kb.RatchetOnlyOptions
+D3 kb.SearchOptions.PreferBackends @ kb.RatchetOnlyOptions

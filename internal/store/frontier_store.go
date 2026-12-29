@@ -364,7 +364,7 @@ func (d *DB) ListExperienceEntries(ctx context.Context, limit int) ([]Experience
 		limit = 200
 	}
 	rows, err := d.sql.QueryContext(ctx, `
-		SELECT id, title, summary, why, edits_json, trajectory_ids_json, tags, created_at
+		SELECT id, task_id, harness_version_id, title, summary, why, edits_json, trajectory_ids_json, tags, created_at
 		FROM experience_entries
 		ORDER BY created_at ASC, id ASC
 		LIMIT ?`, limit)
@@ -375,7 +375,7 @@ func (d *DB) ListExperienceEntries(ctx context.Context, limit int) ([]Experience
 	var out []ExperienceEntry
 	for rows.Next() {
 		var e ExperienceEntry
-		if err := rows.Scan(&e.ID, &e.Title, &e.Summary, &e.Why, &e.EditsJSON, &e.TrajectoryIDs, &e.Tags, &e.CreatedAt); err != nil {
+		if err := rows.Scan(&e.ID, &e.TaskID, &e.HarnessVersionID, &e.Title, &e.Summary, &e.Why, &e.EditsJSON, &e.TrajectoryIDs, &e.Tags, &e.CreatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, e)

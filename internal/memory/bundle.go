@@ -71,14 +71,16 @@ type bundlePair struct {
 }
 
 type bundleExperience struct {
-	ID            string `json:"id"`
-	Title         string `json:"title"`
-	Summary       string `json:"summary"`
-	Why           string `json:"why,omitempty"`
-	EditsJSON     string `json:"edits_json,omitempty"`
-	TrajectoryIDs string `json:"trajectory_ids_json,omitempty"`
-	Tags          string `json:"tags,omitempty"`
-	CreatedAt     string `json:"created_at,omitempty"`
+	ID               string `json:"id"`
+	TaskID           string `json:"task_id,omitempty"`
+	HarnessVersionID string `json:"harness_version_id,omitempty"`
+	Title            string `json:"title"`
+	Summary          string `json:"summary"`
+	Why              string `json:"why,omitempty"`
+	EditsJSON        string `json:"edits_json,omitempty"`
+	TrajectoryIDs    string `json:"trajectory_ids_json,omitempty"`
+	Tags             string `json:"tags,omitempty"`
+	CreatedAt        string `json:"created_at,omitempty"`
 }
 
 // ExperienceBundle packages sanitized L2 effective episodes and SQLite experience tables
@@ -351,6 +353,12 @@ func ExportExperienceBundle(ctx context.Context, mem *Store, db *store.DB, opts 
 		}
 		for _, e := range entries {
 			var serr error
+			if e.TaskID, serr = scrub(e.TaskID); serr != nil {
+				return out, serr
+			}
+			if e.HarnessVersionID, serr = scrub(e.HarnessVersionID); serr != nil {
+				return out, serr
+			}
 			if e.Title, serr = scrub(e.Title); serr != nil {
 				return out, serr
 			}
@@ -364,14 +372,16 @@ func ExportExperienceBundle(ctx context.Context, mem *Store, db *store.DB, opts 
 				return out, serr
 			}
 			out.Experiences = append(out.Experiences, bundleExperience{
-				ID:            e.ID,
-				Title:         e.Title,
-				Summary:       e.Summary,
-				Why:           e.Why,
-				EditsJSON:     e.EditsJSON,
-				TrajectoryIDs: e.TrajectoryIDs,
-				Tags:          e.Tags,
-				CreatedAt:     e.CreatedAt,
+				ID:               e.ID,
+				TaskID:           e.TaskID,
+				HarnessVersionID: e.HarnessVersionID,
+				Title:            e.Title,
+				Summary:          e.Summary,
+				Why:              e.Why,
+				EditsJSON:        e.EditsJSON,
+				TrajectoryIDs:    e.TrajectoryIDs,
+				Tags:             e.Tags,
+				CreatedAt:        e.CreatedAt,
 			})
 		}
 	}
@@ -513,14 +523,16 @@ func mergeBundleLessons(ctx context.Context, tx *store.BundleTx, b ExperienceBun
 			continue
 		}
 		added, err := tx.AddExperience(ctx, store.ExperienceEntry{
-			ID:            ex.ID,
-			Title:         ex.Title,
-			Summary:       ex.Summary,
-			Why:           ex.Why,
-			EditsJSON:     ex.EditsJSON,
-			TrajectoryIDs: ex.TrajectoryIDs,
-			Tags:          ex.Tags,
-			CreatedAt:     ex.CreatedAt,
+			ID:               ex.ID,
+			TaskID:           ex.TaskID,
+			HarnessVersionID: ex.HarnessVersionID,
+			Title:            ex.Title,
+			Summary:          ex.Summary,
+			Why:              ex.Why,
+			EditsJSON:        ex.EditsJSON,
+			TrajectoryIDs:    ex.TrajectoryIDs,
+			Tags:             ex.Tags,
+			CreatedAt:        ex.CreatedAt,
 		})
 		if err != nil {
 			return err

@@ -240,7 +240,7 @@ func TestSingleReadSnapshotAndStoreIsolation(t *testing.T) {
 		if _, _, err := db.RecordFriction(ctx, store.Friction{
 			CampaignID: fCamp,
 			Source:     store.FrictionAgent,
-			Kind:       "missing-capability",
+			Kind:       "tool-failure",
 			PatternKey: "eval.oom-loop",
 			Signature:  "eval.oom-loop",
 			Text:       "repeated OOM under large batch",
@@ -249,9 +249,9 @@ func TestSingleReadSnapshotAndStoreIsolation(t *testing.T) {
 			t.Fatalf("RecordFriction: %v", err)
 		}
 	}
-	frList, err := db.ListFrictions(ctx, fCamp)
+	frList, err := db.ListActiveRecurringFrictions(ctx, fCamp, 2)
 	if err != nil || len(frList) == 0 || frList[0].Hits < 2 {
-		t.Fatalf("expected open recurring structural friction (hits>=2), got %+v err=%v", frList, err)
+		t.Fatalf("expected open recurring friction (hits>=2), got %+v err=%v", frList, err)
 	}
 	view := CampaignNextView{
 		Campaign:        fCamp,

@@ -237,10 +237,11 @@ func (g *Gateway) RolloverDrained() bool {
 	return g.rolloverServed.Load() && g.InFlight() == 0
 }
 
-// ResetRolloverDrain clears rollover drain state and cached last-reply usage before a new session starts.
+// ResetRolloverDrain clears rollover drain state, recovery flag, and cached last-reply usage before a new session starts.
 func (g *Gateway) ResetRolloverDrain() {
 	g.drainArmed.Store(false)
 	g.rolloverServed.Store(false)
+	g.recoverNextThinkingTurn.Store(false)
 	g.mu.Lock()
 	g.lastUsage = nil
 	g.mu.Unlock()

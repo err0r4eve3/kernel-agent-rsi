@@ -567,7 +567,7 @@ func (r *optimizeRun) runProfileLocked(lctx context.Context, srcPath string, cas
 	adapterFn := func() (string, string, string) {
 		var reasons []string
 		if r.cfg.T1Resident != nil {
-			p, perr := r.cfg.T1Resident.Profile(lctx, srcPath, cases, r.cfg.Seed, r.sharedCache)
+			p, perr := r.cfg.T1Resident.Profile(lctx, srcPath, cases, r.cfg.EffectiveSeed(), r.sharedCache)
 			if perr == nil && strings.TrimSpace(p) != "" {
 				return "resident", p, ""
 			}

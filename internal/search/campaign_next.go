@@ -320,17 +320,17 @@ func (s *CampaignService) Next(ctx context.Context, a tools.CampaignNextArgs) (a
 			out.GroundedSpans = spans
 		}
 	}
-	if frs, ferr := o.DB.ListFrictions(ctx, o.ID); ferr == nil && len(frs) > 0 {
+	if frs, ferr := o.DB.ListActiveRecurringFrictions(ctx, o.ID, 2); ferr == nil && len(frs) > 0 {
 		var structural, other []string
 		for _, f := range frs {
-			if f.Status != "open" || f.Hits < 2 {
-				continue
-			}
 			line := fmt.Sprintf("[%s x%d] %s", nonEmpty(f.PatternKey, f.Signature), f.Hits, compactRecentField(f.Text, 140, "..."))
 			if strings.TrimSpace(f.Workaround) != "" {
 				line += " (workaround: " + compactRecentField(f.Workaround, 80, "...") + ")"
 			}
-			if f.Kind == "tool-failure" || f.Kind == "missing-capability" || f.Kind == "rule-conflict" {
+			isStructural := f.CrossCampaign || f.Hits >= 3 ||
+				f.Kind == "tool-failure" || f.Kind == "missing-capability" ||
+				f.Kind == "rule-conflict" || f.Kind == "hook-false-positive"
+			if isStructural {
 				structural = append(structural, line)
 			} else {
 				other = append(other, line)

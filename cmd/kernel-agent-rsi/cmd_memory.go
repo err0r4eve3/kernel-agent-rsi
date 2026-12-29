@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/kb"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
@@ -309,6 +310,10 @@ func memoryEpisodeCmd(st *memory.Store, sub string, o *memoryOptions, cctx cliCa
 						}
 					}
 				}
+			}
+		} else {
+			if evicted, _ := kb.LoadRatchetFilter(store.RSIDir(defaultCampaignRoot())); len(evicted) > 0 {
+				opts.ExcludedIDs = evicted
 			}
 		}
 		if o.id != "" {

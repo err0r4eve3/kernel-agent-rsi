@@ -434,7 +434,8 @@ func (d *DB) AssembleActiveContext(ctx context.Context, req ActiveContextRequest
 		pitfalls = pitfalls[:req.MaxPitfalls]
 	}
 	for _, e := range pitfalls {
-		if heldOut[e.CampaignID] || (e.EvidenceNodeID != "" && (req.ExcludedExperienceIDs[e.EvidenceNodeID] || req.ExcludedExperienceIDs["ep:"+e.EvidenceNodeID])) {
+		if heldOut[e.CampaignID] || (holdCanon != "" && e.CampaignID != "" && verify.CanonicalTaskName(e.CampaignID) == holdCanon) ||
+			(e.EvidenceNodeID != "" && (req.ExcludedExperienceIDs[e.EvidenceNodeID] || req.ExcludedExperienceIDs["ep:"+e.EvidenceNodeID])) {
 			continue
 		}
 		chunk := fmt.Sprintf("[AVOID %s] strategy=%s outcome=%s class=%s delta=%+.3f\n", e.BottleneckTag, e.Strategy, e.Outcome, e.FailClass, e.SOLDelta)
@@ -491,7 +492,8 @@ func (d *DB) AssembleActiveContext(ctx context.Context, req ActiveContextRequest
 				continue
 			}
 			seenBullet[bl.ID] = true
-			if req.ExcludedExperienceIDs[bl.ID] || heldOut[bl.LastCampaignID] {
+			if req.ExcludedExperienceIDs[bl.ID] || heldOut[bl.LastCampaignID] ||
+				(holdCanon != "" && bl.LastCampaignID != "" && verify.CanonicalTaskName(bl.LastCampaignID) == holdCanon) {
 				continue
 			}
 			if holdLow != "" && strings.Contains(strings.ToLower(bl.Content), holdLow) {

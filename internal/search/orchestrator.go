@@ -48,8 +48,6 @@ type optimizeRun struct {
 	hardwareSummary    string
 	userProfileSummary bool
 
-	episodesSinceDream int
-
 	mu         sync.Mutex
 	sum        OptimizeSummary
 	arch       *Archive

@@ -7,11 +7,14 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/funnel"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/kb"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/profiler"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/tools"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
@@ -99,10 +102,6 @@ func (s *Server) toolScreen(argsRaw json.RawMessage) map[string]any {
 	if err := s.confine(&args.ControlPath, &args.CandidatePath, &args.CacheFile); err != nil {
 		return wrapToolResult(map[string]any{"error": err.Error()}, true)
 	}
-	lam := 0.5
-	if args.EarlyStopLambda != nil {
-		lam = *args.EarlyStopLambda
-	}
 	var allowIdent []any
 	for _, cid := range args.AllowIdenticalCases {
 		allowIdent = append(allowIdent, cid)
@@ -122,19 +121,46 @@ func (s *Server) toolScreen(argsRaw json.RawMessage) map[string]any {
 	cfg.CaseWeights = sc.CaseWeights
 	cfg.ObjectiveMode = sc.ObjectiveMode
 	cfg.Seed = sc.Seed
+	cfg.TimingMode = sc.TimingMode
+	cfg.FlushBytes = sc.FlushBytes
+	cfg.Monitor = sc.Monitor
+	cfg.SkipT0 = sc.SkipT0
+	cfg.ResidentT2 = sc.ResidentT2
+	cfg.PairedProcs = sc.PairedProcs
+	cfg.PairedSamples = sc.PairedSamples
+	cfg.AdaptiveT2 = sc.AdaptiveT2
+	cfg.PromotionRule = sc.PromotionRule
+	cfg.GuardrailPct = sc.GuardrailPct
+	cfg.GuardrailMaxPairs = sc.GuardrailMaxPairs
+	cfg.T1PruneMaxRegressionPct = sc.T1PruneMaxRegressionPct
+	cfg.T1PruneAuditRate = sc.T1PruneAuditRate
+	cfg.OracleConfig = sc.OracleConfig
+	cfg.DeviceIndex = sc.DeviceIndex
 	cfg.Policy = sc.LintPolicy
 	cfg.EvolvedRules = sc.EvolvedRules
 	cfg.CacheFile = args.CacheFile
 	cfg.CompileOnly = args.CompileOnly
-	cfg.Monitor = args.Monitor
-	cfg.TimingMode = args.TimingMode
-	cfg.FlushBytes = args.FlushBytes
+	if args.Monitor != "" {
+		cfg.Monitor = args.Monitor
+	}
+	if args.TimingMode != "" {
+		cfg.TimingMode = args.TimingMode
+	}
+	if args.FlushBytes > 0 {
+		cfg.FlushBytes = args.FlushBytes
+	}
 	cfg.Family = args.Family
 	cfg.OracleVersion = args.OracleVersion
 	cfg.Adapter = s.Adapter
 	cfg.Verifier = s.Verifier
 	cfg.MemoryStore = mem
-	cfg.EarlyStopLambda = &lam
+	if args.EarlyStopLambda != nil {
+		lam := *args.EarlyStopLambda
+		cfg.EarlyStopLambda = &lam
+	} else if !sc.DisableEarlyStop {
+		lam := 0.5
+		cfg.EarlyStopLambda = &lam
+	}
 	cfg.VerdictOpts = verify.VerdictOptions{AllowIdenticalCases: allowIdent}
 	rep, err := funnel.RunScreen(cfg)
 	if err != nil {
@@ -241,15 +267,23 @@ func (s *Server) toolKBSearch(argsRaw json.RawMessage) map[string]any {
 	return wrapToolResult(kb.CompactSearchResponse(hits, args.IndexOnly), false)
 }
 
-// kbScope returns what the active campaign may read from the knowledge base; without a campaign, everything.
+// kbScope returns what the active campaign may read from the knowledge base; without a campaign,
+// global ratchet exclusions still apply so evicted entries stay hidden.
 func (s *Server) kbScope(campaign string) (kb.SearchOptions, error) {
+	defaultRSIDir := store.RSIDir(store.DefaultRoot())
+	if s.Memory != nil && strings.TrimSpace(s.Memory.Root) != "" {
+		clean := filepath.Clean(s.Memory.Root)
+		if filepath.Base(clean) == "memory" {
+			defaultRSIDir = store.RSIDir(filepath.Dir(clean))
+		}
+	}
 	sp, ok := s.Campaigns.(tools.CampaignKBScopeProvider)
 	if !ok || sp == nil {
-		return kb.SearchOptions{}, nil
+		return kb.RatchetOnlyOptions(defaultRSIDir), nil
 	}
 	scope, err := sp.ActiveKBScope(context.Background(), campaign)
 	if errors.Is(err, tools.ErrNoCampaign) {
-		err = nil
+		return kb.RatchetOnlyOptions(defaultRSIDir), nil
 	}
 	return scope, err
 }
@@ -309,9 +343,23 @@ func (s *Server) toolKBGet(argsRaw json.RawMessage) map[string]any {
 					sc = resolved
 				}
 			}
+			scope, serr := s.kbScope(args.Campaign)
+			if serr != nil {
+				return wrapToolResult(map[string]any{"error": serr.Error()}, true)
+			}
 			if mem, closeMem, merr := s.memoryFor(sc); merr == nil && mem != nil {
 				defer closeMem()
-				if ep, eok, _ := mem.GetEpisode(id); eok {
+				ropts := memory.RecallOptions{
+					Arch:            scope.RequireArch,
+					HoldoutTask:     scope.HoldoutTask,
+					AllowCampaignID: sc.CampaignID,
+					ExcludedIDs:     scope.ExcludeCardIDs,
+				}
+				if _, eok, _ := mem.GetEpisode(id); eok {
+					if _, rerr := mem.ReadItem("ep:"+id, 1, 200, ropts); rerr != nil {
+						return wrapToolResult(map[string]any{"found": false, "error": rerr.Error()}, true)
+					}
+					ep, _, _ := mem.GetEpisode(id)
 					return wrapToolResult(map[string]any{"found": true, "episode": ep}, false)
 				}
 			}

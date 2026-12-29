@@ -69,6 +69,10 @@ func (s *screenRun) checkPhysics() bool {
 			if !ok || v.CandidateUs == nil || *v.CandidateUs <= 0 {
 				continue
 			}
+			// Never overwrite correctness failures with retryable CHECK_MEASUREMENT.
+			if v.Verdict == "INCORRECT" || strings.HasPrefix(v.Verdict, "FAIL") {
+				continue
+			}
 			tol := spec.Tolerance
 			readBw := spec.ReadBandwidthGbps
 			writeBw := spec.WriteBandwidthGbps

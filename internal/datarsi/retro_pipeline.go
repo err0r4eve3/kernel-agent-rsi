@@ -145,7 +145,13 @@ func BuildCloseEpochRetroState(ctx context.Context, db *store.DB, campaignID, ar
 		Frictions: groups.sorted(),
 		Summary:   summarizeTrajectorySuite([]CampaignTrajectoryAudit{audit}),
 	}
-	return buildRetroPacketFromSuite(suite, campaignID, archTag, nil), nil
+	pkt := buildRetroPacketFromSuite(suite, campaignID, archTag, nil)
+	if cwd, cerr := os.Getwd(); cerr == nil {
+		if dch, derr := rsi.LoadDefectClassSummary(cwd); derr == nil {
+			pkt.DefectClassHealth = dch
+		}
+	}
+	return pkt, nil
 }
 
 // WriteRetroState persists retro_state.json atomically inside dir.

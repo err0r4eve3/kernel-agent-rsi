@@ -184,7 +184,8 @@ func (s *screenRun) t1Diagnose(candRes adapter.MeasureResult, ctrlLog string) {
 			rep.CompilerDiag = &cd
 		}
 		if ctrlLog != "" {
-			if rd, rerr := cfg.Verifier.DiffCompilerResources(ctrlLog, candCompileLog, cfg.ArchSpec, nil, nil); rerr == nil {
+			tpb := InferThreadsPerBlock("", candCompileLog, cfg.ArchSpec, cfg.ISAGate.ThreadsPerBlock)
+			if rd, rerr := cfg.Verifier.DiffCompilerResources(ctrlLog, candCompileLog, cfg.ArchSpec, tpb, nil); rerr == nil {
 				rep.ResourceDiff = &rd
 			}
 		}

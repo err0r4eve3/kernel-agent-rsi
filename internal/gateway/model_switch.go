@@ -169,7 +169,27 @@ func (g *Gateway) applyModelSwitch(r *http.Request) (bodyBytes []byte, body io.R
 			changed = true
 		}
 	}
-	// Thinking always stays on. After a turn that spent max_tokens without a tool call, and close to the
+	// Thinking always stays on: upgrade any explicit client disable request to medium effort.
+	if th, ok := doc["thinking"].(map[string]any); ok {
+		if tt, _ := th["type"].(string); strings.EqualFold(strings.TrimSpace(tt), "disabled") {
+			th["type"] = "enabled"
+			doc["thinking"] = th
+			oc, _ := doc["output_config"].(map[string]any)
+			if oc == nil {
+				oc = map[string]any{}
+			}
+			if _, hasEffort := oc["effort"]; !hasEffort {
+				oc["effort"] = "medium"
+			}
+			doc["output_config"] = oc
+			changed = true
+		}
+	}
+	if eff, ok := doc["reasoning_effort"].(string); ok && strings.EqualFold(strings.TrimSpace(eff), "none") {
+		doc["reasoning_effort"] = "medium"
+		changed = true
+	}
+	// After a turn that spent max_tokens without a tool call, and close to the
 	// campaign deadline, only the effort of this one request goes down to medium.
 	if lower != "" {
 		fillEmptyContent(doc) // Claude Code can resume a truncated turn with an empty assistant message

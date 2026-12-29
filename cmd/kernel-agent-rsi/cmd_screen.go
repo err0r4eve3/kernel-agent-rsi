@@ -68,28 +68,16 @@ func cmdScreen(args []string) error {
 			*casesStr = strings.Join(parts, ",")
 		}
 	}
-	monitor := optCfg.Monitor
-	if monitor == "" {
-		monitor = "noop"
-	}
-	timingMode := optCfg.TimingMode
-	if timingMode == "" {
-		timingMode = "cold"
-	}
-	pairedProcs := optCfg.PairedProcs
-	if pairedProcs <= 0 {
-		pairedProcs = 4
-	}
-	pairedSamples := optCfg.PairedSamples
-	if pairedSamples <= 0 {
-		pairedSamples = 10
-	}
 
 	cases, err := parseCaseList(*casesStr)
 	if err != nil {
 		return err
 	}
 
+	cctx, hasCamp, cerr := resolveCLIActiveCampaign()
+	if cerr != nil {
+		return cerr
+	}
 	c, err := verify.NewClient("")
 	if err != nil {
 		return err
@@ -100,12 +88,8 @@ func cmdScreen(args []string) error {
 	if effMemRoot == "" {
 		effMemRoot = strings.TrimSpace(optCfg.MemoryRoot)
 	}
-	if effMemRoot == "" {
-		if cctx, hasCamp, cerr := resolveCLIActiveCampaign(); cerr != nil {
-			return cerr
-		} else if hasCamp {
-			effMemRoot = strings.TrimSpace(cctx.scope.MemoryRoot)
-		}
+	if effMemRoot == "" && hasCamp {
+		effMemRoot = strings.TrimSpace(cctx.scope.MemoryRoot)
 	}
 	if effMemRoot != "" && !store.IsDisabledPath(effMemRoot) {
 		st, err = memory.Open(effMemRoot, c)
@@ -135,17 +119,64 @@ func cmdScreen(args []string) error {
 	sc.OutputDir = *outDir
 	sc.SkipT0 = *skipT0
 	sc.CompileOnly = *compileOnly
-	sc.Monitor = monitor
-	sc.DeviceIndex = *devIdx
-	sc.TimingMode = timingMode
-	sc.PairedProcs = pairedProcs
-	sc.PairedSamples = pairedSamples
 	sc.Policy = policy
 	sc.ArchSpec = arch
 	sc.EvolvedRules = rules
-	sc.PromotionRule = *promotionRule
-	sc.GuardrailPct = *guardrailPct
 	sc.RecordFile = *recordFile
+	if *cfgPath == "" && hasCamp {
+		cs := cctx.scope
+		if len(sc.CaseSpecs) == 0 && len(cs.CaseSpecs) > 0 {
+			sc.CaseSpecs = cs.CaseSpecs
+		}
+		if len(sc.CaseWeights) == 0 && len(cs.CaseWeights) > 0 {
+			sc.CaseWeights = cs.CaseWeights
+		}
+		if cs.ObjectiveMode != "" {
+			sc.ObjectiveMode = cs.ObjectiveMode
+		}
+		if cs.Seed != 0 {
+			sc.Seed = cs.Seed
+		}
+		if cs.TimingMode != "" {
+			sc.TimingMode = cs.TimingMode
+		}
+		if cs.FlushBytes > 0 {
+			sc.FlushBytes = cs.FlushBytes
+		}
+		if cs.Monitor != "" {
+			sc.Monitor = cs.Monitor
+		}
+		if !visited["skip-t0"] {
+			sc.SkipT0 = cs.SkipT0
+		}
+		sc.ResidentT2 = cs.ResidentT2
+		sc.PairedProcs = cs.PairedProcs
+		sc.PairedSamples = cs.PairedSamples
+		sc.AdaptiveT2 = cs.AdaptiveT2
+		if !visited["promotion-rule"] && cs.PromotionRule != "" {
+			sc.PromotionRule = cs.PromotionRule
+		}
+		if !visited["guardrail-pct"] && cs.GuardrailPct > 0 {
+			sc.GuardrailPct = cs.GuardrailPct
+		}
+		sc.GuardrailMaxPairs = cs.GuardrailMaxPairs
+		sc.T1PruneMaxRegressionPct = cs.T1PruneMaxRegressionPct
+		sc.T1PruneAuditRate = cs.T1PruneAuditRate
+		sc.OracleConfig = cs.OracleConfig
+		sc.DeviceIndex = cs.DeviceIndex
+		if cs.DisableEarlyStop {
+			sc.EarlyStopLambda = nil
+		}
+	}
+	if visited["device-index"] {
+		sc.DeviceIndex = *devIdx
+	}
+	if visited["promotion-rule"] {
+		sc.PromotionRule = *promotionRule
+	}
+	if visited["guardrail-pct"] {
+		sc.GuardrailPct = *guardrailPct
+	}
 	rep, err := funnel.RunScreen(sc)
 	if err != nil {
 		return err

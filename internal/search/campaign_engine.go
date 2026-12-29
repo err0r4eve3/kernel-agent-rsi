@@ -163,6 +163,9 @@ func openCampaignRun(ctx context.Context, cfg OptimizeConfig, measure bool) (*op
 // candidate that the ledger refused. Re-tests are not saved in it at all: they
 // come from the ledger alone.
 func (r *optimizeRun) applyLedger(ctx context.Context) error {
+	if r.cfg.Store == nil {
+		return nil
+	}
 	done, err := r.cfg.Store.ListSubmissions(ctx, r.campaignID, store.SubmissionDone)
 	if err != nil {
 		return err

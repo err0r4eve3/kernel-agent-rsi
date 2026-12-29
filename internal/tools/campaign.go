@@ -229,19 +229,35 @@ type CampaignKBScopeProvider interface {
 // CampaignScope is what the judge of one campaign works with. Tools that check a draft or explain a device
 // use the same values, so that their answer agrees with the judge.
 type CampaignScope struct {
-	CampaignID        string
-	ArchSpec          *verify.ArchSpec
-	CaseSpecs         map[int]verify.CasePhysicsSpec
-	CaseWeights       map[int]float64
-	ObjectiveMode     string
-	Seed              int
-	LintPolicy        *verify.PreflightPolicy
-	EvolvedRules      []harness.VerifierRule
-	ProtectedPatterns []string
-	MemoryRoot        string
-	KBDir             string
-	HardwareDir       string
-	TaskName          string
+	CampaignID              string
+	ArchSpec                *verify.ArchSpec
+	CaseSpecs               map[int]verify.CasePhysicsSpec
+	CaseWeights             map[int]float64
+	ObjectiveMode           string
+	Seed                    int
+	TimingMode              string
+	FlushBytes              int64
+	Monitor                 string
+	SkipT0                  bool
+	ResidentT2              bool
+	PairedProcs             int
+	PairedSamples           int
+	AdaptiveT2              bool
+	PromotionRule           string
+	GuardrailPct            float64
+	GuardrailMaxPairs       int
+	T1PruneMaxRegressionPct float64
+	T1PruneAuditRate        float64
+	OracleConfig            map[string]any
+	DeviceIndex             int
+	DisableEarlyStop        bool
+	LintPolicy              *verify.PreflightPolicy
+	EvolvedRules            []harness.VerifierRule
+	ProtectedPatterns       []string
+	MemoryRoot              string
+	KBDir                   string
+	HardwareDir             string
+	TaskName                string
 }
 
 // ErrNoCampaign means that the caller named no campaign and none is active, so there are no settings to use.

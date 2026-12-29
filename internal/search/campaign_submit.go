@@ -875,8 +875,12 @@ func (s *CampaignService) submitWithOpts(ctx context.Context, a tools.CampaignSu
 		return nil, err
 	}
 	wsPath := cmp.Or(iopts.workspacePath, a.Path)
-	if (a.Purpose != campaign.PurposeAblate || created) && !iopts.skipWorkspaceRegister {
-		registerSubmissionIntent(o.Dir, s.WorkerID, wsPath, sub, created)
+	if (a.Purpose != campaign.PurposeAblate && !iopts.skipWorkspaceRegister) || created {
+		intentPath := wsPath
+		if iopts.skipWorkspaceRegister {
+			intentPath = ""
+		}
+		registerSubmissionIntent(o.Dir, s.WorkerID, intentPath, sub, created)
 	}
 	if !sub.Terminal() {
 		var waitDur time.Duration
@@ -948,19 +952,15 @@ func (s *CampaignService) submitWithOpts(ctx context.Context, a tools.CampaignSu
 		out.hints = tools.ClampHints(append([]string{economyHint}, out.hints...))
 	}
 	if wantsProfile {
-		if sub.Terminal() {
-			s.captureHotspotIfNeeded(ctx, o, sub, true, a.ProfileCases, a.ProfilerBackend, &out)
-		} else {
-			if werr := writePendingProfileRequest(o.Dir, sub.ID, a.ProfileCases, a.ProfilerBackend); werr != nil && o.DB != nil {
-				_, _, _ = o.DB.RecordFriction(ctx, store.Friction{
-					CampaignID: o.ID,
-					Source:     store.FrictionEngine,
-					Kind:       "tool-failure",
-					Tool:       "campaign_submit",
-					Signature:  "infra:profile-cache-write",
-					Text:       werr.Error(),
-				})
-			}
+		if werr := writePendingProfileRequest(o.Dir, sub.ID, a.ProfileCases, a.ProfilerBackend); werr != nil && o.DB != nil {
+			_, _, _ = o.DB.RecordFriction(ctx, store.Friction{
+				CampaignID: o.ID,
+				Source:     store.FrictionEngine,
+				Kind:       "tool-failure",
+				Tool:       "campaign_submit",
+				Signature:  "infra:profile-cache-write",
+				Text:       werr.Error(),
+			})
 		}
 	}
 	s.finalizeSubmissionReply(ctx, o, sub, wsPath, &out)
@@ -1122,7 +1122,7 @@ func (s *CampaignService) captureHotspotIfNeeded(ctx context.Context, o *openCam
 			recordEngineRSIFailure(context.WithoutCancel(ctx), o.DB, o.ID, "profile:lock_wait_meter_failed", merr)
 		}
 	}
-	if netProfMs := max(int64(0), profElapsedMs-waitedMs); netProfMs > 0 && usedBackend != "" && usedBackend != "none" && o.DB != nil {
+	if netProfMs := max(int64(0), profElapsedMs-waitedMs); netProfMs > 0 && o.DB != nil {
 		jid := fmt.Sprintf("profile-gpu-%s-%d", sub.ID, time.Now().UTC().UnixNano())
 		if merr := o.DB.RecordProfileGPUMillis(context.WithoutCancel(ctx), o.ID, jid, netProfMs); merr != nil {
 			recordEngineRSIFailure(context.WithoutCancel(ctx), o.DB, o.ID, "profile:gpu_meter_failed", merr)

@@ -11,6 +11,7 @@ import (
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/datarsi"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 )
 
@@ -176,6 +177,20 @@ func RunFlywheelCycle(ctx context.Context, db *store.DB, cfg FlywheelConfig) (Fl
 		return rep, fmt.Errorf("evolve rules: %w", err)
 	}
 	rep.RuleEvolution = ruleRec
+
+	// Keep LiveDir's verifier_rules.json synchronized with StateDir when rules evolved.
+	if strings.TrimSpace(cfg.StateDir) != "" && strings.TrimSpace(cfg.LiveDir) != "" {
+		srcRules := filepath.Join(cfg.StateDir, "verifier_rules.json")
+		if rb, rerr := os.ReadFile(srcRules); rerr == nil && len(rb) > 0 {
+			dstRules := filepath.Join(cfg.LiveDir, "kb", "verifier_rules.json")
+			if merr := os.MkdirAll(filepath.Dir(dstRules), 0o755); merr != nil {
+				return rep, fmt.Errorf("sync verifier rules dir: %w", merr)
+			}
+			if werr := proc.WriteFileAtomic(dstRules, rb, 0o644); werr != nil {
+				return rep, fmt.Errorf("sync verifier rules to live harness: %w", werr)
+			}
+		}
+	}
 
 	// Stage 3: Harness RSI Surface 2 (SurfaceSpec 3-arm sandbox outside $HOME).
 	// Substring self-grading has been removed: require real Stage B/C evaluator or explicit corpus tasks.

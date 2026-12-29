@@ -131,7 +131,7 @@ func findMarkerSpans(src, begin, end string) []textSpan {
 }
 
 func compileProtectedPatterns(pats []string) []*regexp.Regexp {
-	if pats == nil {
+	if len(pats) == 0 {
 		pats = DefaultProtectedPatterns
 	}
 	out := make([]*regexp.Regexp, 0, len(pats))

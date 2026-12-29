@@ -10,6 +10,7 @@ import (
 )
 
 func TestV5MaskedUCBAndAntiPoisoningQ1Q2Loop(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	// 1. Masked-UCB hides memory-saturated families when IOU >= 0.75.

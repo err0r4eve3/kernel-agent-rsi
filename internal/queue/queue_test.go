@@ -160,7 +160,7 @@ func TestQueueSSHWritesPIDInRemoteDirAndRunsSequentially(t *testing.T) {
 	for _, spec := range []struct{ id, dir string }{{"a", remA}, {"b", remB}} {
 		if _, err := q.Enqueue(EnqueueRequest{
 			ID:        spec.id,
-			Command:   []string{"sh", "-c", "touch active && sleep 1 && rm -f active"},
+			Command:   []string{"sh", "-c", "touch active && sleep 0.45 && rm -f active"},
 			Transport: "ssh",
 			SSHHost:   "dummy",
 			RemoteDir: spec.dir,
@@ -175,7 +175,11 @@ func TestQueueSSHWritesPIDInRemoteDirAndRunsSequentially(t *testing.T) {
 	if st1.RunningCount != 1 || st1.QueuedCount != 1 {
 		t.Fatalf("tick1 expected 1 running / 1 queued, got %+v", st1)
 	}
-	time.Sleep(150 * time.Millisecond)
+	for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); time.Sleep(15 * time.Millisecond) {
+		if _, err := os.Stat(filepath.Join(remA, "job.pid")); err == nil {
+			break
+		}
+	}
 	st2, err := q.Tick()
 	if err != nil {
 		t.Fatal(err)
@@ -192,7 +196,7 @@ func TestQueueSSHWritesPIDInRemoteDirAndRunsSequentially(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(remB, "active")); !os.IsNotExist(err) {
 		t.Fatalf("job b must not start while job a is running")
 	}
-	if _, err := q.Drain(5*time.Second, 100*time.Millisecond); err != nil {
+	if _, err := q.Drain(5*time.Second, 25*time.Millisecond); err != nil {
 		t.Fatalf("Drain: %v", err)
 	}
 }

@@ -9,6 +9,7 @@ import (
 )
 
 func TestKBLoadSearchAndList(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	_ = os.WriteFile(filepath.Join(dir, "vec4.md"), []byte("---\nid: vec4\ntitle: Vectorized Load\nbackend: cuda\ntags: [memory, coalescing, vec4]\n---\nUse 128-bit float4 coalesced loads to saturate HBM bandwidth.\n"), 0o644)
 	_ = os.WriteFile(filepath.Join(dir, "swizzle.json"), []byte(`{"id":"swizzle","title":"Shared Memory Swizzle","tags":["smem","bank-conflict"],"backend":"generic","content":"XOR swizzle shared memory indices to eliminate 32-way bank conflicts."}`), 0o644)
@@ -31,11 +32,8 @@ func TestKBLoadSearchAndList(t *testing.T) {
 }
 
 func TestRepoKBCardsLoadAndSearch(t *testing.T) {
-	kbDir := filepath.Join("..", "..", "kb")
-	st, err := Load(kbDir)
-	if err != nil {
-		t.Fatalf("Load(%s) failed: %v", kbDir, err)
-	}
+	t.Parallel()
+	st := loadSharedRepoKB(t)
 	cases := []struct {
 		query  string
 		wantID string
@@ -188,6 +186,7 @@ func TestRepoKBCardsLoadAndSearch(t *testing.T) {
 }
 
 func TestDiscoverDir(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	if r, err := filepath.EvalSymlinks(tmp); err == nil {
 		tmp = r
@@ -263,6 +262,7 @@ func TestDiscoverDir(t *testing.T) {
 }
 
 func TestLoadSkipsSymlinks(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	outside := t.TempDir()
 	ext := filepath.Join(outside, "ext.md")
@@ -295,11 +295,8 @@ func TestLoadSkipsSymlinks(t *testing.T) {
 }
 
 func TestSearchWithOptionsFiltersExcludedBackendAndExtractsRelevantLines(t *testing.T) {
-	kbDir := filepath.Join("..", "..", "kb")
-	st, err := Load(kbDir)
-	if err != nil {
-		t.Fatalf("Load(%s) failed: %v", kbDir, err)
-	}
+	t.Parallel()
+	st := loadSharedRepoKB(t)
 	checks := []struct {
 		query string
 		want  string
@@ -335,6 +332,7 @@ func TestSearchWithOptionsFiltersExcludedBackendAndExtractsRelevantLines(t *test
 }
 
 func TestStrictArchWaveIsolationGetAndIndex(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	// Skip index.json manifest.
 	_ = os.WriteFile(filepath.Join(dir, "index.json"), []byte(`{"schema":"clean-1.3","count":2}`), 0o644)
@@ -406,10 +404,8 @@ func TestStrictArchWaveIsolationGetAndIndex(t *testing.T) {
 }
 
 func TestExcludeBackendsKeepsCardsThatOnlyMentionTheBackend(t *testing.T) {
-	st, err := Load(filepath.Join("..", "..", "kb"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	t.Parallel()
+	st := loadSharedRepoKB(t)
 	has := func(hits []SearchHit, id string) bool {
 		for _, h := range hits {
 			if h.ID == id {
@@ -436,10 +432,8 @@ func TestExcludeBackendsKeepsCardsThatOnlyMentionTheBackend(t *testing.T) {
 }
 
 func TestArchFamilyMatchingRecallsGfx1100WithoutCrossVendorBleed(t *testing.T) {
-	st, err := Load(filepath.Join("..", "..", "kb"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	t.Parallel()
+	st := loadSharedRepoKB(t)
 	hasGfx1100Card := func(hits []SearchHit) bool {
 		for _, h := range hits {
 			for _, a := range h.Arch {
@@ -498,10 +492,8 @@ func TestArchFamilyMatchingRecallsGfx1100WithoutCrossVendorBleed(t *testing.T) {
 }
 
 func TestGlobalVetoBlocksNegativeTransferAndDeOverfitsGeneralCards(t *testing.T) {
-	st, err := Load(filepath.Join("..", "..", "kb"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	t.Parallel()
+	st := loadSharedRepoKB(t)
 
 	// 1. Exact Muse OOD query in draft stage MUST NOT recall MLA-512 or Dual-BF16 residual cards,
 	//    and MUST recall dynamic per-seqlen Split-KV / high-leverage structural laws.
@@ -592,6 +584,7 @@ func TestGlobalVetoBlocksNegativeTransferAndDeOverfitsGeneralCards(t *testing.T)
 }
 
 func TestEvoKernelQ1Q2StageAndHarmfulDecay(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	_ = os.WriteFile(filepath.Join(dir, "q1.md"), []byte("---\nid: q1-base\nbackend: triton\nstage: q1_draft\n---\nFuse tiled load and reduction in float32.\n"), 0o644)
 	_ = os.WriteFile(filepath.Join(dir, "q2.md"), []byte("---\nid: q2-spill\nbackend: triton\nstage: q2_refine\nbottleneck_tags: [REGISTER_OR_SRAM_SPILL]\n---\nFuse tiled load and reduction in float32.\n"), 0o644)
@@ -616,6 +609,7 @@ func TestEvoKernelQ1Q2StageAndHarmfulDecay(t *testing.T) {
 }
 
 func TestWikiScoreConfidenceFadeTypePriorAndDriftDemotion(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	body := "Tiled warp reduction using shared memory buffer.\n"
 	// Use equal-token-length IDs so BM25 document-length normalization is identical across cards.

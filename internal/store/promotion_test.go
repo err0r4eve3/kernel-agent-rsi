@@ -52,6 +52,7 @@ func positives(t *testing.T, ctx context.Context, db *DB) (pairs, edges, bullets
 }
 
 func TestOnlyAReviewedCampaignPromotesAndARejectionWithdraws(t *testing.T) {
+	t.Parallel()
 	ctx, db := contractCampaign(t)
 	gain := GainPromotion{
 		CampaignID: "c", EvidenceID: "c-s1", Strategy: "tiling",
@@ -95,6 +96,7 @@ func TestOnlyAReviewedCampaignPromotesAndARejectionWithdraws(t *testing.T) {
 }
 
 func TestGainEdgeNeedsAPromotion(t *testing.T) {
+	t.Parallel()
 	ctx, db := contractCampaign(t)
 	if _, err := db.AddExperienceEdge(ctx, ExperienceEdge{CampaignID: "c", BottleneckTag: "x", Strategy: "x", Outcome: " GAIN "}); err == nil {
 		t.Fatal("a gain edge was written without evidence")
@@ -108,6 +110,7 @@ func TestGainEdgeNeedsAPromotion(t *testing.T) {
 }
 
 func TestVerifiedEvidenceBulletWithdrawnOnRejection(t *testing.T) {
+	t.Parallel()
 	ctx, db := contractCampaign(t)
 	recordConfirmedRetest(t, db, "c", "c-s1")
 	champion, reason := "c-s1", "finished"
@@ -141,6 +144,7 @@ func TestVerifiedEvidenceBulletWithdrawnOnRejection(t *testing.T) {
 }
 
 func TestASubmissionScoresAPairOnce(t *testing.T) {
+	t.Parallel()
 	ctx, db := contractCampaign(t)
 	if err := db.CreateCampaign(ctx, Campaign{ID: "free"}); err != nil {
 		t.Fatal(err)
@@ -170,6 +174,7 @@ func TestASubmissionScoresAPairOnce(t *testing.T) {
 
 // What a submission spent on the GPU counts even when its result is void. Only broken infrastructure is free.
 func TestVoidWorkSpendsTheGPUBudget(t *testing.T) {
+	t.Parallel()
 	ctx, db := contractCampaign(t)
 	for i, state := range []string{SubmissionVoid, SubmissionInfra, SubmissionDone} {
 		s, _, err := db.ReserveSubmission(ctx, Submission{CampaignID: "c", DedupKey: state, Purpose: "score", SourceSHA256: string(rune('a' + i)), SourceExt: ".c", State: SubmissionQueued})
@@ -188,6 +193,7 @@ func TestVoidWorkSpendsTheGPUBudget(t *testing.T) {
 
 // A pair that two submissions support goes with the last of them.
 func TestASharedPairLeavesWithItsLastEvidence(t *testing.T) {
+	t.Parallel()
 	ctx, db := contractCampaign(t)
 	if err := db.CreateCampaign(ctx, Campaign{ID: "free"}); err != nil {
 		t.Fatal(err)
@@ -210,6 +216,7 @@ func TestASharedPairLeavesWithItsLastEvidence(t *testing.T) {
 
 // Citing a bullet stamps the citing campaign on it. That must not make the bullet its own.
 func TestWithdrawalSparesCitedBulletsOfOtherCampaigns(t *testing.T) {
+	t.Parallel()
 	ctx, db := contractCampaign(t)
 	add := func(scope, campaign, submission, content string) {
 		t.Helper()
@@ -264,6 +271,7 @@ func TestWithdrawalSparesCitedBulletsOfOtherCampaigns(t *testing.T) {
 
 // An imported win keeps its origin, and importing an old export does not bring back a withdrawn win.
 func TestImportedWinsAreOnRecord(t *testing.T) {
+	t.Parallel()
 	ctx, db := contractCampaign(t)
 	win := GainPromotion{CampaignID: "imported-bundle", EvidenceID: "bundle:1", WinsOnly: true, Bullets: []PlaybookDelta{{Scope: "global", Section: "win", Content: "tiling wins"}}}
 	for i := range 3 {
@@ -285,6 +293,7 @@ func TestImportedWinsAreOnRecord(t *testing.T) {
 
 // Schema 14 wrote gain edges without provenance. The next pass takes such an edge over.
 func TestALegacyGainEdgeIsNotDoubled(t *testing.T) {
+	t.Parallel()
 	ctx, db := contractCampaign(t)
 	if err := db.CreateCampaign(ctx, Campaign{ID: "free"}); err != nil {
 		t.Fatal(err)
@@ -319,6 +328,7 @@ func recordConfirmedRetest(t *testing.T, db *DB, cid, champion string) {
 }
 
 func TestGainGateRequiresTheReviewedRetest(t *testing.T) {
+	t.Parallel()
 	for _, retest := range []string{"", "other"} {
 		ctx, db := contractCampaign(t)
 		if retest != "" {
@@ -338,6 +348,7 @@ func TestGainGateRequiresTheReviewedRetest(t *testing.T) {
 }
 
 func TestMigrateUnknownArchPreservesProvenanceForRevokeGains(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	db, err := Open(":memory:")
 	if err != nil {

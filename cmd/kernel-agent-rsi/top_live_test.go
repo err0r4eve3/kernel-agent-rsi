@@ -40,6 +40,7 @@ func runLiveFor(t *testing.T, d time.Duration, motion bool, load func() (datarsi
 }
 
 func TestTopLiveAnimatesFromMemory(t *testing.T) {
+	t.Parallel()
 	var loads atomic.Int32
 	load := func() (datarsi.BoardSuite, error) { loads.Add(1); return liveSuite("pending"), nil }
 	out := runLiveFor(t, 900*time.Millisecond, true, load)
@@ -53,6 +54,7 @@ func TestTopLiveAnimatesFromMemory(t *testing.T) {
 }
 
 func TestTopLiveKeepsLastFrameWhenRefreshFails(t *testing.T) {
+	t.Parallel()
 	var loads atomic.Int32
 	out := runLiveFor(t, 500*time.Millisecond, true, func() (datarsi.BoardSuite, error) {
 		if loads.Add(1) > 1 {
@@ -66,6 +68,7 @@ func TestTopLiveKeepsLastFrameWhenRefreshFails(t *testing.T) {
 }
 
 func TestTopPainterDiffsAndClips(t *testing.T) {
+	t.Parallel()
 	var out bytes.Buffer
 	p := topPainter{out: &out}
 	_ = p.paint("a\nb\nc\n", "foot", 80, 10)
@@ -82,6 +85,7 @@ func TestTopPainterDiffsAndClips(t *testing.T) {
 }
 
 func TestTopReplayStepsThroughHistoryOnce(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "campaigns.db")
 	db, err := store.Open(path)

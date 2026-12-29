@@ -9,13 +9,12 @@ import (
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/campaign"
-	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
 func TestConfirmChampionClearsEarlyStopLambda(t *testing.T) {
-	t.Setenv(proc.GPULockDirEnv, t.TempDir())
+	t.Parallel()
 	vc, err := verify.NewClient("")
 	if err != nil {
 		t.Fatal(err)
@@ -91,6 +90,7 @@ print(json.dumps({
 	optCfg.Adapter = &adapter.Runner{BridgeCmd: []string{"python3", bridge}}
 	optCfg.Verifier = vc
 	optCfg.SkipT0 = true
+	optCfg.DeviceIndices = []int{4350 + int(lifecycleDevice.Add(1))}
 	optCfg.PairedProcs = 4   // confirmPairs(4) -> 8 procs (4 pairs >= min_pairs=4)
 	optCfg.PairedSamples = 5 // distinct from T1 ScreenSamples (3)
 	optCfg.FlushBytes = 4096
@@ -127,7 +127,7 @@ print(json.dumps({
 }
 
 func TestProfileMeteringChargesOnceAndChargesOnEmptyTimeout(t *testing.T) {
-	t.Setenv(proc.GPULockDirEnv, t.TempDir())
+	t.Parallel()
 	ctx := context.Background()
 	dir := t.TempDir()
 	db, err := store.Open(filepath.Join(dir, "campaigns.db"))

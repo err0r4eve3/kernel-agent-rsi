@@ -9,13 +9,13 @@ import (
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/campaign"
-	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 )
 
 func TestLedgerExcludesGPULockWaitFromBudgetAndWall(t *testing.T) {
-	t.Setenv(proc.GPULockDirEnv, t.TempDir())
+	t.Parallel()
 	ctx := t.Context()
+	devIdx := 4400 + int(lifecycleDevice.Add(1))
 	root := t.TempDir()
 	db, err := store.Open(filepath.Join(root, "campaigns.db"))
 	if err != nil {
@@ -59,8 +59,8 @@ func TestLedgerExcludesGPULockWaitFromBudgetAndWall(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Hold GPU slot 0 externally for 350ms so RunWorker blocks on LockDevice.
-	_, unlockExt, err := adapter.LockDevice(ctx, 0)
+	// Hold isolated GPU slot externally for 350ms so RunWorker blocks on LockDevice.
+	_, unlockExt, err := adapter.LockDevice(ctx, devIdx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -69,7 +69,7 @@ func TestLedgerExcludesGPULockWaitFromBudgetAndWall(t *testing.T) {
 		unlockExt()
 	}()
 	if err := l.RunWorker(ctx, "job-1", func(rctx context.Context, s store.Submission, src string) (campaign.Evaluation, error) {
-		_, unlock, lerr := adapter.LockDevice(rctx, 0)
+		_, unlock, lerr := adapter.LockDevice(rctx, devIdx)
 		if lerr != nil {
 			return campaign.Evaluation{}, lerr
 		}

@@ -243,6 +243,7 @@ func TestISAGateRealCCPUCanonicalNoOpAndDisasmFallback(t *testing.T) {
 		Cases:         []int{1},
 		Adapter:       ar,
 		Verifier:      c,
+		DeviceIndex:   nextFunnelDevice(),
 		OutputDir:     filepath.Join(tmp, "out-isa-noop"),
 		TimingMode:    "cold",
 		FlushBytes:    64 * 1024,
@@ -276,6 +277,7 @@ func TestISAGateRealCCPUCanonicalNoOpAndDisasmFallback(t *testing.T) {
 
 func TestISAGateBlocksResourceCliffBeforeTiming(t *testing.T) {
 	t.Parallel()
+	dev := nextFunnelDevice()
 	c, err := verify.NewClient("")
 	if err != nil {
 		t.Fatal(err)
@@ -313,6 +315,7 @@ func TestISAGateBlocksResourceCliffBeforeTiming(t *testing.T) {
 		Cases:         []int{1},
 		Adapter:       ar,
 		Verifier:      c,
+		DeviceIndex:   dev,
 		ArchSpec:      arch,
 		OutputDir:     filepath.Join(tmp, "out-cliff"),
 		SkipT0:        true,
@@ -341,6 +344,7 @@ func TestISAGateBlocksResourceCliffBeforeTiming(t *testing.T) {
 		Cases:         []int{1},
 		Adapter:       ar,
 		Verifier:      c,
+		DeviceIndex:   dev,
 		ArchSpec:      arch,
 		CacheFile:     cacheFile,
 		OutputDir:     filepath.Join(tmp, "out-warm-seed"),
@@ -360,6 +364,7 @@ func TestISAGateBlocksResourceCliffBeforeTiming(t *testing.T) {
 		Cases:         []int{1},
 		Adapter:       ar,
 		Verifier:      c,
+		DeviceIndex:   dev,
 		ArchSpec:      arch,
 		CacheFile:     cacheFile,
 		OutputDir:     filepath.Join(tmp, "out-cliff-cached"),

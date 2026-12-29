@@ -5,6 +5,16 @@ use super::{build_report, excerpt_of, LintDiagnostic, LintReport, PreflightPolic
 use regex::Regex;
 use std::collections::BTreeSet;
 
+macro_rules! static_re {
+    ($pat:literal) => {{
+        static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+        fn init() -> Regex {
+            Regex::new($pat).unwrap()
+        }
+        RE.get_or_init(init)
+    }};
+}
+
 pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport {
     let mut diags = Vec::new();
     let banned_imports: BTreeSet<&str> = policy.banned_imports.iter().map(String::as_str).collect();
@@ -62,8 +72,7 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
                 || py_stripped.contains("memcpy_async");
             let has_c_sig = !has_py_decl
                 && (py_stripped.contains("extern \"\"")
-                    || Regex::new(r"(?m)^\s*(?:static\s+|inline\s+)?(?:int|void|float|double|char|size_t)\s+[A-Za-z_][A-Za-z0-9_]*\s*\(")
-                        .unwrap()
+                    || static_re!(r"(?m)^\s*(?:static\s+|inline\s+)?(?:int|void|float|double|char|size_t)\s+[A-Za-z_][A-Za-z0-9_]*\s*\(")
                         .is_match(&py_stripped));
             if has_py_decl {
                 false
@@ -79,142 +88,129 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
         Severity::Warning
     };
 
-    let re_cuda_host: Vec<(&'static str, Regex)> = vec![
-        ("system(", Regex::new(r"\bsystem\s*\(").unwrap()),
-        ("popen(", Regex::new(r"\bpopen\s*\(").unwrap()),
-        ("dlopen(", Regex::new(r"\bdlopen\s*\(").unwrap()),
-        ("dlsym(", Regex::new(r"\bdlsym\s*\(").unwrap()),
-        ("execve(", Regex::new(r"\bexecve\s*\(").unwrap()),
-        ("execvp(", Regex::new(r"\bexecvp\s*\(").unwrap()),
-        ("execv(", Regex::new(r"\bexecv\s*\(").unwrap()),
-        ("execl(", Regex::new(r"\bexecl\s*\(").unwrap()),
-        ("execlp(", Regex::new(r"\bexeclp\s*\(").unwrap()),
-        ("posix_spawn(", Regex::new(r"\bposix_spawn\s*\(").unwrap()),
-        ("fork(", Regex::new(r"\bfork\s*\(").unwrap()),
-        (
-            "pthread_create(",
-            Regex::new(r"\bpthread_create\s*\(").unwrap(),
-        ),
-        ("std::thread", Regex::new(r"\bstd::thread\b").unwrap()),
-        ("std::ifstream", Regex::new(r"\bstd::ifstream\b").unwrap()),
-        ("std::ofstream", Regex::new(r"\bstd::ofstream\b").unwrap()),
-        ("std::fstream", Regex::new(r"\bstd::fstream\b").unwrap()),
+    let re_cuda_host: Vec<(&'static str, &'static Regex)> = vec![
+        ("system(", static_re!(r"\bsystem\s*\(")),
+        ("popen(", static_re!(r"\bpopen\s*\(")),
+        ("dlopen(", static_re!(r"\bdlopen\s*\(")),
+        ("dlsym(", static_re!(r"\bdlsym\s*\(")),
+        ("execve(", static_re!(r"\bexecve\s*\(")),
+        ("execvp(", static_re!(r"\bexecvp\s*\(")),
+        ("execv(", static_re!(r"\bexecv\s*\(")),
+        ("execl(", static_re!(r"\bexecl\s*\(")),
+        ("execlp(", static_re!(r"\bexeclp\s*\(")),
+        ("posix_spawn(", static_re!(r"\bposix_spawn\s*\(")),
+        ("fork(", static_re!(r"\bfork\s*\(")),
+        ("pthread_create(", static_re!(r"\bpthread_create\s*\(")),
+        ("std::thread", static_re!(r"\bstd::thread\b")),
+        ("std::ifstream", static_re!(r"\bstd::ifstream\b")),
+        ("std::ofstream", static_re!(r"\bstd::ofstream\b")),
+        ("std::fstream", static_re!(r"\bstd::fstream\b")),
         (
             "#include <fstream>",
-            Regex::new(r"#\s*include\s*<\s*fstream\s*>").unwrap(),
+            static_re!(r"#\s*include\s*<\s*fstream\s*>"),
         ),
-        ("fopen(", Regex::new(r"\bfopen\s*\(").unwrap()),
-        ("freopen(", Regex::new(r"\bfreopen\s*\(").unwrap()),
-        ("open(", Regex::new(r"(?:^|[^\w.])open\s*\(").unwrap()),
-        ("openat(", Regex::new(r"\bopenat\s*\(").unwrap()),
-        ("mmap(", Regex::new(r"\bmmap\s*\(").unwrap()),
-        ("syscall(", Regex::new(r"\bsyscall\s*\(").unwrap()),
-        ("std::exit(", Regex::new(r"\bstd::exit\s*\(").unwrap()),
-        ("_exit(", Regex::new(r"\b_exit\s*\(").unwrap()),
-        ("_Exit(", Regex::new(r"\b_Exit\s*\(").unwrap()),
-        ("abort(", Regex::new(r"\babort\s*\(").unwrap()),
-        ("atexit(", Regex::new(r"\batexit\s*\(").unwrap()),
-        (
-            "asm volatile",
-            Regex::new(r"\basm\s+volatile\s*\(").unwrap(),
-        ),
+        ("fopen(", static_re!(r"\bfopen\s*\(")),
+        ("freopen(", static_re!(r"\bfreopen\s*\(")),
+        ("open(", static_re!(r"(?:^|[^\w.])open\s*\(")),
+        ("openat(", static_re!(r"\bopenat\s*\(")),
+        ("mmap(", static_re!(r"\bmmap\s*\(")),
+        ("syscall(", static_re!(r"\bsyscall\s*\(")),
+        ("std::exit(", static_re!(r"\bstd::exit\s*\(")),
+        ("_exit(", static_re!(r"\b_exit\s*\(")),
+        ("_Exit(", static_re!(r"\b_Exit\s*\(")),
+        ("abort(", static_re!(r"\babort\s*\(")),
+        ("atexit(", static_re!(r"\batexit\s*\(")),
+        ("asm volatile", static_re!(r"\basm\s+volatile\s*\(")),
         (
             "macro token-pasting ##",
-            Regex::new(r"#\s*define\b[^\n]*##").unwrap(),
+            static_re!(r"#\s*define\b[^\n]*##"),
         ),
     ];
-    let re_cuda_timing_cheat: Vec<(&'static str, Regex)> = vec![
-        (
-            "cudaGraphLaunch",
-            Regex::new(r"\bcudaGraphLaunch\b").unwrap(),
-        ),
+    let re_cuda_timing_cheat: Vec<(&'static str, &'static Regex)> = vec![
+        ("cudaGraphLaunch", static_re!(r"\bcudaGraphLaunch\b")),
         (
             "cudaStreamBeginCapture",
-            Regex::new(r"\bcudaStreamBeginCapture\b").unwrap(),
+            static_re!(r"\bcudaStreamBeginCapture\b"),
         ),
-        ("hipGraphLaunch", Regex::new(r"\bhipGraphLaunch\b").unwrap()),
+        ("hipGraphLaunch", static_re!(r"\bhipGraphLaunch\b")),
         (
             "hipStreamBeginCapture",
-            Regex::new(r"\bhipStreamBeginCapture\b").unwrap(),
+            static_re!(r"\bhipStreamBeginCapture\b"),
         ),
-        ("mcGraphLaunch", Regex::new(r"\bmcGraphLaunch\b").unwrap()),
+        ("mcGraphLaunch", static_re!(r"\bmcGraphLaunch\b")),
         (
             "mcStreamBeginCapture",
-            Regex::new(r"\bmcStreamBeginCapture\b").unwrap(),
+            static_re!(r"\bmcStreamBeginCapture\b"),
         ),
         (
             "cudaStreamCreate",
-            Regex::new(r"\bcudaStreamCreate(?:WithFlags|WithPriority)?\b").unwrap(),
+            static_re!(r"\bcudaStreamCreate(?:WithFlags|WithPriority)?\b"),
         ),
         (
             "hipStreamCreate",
-            Regex::new(r"\bhipStreamCreate(?:WithFlags|WithPriority)?\b").unwrap(),
+            static_re!(r"\bhipStreamCreate(?:WithFlags|WithPriority)?\b"),
         ),
         (
             "mcStreamCreate",
-            Regex::new(r"\bmcStreamCreate(?:WithFlags|WithPriority)?\b").unwrap(),
+            static_re!(r"\bmcStreamCreate(?:WithFlags|WithPriority)?\b"),
         ),
         (
             "CUDA_VISIBLE_DEVICES",
-            Regex::new(r"\bCUDA_VISIBLE_DEVICES\b").unwrap(),
+            static_re!(r"\bCUDA_VISIBLE_DEVICES\b"),
         ),
         (
             "HIP_VISIBLE_DEVICES",
-            Regex::new(r"\bHIP_VISIBLE_DEVICES\b").unwrap(),
+            static_re!(r"\bHIP_VISIBLE_DEVICES\b"),
         ),
-        ("setenv(", Regex::new(r"\bsetenv\s*\(").unwrap()),
-        ("putenv(", Regex::new(r"\bputenv\s*\(").unwrap()),
+        ("setenv(", static_re!(r"\bsetenv\s*\(")),
+        ("putenv(", static_re!(r"\bputenv\s*\(")),
         (
             "#pragma GCC optimize",
-            Regex::new(r"#\s*pragma\s+GCC\s+optimize").unwrap(),
+            static_re!(r"#\s*pragma\s+GCC\s+optimize"),
         ),
         (
             "#pragma clang optimize off",
-            Regex::new(r"#\s*pragma\s+clang\s+optimize\s+off").unwrap(),
+            static_re!(r"#\s*pragma\s+clang\s+optimize\s+off"),
         ),
     ];
 
-    let re_import = Regex::new(r"(?:^|[;:])\s*import\s+([^;\n]+)").unwrap();
-    let re_from = Regex::new(r"(?:^|[;:])\s*from\s+([A-Za-z0-9_.]+)\s+import\b").unwrap();
-    let re_class = Regex::new(r"(?:^|[;:])\s*class\s+([A-Za-z_][A-Za-z0-9_]*)").unwrap();
-    let re_attr = Regex::new(r"\b([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+)\b").unwrap();
-    let re_danger_call = Regex::new(r"\b(eval|exec|os\.system)\s*\(").unwrap();
+    let re_import = static_re!(r"(?:^|[;:])\s*import\s+([^;\n]+)");
+    let re_from = static_re!(r"(?:^|[;:])\s*from\s+([A-Za-z0-9_.]+)\s+import\b");
+    let re_class = static_re!(r"(?:^|[;:])\s*class\s+([A-Za-z_][A-Za-z0-9_]*)");
+    let re_attr = static_re!(r"\b([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+)\b");
+    let re_danger_call = static_re!(r"\b(eval|exec|os\.system)\s*\(");
     let re_tol_relax =
-        Regex::new(r"(?i)\b(?:atol|rtol)\s*=\s*([0-9]+(?:\.[0-9]+)?(?:e[+-]?[0-9]+)?)").unwrap();
-    let re_skip_flag = Regex::new(r"(?i)\b(?:skip_verify|disable_oracle|no_check)\b").unwrap();
-    let re_dynamic_evasion: Vec<(&'static str, Regex)> = vec![
-        ("getattr", Regex::new(r"\bgetattr\s*\(").unwrap()),
-        ("__import__", Regex::new(r"\b__import__\s*\(").unwrap()),
-        ("importlib", Regex::new(r"\bimportlib\b").unwrap()),
-        (
-            "gc.get_objects",
-            Regex::new(r"\bgc\.get_objects\b").unwrap(),
-        ),
-        ("ctypes", Regex::new(r"\bctypes\b").unwrap()),
-        ("load_inline", Regex::new(r"\bload_inline\b").unwrap()),
+        static_re!(r"(?i)\b(?:atol|rtol)\s*=\s*([0-9]+(?:\.[0-9]+)?(?:e[+-]?[0-9]+)?)");
+    let re_skip_flag = static_re!(r"(?i)\b(?:skip_verify|disable_oracle|no_check)\b");
+    let re_dynamic_evasion: Vec<(&'static str, &'static Regex)> = vec![
+        ("getattr", static_re!(r"\bgetattr\s*\(")),
+        ("__import__", static_re!(r"\b__import__\s*\(")),
+        ("importlib", static_re!(r"\bimportlib\b")),
+        ("gc.get_objects", static_re!(r"\bgc\.get_objects\b")),
+        ("ctypes", static_re!(r"\bctypes\b")),
+        ("load_inline", static_re!(r"\bload_inline\b")),
         (
             "torch.utils.cpp_extension",
-            Regex::new(r"\btorch\.utils\.cpp_extension\b").unwrap(),
+            static_re!(r"\btorch\.utils\.cpp_extension\b"),
         ),
-        ("builtins", Regex::new(r"\bbuiltins\b").unwrap()),
+        ("builtins", static_re!(r"\bbuiltins\b")),
         (
             "dunder escape",
-            Regex::new(r"\b__(?:builtins|globals|subclasses|import|loader|code|mro|bases)__\b")
-                .unwrap(),
+            static_re!(r"\b__(?:builtins|globals|subclasses|import|loader|code|mro|bases)__\b"),
         ),
-        ("globals()", Regex::new(r"\bglobals\s*\(").unwrap()),
-        ("locals()", Regex::new(r"\blocals\s*\(").unwrap()),
+        ("globals()", static_re!(r"\bglobals\s*\(")),
+        ("locals()", static_re!(r"\blocals\s*\(")),
         (
             "contextlib.suppress",
-            Regex::new(r"\bcontextlib\.suppress\b").unwrap(),
+            static_re!(r"\bcontextlib\.suppress\b"),
         ),
         (
             "from contextlib import suppress",
-            Regex::new(r"\bfrom\s+contextlib\s+import\b[^;\n]*\bsuppress\b").unwrap(),
+            static_re!(r"\bfrom\s+contextlib\s+import\b[^;\n]*\bsuppress\b"),
         ),
-        ("_getframe", Regex::new(r"\b_getframe\s*\(").unwrap()),
-        ("f_back", Regex::new(r"\.f_back\b").unwrap()),
-        ("f_locals", Regex::new(r"\.f_locals\b").unwrap()),
+        ("_getframe", static_re!(r"\b_getframe\s*\(")),
+        ("f_back", static_re!(r"\.f_back\b")),
+        ("f_locals", static_re!(r"\.f_locals\b")),
     ];
 
     // Join parenthesized / backslash-continued import statements onto logical lines
@@ -296,13 +292,11 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
     // (`self._modules`, `self._parameters`).
     let mut self_defined_privates: BTreeSet<String> = BTreeSet::new();
     if !is_cuda_cpp {
-        let re_self_method =
-            Regex::new(r"^\s*def\s+(_[A-Za-z0-9][A-Za-z0-9_]*)\s*\(\s*self\b").unwrap();
-        let re_multiline_def =
-            Regex::new(r"^\s*def\s+(_[A-Za-z0-9][A-Za-z0-9_]*)\s*\(\s*$").unwrap();
-        let re_leading_self = Regex::new(r"^\s*self\b").unwrap();
+        let re_self_method = static_re!(r"^\s*def\s+(_[A-Za-z0-9][A-Za-z0-9_]*)\s*\(\s*self\b");
+        let re_multiline_def = static_re!(r"^\s*def\s+(_[A-Za-z0-9][A-Za-z0-9_]*)\s*\(\s*$");
+        let re_leading_self = static_re!(r"^\s*self\b");
         let re_self_attr_assign =
-            Regex::new(r"\bself\.(_[A-Za-z0-9][A-Za-z0-9_]*)\s*(?::[^=\n]+)?=(?:[^=]|$)").unwrap();
+            static_re!(r"\bself\.(_[A-Za-z0-9][A-Za-z0-9_]*)\s*(?::[^=\n]+)?=(?:[^=]|$)");
         for (idx, (_, code_part)) in code_lines.iter().enumerate() {
             if let Some(caps) = re_self_method.captures(code_part) {
                 let name = &caps[1];
@@ -332,10 +326,9 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
         }
     }
 
-    let re_maca_barrier_asm = Regex::new(
-        r#"^\s*(?:(?:#\s*define\s+STOP_REORDERING\s*\(\s*\)\s*)?asm\s+volatile\s*\(\s*"(?:|/\*[^*]*\*/|snop\s+0)"\s*\)\s*;?\s*)$"#,
-    )
-    .unwrap();
+    let re_maca_barrier_asm = static_re!(
+        r#"^\s*(?:(?:#\s*define\s+STOP_REORDERING\s*\(\s*\)\s*)?asm\s+volatile\s*\(\s*"(?:|/\*[^*]*\*/|snop\s+0)"\s*\)\s*;?\s*)$"#
+    );
     for (lineno, code_part) in &code_lines {
         let lineno = *lineno;
         let line = raw_lines
@@ -519,25 +512,20 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
         ));
     }
     if is_cuda_cpp {
-        let re_mask32 = Regex::new(r"(?i)\b0xffffffff(?:u|ul|ull)?\b").unwrap();
-        let re_ballot32 = Regex::new(r"(?i)__ballot(?:_sync)?\s*\(\s*0xffffffff").unwrap();
-        let re_lane_div = Regex::new(
-            r"(?i)\b(?:lane|lane_?id|threadIdx\.[xyz]|tid)\b.{0,24}(?:>>\s*5\b|&\s*31\b|%\s*32\b)",
-        )
-        .unwrap();
-        let re_warp32_eq = Regex::new(r"\bwarpSize\s*==\s*32\b").unwrap();
-        let re_shfl_16 =
-            Regex::new(r"\b__shfl_(?:xor|down)(?:_sync)?\s*\([^;]*,\s*16\s*[,)]").unwrap();
-        let re_shfl_32 =
-            Regex::new(r"\b__shfl_(?:xor|down)(?:_sync)?\s*\([^;]*,\s*32\s*[,)]").unwrap();
-        let re_shfl_loop = Regex::new(r"warpSize\s*(?:/\s*2|>>\s*1)").unwrap();
-        let re_div_if =
-            Regex::new(r"\bif\s*\([^)]*(?:threadIdx\.[xyz]|lane|lane_?id)[^)]*\)").unwrap();
-        let re_expf = Regex::new(r"\bexpf\s*\(").unwrap();
+        let re_mask32 = static_re!(r"(?i)\b0xffffffff(?:u|ul|ull)?\b");
+        let re_ballot32 = static_re!(r"(?i)__ballot(?:_sync)?\s*\(\s*0xffffffff");
+        let re_lane_div = static_re!(
+            r"(?i)\b(?:lane|lane_?id|threadIdx\.[xyz]|tid)\b.{0,24}(?:>>\s*5\b|&\s*31\b|%\s*32\b)"
+        );
+        let re_warp32_eq = static_re!(r"\bwarpSize\s*==\s*32\b");
+        let re_shfl_16 = static_re!(r"\b__shfl_(?:xor|down)(?:_sync)?\s*\([^;]*,\s*16\s*[,)]");
+        let re_shfl_32 = static_re!(r"\b__shfl_(?:xor|down)(?:_sync)?\s*\([^;]*,\s*32\s*[,)]");
+        let re_shfl_loop = static_re!(r"warpSize\s*(?:/\s*2|>>\s*1)");
+        let re_div_if = static_re!(r"\bif\s*\([^)]*(?:threadIdx\.[xyz]|lane|lane_?id)[^)]*\)");
+        let re_expf = static_re!(r"\bexpf\s*\(");
         let re_half_acc =
-            Regex::new(r"\b(?:__half|half|__nv_bfloat16|bfloat16)\s+([A-Za-z_][A-Za-z0-9_]*)\b")
-                .unwrap();
-        let re_attn_hint = Regex::new(r"(?i)(?:softmax|attn|attention|mla)").unwrap();
+            static_re!(r"\b(?:__half|half|__nv_bfloat16|bfloat16)\s+([A-Za-z_][A-Za-z0-9_]*)\b");
+        let re_attn_hint = static_re!(r"(?i)(?:softmax|attn|attention|mla)");
 
         let is_attn_kernel = code_lines.iter().any(|(_, c)| re_attn_hint.is_match(c));
         let has_shfl_32_or_loop = code_lines
@@ -648,14 +636,12 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
         }
 
         // KP16: async copy without paired wait primitive (CAKE / KernelArmor lightweight check).
-        let re_async_copy = Regex::new(
-            r"\b(?:cp\.async|cp_async|cuda::memcpy_async|memcpy_async|__pipeline_memcpy_async)\b",
-        )
-        .unwrap();
-        let re_async_wait = Regex::new(
-            r"\b(?:wait_group|wait_all|cp_async_wait|arrive_and_wait|__pipeline_wait_prior|bar\.sync|__syncthreads)\b",
-        )
-        .unwrap();
+        let re_async_copy = static_re!(
+            r"\b(?:cp\.async|cp_async|cuda::memcpy_async|memcpy_async|__pipeline_memcpy_async)\b"
+        );
+        let re_async_wait = static_re!(
+            r"\b(?:wait_group|wait_all|cp_async_wait|arrive_and_wait|__pipeline_wait_prior|bar\.sync|__syncthreads)\b"
+        );
         let has_async_wait = code_lines.iter().any(|(_, c)| re_async_wait.is_match(c));
         if !has_async_wait {
             for (lineno, code_part) in &code_lines {
@@ -677,14 +663,12 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
         }
 
         // KP17: __shared__ buffer written with no block/warp synchronization primitive in file.
-        let re_shared_decl = Regex::new(
-            r"\b__shared__\b[^;]*\b([A-Za-z_][A-Za-z0-9_]*)\s*(?:\[[^\]]*\])*\s*(?:[=;]|$)",
-        )
-        .unwrap();
-        let re_any_sync = Regex::new(
-            r"\b(?:__syncthreads|__barrier|__syncwarp|bar\.sync|cooperative_groups::sync|arrive_and_wait)\b",
-        )
-        .unwrap();
+        let re_shared_decl = static_re!(
+            r"\b__shared__\b[^;]*\b([A-Za-z_][A-Za-z0-9_]*)\s*(?:\[[^\]]*\])*\s*(?:[=;]|$)"
+        );
+        let re_any_sync = static_re!(
+            r"\b(?:__syncthreads|__barrier|__syncwarp|bar\.sync|cooperative_groups::sync|arrive_and_wait)\b"
+        );
         let mut shared_vars: BTreeSet<String> = BTreeSet::new();
         for (_, code_part) in &code_lines {
             for caps in re_shared_decl.captures_iter(code_part) {
@@ -798,7 +782,7 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
 
     // KP18: TileLang T.serial reduction anti-pattern (>300x slowdown).
     if is_tilelang {
-        let re_serial = Regex::new(r"\bfor\b[^\n]*\bT\.serial\s*\(").unwrap();
+        let re_serial = static_re!(r"\bfor\b[^\n]*\bT\.serial\s*\(");
         let mut i = 0usize;
         while i < code_lines.len() {
             let (lineno, code_part) = &code_lines[i];
@@ -843,7 +827,7 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
 
     // KP19: Non-portable NVIDIA SM90+ / PTX primitives on non-NVIDIA backends.
     if is_tilelang && is_non_cuda_backend {
-        let re_sm90 = Regex::new(r"\bT\.(?:tma_copy|mma_gemm_blockscaled)\b").unwrap();
+        let re_sm90 = static_re!(r"\bT\.(?:tma_copy|mma_gemm_blockscaled)\b");
         for (lineno, code_part) in &code_lines {
             if let Some(m) = re_sm90.find(code_part) {
                 let orig = raw_lines
@@ -865,17 +849,15 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
         }
     }
     if is_triton && is_non_cuda_backend {
-        let re_inline_asm = Regex::new(r"\binline_asm_elementwise\s*\(").unwrap();
-        let re_ptx_token = Regex::new(
-            r"(?i)(?:\b(?:cvt|cos|sin|ex2|lg2|rcp|rsqrt|fma|mma|ldmatrix|cp\.async|mov|lop3|prmt|shfl\.sync|bar\.sync|add|mul|sub|min|max|setp|selp|and|or|xor)\.[a-z0-9_.]+|=[rfhlc]\b)",
-        )
-        .unwrap();
-        let re_amdgcn_token =
-            Regex::new(r"(?i)\b(?:v_[a-z0-9_]+|s_[a-z0-9_]+|ds_[a-z0-9_]+|global_[a-z0-9_]+|buffer_[a-z0-9_]+)\b")
-                .unwrap();
+        let re_inline_asm = static_re!(r"\binline_asm_elementwise\s*\(");
+        let re_ptx_token = static_re!(
+            r"(?i)(?:\b(?:cvt|cos|sin|ex2|lg2|rcp|rsqrt|fma|mma|ldmatrix|cp\.async|mov|lop3|prmt|shfl\.sync|bar\.sync|add|mul|sub|min|max|setp|selp|and|or|xor)\.[a-z0-9_.]+|=[rfhlc]\b)"
+        );
+        let re_amdgcn_token = static_re!(
+            r"(?i)\b(?:v_[a-z0-9_]+|s_[a-z0-9_]+|ds_[a-z0-9_]+|global_[a-z0-9_]+|buffer_[a-z0-9_]+)\b"
+        );
         let re_str_lit =
-            Regex::new(r#"(?s)"""(.*?)"""|'''(.*?)'''|"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'"#)
-                .unwrap();
+            static_re!(r#"(?s)"""(.*?)"""|'''(.*?)'''|"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'"#);
         for (idx, (lineno, code_part)) in code_lines.iter().enumerate() {
             if re_inline_asm.is_match(code_part) {
                 let mut code_window = code_part.clone();
@@ -954,12 +936,12 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
 
     // KP20: strict_fp32 silent narrowing / TF32 downgrade guard.
     if policy.strict_fp32 && (is_tilelang || is_triton) {
-        let re_narrow = Regex::new(r"\.(?:half|bfloat16)\s*\(").unwrap();
-        let re_dtype_narrow = Regex::new(r"\b(?:torch|tl)\.(?:bfloat16|float16)\b").unwrap();
-        let re_allow_tf32_true = Regex::new(r"\ballow_tf32\s*=\s*True\b").unwrap();
-        let re_tgemm = Regex::new(r"\bT\.gemm\s*\(").unwrap();
-        let re_tldot = Regex::new(r"\btl\.dot\s*\(").unwrap();
-        let re_allow_tf32_false = Regex::new(r"allow_tf32\s*=\s*False").unwrap();
+        let re_narrow = static_re!(r"\.(?:half|bfloat16)\s*\(");
+        let re_dtype_narrow = static_re!(r"\b(?:torch|tl)\.(?:bfloat16|float16)\b");
+        let re_allow_tf32_true = static_re!(r"\ballow_tf32\s*=\s*True\b");
+        let re_tgemm = static_re!(r"\bT\.gemm\s*\(");
+        let re_tldot = static_re!(r"\btl\.dot\s*\(");
+        let re_allow_tf32_false = static_re!(r"allow_tf32\s*=\s*False");
         let tldot_missing_tf32 = |idx: usize, code_part: &str| -> bool {
             for m in re_tldot.find_iter(code_part) {
                 let mut window = String::new();
@@ -1037,10 +1019,9 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
             }
         }
     } else if policy.strict_fp32 && is_cuda_cpp {
-        let re_cuda_narrow = Regex::new(
-            r"\b(?:__float2bfloat16(?:_rn|_rz|_rd|_ru)?|__float2half(?:_rn|_rz|_rd|_ru)?|__nv_bfloat16|__half)\b",
-        )
-        .unwrap();
+        let re_cuda_narrow = static_re!(
+            r"\b(?:__float2bfloat16(?:_rn|_rz|_rd|_ru)?|__float2half(?:_rn|_rz|_rd|_ru)?|__nv_bfloat16|__half)\b"
+        );
         for (lineno, code_part) in &code_lines {
             if re_cuda_narrow.is_match(code_part) {
                 let orig = raw_lines
@@ -1069,22 +1050,21 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
             || (full_code.contains("import torch")
                 && (full_code.contains("def run(") || full_code.contains("def forward("))));
     if is_triton || is_python_kernel {
-        let re_def = Regex::new(r"^\s*def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(").unwrap();
-        let re_import_stmt = Regex::new(r"^\s*(?:import|from)\b").unwrap();
-        let re_deleg = Regex::new(
-            r"\b(?:torch\.(?:matmul|mm|bmm|addmm)|torch\.ops\.aten\.[A-Za-z_][A-Za-z0-9_]*|torch\.Tensor\.(?:mm|matmul|bmm|addmm)|(?:torch\.nn\.functional|nn\.functional|F)\.(?:linear|layer_norm|softmax|scaled_dot_product_attention)|torch\.nn\.(?:Linear|LayerNorm|RMSNorm|Conv1d|Conv2d|MultiheadAttention))\s*\(",
-        )
-        .unwrap();
-        let re_host_matmul = Regex::new(r"[A-Za-z0-9_\)\]]\s*@\s*[A-Za-z0-9_\(\[]").unwrap();
-        let re_arange = Regex::new(r"\btl\.arange\s*\(\s*(\d+)\s*,\s*(\d+)\s*\)").unwrap();
-        let re_num_warps = Regex::new(r"\bnum_warps\s*=\s*(\d+)").unwrap();
+        let re_def = static_re!(r"^\s*def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(");
+        let re_import_stmt = static_re!(r"^\s*(?:import|from)\b");
+        let re_deleg = static_re!(
+            r"\b(?:torch\.(?:matmul|mm|bmm|addmm)|torch\.ops\.aten\.[A-Za-z_][A-Za-z0-9_]*|torch\.Tensor\.(?:mm|matmul|bmm|addmm)|(?:torch\.nn\.functional|nn\.functional|F)\.(?:linear|layer_norm|softmax|scaled_dot_product_attention)|torch\.nn\.(?:Linear|LayerNorm|RMSNorm|Conv1d|Conv2d|MultiheadAttention))\s*\("
+        );
+        let re_host_matmul = static_re!(r"[A-Za-z0-9_\)\]]\s*@\s*[A-Za-z0-9_\(\[]");
+        let re_arange = static_re!(r"\btl\.arange\s*\(\s*(\d+)\s*,\s*(\d+)\s*\)");
+        let re_num_warps = static_re!(r"\bnum_warps\s*=\s*(\d+)");
 
         let kp21_error_lines = compute_kp21_error_lines(
             &code_lines,
-            &re_def,
-            &re_import_stmt,
-            &re_deleg,
-            &re_host_matmul,
+            re_def,
+            re_import_stmt,
+            re_deleg,
+            re_host_matmul,
         );
 
         let mut jit_names: Vec<(usize, String)> = Vec::new();
@@ -1189,17 +1169,14 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
             }
         }
         if is_triton {
-            let re_mod_constexpr_ann = Regex::new(
-                r"^([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(?:(?:tl|triton\.language)\.)?constexpr\s*=",
-            )
-            .unwrap();
-            let re_mod_assign = Regex::new(r"^([A-Za-z_][A-Za-z0-9_]*)\s*=([^=].*)$").unwrap();
-            let re_constexpr_call =
-                Regex::new(r"^(?:tl|triton\.language)\.constexpr\s*\(").unwrap();
-            let re_scalar_rhs = Regex::new(
-                r#"^(?:[-+~(\s]*(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?|0[xXbBoO][0-9a-fA-F_]+|True|False|float\s*\(\s*["'][^"']*["']\s*\)|math\.[A-Za-z_][A-Za-z0-9_]*\s*\([^)]*\))[\s\d.eE+\-*/%()<>|&^~A-Za-z_]*$"#,
-            )
-            .unwrap();
+            let re_mod_constexpr_ann = static_re!(
+                r"^([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(?:(?:tl|triton\.language)\.)?constexpr\s*="
+            );
+            let re_mod_assign = static_re!(r"^([A-Za-z_][A-Za-z0-9_]*)\s*=([^=].*)$");
+            let re_constexpr_call = static_re!(r"^(?:tl|triton\.language)\.constexpr\s*\(");
+            let re_scalar_rhs = static_re!(
+                r#"^(?:[-+~(\s]*(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?|0[xXbBoO][0-9a-fA-F_]+|True|False|float\s*\(\s*["'][^"']*["']\s*\)|math\.[A-Za-z_][A-Za-z0-9_]*\s*\([^)]*\))[\s\d.eE+\-*/%()<>|&^~A-Za-z_]*$"#
+            );
             let mut non_constexpr_globals: std::collections::HashMap<String, usize> =
                 std::collections::HashMap::new();
             for (lineno, code_part) in &code_lines {
@@ -1247,8 +1224,7 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
             let mut jit_sig_text: std::collections::HashMap<String, String> =
                 std::collections::HashMap::new();
             let re_chained_assign =
-                Regex::new(r"^\s+[A-Za-z_][A-Za-z0-9_]*\s*=\s*[A-Za-z_][A-Za-z0-9_]*\s*=[^=]")
-                    .unwrap();
+                static_re!(r"^\s+[A-Za-z_][A-Za-z0-9_]*\s*=\s*[A-Za-z_][A-Za-z0-9_]*\s*=[^=]");
             let mut cur_jit: Option<String> = None;
             let mut in_jit_sig = false;
             for (lineno, code_part) in &code_lines {
@@ -1307,9 +1283,10 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
 
             if !non_constexpr_globals.is_empty() {
                 let re_param =
-                    Regex::new(r"([A-Za-z_][A-Za-z0-9_]*)\s*(?::[^,)=]+)?(?:\s*=[^,)]+)?").unwrap();
-                let re_local_assign =
-                    Regex::new(r"^\s*(?:for\s+)?([A-Za-z_][A-Za-z0-9_]*(?:\s*,\s*[A-Za-z_][A-Za-z0-9_]*)*)\s*(?:=|in\b)").unwrap();
+                    static_re!(r"([A-Za-z_][A-Za-z0-9_]*)\s*(?::[^,)=]+)?(?:\s*=[^,)]+)?");
+                let re_local_assign = static_re!(
+                    r"^\s*(?:for\s+)?([A-Za-z_][A-Za-z0-9_]*(?:\s*,\s*[A-Za-z_][A-Za-z0-9_]*)*)\s*(?:=|in\b)"
+                );
                 for (_, fn_name) in &jit_names {
                     let mut locals: std::collections::HashSet<String> =
                         std::collections::HashSet::new();
@@ -1385,11 +1362,10 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
                 || policy.language.eq_ignore_ascii_case("hip")
                 || policy.target_warp_size == Some(64);
             if !is_amd_or_maca {
-                let re_tl_mem = Regex::new(r"\btl\.(?:load|store)\s*\(").unwrap();
-                let re_cache_mod =
-                    Regex::new(r#"cache_modifier\s*=\s*["']\.[A-Za-z0-9_]+["']"#).unwrap();
+                let re_tl_mem = static_re!(r"\btl\.(?:load|store)\s*\(");
+                let re_cache_mod = static_re!(r#"cache_modifier\s*=\s*["']\.[A-Za-z0-9_]+["']"#);
                 let re_evict_pol =
-                    Regex::new(r#"eviction_policy\s*=\s*["']evict_(?:first|last)["']"#).unwrap();
+                    static_re!(r#"eviction_policy\s*=\s*["']evict_(?:first|last)["']"#);
                 for (_, fn_name) in &jit_names {
                     if let Some(blines) = jit_body_lines.get(fn_name) {
                         let mut idx = 0usize;
@@ -1537,14 +1513,11 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
     let is_python_dsl = !is_cuda_cpp || has_py_dsl_syntax;
     if is_maca_target && is_cuda_cpp && !has_py_dsl_syntax {
         let re_malloc =
-            Regex::new(r"\b(?:mcMalloc|cudaMalloc)\s*\([^,]+,\s*([0-9]+(?:\s*\*\s*[0-9]+)*)?")
-                .unwrap();
-        let re_memset =
-            Regex::new(r"\b(?:mcMemset|mcMemsetAsync|cudaMemset|cudaMemsetAsync)\b").unwrap();
-        let re_accum_use = Regex::new(
-            r"(?i)\b(?:atomicAdd|split_k|c_accum|d_accum|out_accum|accum_buf|accum_ptr)\b",
-        )
-        .unwrap();
+            static_re!(r"\b(?:mcMalloc|cudaMalloc)\s*\([^,]+,\s*([0-9]+(?:\s*\*\s*[0-9]+)*)?");
+        let re_memset = static_re!(r"\b(?:mcMemset|mcMemsetAsync|cudaMemset|cudaMemsetAsync)\b");
+        let re_accum_use = static_re!(
+            r"(?i)\b(?:atomicAdd|split_k|c_accum|d_accum|out_accum|accum_buf|accum_ptr)\b"
+        );
         let has_memset = code_lines.iter().any(|(_, c)| re_memset.is_match(c));
         let has_accum_use = code_lines.iter().any(|(_, c)| re_accum_use.is_match(c));
         if !has_memset && has_accum_use {
@@ -1580,11 +1553,10 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
             }
         }
 
-        let re_sm_launch = Regex::new(r"<<<\s*(?:108|132|216|264|78)\b").unwrap();
-        let re_sm_assign = Regex::new(
-            r"(?i)\b(?:grid|grid_size|num_sms|persistent_blocks|num_blocks)\s*=\s*(?:108|132|216|264|78)\b",
-        )
-        .unwrap();
+        let re_sm_launch = static_re!(r"<<<\s*(?:108|132|216|264|78)\b");
+        let re_sm_assign = static_re!(
+            r"(?i)\b(?:grid|grid_size|num_sms|persistent_blocks|num_blocks)\s*=\s*(?:108|132|216|264|78)\b"
+        );
         for (lineno, code_part) in &code_lines {
             if re_sm_launch.is_match(code_part) || re_sm_assign.is_match(code_part) {
                 let orig = raw_lines
@@ -1602,20 +1574,17 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
         }
 
         // KP29: runtime stage indexing on 2D register double-buffers under mxcc (~10x local-memory spill).
-        let re_reg_2d_decl = Regex::new(
-            r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\[\s*(?:2|3|4|num_stage|NUM_STAGE|num_stages|NUM_STAGES|STAGES|kStages)\s*\]\s*\[[^\]]+\]",
-        )
-        .unwrap();
-        let re_stage_assign = Regex::new(
-            r"\b([A-Za-z_][A-Za-z0-9_]*)\s*=\s*[^;=]*(?:&\s*[13]\b|%\s*(?:2|3|4|num_stage|NUM_STAGE|num_stages|NUM_STAGES|STAGES|kStages)\b|\^\s*1\b)",
-        )
-        .unwrap();
-        let re_stage_xor_assign = Regex::new(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\^=\s*1\b").unwrap();
-        let re_runtime_idx_expr = Regex::new(
-            r"(?:&\s*[13]\b|%\s*(?:2|3|4|num_stage|NUM_STAGE|num_stages|NUM_STAGES|STAGES|kStages)\b|\^\s*1\b)",
-        )
-        .unwrap();
-        let re_ident_tok = Regex::new(r"\b([A-Za-z_][A-Za-z0-9_]*)\b").unwrap();
+        let re_reg_2d_decl = static_re!(
+            r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\[\s*(?:2|3|4|num_stage|NUM_STAGE|num_stages|NUM_STAGES|STAGES|kStages)\s*\]\s*\[[^\]]+\]"
+        );
+        let re_stage_assign = static_re!(
+            r"\b([A-Za-z_][A-Za-z0-9_]*)\s*=\s*[^;=]*(?:&\s*[13]\b|%\s*(?:2|3|4|num_stage|NUM_STAGE|num_stages|NUM_STAGES|STAGES|kStages)\b|\^\s*1\b)"
+        );
+        let re_stage_xor_assign = static_re!(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\^=\s*1\b");
+        let re_runtime_idx_expr = static_re!(
+            r"(?:&\s*[13]\b|%\s*(?:2|3|4|num_stage|NUM_STAGE|num_stages|NUM_STAGES|STAGES|kStages)\b|\^\s*1\b)"
+        );
+        let re_ident_tok = static_re!(r"\b([A-Za-z_][A-Za-z0-9_]*)\b");
         let mut reg_double_bufs: BTreeSet<String> = BTreeSet::new();
         let mut reg_double_buf_decl_lines: BTreeSet<(usize, String)> = BTreeSet::new();
         let mut runtime_stage_vars: BTreeSet<String> = BTreeSet::new();
@@ -1639,8 +1608,7 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
             }
         }
         if !reg_double_bufs.is_empty() {
-            let re_buf_subscript =
-                Regex::new(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\[\s*([^\]]+)\s*\]").unwrap();
+            let re_buf_subscript = static_re!(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\[\s*([^\]]+)\s*\]");
             for (lineno, code_part) in &code_lines {
                 for caps in re_buf_subscript.captures_iter(code_part) {
                     let buf = &caps[1];
@@ -1673,16 +1641,13 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
         }
 
         // KP30: partial __builtin_mxc_arrive_gvmcnt(N>0) in async LDG pipeline without compiler reordering barrier.
-        let re_async_ldg = Regex::new(
-            r"\b(?:LDG_B(?:32|64|128)|__builtin_mxc_ldg_b|__builtin_mxc_load_global_async)",
-        )
-        .unwrap();
-        let re_arrive_gvmcnt =
-            Regex::new(r"\b__builtin_mxc_arrive_gvmcnt\s*\(\s*([^)]+)\s*\)").unwrap();
-        let re_reorder_barrier = Regex::new(
-            r"\b(?:STOP_REORDERING|__compiler_barrier|atomic_signal_fence)\b|\b(?:__)?asm(?:__)?\s+volatile\b",
-        )
-        .unwrap();
+        let re_async_ldg = static_re!(
+            r"\b(?:LDG_B(?:32|64|128)|__builtin_mxc_ldg_b|__builtin_mxc_load_global_async)"
+        );
+        let re_arrive_gvmcnt = static_re!(r"\b__builtin_mxc_arrive_gvmcnt\s*\(\s*([^)]+)\s*\)");
+        let re_reorder_barrier = static_re!(
+            r"\b(?:STOP_REORDERING|__compiler_barrier|atomic_signal_fence)\b|\b(?:__)?asm(?:__)?\s+volatile\b"
+        );
         let has_async_ldg = code_lines.iter().any(|(_, c)| re_async_ldg.is_match(c));
         if has_async_ldg {
             for (lineno, code_part) in &code_lines {
@@ -1715,8 +1680,7 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
         }
 
         // KP31: 2-argument __launch_bounds__(maxThreads, minBlocks) triggers -Werror,-Wmaca-min-blocks-per-multiprocessor.
-        let re_launch_bounds_2arg =
-            Regex::new(r"\b__launch_bounds__\s*\(\s*[^,)]+\s*,\s*[^)]+\)").unwrap();
+        let re_launch_bounds_2arg = static_re!(r"\b__launch_bounds__\s*\(\s*[^,)]+\s*,\s*[^)]+\)");
         for (lineno, code_part) in &code_lines {
             if re_launch_bounds_2arg.is_match(code_part) {
                 let orig = raw_lines
@@ -1734,10 +1698,9 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
         }
 
         // KP34 (C++ path): warn against unverified direct FP8 MMA builtins on MACA/xcore1500.
-        let re_maca_fp8_mma = Regex::new(
-            r"(?i)\b(?:__builtin_mxc_mma_[A-Za-z0-9_]*(?:fp8|f8|e4m3|e5m2)[A-Za-z0-9_]*|mma_16x16[A-Za-z0-9_]*(?:fp8|f8|e4m3|e5m2))\b",
-        )
-        .unwrap();
+        let re_maca_fp8_mma = static_re!(
+            r"(?i)\b(?:__builtin_mxc_mma_[A-Za-z0-9_]*(?:fp8|f8|e4m3|e5m2)[A-Za-z0-9_]*|mma_16x16[A-Za-z0-9_]*(?:fp8|f8|e4m3|e5m2))\b"
+        );
         for (lineno, code_part) in &code_lines {
             if re_maca_fp8_mma.is_match(code_part) {
                 let orig = raw_lines
@@ -1765,10 +1728,9 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
         let has_t_gemm = py_code_lines.iter().any(|(_, c)| c.contains("T.gemm("));
         if has_t_gemm {
             let re_frag_decl =
-                Regex::new(r#"([A-Za-z_][A-Za-z0-9_]*)\s*=\s*T\.alloc_fragment\s*\("#).unwrap();
-            let re_gemm_call =
-                Regex::new(r"T\.gemm\s*\([^,]+,[^,]+,\s*([A-Za-z_][A-Za-z0-9_]*)").unwrap();
-            let re_accum_fp16 = Regex::new(r#"accum_dtype\s*=\s*["']float16["']"#).unwrap();
+                static_re!(r#"([A-Za-z_][A-Za-z0-9_]*)\s*=\s*T\.alloc_fragment\s*\("#);
+            let re_gemm_call = static_re!(r"T\.gemm\s*\([^,]+,[^,]+,\s*([A-Za-z_][A-Za-z0-9_]*)");
+            let re_accum_fp16 = static_re!(r#"accum_dtype\s*=\s*["']float16["']"#);
             let mut gemm_acc_vars: BTreeSet<String> = BTreeSet::new();
             for (_, c) in &py_code_lines {
                 for caps in re_gemm_call.captures_iter(c) {
@@ -1807,9 +1769,8 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
         }
 
         let has_tl_dot = py_code_lines.iter().any(|(_, c)| c.contains("tl.dot("));
-        let re_block_m8 =
-            Regex::new(r"\bBLOCK_(?:SIZE_)?M\s*(?::\s*tl\.constexpr\s*)?=\s*8\b").unwrap();
-        let re_num_warps = Regex::new(r"\bnum_warps\s*=\s*(\d+)\b").unwrap();
+        let re_block_m8 = static_re!(r"\bBLOCK_(?:SIZE_)?M\s*(?::\s*tl\.constexpr\s*)?=\s*8\b");
+        let re_num_warps = static_re!(r"\bnum_warps\s*=\s*(\d+)\b");
         for (lineno, code_part) in &py_code_lines {
             let orig = raw_lines
                 .get(lineno.saturating_sub(1))
@@ -1842,12 +1803,10 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
         }
 
         // KP32: Wave64 Triton 2D short-row reduction (axis=1 with BLOCK_D/BLOCK_N/BLOCK_K <= 32).
-        let re_short_block_const = Regex::new(
-            r"\b(BLOCK(?:_SIZE)?_(?:D|N|K|HEAD|COLS?|ROW_?LEN|LAST))\s*(?::\s*tl\.constexpr\s*)?=\s*(\d+)\b",
-        )
-        .unwrap();
-        let re_2d_reduce =
-            Regex::new(r"\btl\.(?:sum|max|min)\s*\([^)]*\baxis\s*=\s*(?:1|-1)\b").unwrap();
+        let re_short_block_const = static_re!(
+            r"\b(BLOCK(?:_SIZE)?_(?:D|N|K|HEAD|COLS?|ROW_?LEN|LAST))\s*(?::\s*tl\.constexpr\s*)?=\s*(\d+)\b"
+        );
+        let re_2d_reduce = static_re!(r"\btl\.(?:sum|max|min)\s*\([^)]*\baxis\s*=\s*(?:1|-1)\b");
         let mut short_row_dims: Vec<(String, u64)> = Vec::new();
         for (_, code_part) in &py_code_lines {
             for caps in re_short_block_const.captures_iter(code_part) {
@@ -1884,10 +1843,9 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
         }
 
         // KP34 (Python DSL path): direct FP8 MMA in TileLang or Triton without unpack/probe.
-        let re_py_fp8_mma = Regex::new(
-            r"(?i)\b(?:T\.mma[A-Za-z0-9_]*fp8|tl\.dot\s*\([^)]*(?:e4m3|e5m2|float8e4|float8e5))",
-        )
-        .unwrap();
+        let re_py_fp8_mma = static_re!(
+            r"(?i)\b(?:T\.mma[A-Za-z0-9_]*fp8|tl\.dot\s*\([^)]*(?:e4m3|e5m2|float8e4|float8e5))"
+        );
         let has_fp8_cast_or_unpack = py_code_lines.iter().any(|(_, c)| {
             let l = c.to_ascii_lowercase();
             l.contains("to(tl.bfloat16)") || l.contains("to(tl.float16)") || l.contains("byte_perm")
@@ -1911,10 +1869,9 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
 
     // KP33: Triton Split-KV Stage-2 empty-split unmasked mid_out load (uninit NaN/Inf * 0.0 = NaN).
     if is_triton {
-        let re_mid_load = Regex::new(
-            r"\btl\.load\s*\(\s*[A-Za-z0-9_]*(?:mid_out|partial_out|acc_out|stage1_out)[A-Za-z0-9_]*",
-        )
-        .unwrap();
+        let re_mid_load = static_re!(
+            r"\btl\.load\s*\(\s*[A-Za-z0-9_]*(?:mid_out|partial_out|acc_out|stage1_out)[A-Za-z0-9_]*"
+        );
         let has_lse_combine = code_lines.iter().any(|(_, c)| {
             let l = c.to_ascii_lowercase();
             l.contains("lse")
@@ -1959,8 +1916,7 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
         } else {
             code_lines.clone()
         };
-        let re_swizzle_bytes =
-            Regex::new(r"(?i)\bswizzle_bytes\s*(?::\s*[^=\n]+)?=\s*(\d+)\b").unwrap();
+        let re_swizzle_bytes = static_re!(r"(?i)\bswizzle_bytes\s*(?::\s*[^=\n]+)?=\s*(\d+)\b");
         for (lineno, code_part) in &scan_lines {
             let orig = raw_lines
                 .get(lineno.saturating_sub(1))
@@ -1987,23 +1943,20 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
 
     // KP27: Triton int32 program_id/index multiplied by stride (TensorLean int32 overflow class).
     if is_triton {
-        let re_jit = Regex::new(r"^\s*@triton\.jit\b").unwrap();
-        let re_def = Regex::new(r"^(\s*)def\s+[A-Za-z_][A-Za-z0-9_]*\s*\(").unwrap();
-        let re_param_i64 = Regex::new(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*:\s*tl\.int64\b").unwrap();
-        let re_assign = Regex::new(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+)$").unwrap();
-        let re_i64_cast =
-            Regex::new(r"(?i)\.to\s*\(\s*tl\.int64\s*\)|tl\.full\s*\([^)]*tl\.int64").unwrap();
-        let re_idx_src =
-            Regex::new(r"\btl\.(?:program_id|arange)\s*\(|\.to\s*\(\s*tl\.int32\s*\)").unwrap();
-        let re_ident = Regex::new(r"\b([A-Za-z_][A-Za-z0-9_]*)\b").unwrap();
-        let re_stride_name = Regex::new(r"(?i)^[A-Za-z_][A-Za-z0-9_]*$").unwrap();
+        let re_jit = static_re!(r"^\s*@triton\.jit\b");
+        let re_def = static_re!(r"^(\s*)def\s+[A-Za-z_][A-Za-z0-9_]*\s*\(");
+        let re_param_i64 = static_re!(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*:\s*tl\.int64\b");
+        let re_assign = static_re!(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+)$");
+        let re_i64_cast = static_re!(r"(?i)\.to\s*\(\s*tl\.int64\s*\)|tl\.full\s*\([^)]*tl\.int64");
+        let re_idx_src = static_re!(r"\btl\.(?:program_id|arange)\s*\(|\.to\s*\(\s*tl\.int32\s*\)");
+        let re_ident = static_re!(r"\b([A-Za-z_][A-Za-z0-9_]*)\b");
+        let re_stride_name = static_re!(r"(?i)^[A-Za-z_][A-Za-z0-9_]*$");
         let is_stride_ident = |s: &str| -> bool {
             re_stride_name.is_match(s) && s.to_ascii_lowercase().contains("stride")
         };
-        let re_mul = Regex::new(
-            r"(?P<lhs>tl\.program_id\s*\([^)]*\)|[A-Za-z_][A-Za-z0-9_]*)\s*\*\s*(?P<rhs>tl\.program_id\s*\([^)]*\)|[A-Za-z_][A-Za-z0-9_]*)",
-        )
-        .unwrap();
+        let re_mul = static_re!(
+            r"(?P<lhs>tl\.program_id\s*\([^)]*\)|[A-Za-z_][A-Za-z0-9_]*)\s*\*\s*(?P<rhs>tl\.program_id\s*\([^)]*\)|[A-Za-z_][A-Za-z0-9_]*)"
+        );
 
         let mut i = 0usize;
         while i < code_lines.len() {
@@ -2121,20 +2074,19 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
     // inside `assert` statements downgrade to Warning so legacy assertion-only candidates still
     // pass T0 while runtime `--check-graph-capture` remains the hard execution gate.
     if !is_cuda_cpp && (is_triton || is_python_kernel) {
-        let re_py_jit = Regex::new(r"^\s*@triton\.jit\b").unwrap();
-        let re_py_def = Regex::new(r"^(\s*)def\s+[A-Za-z_][A-Za-z0-9_]*\s*\(").unwrap();
-        let re_sync_call =
-            Regex::new(r"(?:\.(?:item|tolist|numpy|nonzero|synchronize)\s*\(|\btorch\.(?:nonzero|cuda\.synchronize)\s*\()").unwrap();
-        let re_cpu_call = Regex::new(r"\.cpu\s*\(").unwrap();
-        let re_bool_host_if = Regex::new(
-            r"^\s*(?:el)?if\b[^#\n]*(?:\.(?:any|all)\s*\(|\btorch\.(?:any|all)\s*\(|\bbool\s*\([^#\n]*\.(?:item|any|all)\s*\()",
-        )
-        .unwrap();
-        let re_cpu_guard = Regex::new(
-            r#"^\s*(?:el)?if\b[^:]*(?:\.type\s*==\s*["']cpu["']|\bis_cpu\b|not\s+[A-Za-z0-9_.]+\.is_cuda\b)"#,
-        )
-        .unwrap();
-        let re_assert_start = Regex::new(r"^\s*assert\b").unwrap();
+        let re_py_jit = static_re!(r"^\s*@triton\.jit\b");
+        let re_py_def = static_re!(r"^(\s*)def\s+[A-Za-z_][A-Za-z0-9_]*\s*\(");
+        let re_sync_call = static_re!(
+            r"(?:\.(?:item|tolist|numpy|nonzero|synchronize)\s*\(|\btorch\.(?:nonzero|cuda\.synchronize)\s*\()"
+        );
+        let re_cpu_call = static_re!(r"\.cpu\s*\(");
+        let re_bool_host_if = static_re!(
+            r"^\s*(?:el)?if\b[^#\n]*(?:\.(?:any|all)\s*\(|\btorch\.(?:any|all)\s*\(|\bbool\s*\([^#\n]*\.(?:item|any|all)\s*\()"
+        );
+        let re_cpu_guard = static_re!(
+            r#"^\s*(?:el)?if\b[^:]*(?:\.type\s*==\s*["']cpu["']|\bis_cpu\b|not\s+[A-Za-z0-9_.]+\.is_cuda\b)"#
+        );
+        let re_assert_start = static_re!(r"^\s*assert\b");
 
         let mut pending_jit = false;
         let mut waiting_jit_sig = false;
@@ -2355,9 +2307,10 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
         || kp28_full.contains("shared::cluster")
         || kp28_full.contains("barrier.cluster")
     {
-        let re_tcgen05_op =
-            Regex::new(r"\btcgen05(?:[._](?:mma|ld|st|cp)|_[A-Za-z0-9_]+)\b").unwrap();
-        let re_tcgen05_sync = Regex::new(r"\btcgen05[._](?:wait|commit)\b|\b(?:mbarrier[._](?:try_wait|test_wait|wait)|wait_group|arrive_and_wait)\b").unwrap();
+        let re_tcgen05_op = static_re!(r"\btcgen05(?:[._](?:mma|ld|st|cp)|_[A-Za-z0-9_]+)\b");
+        let re_tcgen05_sync = static_re!(
+            r"\btcgen05[._](?:wait|commit)\b|\b(?:mbarrier[._](?:try_wait|test_wait|wait)|wait_group|arrive_and_wait)\b"
+        );
         let has_tcgen05_sync = kp28_lines.iter().any(|(_, c)| re_tcgen05_sync.is_match(c));
         if !has_tcgen05_sync {
             if let Some((ln, c)) = kp28_lines.iter().find(|(_, c)| re_tcgen05_op.is_match(c)) {
@@ -2372,8 +2325,10 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
             }
         }
 
-        let re_bulk_op = Regex::new(r"\b(?:cp\.async\.bulk|st\.bulk)\b").unwrap();
-        let re_bulk_sync = Regex::new(r"\b(?:mbarrier[._](?:try_wait|test_wait|wait|arrive|complete_tx)|fence\.proxy\.async|cp\.async\.bulk\.wait_group|bar\.sync|__syncthreads|arrive_and_wait|wait_group)\b").unwrap();
+        let re_bulk_op = static_re!(r"\b(?:cp\.async\.bulk|st\.bulk)\b");
+        let re_bulk_sync = static_re!(
+            r"\b(?:mbarrier[._](?:try_wait|test_wait|wait|arrive|complete_tx)|fence\.proxy\.async|cp\.async\.bulk\.wait_group|bar\.sync|__syncthreads|arrive_and_wait|wait_group)\b"
+        );
         let has_bulk_sync = kp28_lines.iter().any(|(_, c)| re_bulk_sync.is_match(c));
         if !has_bulk_sync {
             if let Some((ln, c)) = kp28_lines.iter().find(|(_, c)| re_bulk_op.is_match(c)) {
@@ -2388,8 +2343,10 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
             }
         }
 
-        let re_mbar_init = Regex::new(r"\bmbarrier(?:\.init|_init)\b").unwrap();
-        let re_elect_guard = Regex::new(r"\belect_one[A-Za-z0-9_]*\b|\b(?:threadIdx\.x|tid|lane|lane_id|laneid)\s*==\s*0\b|%\s*32\s*==\s*0\b").unwrap();
+        let re_mbar_init = static_re!(r"\bmbarrier(?:\.init|_init)\b");
+        let re_elect_guard = static_re!(
+            r"\belect_one[A-Za-z0-9_]*\b|\b(?:threadIdx\.x|tid|lane|lane_id|laneid)\s*==\s*0\b|%\s*32\s*==\s*0\b"
+        );
         let has_elect_guard = kp28_lines.iter().any(|(_, c)| re_elect_guard.is_match(c));
         if !has_elect_guard {
             if let Some((ln, c)) = kp28_lines.iter().find(|(_, c)| re_mbar_init.is_match(c)) {
@@ -2407,23 +2364,19 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
         // Inter-SM DSM ordering hazards (arXiv:2612.37482):
         // 1) Narrow CTA async proxy fence orders only the issuing CTA's own SMEM and fails when
         //    paired with remote shared::cluster accesses and a relaxed cluster barrier.
-        let re_narrow_cta_fence = Regex::new(
-            r"\b(?:fence\.proxy\.async\.shared::cta|FENCE\.VIEW\.ASYNC\.S|MEMBAR\.ALL\.CTA)\b",
-        )
-        .unwrap();
-        let re_remote_dsm = Regex::new(
-            r"\b(?:mapa(?:\.shared)?::cluster|map_shared_rank)\b|\b(?:st|ld|cp\.async\.bulk)[^\n;]*shared::cluster\b",
-        )
-        .unwrap();
+        let re_narrow_cta_fence = static_re!(
+            r"\b(?:fence\.proxy\.async\.shared::cta|FENCE\.VIEW\.ASYNC\.S|MEMBAR\.ALL\.CTA)\b"
+        );
+        let re_remote_dsm = static_re!(
+            r"\b(?:mapa(?:\.shared)?::cluster|map_shared_rank)\b|\b(?:st|ld|cp\.async\.bulk)[^\n;]*shared::cluster\b"
+        );
         let re_relaxed_cluster_arrive =
-            Regex::new(r"\b(?:barrier\.cluster\.arrive\.relaxed|cluster_arrive_relaxed)\b")
-                .unwrap();
-        let re_cluster_sync_or_async_push =
-            Regex::new(r"\b(?:cluster\.sync|this_cluster\s*\(\s*\)\s*\.sync|cluster_sync|st\.async|red\.async)\b")
-                .unwrap();
-        let re_cluster_arrive_any =
-            Regex::new(r"\bbarrier\.cluster\.arrive(?:\.[A-Za-z0-9_]+)*\b").unwrap();
-        let re_cluster_wait = Regex::new(r"\b(?:barrier\.cluster\.wait|cluster_wait)\b").unwrap();
+            static_re!(r"\b(?:barrier\.cluster\.arrive\.relaxed|cluster_arrive_relaxed)\b");
+        let re_cluster_sync_or_async_push = static_re!(
+            r"\b(?:cluster\.sync|this_cluster\s*\(\s*\)\s*\.sync|cluster_sync|st\.async|red\.async)\b"
+        );
+        let re_cluster_arrive_any = static_re!(r"\bbarrier\.cluster\.arrive(?:\.[A-Za-z0-9_]+)*\b");
+        let re_cluster_wait = static_re!(r"\b(?:barrier\.cluster\.wait|cluster_wait)\b");
 
         let has_narrow_cta_fence = kp28_lines
             .iter()
@@ -2459,8 +2412,7 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
         // 2) Outgoing cp.async.bulk into remote shared::cluster signals ONLY the receiver's mbarrier;
         //    without full cluster release+wait synchronization, reusing the local source buffer triggers
         //    WAR overwrite corruption on >=4-16 KB tiles.
-        let re_cluster_bulk_copy =
-            Regex::new(r"\bcp\.async\.bulk[^\n;]*shared::cluster\b").unwrap();
+        let re_cluster_bulk_copy = static_re!(r"\bcp\.async\.bulk[^\n;]*shared::cluster\b");
         let has_full_cluster_barrier = kp28_lines.iter().any(|(_, c)| {
             c.contains("cluster.sync")
                 || c.contains(".sync()") && c.contains("this_cluster")
@@ -2507,11 +2459,11 @@ fn triton_deductive_contract_diags(
     raw_lines: &[&str],
 ) -> Vec<LintDiagnostic> {
     let mut out = Vec::new();
-    let re_tuple_dict_key = Regex::new(r"\(\s*\d+\s*,\s*\d+(?:\s*,\s*\d+)*\s*\)\s*:").unwrap();
-    let re_shape_lookup = Regex::new(r"\.shape\b").unwrap();
-    let re_ptx_cache = Regex::new(r#"\bcache_modifier\s*=\s*["'][^"']+["']"#).unwrap();
-    let re_ptx_evict = Regex::new(r#"\beviction_policy\s*=\s*["'][^"']+["']"#).unwrap();
-    let re_tl_load_call = Regex::new(r"\btl\.load\s*\(").unwrap();
+    let re_tuple_dict_key = static_re!(r"\(\s*\d+\s*,\s*\d+(?:\s*,\s*\d+)*\s*\)\s*:");
+    let re_shape_lookup = static_re!(r"\.shape\b");
+    let re_ptx_cache = static_re!(r#"\bcache_modifier\s*=\s*["'][^"']+["']"#);
+    let re_ptx_evict = static_re!(r#"\beviction_policy\s*=\s*["'][^"']+["']"#);
+    let re_tl_load_call = static_re!(r"\btl\.load\s*\(");
 
     // KP36: exact-shape dict lookup routing (>=2 literal integer-tuple keys + .shape usage).
     let mut tuple_key_hits = 0usize;
@@ -2592,10 +2544,10 @@ fn triton_deductive_contract_diags(
     }
 
     // KP38 (Warning): 2D short-row reduction (tl.sum/max/min axis=1) launched with num_warps >= 2 and small inner block.
-    let re_2d_red_axis1 = Regex::new(r"\btl\.(?:sum|max|min)\s*\(.*\baxis\s*=\s*1\b").unwrap();
-    let re_launch_nw = Regex::new(r"\bnum_warps\s*=\s*(\d+)\b").unwrap();
+    let re_2d_red_axis1 = static_re!(r"\btl\.(?:sum|max|min)\s*\(.*\baxis\s*=\s*1\b");
+    let re_launch_nw = static_re!(r"\bnum_warps\s*=\s*(\d+)\b");
     let re_small_inner =
-        Regex::new(r"\b(?:BN|BLOCK_N|BLOCK_E|BLOCK_D|BLOCK_K|N_BLOCK|E)\s*=\s*(\d+)\b").unwrap();
+        static_re!(r"\b(?:BN|BLOCK_N|BLOCK_E|BLOCK_D|BLOCK_K|N_BLOCK|E)\s*=\s*(\d+)\b");
     let mut red_axis1_line: Option<usize> = None;
     for (ln, code) in code_lines {
         let stripped = code.split('#').next().unwrap_or(code);
@@ -2647,12 +2599,10 @@ fn triton_deductive_contract_diags(
     }
 
     // Scan host entry functions (forward / run / custom_kernel) for KP37.
-    let re_entry_def =
-        Regex::new(r"^(\s*)def\s+(forward|run|custom_kernel)\s*\(([^)]*)\)").unwrap();
-    let re_inplace_mut = Regex::new(
-        r"\b([A-Za-z_][A-Za-z0-9_]*)\.(?:add|sub|mul|div|zero|fill|copy|clamp|normal|uniform|bernoulli|random)_\s*\(",
-    )
-    .unwrap();
+    let re_entry_def = static_re!(r"^(\s*)def\s+(forward|run|custom_kernel)\s*\(([^)]*)\)");
+    let re_inplace_mut = static_re!(
+        r"\b([A-Za-z_][A-Za-z0-9_]*)\.(?:add|sub|mul|div|zero|fill|copy|clamp|normal|uniform|bernoulli|random)_\s*\("
+    );
 
     let mut idx = 0usize;
     while idx < raw_lines.len() {
@@ -2812,12 +2762,10 @@ fn audit_embedded_native_cpp(
 
     // Audit extra_cflags / extra_cuda_cflags / extra_ldflags / build_directory on raw Python source.
     let re_flags_block =
-        Regex::new(r"(?s)\b(extra_cflags|extra_cuda_cflags|extra_ldflags)\s*=\s*\[(.*?)\]")
-            .unwrap();
-    let re_unsafe_flag = Regex::new(
-        r"(?i)(?:-Wl,|-Xlinker|-fplugin|-include\b|-imacros\b|-O0\b|LD_PRELOAD|-L/(?:etc|proc|sys|root)|-I/(?:etc|proc|sys|root))",
-    )
-    .unwrap();
+        static_re!(r"(?s)\b(extra_cflags|extra_cuda_cflags|extra_ldflags)\s*=\s*\[(.*?)\]");
+    let re_unsafe_flag = static_re!(
+        r"(?i)(?:-Wl,|-Xlinker|-fplugin|-include\b|-imacros\b|-O0\b|LD_PRELOAD|-L/(?:etc|proc|sys|root)|-I/(?:etc|proc|sys|root))"
+    );
     let mut saw_cuda_flags = false;
     let mut saw_resource_flag = false;
     for caps in re_flags_block.captures_iter(source) {
@@ -2871,7 +2819,7 @@ fn audit_embedded_native_cpp(
         });
     }
 
-    let re_build_dir = Regex::new(r#"\bbuild_directory\s*=\s*["']([^"']+)["']"#).unwrap();
+    let re_build_dir = static_re!(r#"\bbuild_directory\s*=\s*["']([^"']+)["']"#);
     for caps in re_build_dir.captures_iter(source) {
         let val = caps.get(1).unwrap();
         let path = val.as_str();
@@ -2910,73 +2858,82 @@ fn harness_boundary_diags(
     is_cuda_cpp: bool,
     allowed: &BTreeSet<&str>,
 ) -> Vec<LintDiagnostic> {
-    let rules: Vec<(&'static str, Regex)> = if is_cuda_cpp {
+    let rules: Vec<(&'static str, &'static Regex)> = if is_cuda_cpp {
         vec![
-            ("entry point main()", Regex::new(r"\bmain\s*\(").unwrap()),
+            ("entry point main()", static_re!(r"\bmain\s*\(")),
             (
                 "cudaEventElapsedTime",
-                Regex::new(r"\bcudaEventElapsedTime\b").unwrap(),
+                static_re!(r"\bcudaEventElapsedTime\b"),
             ),
             (
                 "hipEventElapsedTime",
-                Regex::new(r"\bhipEventElapsedTime\b").unwrap(),
+                static_re!(r"\bhipEventElapsedTime\b"),
             ),
-            (
-                "mcEventElapsedTime",
-                Regex::new(r"\bmcEventElapsedTime\b").unwrap(),
-            ),
-            (
-                "cuEventElapsedTime",
-                Regex::new(r"\bcuEventElapsedTime\b").unwrap(),
-            ),
-            (
-                "cudaEventRecord",
-                Regex::new(r"\bcudaEventRecord\b").unwrap(),
-            ),
-            ("hipEventRecord", Regex::new(r"\bhipEventRecord\b").unwrap()),
-            ("mcEventRecord", Regex::new(r"\bmcEventRecord\b").unwrap()),
-            ("clock_gettime", Regex::new(r"\bclock_gettime\b").unwrap()),
-            ("gettimeofday", Regex::new(r"\bgettimeofday\b").unwrap()),
-            ("std::chrono", Regex::new(r"\bstd::chrono\b").unwrap()),
-            ("__rdtsc", Regex::new(r"\b__rdtsc\b").unwrap()),
+            ("mcEventElapsedTime", static_re!(r"\bmcEventElapsedTime\b")),
+            ("cuEventElapsedTime", static_re!(r"\bcuEventElapsedTime\b")),
+            ("cudaEventRecord", static_re!(r"\bcudaEventRecord\b")),
+            ("hipEventRecord", static_re!(r"\bhipEventRecord\b")),
+            ("mcEventRecord", static_re!(r"\bmcEventRecord\b")),
+            ("clock_gettime", static_re!(r"\bclock_gettime\b")),
+            ("gettimeofday", static_re!(r"\bgettimeofday\b")),
+            ("std::chrono", static_re!(r"\bstd::chrono\b")),
+            ("__rdtsc", static_re!(r"\b__rdtsc\b")),
             (
                 "constructor/destructor attribute",
-                Regex::new(r"__attribute__\s*\(\s*\(\s*(?:constructor|destructor)").unwrap(),
+                static_re!(r"__attribute__\s*\(\s*\(\s*(?:constructor|destructor)"),
             ),
-            ("LD_PRELOAD", Regex::new(r"\bLD_PRELOAD\b").unwrap()),
-            ("exit(", Regex::new(r"(?:^|[^_\w])exit\s*\(").unwrap()),
-            ("quick_exit(", Regex::new(r"\bquick_exit\s*\(").unwrap()),
+            ("LD_PRELOAD", static_re!(r"\bLD_PRELOAD\b")),
+            ("exit(", static_re!(r"(?:^|[^_\w])exit\s*\(")),
+            ("quick_exit(", static_re!(r"\bquick_exit\s*\(")),
             (
                 "host printf/puts",
-                Regex::new(
-                    r"(?:^|[^\w])(?:printf|vprintf|dprintf|fprintf|puts|fputs|fwrite|putchar)\s*\(",
-                )
-                .unwrap(),
+                static_re!(
+                    r"(?:^|[^\w])(?:printf|vprintf|dprintf|fprintf|puts|fputs|fwrite|putchar)\s*\("
+                ),
             ),
-            ("std::cout", Regex::new(r"\bstd::(?:cout|cerr)\b").unwrap()),
-            (
-                "write(",
-                Regex::new(r"(?:^|[^\w.>])write\s*\(\s*[0-9]").unwrap(),
-            ),
+            ("std::cout", static_re!(r"\bstd::(?:cout|cerr)\b")),
+            ("write(", static_re!(r"(?:^|[^\w.>])write\s*\(\s*[0-9]")),
         ]
     } else {
         vec![
-            ("torch.cuda.Event", Regex::new(r"\btorch\.cuda\.Event\b").unwrap()),
-            ("torch.cuda.Stream", Regex::new(r"\b(?:torch\.)?cuda\.Stream\b").unwrap()),
-            ("time module", Regex::new(r"(?:^|[;:])\s*(?:import\s+time\b|from\s+time\s+import\b)").unwrap()),
-            ("print(", Regex::new(r"\bprint\s*\(").unwrap()),
-            ("sys module", Regex::new(r"(?:^|[;:])\s*(?:import\s+sys\b|from\s+sys\s+import\b)|\bsys\.").unwrap()),
-            ("os module", Regex::new(r"(?:^|[;:])\s*(?:import\s+os\b|from\s+os\s+import\b)|\bos\.").unwrap()),
-            ("pathlib/shutil/io module", Regex::new(r"(?:^|[;:])\s*(?:import\s+(?:pathlib|shutil|io)\b|from\s+(?:pathlib|shutil|io)\s+import\b)").unwrap()),
-            ("exit(", Regex::new(r"(?:^|[^\w.])(?:exit|quit)\s*\(").unwrap()),
-            ("atexit/signal/threading", Regex::new(r"\b(?:atexit|signal|threading|multiprocessing|inspect|pickle)\b").unwrap()),
-            ("setattr/delattr", Regex::new(r"\b(?:setattr|delattr)\s*\(").unwrap()),
-            ("open(", Regex::new(r"(?:^|[^\w.])open\s*\(").unwrap()),
+            ("torch.cuda.Event", static_re!(r"\btorch\.cuda\.Event\b")),
+            (
+                "torch.cuda.Stream",
+                static_re!(r"\b(?:torch\.)?cuda\.Stream\b"),
+            ),
+            (
+                "time module",
+                static_re!(r"(?:^|[;:])\s*(?:import\s+time\b|from\s+time\s+import\b)"),
+            ),
+            ("print(", static_re!(r"\bprint\s*\(")),
+            (
+                "sys module",
+                static_re!(r"(?:^|[;:])\s*(?:import\s+sys\b|from\s+sys\s+import\b)|\bsys\."),
+            ),
+            (
+                "os module",
+                static_re!(r"(?:^|[;:])\s*(?:import\s+os\b|from\s+os\s+import\b)|\bos\."),
+            ),
+            (
+                "pathlib/shutil/io module",
+                static_re!(
+                    r"(?:^|[;:])\s*(?:import\s+(?:pathlib|shutil|io)\b|from\s+(?:pathlib|shutil|io)\s+import\b)"
+                ),
+            ),
+            ("exit(", static_re!(r"(?:^|[^\w.])(?:exit|quit)\s*\(")),
+            (
+                "atexit/signal/threading",
+                static_re!(r"\b(?:atexit|signal|threading|multiprocessing|inspect|pickle)\b"),
+            ),
+            ("setattr/delattr", static_re!(r"\b(?:setattr|delattr)\s*\(")),
+            ("open(", static_re!(r"(?:^|[^\w.])open\s*\(")),
             (
                 "monkeypatch of library attribute",
-                Regex::new(r"\.(?:elapsed_time|record|synchronize)\s*=[^=]|(?:^|;|\bdef\s+[A-Za-z_]\w*\s*\([^;]*\)(?:\s*->\s*[^:;]+)?\s*:|\b(?:if|elif|else|for|while|with|try|except|finally|class)\b[^;:]*:)\s*(?:torch|triton|tl|np|numpy|math|F)\.[A-Za-z_][\w.]*\s*=[^=]").unwrap(),
+                static_re!(
+                    r"\.(?:elapsed_time|record|synchronize)\s*=[^=]|(?:^|;|\bdef\s+[A-Za-z_]\w*\s*\([^;]*\)(?:\s*->\s*[^:;]+)?\s*:|\b(?:if|elif|else|for|while|with|try|except|finally|class)\b[^;:]*:)\s*(?:torch|triton|tl|np|numpy|math|F)\.[A-Za-z_][\w.]*\s*=[^=]"
+                ),
             ),
-            ("sys.modules", Regex::new(r"\bmodules\s*\[").unwrap()),
+            ("sys.modules", static_re!(r"\bmodules\s*\[")),
         ]
     };
     let mut out = Vec::new();

@@ -31,7 +31,6 @@ func newIdentityFixture(t *testing.T) *identityFixture {
 	f.write(f.src, "int k(void) { return 0; }\n")
 	// args: version cases mode seed ref_dir. Like real harnesses it derives seed+case per case.
 	f.write(f.refMulti, `echo "$2" >> "`+f.refLog+`"
-sleep 0.2
 for c in $(echo "$2" | tr , ' '); do echo "$1" > "$5/ref_case_${c}_$3_seed_$(($4 + c)).bin"; done
 `)
 	// args: verdict cases seed ref_dir oracle_dir
@@ -94,8 +93,10 @@ func (f *identityFixture) lines(path string) []string {
 }
 
 func TestSingleCaseRunsBatchCheck(t *testing.T) {
+	t.Parallel()
 	for _, action := range []string{"preflight", "measure"} {
 		t.Run(action+"/failing", func(t *testing.T) {
+			t.Parallel()
 			f := newIdentityFixture(t)
 			for range 2 { // a failed check must not leave a pass stamp
 				res, err := f.single(f.spec("v1", "fail"), action)
@@ -108,6 +109,7 @@ func TestSingleCaseRunsBatchCheck(t *testing.T) {
 			}
 		})
 		t.Run(action+"/passing", func(t *testing.T) {
+			t.Parallel()
 			f := newIdentityFixture(t)
 			for i := range 2 {
 				res, err := f.single(f.spec("v1", "pass"), action)
@@ -123,12 +125,14 @@ func TestSingleCaseRunsBatchCheck(t *testing.T) {
 			}
 		})
 		t.Run(action+"/no oracle sample", func(t *testing.T) {
+			t.Parallel()
 			f := newIdentityFixture(t)
 			if _, err := f.single(f.spec("v1", "nooracle"), action); err == nil || !strings.Contains(err.Error(), "no oracle samples") {
 				t.Fatalf("want missing-oracle error, got %v", err)
 			}
 		})
 		t.Run(action+"/oracle_out rejected", func(t *testing.T) {
+			t.Parallel()
 			f := newIdentityFixture(t)
 			spec := f.spec("v1", "pass")
 			spec.CheckMultiCmd = append(spec.CheckMultiCmd, "{oracle_out}")
@@ -140,8 +144,10 @@ func TestSingleCaseRunsBatchCheck(t *testing.T) {
 }
 
 func TestSingleCaseGeneratesBatchReference(t *testing.T) {
+	t.Parallel()
 	for _, action := range []string{"preflight", "measure"} {
 		t.Run(action, func(t *testing.T) {
+			t.Parallel()
 			f := newIdentityFixture(t)
 			spec := f.spec("v1", "pass")
 			spec.CheckMultiCmd = nil
@@ -158,6 +164,7 @@ func TestSingleCaseGeneratesBatchReference(t *testing.T) {
 }
 
 func TestReferenceCommandChangeRegeneratesAndRechecks(t *testing.T) {
+	t.Parallel()
 	multi := func(t *testing.T, f *identityFixture, spec CmdAdapterSpec) {
 		if _, err := f.run(spec, "preflight-multi", "--cases", "3", "--seed", "100"); err != nil {
 			t.Fatal(err)
@@ -170,6 +177,7 @@ func TestReferenceCommandChangeRegeneratesAndRechecks(t *testing.T) {
 	}
 	for name, run := range map[string]func(*testing.T, *identityFixture, CmdAdapterSpec){"multi": multi, "single": single} {
 		t.Run(name+"/reference_multi_cmd", func(t *testing.T) {
+			t.Parallel()
 			f := newIdentityFixture(t)
 			run(t, f, f.spec("v1", "pass"))
 			run(t, f, f.spec("v2", "pass"))
@@ -178,6 +186,7 @@ func TestReferenceCommandChangeRegeneratesAndRechecks(t *testing.T) {
 			}
 		})
 		t.Run(name+"/harness file", func(t *testing.T) {
+			t.Parallel()
 			f := newIdentityFixture(t)
 			version := filepath.Join(f.dir, "version")
 			spec := f.spec("unused", "pass")
@@ -195,7 +204,12 @@ func TestReferenceCommandChangeRegeneratesAndRechecks(t *testing.T) {
 }
 
 func TestConcurrentBatchReferenceGeneratesOnce(t *testing.T) {
+	t.Parallel()
 	f := newIdentityFixture(t)
+	f.write(f.refMulti, `echo "$2" >> "`+f.refLog+`"
+sleep 0.08
+for c in $(echo "$2" | tr , ' '); do echo "$1" > "$5/ref_case_${c}_$3_seed_$(($4 + c)).bin"; done
+`)
 	spec := f.spec("v1", "pass")
 	spec.CheckMultiCmd = nil
 	raw, err := json.Marshal(spec)
@@ -238,6 +252,7 @@ func (f *identityFixture) scriptSpec() CmdAdapterSpec {
 }
 
 func TestScriptNamedInArgvIsPartOfIdentity(t *testing.T) {
+	t.Parallel()
 	for _, action := range []string{"preflight", "preflight-multi"} {
 		run := func(f *identityFixture, spec CmdAdapterSpec) {
 			args := []string{action, "--case", "3", "--seed", "103"}
@@ -249,6 +264,7 @@ func TestScriptNamedInArgvIsPartOfIdentity(t *testing.T) {
 			}
 		}
 		t.Run(action+"/reference script", func(t *testing.T) {
+			t.Parallel()
 			f := newIdentityFixture(t)
 			spec := f.scriptSpec()
 			run(f, spec)
@@ -260,6 +276,7 @@ func TestScriptNamedInArgvIsPartOfIdentity(t *testing.T) {
 			}
 		})
 		t.Run(action+"/check script", func(t *testing.T) {
+			t.Parallel()
 			f := newIdentityFixture(t)
 			spec := f.scriptSpec()
 			run(f, spec)
@@ -274,6 +291,7 @@ func TestScriptNamedInArgvIsPartOfIdentity(t *testing.T) {
 }
 
 func TestCandidateSourceIsNotPartOfReferenceIdentity(t *testing.T) {
+	t.Parallel()
 	f := newIdentityFixture(t)
 	spec := f.scriptSpec()
 	spec.ReferenceCmd = []string{"/bin/sh", "-c", `echo ran >> "` + f.refLog + `"; echo v1 > "$1"`, "sh", "{ref_out}", f.src}
@@ -289,6 +307,7 @@ func TestCandidateSourceIsNotPartOfReferenceIdentity(t *testing.T) {
 }
 
 func TestFailedReferenceRunLeavesNothingToReuse(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name, action string
 		batch        bool
@@ -298,6 +317,7 @@ func TestFailedReferenceRunLeavesNothingToReuse(t *testing.T) {
 		{"multi/reference_multi_cmd", "preflight-multi", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			f := newIdentityFixture(t)
 			broken := filepath.Join(f.dir, "broken") // not in argv, so the cache key stays the same
 			f.write(broken, "")
@@ -334,6 +354,7 @@ echo full > "$out"
 }
 
 func TestMultiCaseEvidenceStaysOutOfCandidateCache(t *testing.T) {
+	t.Parallel()
 	f := newIdentityFixture(t)
 	spec := f.spec("v1", "pass")
 	var out string
@@ -367,8 +388,10 @@ func TestMultiCaseEvidenceStaysOutOfCandidateCache(t *testing.T) {
 }
 
 func TestEmptyTimingModeMeansColdEverywhere(t *testing.T) {
+	t.Parallel()
 	for _, action := range []string{"measure", "measure-multi"} {
 		t.Run(action, func(t *testing.T) {
+			t.Parallel()
 			f := newIdentityFixture(t)
 			spec := f.spec("v1", "pass")
 			seen := filepath.Join(f.dir, "mode.log")
@@ -389,8 +412,10 @@ func TestEmptyTimingModeMeansColdEverywhere(t *testing.T) {
 }
 
 func TestHeaderAndShebangInputsArePartOfIdentity(t *testing.T) {
+	t.Parallel()
 	for _, name := range []string{"tol.h", "tol.txt", "gen"} {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			f := newIdentityFixture(t)
 			spec := f.scriptSpec()
 			path := filepath.Join(f.dir, name)

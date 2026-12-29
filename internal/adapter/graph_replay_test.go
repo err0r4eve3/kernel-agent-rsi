@@ -9,6 +9,7 @@ import (
 )
 
 func TestShouldUseGraphReplayGuardsColdMode(t *testing.T) {
+	t.Parallel()
 	spec := CmdAdapterSpec{
 		BenchCmd:           []string{"echo", "plain"},
 		BenchGraphCmd:      []string{"echo", "graph"},
@@ -41,6 +42,7 @@ func TestShouldUseGraphReplayGuardsColdMode(t *testing.T) {
 }
 
 func TestRunCmdAdapterGraphReplayWarmVsCold(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	src := filepath.Join(dir, "k.cu")
 	if err := os.WriteFile(src, []byte("// test kernel\n"), 0o644); err != nil {

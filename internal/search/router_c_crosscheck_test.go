@@ -15,6 +15,7 @@ import (
 )
 
 func TestDispatchRouterC11AndCPP17Parity(t *testing.T) {
+	t.Parallel()
 	ccPath, err := exec.LookPath("cc")
 	if err != nil {
 		t.Skip("cc not available on PATH")

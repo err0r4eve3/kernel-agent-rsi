@@ -9,6 +9,7 @@ import (
 )
 
 func TestReviewedCampaignPromotesAbove10xAnomalyWhileUnreviewedBlocks(t *testing.T) {
+	t.Parallel()
 	ctx, db := contractCampaign(t)
 	if err := db.CreateCampaign(ctx, Campaign{ID: "free-unreviewed", State: "active"}); err != nil {
 		t.Fatal(err)
@@ -151,9 +152,19 @@ func assertNoCampaignPositives(t *testing.T, ctx context.Context, db *DB, campai
 }
 
 func TestPropertyLifecycleWithdrawalClosure(t *testing.T) {
-	rng := rand.New(rand.NewPCG(20261227, 1001))
+	t.Parallel()
+	for shard := range 8 {
+		t.Run(fmt.Sprintf("shard-%d", shard), func(t *testing.T) {
+			t.Parallel()
+			rng := rand.New(rand.NewPCG(20261227, uint64(1001+shard)))
+			runLifecycleWithdrawalShard(t, rng, shard*10, 10)
+		})
+	}
+}
 
-	for trial := range 80 {
+func runLifecycleWithdrawalShard(t *testing.T, rng *rand.Rand, startTrial, count int) {
+	for offset := range count {
+		trial := startTrial + offset
 		ctx := t.Context()
 		db, err := Open(":memory:")
 		if err != nil {

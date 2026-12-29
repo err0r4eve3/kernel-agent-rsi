@@ -17,7 +17,7 @@ import (
 const halfChunk = "data: {\"choices\":[{\"delta\":{\"content\":\"HALF\"}}]}\n\n"
 
 func streamClient(url string) *LLMClient {
-	c := NewLLMClient(map[string]RoleProfile{"r": {BaseURL: url, Model: "m", AllowNoAPIKey: true, Stream: true, ChunkTimeout: 200 * time.Millisecond}})
+	c := NewLLMClient(map[string]RoleProfile{"r": {BaseURL: url, Model: "m", AllowNoAPIKey: true, Stream: true, ChunkTimeout: 45 * time.Millisecond}})
 	c.sleep = func(context.Context, time.Duration) error { return nil }
 	return c
 }
@@ -57,6 +57,7 @@ func hang(w http.ResponseWriter, r *http.Request) {
 }
 
 func TestStreamCutBeforeCompletionIsRetriedThenFails(t *testing.T) {
+	t.Parallel()
 	cases := map[string]func(http.ResponseWriter, *http.Request){
 		"eof":         send(halfChunk),
 		"error_event": send(halfChunk, "data: {\"error\":{\"message\":\"overloaded\"}}\n\n", "data: [DONE]\n\n"),
@@ -72,6 +73,7 @@ func TestStreamCutBeforeCompletionIsRetriedThenFails(t *testing.T) {
 	}
 	for name, h := range cases {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			var hits atomic.Int32
 			srv := sseServer(t, &hits, h)
 			resp, err := streamClient(srv.URL).Chat(context.Background(), pingReq)
@@ -89,6 +91,7 @@ func TestStreamCutBeforeCompletionIsRetriedThenFails(t *testing.T) {
 }
 
 func TestStreamCompletesOnEitherMarker(t *testing.T) {
+	t.Parallel()
 	cases := map[string][]string{
 		"finish_reason_only":   {"data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}],\"error\":null}\n\n"},
 		"done_only":            {"data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n", "data: [DONE]\n\n"},
@@ -107,6 +110,7 @@ func TestStreamCompletesOnEitherMarker(t *testing.T) {
 }
 
 func TestStreamRetryRecoversAndKeepsSpentUsage(t *testing.T) {
+	t.Parallel()
 	const usage = "data: {\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2}}\n\n"
 	var hits atomic.Int32
 	good := send("data: {\"choices\":[{\"delta\":{\"content\":\"full\"},\"finish_reason\":\"stop\"}]}\n\n", usage, "data: [DONE]\n\n")
@@ -125,6 +129,7 @@ func TestStreamRetryRecoversAndKeepsSpentUsage(t *testing.T) {
 }
 
 func TestCallerCancelReturnsContextErrorWithoutRetry(t *testing.T) {
+	t.Parallel()
 	var hits atomic.Int32
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -144,8 +149,9 @@ func TestCallerCancelReturnsContextErrorWithoutRetry(t *testing.T) {
 }
 
 func TestNonStreamIgnoresChunkTimeout(t *testing.T) {
+	t.Parallel()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		time.Sleep(400 * time.Millisecond)
+		time.Sleep(110 * time.Millisecond)
 		_, _ = io.WriteString(w, `{"choices":[{"finish_reason":"stop","message":{"content":"slow"}}]}`)
 	}))
 	defer srv.Close()
@@ -178,6 +184,7 @@ func retryRun(t *testing.T, status int, retryAfter string) (int32, []time.Durati
 }
 
 func TestRetryPolicyByStatus(t *testing.T) {
+	t.Parallel()
 	for _, code := range []int{429, 500, 502, 503, 504, 529} {
 		hits, waits := retryRun(t, code, "")
 		if hits != 3 || len(waits) != 2 || waits[0] < 100*time.Millisecond || waits[1] < 200*time.Millisecond || waits[1] > time.Second {
@@ -192,6 +199,7 @@ func TestRetryPolicyByStatus(t *testing.T) {
 }
 
 func TestRetryAfterHeader(t *testing.T) {
+	t.Parallel()
 	for _, code := range []int{429, 503} {
 		if _, waits := retryRun(t, code, "30"); len(waits) != 2 || waits[0] != 30*time.Second || waits[1] != 30*time.Second {
 			t.Errorf("status %d seconds: %v", code, waits)
@@ -207,6 +215,7 @@ func TestRetryAfterHeader(t *testing.T) {
 }
 
 func TestRetryWaitIsCancelable(t *testing.T) {
+	t.Parallel()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Retry-After", "60")
 		w.WriteHeader(429)
@@ -214,16 +223,17 @@ func TestRetryWaitIsCancelable(t *testing.T) {
 	defer srv.Close()
 	c := streamClient(srv.URL)
 	c.sleep = nil
-	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Millisecond)
 	defer cancel()
 	start := time.Now()
 	_, err := c.Chat(ctx, pingReq)
-	if !errors.Is(err, context.DeadlineExceeded) || time.Since(start) < 250*time.Millisecond || time.Since(start) > 5*time.Second {
+	if !errors.Is(err, context.DeadlineExceeded) || time.Since(start) < 65*time.Millisecond || time.Since(start) > 5*time.Second {
 		t.Fatalf("err=%v elapsed=%v", err, time.Since(start))
 	}
 }
 
 func TestClientDoesNotFollowCrossHostRedirect(t *testing.T) {
+	t.Parallel()
 	var foreign atomic.Int32
 	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		foreign.Add(1)
@@ -262,6 +272,7 @@ func (rt *recordingTransport) RoundTrip(r *http.Request) (*http.Response, error)
 }
 
 func TestGatewayClientUpstreamCannotDowngradeOrChangePort(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name     string
 		rule     EgressRule
@@ -329,6 +340,7 @@ func gatewayGet(t *testing.T, ctx context.Context, gw *Gateway) *http.Response {
 }
 
 func TestGatewayFlushesChunksAsTheyArrive(t *testing.T) {
+	t.Parallel()
 	release := make(chan struct{})
 	gw := startRelayGateway(t, Config{}, func(w http.ResponseWriter, r *http.Request) {
 		send("data: one\n")(w, r)
@@ -348,6 +360,7 @@ func TestGatewayFlushesChunksAsTheyArrive(t *testing.T) {
 }
 
 func TestGatewayPropagatesUpstreamAbort(t *testing.T) {
+	t.Parallel()
 	gw := startRelayGateway(t, Config{}, func(w http.ResponseWriter, r *http.Request) {
 		send("data: half\n")(w, r)
 		panic(http.ErrAbortHandler)
@@ -359,12 +372,13 @@ func TestGatewayPropagatesUpstreamAbort(t *testing.T) {
 }
 
 func TestGatewayHasNoBodyDeadline(t *testing.T) {
+	t.Parallel()
 	gw := startRelayGateway(t, Config{}, func(http.ResponseWriter, *http.Request) {})
 	if gw.client.Timeout != 0 {
 		t.Fatalf("overall client timeout %v truncates long streams", gw.client.Timeout)
 	}
 
-	slow := startRelayGateway(t, Config{ResponseHeaderTimeout: 100 * time.Millisecond}, func(_ http.ResponseWriter, r *http.Request) {
+	slow := startRelayGateway(t, Config{ResponseHeaderTimeout: 40 * time.Millisecond}, func(_ http.ResponseWriter, r *http.Request) {
 		select {
 		case <-r.Context().Done():
 		case <-time.After(time.Second):
@@ -376,6 +390,7 @@ func TestGatewayHasNoBodyDeadline(t *testing.T) {
 }
 
 func TestIdleTimeoutIsNotReportedAsCancellation(t *testing.T) {
+	t.Parallel()
 	var hits atomic.Int32
 	srv := sseServer(t, &hits, hang)
 	if _, err := streamClient(srv.URL).Chat(context.Background(), pingReq); err == nil || errors.Is(err, context.Canceled) {
@@ -384,6 +399,7 @@ func TestIdleTimeoutIsNotReportedAsCancellation(t *testing.T) {
 }
 
 func TestChatWithProfilePreservesLengthTruncationsOnRetry(t *testing.T) {
+	t.Parallel()
 	var hits atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		n := hits.Add(1)
@@ -425,6 +441,7 @@ func TestChatWithProfilePreservesLengthTruncationsOnRetry(t *testing.T) {
 }
 
 func TestGatewayRetriesPreHeaderTransientErrorsAnd502WithChunkedBody(t *testing.T) {
+	t.Parallel()
 	var attempts atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		n := attempts.Add(1)
@@ -482,16 +499,16 @@ func TestGatewayRetriesPreHeaderTransientErrorsAnd502WithChunkedBody(t *testing.
 }
 
 func TestGatewayEmitsSSEHeartbeatsAtEventBoundariesWithoutAlteringUsage(t *testing.T) {
-	gw, log := startMeteredGateway(t, time.Time{}, func(w http.ResponseWriter, r *http.Request) {
+	t.Parallel()
+	gw, log := startMeteredGatewayWithConfig(t, Config{SSEHeartbeatInterval: 20 * time.Millisecond}, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		// Flush headers immediately, pause between events for keepalive, then split a JSON line mid-event.
 		send("data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":0}}}\n\n")(w, r)
-		time.Sleep(80 * time.Millisecond)
+		time.Sleep(55 * time.Millisecond)
 		send("data: {\"type\":\"message_delta\",")(w, r)
-		time.Sleep(80 * time.Millisecond) // mid-line: heartbeat MUST NOT inject here
+		time.Sleep(55 * time.Millisecond) // mid-line: heartbeat MUST NOT inject here
 		send("\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"input_tokens\":12,\"output_tokens\":4}}\n\n")(w, r)
 	})
-	gw.cfg.SSEHeartbeatInterval = 25 * time.Millisecond
 
 	req, _ := http.NewRequest(http.MethodPost, gw.URL()+"/v1/messages", strings.NewReader(`{"model":"m","stream":true}`))
 	resp, err := http.DefaultClient.Do(req)
@@ -520,13 +537,15 @@ func TestGatewayEmitsSSEHeartbeatsAtEventBoundariesWithoutAlteringUsage(t *testi
 }
 
 func TestGatewayAbortsSilentHalfOpenStreamOnIdleTimeout(t *testing.T) {
-	gw, log := startMeteredGateway(t, time.Time{}, func(w http.ResponseWriter, r *http.Request) {
+	t.Parallel()
+	gw, log := startMeteredGatewayWithConfig(t, Config{
+		StreamIdleTimeout:    45 * time.Millisecond,
+		SSEHeartbeatInterval: -1,
+	}, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		send("data: {\"type\":\"message_start\"}\n\n")(w, r)
 		hang(w, r)
 	})
-	gw.cfg.StreamIdleTimeout = 60 * time.Millisecond
-	gw.cfg.SSEHeartbeatInterval = -1
 
 	req, _ := http.NewRequest(http.MethodPost, gw.URL()+"/v1/messages", strings.NewReader(`{"model":"m","stream":true}`))
 	resp, err := http.DefaultClient.Do(req)
@@ -545,12 +564,14 @@ func TestGatewayAbortsSilentHalfOpenStreamOnIdleTimeout(t *testing.T) {
 }
 
 func TestGatewaySynchronousRolloverHandoverServesCleanEndTurnWithoutUpstreamHit(t *testing.T) {
+	t.Parallel()
 	var upstreamHits atomic.Int32
-	gw, log := startMeteredGateway(t, time.Time{}, func(w http.ResponseWriter, r *http.Request) {
+	gw, log := startMeteredGatewayWithConfig(t, Config{
+		ShouldHandoverOnGeneration: func(context.Context) bool { return true },
+	}, func(w http.ResponseWriter, r *http.Request) {
 		upstreamHits.Add(1)
 		w.WriteHeader(http.StatusInternalServerError)
 	})
-	gw.cfg.ShouldHandoverOnGeneration = func(context.Context) bool { return true }
 
 	cases := []struct {
 		name   string

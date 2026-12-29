@@ -24,14 +24,18 @@ func releaseAfterWait(ctx context.Context, hold time.Duration, unlock func()) co
 	go func() {
 		defer unlock()
 		for end := time.Now().Add(time.Minute); waited.Load() < hold.Milliseconds() && time.Now().Before(end); {
-			time.Sleep(10 * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(10 * time.Millisecond):
+			}
 		}
 	}()
 	return proc.WithLockWaitTracker(ctx, &waited)
 }
 
 func TestSweepAndCloseExactBudgetAccounting(t *testing.T) {
-	t.Setenv(proc.GPULockDirEnv, t.TempDir())
+	t.Parallel()
 	ctx := context.Background()
 	dir := t.TempDir()
 	root := filepath.Join(dir, "campaigns")
@@ -108,10 +112,9 @@ esac
 		},
 	}
 
-	// Part A: Sweep waiting on GPU lock longer than MaxWallSeconds (5s limit, 5.25s external lock hold)
+	// Part A: Sweep waiting on GPU lock longer than MaxWallSeconds (2s limit, 2.15s external lock hold)
 	// must NOT treat lock wait as wall-budget exhaustion, and must record the lock-wait span in DB.
-	// The 5s also have to cover the work outside the lock on a loaded machine under -race.
-	maxWall := int64(5)
+	maxWall := int64(2)
 	maxGPU := int64(30)
 	if _, err := svc.Start(ctx, tools.CampaignStartArgs{
 		Campaign:       "c-sweep-lock",
@@ -126,7 +129,7 @@ esac
 	if err != nil {
 		t.Fatal(err)
 	}
-	sweepWaitCtx := releaseAfterWait(ctx, 5250*time.Millisecond, unlockExt)
+	sweepWaitCtx := releaseAfterWait(ctx, 2150*time.Millisecond, unlockExt)
 
 	maxTrials := 1
 	rawSweep, err := svc.Sweep(sweepWaitCtx, tools.CampaignSweepArgs{

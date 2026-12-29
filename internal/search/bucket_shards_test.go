@@ -19,6 +19,7 @@ import (
 )
 
 func TestBuildBucketShardsLatencyOrderAndSingleChainCap(t *testing.T) {
+	t.Parallel()
 	// Unsorted case IDs with baseline latencies must partition by physical load ascending.
 	cases := []CampaignCase{
 		{Case: 10, BaselineUs: 200.0},
@@ -58,6 +59,7 @@ func TestBuildBucketShardsLatencyOrderAndSingleChainCap(t *testing.T) {
 }
 
 func TestActionFusionEchoRejectionNearestSnippetAndNoopParent(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	var lines []string
 	for i := 0; i < 120; i++ {
@@ -108,11 +110,7 @@ func TestActionFusionEchoRejectionNearestSnippetAndNoopParent(t *testing.T) {
 }
 
 func TestShardedWorkersOwnershipTeamDeltaAndAutoSynth(t *testing.T) {
-	if os.Getenv("KARSI_VERIFY_BIN") == "" {
-		if absV, err := filepath.Abs("../../target/release/karsi-verify"); err == nil {
-			t.Setenv("KARSI_VERIFY_BIN", absV)
-		}
-	}
+	t.Parallel()
 	ctx := context.Background()
 	dir := t.TempDir()
 	root := filepath.Join(dir, "karsi-root")

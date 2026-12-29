@@ -12,10 +12,8 @@ import (
 // The 2026-12-28 audit found kb/curated/NOTICE.md loaded as an arch-less card that ranked #2 for
 // unrelated gfx1100 and sm_89 queries, while `lint kb` skipped it.
 func TestNoticeIsNotACard(t *testing.T) {
-	st, err := Load("../../kb")
-	if err != nil {
-		t.Fatal(err)
-	}
+	t.Parallel()
+	st := loadSharedRepoKB(t)
 	for _, c := range st.Cards {
 		if strings.EqualFold(filepath.Base(c.Path), "NOTICE.md") {
 			t.Fatalf("NOTICE.md loaded as card %q", c.ID)
@@ -32,6 +30,7 @@ func TestNoticeIsNotACard(t *testing.T) {
 
 // Every file the loader reads is a file `lint kb` checks, and the other way round.
 func TestLoaderAndLintSeeSameFiles(t *testing.T) {
+	t.Parallel()
 	var linted int
 	if err := filepath.WalkDir("../../kb", func(p string, d fs.DirEntry, err error) error {
 		if err == nil && IsCardFile(d) {
@@ -41,10 +40,7 @@ func TestLoaderAndLintSeeSameFiles(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	st, err := Load("../../kb")
-	if err != nil {
-		t.Fatal(err)
-	}
+	st := loadSharedRepoKB(t)
 	if len(st.Cards) != linted {
 		t.Fatalf("loader has %d cards, lint walks %d card files", len(st.Cards), linted)
 	}
@@ -53,10 +49,8 @@ func TestLoaderAndLintSeeSameFiles(t *testing.T) {
 // generic-triton-splitkv-empty-split-lse-mask was written from kb/flash-mla-split-kv-lse.md, which names
 // mla_paged_decode. Holding out the source card while serving its rewrite leaked the same answer.
 func TestHoldoutFollowsSourceRefs(t *testing.T) {
-	st, err := Load("../../kb")
-	if err != nil {
-		t.Fatal(err)
-	}
+	t.Parallel()
+	st := loadSharedRepoKB(t)
 	const task, src, derived = "mla_paged_decode", "flash-mla-split-kv-lse", "karsi::generic.triton.splitkv-empty-split-lse-mask"
 	ids := st.SameTaskCards(task)
 	if !slices.Contains(ids, src) || !slices.Contains(ids, derived) {
@@ -74,6 +68,7 @@ func TestHoldoutFollowsSourceRefs(t *testing.T) {
 }
 
 func TestHoldoutLineageIsTransitive(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	write := func(name, body string) {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {

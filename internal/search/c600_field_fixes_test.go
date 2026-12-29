@@ -206,9 +206,9 @@ func TestCampaignSweepRespectsWaitSecondsAndReturnsPartialWinner(t *testing.T) {
 	}
 	defer vc.Close()
 
-	// Each cold adapter call sleeps 2.5 s, so all trials take far longer than wait_seconds. The budget still
+	// Each cold adapter call sleeps 350 ms, so all trials take far longer than wait_seconds. The budget still
 	// leaves a loaded machine room for the first trial.
-	bridgePy := writeColdBimodalBridge(t, dir, "", "", 2500)
+	bridgePy := writeColdBimodalBridge(t, dir, "", "", 350)
 	specPath := filepath.Join(dir, "adapter_spec.json")
 	specBody := map[string]any{
 		"case_info_cmd": []string{bridgePy, "case-info", "--cases", "{cases}"},
@@ -277,7 +277,7 @@ class Model(nn.Module):
 		t.Fatalf("Start: %v", err)
 	}
 
-	waitSec := 10
+	waitSec := 2
 	maxTrials := 8
 	t0 := time.Now()
 	raw, err := svc.Sweep(ctx, tools.CampaignSweepArgs{

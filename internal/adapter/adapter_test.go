@@ -3,6 +3,7 @@ package adapter
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -88,6 +89,7 @@ func TestSyntheticAdapterRoundtripAndMockGPUMonitor(t *testing.T) {
 }
 
 func TestAdapterTimeoutKillsOrphanGrandchild(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	src := filepath.Join(tmp, "k.json")
 	_ = os.WriteFile(src, []byte(`{"latency_us": 10}`), 0o644)
@@ -103,7 +105,7 @@ func TestAdapterTimeoutKillsOrphanGrandchild(t *testing.T) {
 	_, err := r.Measure(MeasureRequest{
 		SourcePath: src, Case: 1, Mode: "public", Seed: 1,
 		Samples: 2, TimingMode: "warm", Monitor: "noop",
-		Timeout: 500 * time.Millisecond,
+		Timeout: 250 * time.Millisecond,
 	})
 	if err == nil || !strings.Contains(err.Error(), "timed out") {
 		t.Fatalf("expected timeout error, got: %v", err)
@@ -117,11 +119,13 @@ func TestAdapterTimeoutKillsOrphanGrandchild(t *testing.T) {
 		t.Fatalf("grandchild pid file missing (err=%v): %v", err, rerr)
 	}
 	gpid, _ := strconv.Atoi(strings.TrimSpace(string(b)))
-	time.Sleep(50 * time.Millisecond)
-	if err := syscall.Kill(gpid, 0); err == nil {
-		_ = syscall.Kill(gpid, syscall.SIGKILL)
-		t.Fatalf("orphan grandchild pid %d survived adapter timeout", gpid)
+	for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		if errors.Is(syscall.Kill(gpid, 0), syscall.ESRCH) {
+			return
+		}
 	}
+	_ = syscall.Kill(gpid, syscall.SIGKILL)
+	t.Fatalf("orphan grandchild pid %d survived adapter timeout", gpid)
 }
 
 func TestCmdAdapterProcessIsolation(t *testing.T) {

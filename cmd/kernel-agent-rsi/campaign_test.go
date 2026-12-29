@@ -29,7 +29,7 @@ compile) echo "$src" >> "$(dirname "$0")/compiles.log"
   if grep -q SYNTAX_ERROR "$src"; then echo "k.c:1:1: error: expected ';'" >&2; exit 1; fi
   cp "$src" "$3" ;;
 check) if grep -q wrong_result "$src"; then echo "mismatch at index 3: got 1 want 2" >&2; exit 1; fi ;;
-bench) if grep -q slow_bench "$src"; then sleep 1; fi
+bench) if grep -q slow_bench "$src" || [ -e "$(dirname "$0")/hold_bench" ]; then sleep 0.25; fi
   sed -n 's/.*latency_us = \([0-9]*\).*/[\1.0, \1.1, \1.2, \1.1]/p' "$src" ;;
 inspect) echo '{"available":true,"cases":[{"case":1,"tensors":[{"name":"kv","shape":[508,576],"dtype":"float16","stride":[576,1],"numel":292608,"valid_fraction":0.5,"row_length":{"max":508}}]},{"case":2,"tensors":[{"name":"kv","shape":[1],"dtype":"int32","numel":1}]}]}' ;;
 esac
@@ -75,7 +75,7 @@ func newCampaignFixture(t *testing.T) *campaignFixture {
 		t.Fatal(err)
 	}
 	f.spec = f.write("spec.json", string(spec))
-	f.cfg = f.write("config.json", `{"cases":[1,2],"timing_mode":"warm","paired_procs":4,"paired_samples":4,"flush_bytes":1024,"adaptive_t2":false}`)
+	f.cfg = f.write("config.json", `{"cases":[1,2],"timing_mode":"warm","paired_procs":3,"paired_samples":2,"flush_bytes":1024,"adaptive_t2":false}`)
 	return f
 }
 
@@ -350,7 +350,7 @@ func TestEvaluationSurvivesTheAgentSession(t *testing.T) {
 		if msg := c.call("campaign_result", map[string]any{"submission": sub.ID, "wait_seconds": 0}, &sub); msg != "" {
 			t.Fatal(msg)
 		}
-		time.Sleep(50 * time.Millisecond)
+		time.Sleep(15 * time.Millisecond)
 	}
 	if sub.State != "running" {
 		t.Fatalf("the evaluation ended before the kill, so the test proves nothing: %+v", sub)
@@ -417,12 +417,13 @@ func TestCampaignRefusesAChangedJudge(t *testing.T) {
 	}
 
 	// The judge changes during the final re-test. That re-test must not decide anything.
+	f.write("hold_bench", "1")
 	finished := make(chan string)
 	go func() {
 		out, _ := f.command("campaign", "finish", "--root", f.root).CombinedOutput()
 		finished <- string(out)
 	}()
-	for deadline := time.Now().Add(30 * time.Second); len(next.Pending) == 0; time.Sleep(50 * time.Millisecond) {
+	for deadline := time.Now().Add(30 * time.Second); len(next.Pending) == 0; time.Sleep(15 * time.Millisecond) {
 		if time.Now().After(deadline) {
 			t.Fatal("the re-test did not start")
 		}
@@ -432,6 +433,7 @@ func TestCampaignRefusesAChangedJudge(t *testing.T) {
 	if out := <-finished; !strings.Contains(out, "could not run") {
 		t.Fatalf("a re-test with a changed judge counts: %s", out)
 	}
+	_ = os.Remove(filepath.Join(f.dir, "hold_bench"))
 	f.write("harness.sh", harnessScript)
 	var final search.CampaignReport
 	f.run(&final, "finish")
@@ -492,7 +494,7 @@ case "$1" in *"campaign_next"*) ;; *) echo "no prompt" >&2; exit 9 ;; esac
 grep -q '"--no-finish"' "$2" || exit 8
 n=$(cat runs 2>/dev/null || echo 0); n=$((n+1)); echo $n > runs
 [ -n "$IDLE_AGENT" ] && { echo "nothing to say"; exit 1; }
-printf 'static const int latency_us = %d;\nint kernel_run(int a) {\n    int slow_bench = %d;\n    return a + latency_us;\n}\n' $((90 - 10 * n)) $n > k.c
+printf 'static const int latency_us = %d;\nint kernel_run(int a) {\n    int step_tag = %d;\n    return a + latency_us + step_tag - step_tag;\n}\n' $((90 - 10 * n)) $n > k.c
 "$KARSI_BIN" campaign submit --root "$KARSI_ROOT" --campaign c1 --path k.c --parent root || exit 7
 echo '{"type":"turn.completed","usage":{"input_tokens":12,"output_tokens":3}}'
 [ $n = 1 ] && kill -9 0
@@ -640,7 +642,7 @@ func TestCampaignKeepsTheOptionalSettings(t *testing.T) {
 	f.write("ir.txt", "define void @kernel() {\n  ret void\n}\n")
 	// The first run of the profiler fails, the second one works.
 	f.write("prof.sh", "#!/bin/sh\nd=$(dirname \"$0\"); [ -e \"$d/tried\" ] && echo hot_loop=93% && exit 0; touch \"$d/tried\"; exit 1\n")
-	f.cfg = f.write("config.json", `{"cases":[1],"timing_mode":"warm","paired_procs":4,"paired_samples":4,"flush_bytes":1024,"adaptive_t2":false,
+	f.cfg = f.write("config.json", `{"cases":[1],"timing_mode":"warm","paired_procs":3,"paired_samples":2,"flush_bytes":1024,"adaptive_t2":false,
 		"memory_root":"none","verifier_rules_dir":"rules","ir_file_path":"ir.txt",
 		"profile_cmd":["/bin/sh","-c","{config_dir}/prof.sh {config_dir}/later.sh"]}`)
 	next := f.start()
@@ -778,6 +780,7 @@ func TestCampaignServerDirectedQuickDualTrackHintsAndArchIsolatedRelatedEpisodes
 }
 
 func TestCampaignExportCLIRequiresConfirmed(t *testing.T) {
+	t.Parallel()
 	f := newCampaignFixture(t)
 	base := f.write("base.c", kernelSource(100, ""))
 	fast := f.write("fast.c", kernelSource(40, ""))

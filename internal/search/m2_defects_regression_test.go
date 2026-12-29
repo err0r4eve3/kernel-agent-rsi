@@ -20,6 +20,7 @@ import (
 )
 
 func TestS111_AntiTrivialPythonIndentAndMemberField(t *testing.T) {
+	t.Parallel()
 	pyLoop := "import triton\nimport triton.language as tl\n\n@triton.jit\ndef k(x_ptr, y_ptr):\n    acc = 0.0\n    for i in range(4):\n        v = tl.load(x_ptr + i)\n        acc += v\n    tl.store(y_ptr, acc)\n"
 	pyMovedOut := "import triton\nimport triton.language as tl\n\n@triton.jit\ndef k(x_ptr, y_ptr):\n    acc = 0.0\n    for i in range(4):\n        v = tl.load(x_ptr + i)\n    acc += v\n    tl.store(y_ptr, acc)\n"
 	if res := CheckTrivialDiff(pyLoop, pyMovedOut); res.Trivial {
@@ -53,6 +54,7 @@ func TestS111_AntiTrivialPythonIndentAndMemberField(t *testing.T) {
 }
 
 func TestS115_StaleSourceClearedAndSkippedInConfirmAndFallback(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	origFallback := filepath.Join(dir, "fallback.c")
 	origValid := filepath.Join(dir, "valid.c")
@@ -112,6 +114,7 @@ func TestS115_StaleSourceClearedAndSkippedInConfirmAndFallback(t *testing.T) {
 }
 
 func TestS122_RenderTemplateFailsClosedOnMissingOrInvalidParam(t *testing.T) {
+	t.Parallel()
 	if _, err := renderTemplate("int x = {{BLOCK_M}};\n", map[string]string{"MISSING": "32"}); err == nil {
 		t.Fatalf("expected unmatched parameter to fail closed")
 	}
@@ -140,6 +143,7 @@ func TestS122_RenderTemplateFailsClosedOnMissingOrInvalidParam(t *testing.T) {
 }
 
 func TestS125_BucketShardsFailsClosedWhenLockOrSaveFails(t *testing.T) {
+	// Not parallel: claimAutoSynth uses package-global autoSynthMu.TryLock().
 	dir := t.TempDir()
 	campDir := filepath.Join(dir, "camp")
 	if err := os.MkdirAll(campDir, 0o755); err != nil {
@@ -149,36 +153,50 @@ func TestS125_BucketShardsFailsClosedWhenLockOrSaveFails(t *testing.T) {
 	if err := SaveBucketShards(campDir, m); err != nil {
 		t.Fatalf("initial SaveBucketShards: %v", err)
 	}
-	// Pre-create auto_synth.lock so TryLockFile succeeds even after campDir becomes read-only,
-	// exercising saveBucketShardsLocked failure inside claimAutoSynth.
-	mustWrite(t, filepath.Join(campDir, autoSynthLockname), "")
-
-	// Make campDir read-only so locks succeed while WriteFileAtomic fails.
-	if err := os.Chmod(campDir, 0o555); err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = os.Chmod(campDir, 0o755) }()
-
-	if _, _, _, _, err := recordShardBestAndCheckSynthReady(campDir, "1", store.Submission{
+	sub := store.Submission{
 		ID:           "s0001",
 		Purpose:      campaign.PurposeScore,
 		State:        store.SubmissionDone,
 		SourceSHA256: strings.Repeat("a", 64),
 		ResultJSON:   `{"verdict":"GAIN","accepted":true,"cases":[{"case":1,"baseline_us":100,"gpu_event_us":20,"verdict":"GAIN"},{"case":2,"baseline_us":100,"gpu_event_us":80,"verdict":"GAIN"}]}`,
-	}, []int{1, 2}, map[int]float64{1: 100, 2: 100}, 1.5); err == nil {
-		t.Fatalf("expected recordShardBestAndCheckSynthReady to fail when manifest cannot be saved")
-	}
-	if _, claimed, err := claimAutoSynth(campDir, "1:aaaa+2:bbbb"); claimed || err == nil {
-		t.Fatalf("expected claimAutoSynth to fail when LastAutoSynthKey cannot be persisted, got claimed=%v err=%v", claimed, err)
 	}
 
-	// When lock file creation fails (bucket_shards.lock is a directory), lockBucketShards must fail.
+	// Non-root hosts enforce 0o555 read-only directory rejection on WriteFileAtomic after lock succeeds.
+	if os.Geteuid() != 0 {
+		mustWrite(t, filepath.Join(campDir, autoSynthLockname), "")
+		if err := os.Chmod(campDir, 0o555); err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = os.Chmod(campDir, 0o755) }()
+
+		if _, _, _, _, err := recordShardBestAndCheckSynthReady(campDir, "1", sub, []int{1, 2}, map[int]float64{1: 100, 2: 100}, 1.5); err == nil {
+			t.Fatalf("expected recordShardBestAndCheckSynthReady to fail when manifest cannot be saved")
+		}
+		if _, claimed, err := claimAutoSynth(campDir, "1:aaaa+2:bbbb"); claimed || err == nil {
+			t.Fatalf("expected claimAutoSynth to fail when LastAutoSynthKey cannot be persisted, got claimed=%v err=%v", claimed, err)
+		}
+	}
+
+	// Root and non-root alike fail closed with ENOTDIR when saveBucketShardsLocked targets a regular file parent.
+	notADir := filepath.Join(dir, "regular-file")
+	mustWrite(t, notADir, "x")
+	if err := saveBucketShardsLocked(notADir, m); err == nil {
+		t.Fatalf("expected saveBucketShardsLocked to fail on non-directory path")
+	}
+
+	// When lock file creation fails (bucket_shards.lock is a directory), all entry points fail closed even as root.
 	lockDir := filepath.Join(dir, "bad-lock-camp")
 	if err := os.MkdirAll(filepath.Join(lockDir, bucketShardsLockname), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if err := SaveBucketShards(lockDir, m); err == nil {
 		t.Fatalf("expected SaveBucketShards to fail when cross-process lock cannot be acquired")
+	}
+	if _, _, _, _, err := recordShardBestAndCheckSynthReady(lockDir, "1", sub, []int{1, 2}, map[int]float64{1: 100, 2: 100}, 1.5); err == nil {
+		t.Fatalf("expected recordShardBestAndCheckSynthReady to fail when cross-process lock cannot be acquired")
+	}
+	if _, claimed, err := claimAutoSynth(lockDir, "1:aaaa+2:bbbb"); claimed || err == nil {
+		t.Fatalf("expected claimAutoSynth to fail when cross-process lock cannot be acquired")
 	}
 }
 
@@ -237,6 +255,7 @@ func setupAuditTestCampaign(t *testing.T, id string) (root string, db *store.DB,
 }
 
 func TestS132_AuditSourceLineagePairsParentAndConstituentSHAs(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	findLineage := func(r CampaignAuditReport) AuditCheck {
 		for _, ck := range r.Checks {
@@ -347,6 +366,7 @@ func TestS132_AuditSourceLineagePairsParentAndConstituentSHAs(t *testing.T) {
 }
 
 func TestS133_AuditSessionTokenParityFailsOnMissingSessionsWithGatewayOrReadError(t *testing.T) {
+	t.Parallel()
 	// Unit check: no sessions recorded, but gateway metered tokens or trajectories exist.
 	var meter GatewayMeter
 	meter.Tokens.UncachedInputTokens = 100
@@ -380,6 +400,7 @@ func TestS133_AuditSessionTokenParityFailsOnMissingSessionsWithGatewayOrReadErro
 }
 
 func TestS138_LoadLedgerSanitizedArchiveFailsClosedOnDBOrConfirmJSONError(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	root, db, baseSHA, s1SHA, _, _ := setupAuditTestCampaign(t, "c-s138")
 	campDir := filepath.Join(root, "c-s138")
@@ -421,6 +442,7 @@ func TestS138_LoadLedgerSanitizedArchiveFailsClosedOnDBOrConfirmJSONError(t *tes
 }
 
 func TestS147_ExportFailsClosedOnListSealedManifestsError(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	root, db, baseSHA, s1SHA, _, _ := setupAuditTestCampaign(t, "c-s147")
 	cSub, _, err := db.ReserveSubmission(ctx, store.Submission{
@@ -456,6 +478,7 @@ func TestS147_ExportFailsClosedOnListSealedManifestsError(t *testing.T) {
 }
 
 func TestS168_RestoreParentRefusesImmutableSourcesAndHintsNeverSuggestSources(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	root, _, _, s1SHA, _, _ := setupAuditTestCampaign(t, "c-s168")
 	campDir := filepath.Join(root, "c-s168")
@@ -676,6 +699,7 @@ elif cmd == "bench":
 }
 
 func TestS183_MixedEffectsAndClosedIndexEnforceArchHoldoutAndCaseSet(t *testing.T) {
+	t.Parallel()
 	vc := searchVerifier(t)
 	memDir := filepath.Join(t.TempDir(), "memory")
 	ms, err := memory.Open(memDir, vc)
@@ -744,6 +768,7 @@ func TestS183_MixedEffectsAndClosedIndexEnforceArchHoldoutAndCaseSet(t *testing.
 }
 
 func TestS226_HoldoutTaskPreservedAfterCampaignRunConfig(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	opDir := filepath.Join(dir, "chunk_delta_rule_output")
 	if err := os.MkdirAll(opDir, 0o755); err != nil {
@@ -763,6 +788,7 @@ func TestS226_HoldoutTaskPreservedAfterCampaignRunConfig(t *testing.T) {
 }
 
 func TestS228_MultiStartChildIDCollisionAndOwnershipGuard(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	prefix := strings.Repeat("a", 61)
 	idA := multiStartChildID(prefix+"-alpha", 2)
@@ -830,6 +856,7 @@ func TestS228_MultiStartChildIDCollisionAndOwnershipGuard(t *testing.T) {
 }
 
 func TestS274_QuickEvalUsesConsistentMetricAndDoesNotForgeGPUEventUs(t *testing.T) {
+	t.Parallel()
 	// 1. Same source with MedianUs=100, GPUEventUs=60 must yield 1.0x (not 1.67x PASS_FASTER).
 	med := 100.0
 	evt := 60.0

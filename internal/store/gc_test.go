@@ -9,6 +9,7 @@ import (
 )
 
 func TestVacuumAndPruneTelemetry(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	dbPath := filepath.Join(t.TempDir(), "gc.db")
 	db, err := Open(dbPath)
@@ -93,6 +94,7 @@ func TestVacuumAndPruneTelemetry(t *testing.T) {
 // gc keeps what "campaign audit" needs: one probe and one finished job per campaign, and every job that
 // skipped its preflight, so that gc can neither break a good campaign nor hide a bad one.
 func TestPruneTelemetryKeepsAuditReceipts(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	db, err := Open(filepath.Join(t.TempDir(), "gc.db"))
 	if err != nil {
@@ -137,6 +139,7 @@ func TestPruneTelemetryKeepsAuditReceipts(t *testing.T) {
 }
 
 func TestPruneTelemetryPreservesAllBudgetMeterSlots(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	db, err := Open(filepath.Join(t.TempDir(), "gc-meters.db"))
 	if err != nil {

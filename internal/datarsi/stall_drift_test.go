@@ -8,6 +8,7 @@ import (
 )
 
 func TestAgentStallComparesTheLongestGapWithTheOthers(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name string
 		gaps []float64 // sorted
@@ -27,6 +28,7 @@ func TestAgentStallComparesTheLongestGapWithTheOthers(t *testing.T) {
 }
 
 func TestSpeedupOverstatement(t *testing.T) {
+	t.Parallel()
 	pct := func(speedup float64) float64 { return 100 * (1 - 1/speedup) }
 	if d := SpeedupOverstatementPct(pct(5.575), pct(4.52)); d < 23 || d > 24 { // campaign w4-dsa
 		t.Fatalf("5.575x against 4.52x: overstatement=%.2f%%, want about 23.3%%", d)
@@ -37,6 +39,7 @@ func TestSpeedupOverstatement(t *testing.T) {
 }
 
 func TestSessionTokensPreferTheGatewayOnlyWhenTheJournalSaysSo(t *testing.T) {
+	t.Parallel()
 	log := filepath.Join(t.TempDir(), "001.log")
 	if err := os.WriteFile(log, []byte(`{"type":"result","usage":{"input_tokens":10,"output_tokens":1}}`+"\n"), 0o644); err != nil {
 		t.Fatal(err)

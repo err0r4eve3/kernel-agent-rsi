@@ -154,12 +154,20 @@ func RunIsolated(ctx context.Context, opts RunOptions) (RunResult, error) {
 		cmd.Stdout, cmd.Stderr = io.MultiWriter(outBuf, outTee), io.MultiWriter(errBuf, errTee)
 	}
 
+	var armGuard func(int) func()
+	var abortGuard func()
+	if opts.GuardOrphans {
+		armGuard, abortGuard = prepareGuard()
+	}
 	start := time.Now()
 	if err := cmd.Start(); err != nil {
+		if abortGuard != nil {
+			abortGuard()
+		}
 		return RunResult{Duration: time.Since(start)}, &StartError{err}
 	}
-	if opts.GuardOrphans {
-		defer GuardGroup(cmd.Process.Pid)()
+	if armGuard != nil {
+		defer armGuard(cmd.Process.Pid)()
 	}
 	collect := func() RunResult {
 		if outTee != nil {

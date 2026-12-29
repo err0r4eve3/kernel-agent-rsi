@@ -17,6 +17,7 @@ import (
 )
 
 func TestBanditTargetCasesUsesMeasuredLaggingFallback(t *testing.T) {
+	t.Parallel()
 	arch := NewArchive(StrategyMAPElites, 3, 2, 4)
 	arch.Record(Candidate{
 		ID:              "root",
@@ -36,6 +37,7 @@ func TestBanditTargetCasesUsesMeasuredLaggingFallback(t *testing.T) {
 }
 
 func TestEvolvedVerifierRulesEnforcedAndPlaybookScopeMatched(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	db, err := store.Open(filepath.Join(dir, "rsi.db"))
 	if err != nil {
@@ -108,6 +110,7 @@ func TestEvolvedVerifierRulesEnforcedAndPlaybookScopeMatched(t *testing.T) {
 }
 
 func TestAutotuneAndDropoutHonorGeomeanObjective(t *testing.T) {
+	t.Parallel()
 	// Case 1: control=100, cand=50 (2x faster, -50%)
 	// Case 2: control=10, cand=30 (3x slower, +200%)
 	// total_time: 110 -> 80 (+27.27% gain!)
@@ -240,6 +243,7 @@ print(json.dumps({"correct": True, "samples_us": [lat, lat], "median_us": lat}))
 }
 
 func TestEagleAutotuneEnsembleBanditAndBottleneckAlignment(t *testing.T) {
+	t.Parallel()
 	// 1. Eagle autotune strategy executes evo.NewEagleOptimizer end-to-end.
 	cli := buildCLIForSearch(t)
 	dir := t.TempDir()

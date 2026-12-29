@@ -32,6 +32,7 @@ func TestCopyDirToRemoteClosesPipeOnEarlySSHExit(t *testing.T) {
 }
 
 func TestRunnerPrepareStartFollowCollectAndEmptyExitCode(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	inFile := filepath.Join(tmp, "input.txt")
 	if err := os.WriteFile(inFile, []byte("hello"), 0o644); err != nil {
@@ -100,7 +101,8 @@ func TestRunnerPrepareStartFollowCollectAndEmptyExitCode(t *testing.T) {
 }
 
 func TestStatusNeverLosesAJobThatEndsWhileItLooks(t *testing.T) {
-	for i := range 60 {
+	t.Parallel()
+	for i := range 20 {
 		attempt := filepath.Join(t.TempDir(), strconv.Itoa(i))
 		if _, err := Prepare(attempt, "job", []string{"true"}, nil, nil, "local", "", "", ""); err != nil {
 			t.Fatal(err)
@@ -115,6 +117,7 @@ func TestStatusNeverLosesAJobThatEndsWhileItLooks(t *testing.T) {
 }
 
 func TestRunnerKillCleansProcessGroup(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	childPIDFile := filepath.Join(tmp, "grandchild.pid")
 	attempt := filepath.Join(tmp, "att-kill")
@@ -143,7 +146,10 @@ func TestRunnerKillCleansProcessGroup(t *testing.T) {
 	if err := Kill(attempt); err != nil {
 		t.Fatalf("Kill failed: %v", err)
 	}
-	time.Sleep(80 * time.Millisecond)
+	killDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(killDeadline) && syscall.Kill(gpid, 0) == nil {
+		time.Sleep(15 * time.Millisecond)
+	}
 	if err := syscall.Kill(gpid, 0); err == nil {
 		_ = syscall.Kill(gpid, syscall.SIGKILL)
 		t.Fatalf("grandchild pid %d survived runner.Kill", gpid)

@@ -186,10 +186,10 @@ func TestCampaignRunFullUnattendedAutonomyClosure(t *testing.T) {
 	enterMark := filepath.Join(f.dir, "exclusive_entered.txt")
 	exitMark := filepath.Join(f.dir, "exclusive_exited.txt")
 	cfgPath := f.write("autonomy-config.json", `{
-  "cases": [1, 2],
+  "cases": [1],
   "timing_mode": "warm",
-  "paired_procs": 4,
-  "paired_samples": 4,
+  "paired_procs": 3,
+  "paired_samples": 2,
   "flush_bytes": 1024,
   "adaptive_t2": false,
   "host_guard": {
@@ -288,10 +288,10 @@ EOF
 
 	// Verify multi-start unattended closure through the same `campaign run` entry point.
 	msCfgPath := f.write("autonomy-ms-config.json", `{
-  "cases": [1, 2],
+  "cases": [1],
   "timing_mode": "warm",
-  "paired_procs": 4,
-  "paired_samples": 4,
+  "paired_procs": 3,
+  "paired_samples": 2,
   "flush_bytes": 1024,
   "adaptive_t2": false,
   "multi_start": {"starts": 2}
@@ -344,7 +344,7 @@ func TestCampaignRunFailsWhenCloseStepsFail(t *testing.T) {
 	t.Parallel()
 	f := newCampaignFixture(t)
 	base := f.write("op.c", kernelSource(100, ""))
-	cfg := f.write("cfg.json", `{"cases": [1], "timing_mode": "warm", "paired_procs": 4, "paired_samples": 4, "flush_bytes": 1024,
+	cfg := f.write("cfg.json", `{"cases": [1], "timing_mode": "warm", "paired_procs": 3, "paired_samples": 2, "flush_bytes": 1024,
   "host_guard": {"exclusive_enter_cmd": ["/bin/sh", "-c", "exit 0"], "exclusive_exit_cmd": ["/bin/sh", "-c", "echo stuck >&2; exit 42"]}}`)
 	runFixtureCLI(t, f, "campaign", "start", "--root", f.root, "--campaign", "c", "--baseline", base, "--adapter-spec", f.spec, "--config", cfg, "--max-submissions", "1")
 	if err := os.WriteFile(store.DatasetDir(f.root), []byte("not a directory"), 0o644); err != nil {

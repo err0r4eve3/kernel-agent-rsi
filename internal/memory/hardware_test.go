@@ -27,6 +27,7 @@ func openTestMemoryStore(t *testing.T) *Store {
 }
 
 func TestHardwareFingerprintMatchAndStaleDrift(t *testing.T) {
+	t.Parallel()
 	st := openTestMemoryStore(t)
 	ep, err := st.AppendEpisode(EpisodeInput{
 		ID:      "ep-hw-1",
@@ -117,6 +118,7 @@ func TestHardwareFingerprintMatchAndStaleDrift(t *testing.T) {
 }
 
 func TestHardwareProvenanceGateAndOverwriteProtection(t *testing.T) {
+	t.Parallel()
 	st := openTestMemoryStore(t)
 	if _, err := st.RecordHardwareMetric("p1", nil, HardwareMetric{
 		Key:    "ceiling.copy_bandwidth_gbps",
@@ -156,6 +158,7 @@ func TestHardwareProvenanceGateAndOverwriteProtection(t *testing.T) {
 }
 
 func TestParseProbeOutputMergeArchSpecAndCompactSummary(t *testing.T) {
+	t.Parallel()
 	raw := strings.Join([]string{
 		"num_cus=96 warp_size=32 max_shared_mem_per_cu_bytes=65536",
 		"l1_latency_cycles=28 cycles",
@@ -246,6 +249,7 @@ func TestParseProbeOutputMergeArchSpecAndCompactSummary(t *testing.T) {
 }
 
 func TestPublicHardwareSeedExportAndRecall(t *testing.T) {
+	t.Parallel()
 	st := openTestMemoryStore(t)
 	pubDir := filepath.Join("..", "..", "hardware", "profiles")
 	p, ok, err := st.GetHardwareProfile("rx7900xtx-gfx1100", pubDir)
@@ -313,6 +317,7 @@ func TestPublicHardwareSeedExportAndRecall(t *testing.T) {
 }
 
 func TestMatchHardwareProfileExact(t *testing.T) {
+	t.Parallel()
 	st := openTestMemoryStore(t)
 	pubDir := filepath.Join("..", "..", "hardware", "profiles")
 
@@ -377,6 +382,7 @@ func TestMatchHardwareProfileExact(t *testing.T) {
 }
 
 func TestTrackedRepoMemoryStoreIntegrity(t *testing.T) {
+	t.Parallel()
 	// .karsi/ is strictly a pure runtime root (zero tracked repository files); static hardware & KB facts live in hardware/ and kb/.
 	kbStore, err := kb.Load(filepath.Join("..", "..", "kb"))
 	if err != nil {
@@ -438,6 +444,7 @@ func TestTrackedRepoMemoryStoreIntegrity(t *testing.T) {
 }
 
 func TestMergeArchSpecPreservesNumL2Partitions(t *testing.T) {
+	t.Parallel()
 	p := HardwareProfile{
 		ArchSpec: &verify.ArchSpec{
 			Name:            "mi300x",
@@ -451,6 +458,7 @@ func TestMergeArchSpecPreservesNumL2Partitions(t *testing.T) {
 }
 
 func TestHardwareStaleRefutedClearsArchSpecAndCorruptProfileErrors(t *testing.T) {
+	t.Parallel()
 	st := openTestMemoryStore(t)
 	if _, err := st.AppendEpisode(EpisodeInput{ID: "ep-hw-1", Family: "hardware", Verdict: "GAIN", Summary: "probe"}); err != nil {
 		t.Fatal(err)

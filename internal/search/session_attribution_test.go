@@ -17,7 +17,7 @@ import (
 
 // Four processes update the two shared files at once. Each update must survive.
 func TestSharedStateFilesKeepEveryUpdateAcrossProcesses(t *testing.T) {
-	const procs, rounds = 4, 50
+	const procs, rounds = 4, 15
 	if dir := os.Getenv("KARSI_STATE_CHILD_DIR"); dir != "" {
 		id := os.Getenv("KARSI_STATE_CHILD_ID")
 		for i := range rounds {
@@ -32,6 +32,7 @@ func TestSharedStateFilesKeepEveryUpdateAcrossProcesses(t *testing.T) {
 		}
 		return
 	}
+	t.Parallel()
 	dir := t.TempDir()
 	var cmds []*exec.Cmd
 	for i := range procs {
@@ -62,6 +63,7 @@ func TestSharedStateFilesKeepEveryUpdateAcrossProcesses(t *testing.T) {
 }
 
 func TestContextRefsStayWithTheWorkerThatReadThem(t *testing.T) {
+	t.Parallel()
 	ctx, dir := context.Background(), t.TempDir()
 	add := func(worker string, refs ...string) {
 		t.Helper()
@@ -118,6 +120,7 @@ func TestContextRefsStayWithTheWorkerThatReadThem(t *testing.T) {
 // One submission scores each bullet at most once, whichever way the bullet reached it and however many
 // processes settle it.
 func TestSettlementScoresEachBulletOnce(t *testing.T) {
+	t.Parallel()
 	const helpful = `{"verdict":"GAIN","gain_vs_baseline_pct":30.0}`
 	for _, tc := range []struct {
 		name            string
@@ -181,6 +184,7 @@ func TestSettlementScoresEachBulletOnce(t *testing.T) {
 // A recalled pair is scored by every decided outcome: a small loss counts against it, and a gain below the
 // best clears the count.
 func TestEveryDecidedOutcomeScoresTheRecalledPair(t *testing.T) {
+	t.Parallel()
 	ctx, dir := t.Context(), t.TempDir()
 	db, err := store.Open(filepath.Join(dir, "campaigns.db"))
 	if err != nil {

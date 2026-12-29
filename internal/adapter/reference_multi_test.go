@@ -11,6 +11,7 @@ import (
 )
 
 func TestMultiRunReferenceMultiCmdBatchesMissingCases(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	src := filepath.Join(dir, "cand.c")
 	if err := os.WriteFile(src, []byte("int k(void) { return 0; }\n"), 0o644); err != nil {
@@ -88,6 +89,7 @@ IFS="$OLD_IFS"
 }
 
 func TestBoundDiagStripsProfilerChatterAndPreservesTracebackTail(t *testing.T) {
+	t.Parallel()
 	chatter := "USDT:2026-12-24 16:13:08 65188:65188 SyncActivityProfilerHandler.cpp:39] profiler_start\n" +
 		"USDT:2026-12-24 16:13:08 65188:65188 SyncActivityProfilerHandler.cpp:46] profiler_stop\n"
 	head := "Traceback (most recent call last):\n"

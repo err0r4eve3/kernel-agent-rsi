@@ -528,14 +528,13 @@ func (g *GPUProbe) ForeignComputeProcs(ctx context.Context) (int, error) {
 
 // ForeignProcsSettled re-reads up to 3 times so a tearing-down context is not miscounted.
 func (g *GPUProbe) ForeignProcsSettled(ctx context.Context) (int, error) {
-	var n int
-	var err error
-	for attempt := 0; attempt < 3; attempt++ {
-		n, err = g.ForeignComputeProcs(ctx)
+	n, err := g.ForeignComputeProcs(ctx)
+	for range 2 {
 		if err != nil || n == 0 {
 			return n, err
 		}
 		time.Sleep(150 * time.Millisecond)
+		n, err = g.ForeignComputeProcs(ctx)
 	}
 	return n, err
 }

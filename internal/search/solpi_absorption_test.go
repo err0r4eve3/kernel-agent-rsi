@@ -46,11 +46,7 @@ func writeLatencyShellAdapterSpec(t *testing.T, dir, compileFailMsg, inspectJSON
 }
 
 func TestCampaignSubmitActionFusionTeamDeltaAndRouteState(t *testing.T) {
-	if os.Getenv("KARSI_VERIFY_BIN") == "" {
-		if absV, err := filepath.Abs("../../target/release/karsi-verify"); err == nil {
-			t.Setenv("KARSI_VERIFY_BIN", absV)
-		}
-	}
+	t.Parallel()
 	ctx := context.Background()
 	dir := t.TempDir()
 	root := filepath.Join(dir, "karsi-root")

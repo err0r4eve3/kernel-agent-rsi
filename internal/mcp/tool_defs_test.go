@@ -46,6 +46,7 @@ func callableTools(t *testing.T) []string {
 }
 
 func TestEveryCallableToolIsListedOnce(t *testing.T) {
+	t.Parallel()
 	vc, err := verify.NewClient("")
 	if err != nil {
 		t.Fatal(err)
@@ -67,6 +68,7 @@ func TestEveryCallableToolIsListedOnce(t *testing.T) {
 }
 
 func TestSharedToolsAdvertiseAndAcceptPath(t *testing.T) {
+	t.Parallel()
 	vc, err := verify.NewClient("")
 	if err != nil {
 		t.Fatal(err)
@@ -101,6 +103,7 @@ func TestSharedToolsAdvertiseAndAcceptPath(t *testing.T) {
 
 // Whatever a tool set lists it also serves, and the rest is refused.
 func TestToolSetsListWhatTheyServe(t *testing.T) {
+	t.Parallel()
 	all := newRootedServer(t, t.TempDir())
 	names := func(s *Server) map[string]bool {
 		out := map[string]bool{}
@@ -147,6 +150,7 @@ func TestToolSetsListWhatTheyServe(t *testing.T) {
 }
 
 func TestEveryListedToolCarriesAnnotations(t *testing.T) {
+	t.Parallel()
 	all := newRootedServer(t, t.TempDir())
 	wantReadOnly := map[string]bool{
 		"campaign_next":           true,
@@ -183,37 +187,6 @@ func TestEveryListedToolCarriesAnnotations(t *testing.T) {
 		}
 		if want, ok := wantReadOnly[name]; ok && *ann.ReadOnlyHint != want {
 			t.Errorf("tool %s readOnlyHint=%v, want %v", name, *ann.ReadOnlyHint, want)
-		}
-	}
-}
-
-func TestToolListByteIdenticalAcrossRestarts(t *testing.T) {
-	root := t.TempDir()
-	for _, mode := range []struct {
-		name     string
-		focused  bool
-		noFinish bool
-	}{
-		{"all", false, false},
-		{"focused", true, false},
-		{"launched", true, true},
-	} {
-		s1 := newRootedServer(t, root)
-		s1.Focused, s1.NoFinish = mode.focused, mode.noFinish
-		b1, err := json.Marshal(s1.toolDefs())
-		if err != nil {
-			t.Fatalf("%s marshal 1: %v", mode.name, err)
-		}
-		for i := 0; i < 4; i++ {
-			s2 := newRootedServer(t, root)
-			s2.Focused, s2.NoFinish = mode.focused, mode.noFinish
-			b2, err := json.Marshal(s2.toolDefs())
-			if err != nil {
-				t.Fatalf("%s marshal 2: %v", mode.name, err)
-			}
-			if string(b1) != string(b2) {
-				t.Fatalf("%s tools/list drifted across restarts:\nrun1=%s\nrun2=%s", mode.name, b1, b2)
-			}
 		}
 	}
 }

@@ -183,6 +183,7 @@ func TestMCPStdioRoundtrip(t *testing.T) {
 }
 
 func TestMCPV05DiagKBAndCompilerTools(t *testing.T) {
+	t.Parallel()
 	c, err := verify.NewClient("")
 	if err != nil {
 		t.Fatal(err)
@@ -199,44 +200,6 @@ func TestMCPV05DiagKBAndCompilerTools(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(kbDir, "vec4.md"), []byte("# Vec4\nUse aligned float4 loads for coalesced memory bandwidth.\n"), 0o644)
 
 	srv := &Server{Memory: st, Verifier: c, KBDir: kbDir, Roots: []string{tmp}}
-	reqs := strings.Join([]string{
-		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"kb_search","arguments":{"query":"float4 bandwidth"}}}`,
-		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"diag_ptxas","arguments":{"stderr":"ptxas info : Compiling entry function 'k'\nptxas info : Used 168 registers, 4096 bytes smem, 32 bytes lmem, 16 bytes spill stores, 16 bytes spill loads\n"}}}`,
-		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"diag_compiler","arguments":{"stderr":"k.cu:9:2: error: missing semi\nVGPR: 140, Scratch: 32\n"}}}`,
-	}, "\n") + "\n"
-
-	var out bytes.Buffer
-	if err := srv.Serve(strings.NewReader(reqs), &out); err != nil {
-		t.Fatal(err)
-	}
-	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
-	if len(lines) != 3 {
-		t.Fatalf("expected 3 responses, got %d: %s", len(lines), out.String())
-	}
-	textOf := func(line string) string {
-		var r map[string]any
-		_ = json.Unmarshal([]byte(line), &r)
-		return r["result"].(map[string]any)["content"].([]any)[0].(map[string]any)["text"].(string)
-	}
-	if !strings.Contains(textOf(lines[0]), "vec4") {
-		t.Fatalf("expected kb_search hit: %s", lines[0])
-	}
-	if !strings.Contains(textOf(lines[1]), `"has_spills":true`) {
-		t.Fatalf("expected diag_ptxas spill: %s", lines[1])
-	}
-	if !strings.Contains(textOf(lines[2]), `"has_spills":true`) {
-		t.Fatalf("expected diag_compiler spill: %s", lines[2])
-	}
-}
-
-func TestMCPV07DiagResourceDiffAndKBSearchSchemaSlim(t *testing.T) {
-	c, err := verify.NewClient("")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer c.Close()
-
-	srv := &Server{Verifier: c}
 	defs := srv.toolDefs()
 	if len(defs) > 22 {
 		t.Fatalf("expected <= 22 MCP tools, got %d", len(defs))
@@ -255,7 +218,10 @@ func TestMCPV07DiagResourceDiffAndKBSearchSchemaSlim(t *testing.T) {
 		t.Fatalf("kb_search tool missing from toolDefs()")
 	}
 	reqs := strings.Join([]string{
-		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"diag_resource_diff","arguments":{"control_stderr":"ptxas info : Used 64 registers, 16384 bytes smem","candidate_stderr":"ptxas info : Used 128 registers, 32768 bytes smem, 32 bytes spill stores"}}}`,
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"kb_search","arguments":{"query":"float4 bandwidth"}}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"diag_ptxas","arguments":{"stderr":"ptxas info : Compiling entry function 'k'\nptxas info : Used 168 registers, 4096 bytes smem, 32 bytes lmem, 16 bytes spill stores, 16 bytes spill loads\n"}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"diag_compiler","arguments":{"stderr":"k.cu:9:2: error: missing semi\nVGPR: 140, Scratch: 32\n"}}}`,
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"diag_resource_diff","arguments":{"control_stderr":"ptxas info : Used 64 registers, 16384 bytes smem","candidate_stderr":"ptxas info : Used 128 registers, 32768 bytes smem, 32 bytes spill stores"}}}`,
 	}, "\n") + "\n"
 
 	var out bytes.Buffer
@@ -263,16 +229,25 @@ func TestMCPV07DiagResourceDiffAndKBSearchSchemaSlim(t *testing.T) {
 		t.Fatal(err)
 	}
 	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
-	if len(lines) != 1 {
-		t.Fatalf("expected 1 response, got %d: %s", len(lines), out.String())
+	if len(lines) != 4 {
+		t.Fatalf("expected 4 responses, got %d: %s", len(lines), out.String())
 	}
 	textOf := func(line string) string {
 		var r map[string]any
 		_ = json.Unmarshal([]byte(line), &r)
 		return r["result"].(map[string]any)["content"].([]any)[0].(map[string]any)["text"].(string)
 	}
-	if !strings.Contains(textOf(lines[0]), `"regressed_spill":true`) || !strings.Contains(textOf(lines[0]), `"delta_regs":64`) {
-		t.Fatalf("expected resource diff regression: %s", lines[0])
+	if !strings.Contains(textOf(lines[0]), "vec4") {
+		t.Fatalf("expected kb_search hit: %s", lines[0])
+	}
+	if !strings.Contains(textOf(lines[1]), `"has_spills":true`) {
+		t.Fatalf("expected diag_ptxas spill: %s", lines[1])
+	}
+	if !strings.Contains(textOf(lines[2]), `"has_spills":true`) {
+		t.Fatalf("expected diag_compiler spill: %s", lines[2])
+	}
+	if !strings.Contains(textOf(lines[3]), `"regressed_spill":true`) || !strings.Contains(textOf(lines[3]), `"delta_regs":64`) {
+		t.Fatalf("expected resource diff regression: %s", lines[3])
 	}
 }
 

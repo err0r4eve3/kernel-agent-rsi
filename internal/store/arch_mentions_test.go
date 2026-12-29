@@ -3,6 +3,7 @@ package store
 import "testing"
 
 func TestArchMentionsAllow(t *testing.T) {
+	t.Parallel()
 	for _, c := range []struct {
 		mentioned []string
 		target    string

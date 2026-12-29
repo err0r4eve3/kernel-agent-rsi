@@ -12,6 +12,7 @@ import (
 )
 
 func TestLedgerPrunedSourceIdentityAndRecovery(t *testing.T) {
+	t.Parallel()
 	ctx, db, dir := t.Context(), openTestDB(t), t.TempDir()
 	check := func(err error) {
 		t.Helper()
@@ -75,6 +76,7 @@ func TestLedgerPrunedSourceIdentityAndRecovery(t *testing.T) {
 }
 
 func TestMemoryBlobSourceMismatch(t *testing.T) {
+	t.Parallel()
 	ctx, db := t.Context(), openTestDB(t)
 	ms, err := memory.Open(t.TempDir(), nil)
 	if err != nil {

@@ -30,6 +30,7 @@ func readRLVRByID(t *testing.T, path string) map[string]RLVRRecord {
 }
 
 func TestExportRLVRPreservesNegativesAndFiltersZeroVariance(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	st := openTestMemoryStore(t)
 
@@ -88,6 +89,7 @@ func TestExportRLVRPreservesNegativesAndFiltersZeroVariance(t *testing.T) {
 }
 
 func TestExportRLVRBestStepAntiLeakageAndProfilerDiag(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	st := openTestMemoryStore(t)
 
@@ -182,6 +184,7 @@ func TestExportRLVRBestStepAntiLeakageAndProfilerDiag(t *testing.T) {
 }
 
 func TestExportRLVRMilestoneScheduleAndStepDiscount(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	st := openTestMemoryStore(t)
 
@@ -253,6 +256,7 @@ func TestExportRLVRMilestoneScheduleAndStepDiscount(t *testing.T) {
 }
 
 func TestExportRLVRSplitLeakageSafeUsesPreFilterLineage(t *testing.T) {
+	t.Parallel()
 	vc, err := verify.NewClient("")
 	if err != nil {
 		t.Fatal(err)

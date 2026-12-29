@@ -8,6 +8,7 @@ import (
 )
 
 func TestQueuedSubmissionPriorityOrderAndConfirmBypassBudget(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	db, err := Open(filepath.Join(t.TempDir(), "campaigns.db"))
 	if err != nil {

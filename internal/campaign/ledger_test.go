@@ -78,11 +78,17 @@ func workerMain(dir, id, job string) error {
 			return Evaluation{}, err
 		}
 		switch text := string(src); {
-		case strings.HasPrefix(text, "sleep"):
+		case strings.HasPrefix(text, "sleep_long"):
 			select {
 			case <-ctx.Done():
 				return Evaluation{}, ctx.Err()
 			case <-time.After(1200 * time.Millisecond):
+			}
+		case strings.HasPrefix(text, "sleep"):
+			select {
+			case <-ctx.Done():
+				return Evaluation{}, ctx.Err()
+			case <-time.After(400 * time.Millisecond):
 			}
 		case strings.HasPrefix(text, "crash"):
 			fmt.Fprintln(os.Stderr, "device fell off the bus")
@@ -229,6 +235,7 @@ func ptr(n int64) *int64 { return &n }
 
 // The agent's client dies while one evaluation runs and another waits. Both must still finish.
 func TestEvaluationsSurviveTheClient(t *testing.T) {
+	t.Parallel()
 	l, dir := newLedger(t, Budget{})
 	a, b := write(t, filepath.Join(dir, "a.c"), "sleep a"), write(t, filepath.Join(dir, "b.c"), "sleep b")
 	client := exec.Command(os.Args[0], "ledger-client", dir, "c1", a, b)
@@ -276,6 +283,7 @@ func TestEvaluationsSurviveTheClient(t *testing.T) {
 }
 
 func TestInfraFailureKeepsTheSlotAndTheReason(t *testing.T) {
+	t.Parallel()
 	l, dir := newLedger(t, Budget{MaxSubmissions: ptr(1)})
 	for name, want := range map[string]string{"infra": "device lock is busy", "crash": "device fell off the bus"} {
 		s := wait(t, l, submit(t, l, dir, name+".c", name).ID)
@@ -295,6 +303,7 @@ func TestInfraFailureKeepsTheSlotAndTheReason(t *testing.T) {
 }
 
 func TestWorkerThatCannotStartIsReported(t *testing.T) {
+	t.Parallel()
 	l, dir := newLedger(t, Budget{MaxSubmissions: ptr(1), MaxWallSeconds: ptr(600)})
 	starts := filepath.Join(dir, "starts.log")
 	good := l.WorkerCmd
@@ -318,6 +327,7 @@ func TestWorkerThatCannotStartIsReported(t *testing.T) {
 
 // The time between a worker's death and the next look at the campaign is not GPU time.
 func TestIdleTimeAfterACrashIsNotCharged(t *testing.T) {
+	t.Parallel()
 	l, dir := newLedger(t, Budget{})
 	s := submit(t, l, dir, "crash.c", "crash")
 	for deadline := time.Now().Add(10 * time.Second); evals(t, dir) == 0; time.Sleep(20 * time.Millisecond) {
@@ -325,13 +335,14 @@ func TestIdleTimeAfterACrashIsNotCharged(t *testing.T) {
 			t.Fatal("evaluation did not start")
 		}
 	}
-	time.Sleep(1500 * time.Millisecond)
+	time.Sleep(1150 * time.Millisecond)
 	if s = wait(t, l, s.ID); s.State != store.SubmissionInfra || s.GPUMillis >= 1000 {
 		t.Fatalf("state=%s charged %d ms", s.State, s.GPUMillis)
 	}
 }
 
 func TestNoisyResultMayBeRetried(t *testing.T) {
+	t.Parallel()
 	l, dir := newLedger(t, Budget{})
 	first := wait(t, l, submit(t, l, dir, "n.c", "noisy").ID)
 	second := submit(t, l, dir, "n.c", "noisy")
@@ -342,8 +353,10 @@ func TestNoisyResultMayBeRetried(t *testing.T) {
 }
 
 func TestTamperingVoidsTheResult(t *testing.T) {
+	t.Parallel()
 	for _, target := range []string{"harness.c", "baseline", "candidate"} {
 		t.Run(target, func(t *testing.T) {
+			t.Parallel()
 			l, dir := newLedger(t, Budget{})
 			s := submit(t, l, dir, "a.c", "sleep")
 			for deadline := time.Now().Add(10 * time.Second); evals(t, dir) == 0; time.Sleep(20 * time.Millisecond) {
@@ -378,12 +391,14 @@ func TestTamperingVoidsTheResult(t *testing.T) {
 }
 
 func TestBudgetsRefuseWorkButNotConfirmation(t *testing.T) {
+	t.Parallel()
 	for name, b := range map[string]Budget{
 		"zero submissions": {MaxSubmissions: ptr(0)},
 		"zero gpu":         {MaxGPUSeconds: ptr(0)},
 		"zero wall":        {MaxWallSeconds: ptr(0)},
 	} {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			l, dir := newLedger(t, b)
 			r := SubmitRequest{Path: write(t, filepath.Join(dir, "a.c"), "ok"), Purpose: PurposeScore}
 			if _, _, err := l.Submit(context.Background(), r); !errors.Is(err, store.ErrBudgetExhausted) {
@@ -402,9 +417,10 @@ func TestBudgetsRefuseWorkButNotConfirmation(t *testing.T) {
 }
 
 func TestTimeBudgetStopsARunningEvaluation(t *testing.T) {
+	t.Parallel()
 	l, dir := newLedger(t, Budget{MaxWallSeconds: ptr(1)})
-	a := submit(t, l, dir, "a.c", "sleep a")
-	b := submit(t, l, dir, "b.c", "sleep b")
+	a := submit(t, l, dir, "a.c", "sleep_long a")
+	b := submit(t, l, dir, "b.c", "sleep_long b")
 	for _, id := range []string{a.ID, b.ID} {
 		if got := wait(t, l, id); got.State != store.SubmissionVoid || !strings.Contains(got.Reason, "budget") {
 			t.Fatalf("%s: state=%s reason=%q", id, got.State, got.Reason)
@@ -414,6 +430,7 @@ func TestTimeBudgetStopsARunningEvaluation(t *testing.T) {
 
 // Many clients submit at once through their own connections: no slot is oversold and no work runs twice.
 func TestConcurrentClientsShareOneBudget(t *testing.T) {
+	t.Parallel()
 	_, dir := newLedger(t, Budget{MaxSubmissions: ptr(5)})
 	var wg sync.WaitGroup
 	var mu sync.Mutex
@@ -452,6 +469,7 @@ func TestConcurrentClientsShareOneBudget(t *testing.T) {
 }
 
 func TestStopKillsTheWorker(t *testing.T) {
+	t.Parallel()
 	l, dir := newLedger(t, Budget{})
 	a, b := submit(t, l, dir, "a.c", "sleep a"), submit(t, l, dir, "b.c", "sleep b")
 	for deadline := time.Now().Add(10 * time.Second); evals(t, dir) == 0; time.Sleep(20 * time.Millisecond) {
@@ -477,7 +495,9 @@ func TestStopKillsTheWorker(t *testing.T) {
 }
 
 func TestPumpNamesWorkerAfterHighestPrioritySubmission(t *testing.T) {
+	t.Parallel()
 	t.Run("quick-and-score", func(t *testing.T) {
+		t.Parallel()
 		l, _ := newLedger(t, Budget{})
 		ctx := context.Background()
 		qSub, created, err := l.DB.ReserveSubmission(ctx, store.Submission{
@@ -510,6 +530,7 @@ func TestPumpNamesWorkerAfterHighestPrioritySubmission(t *testing.T) {
 	})
 
 	t.Run("quick-score-confirm-eval-order", func(t *testing.T) {
+		t.Parallel()
 		l, dir := newLedger(t, Budget{})
 		ctx := context.Background()
 		qPath := write(t, filepath.Join(dir, "q.c"), "ok q")

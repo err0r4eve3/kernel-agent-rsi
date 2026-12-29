@@ -8,6 +8,7 @@ import (
 )
 
 func TestXcore1500RecallsMacaCardsAndRatchetEvictionAndVetoPreservation(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	cardJSON := `{
   "id": "karsi::maca.c600.test-card",

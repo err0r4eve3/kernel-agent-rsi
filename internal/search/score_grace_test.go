@@ -36,6 +36,7 @@ func activeQueueJobID(t *testing.T, root, camp string) string {
 }
 
 func TestInFlightAutoPromoteAndPreFinishQuickSurviveWallExpiry(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	slowCounterFile := filepath.Join(dir, "slow_calls.cnt")
 	// newLongEffTestService runs SearchResidentT2=true: the first 2 resident calls for SLOW_SCORE_WIN
@@ -205,6 +206,7 @@ func finishQuickOnlyRescue(t *testing.T, ctx context.Context, svc *CampaignServi
 }
 
 func TestInFlightAutoPromoteAndPreFinishQuickSurviveGPUBudgetExpiry(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	svc, base := newLongEffTestService(t, dir, `
 import time

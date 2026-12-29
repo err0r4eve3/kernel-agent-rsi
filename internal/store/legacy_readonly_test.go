@@ -8,6 +8,7 @@ import (
 )
 
 func TestReadOnlyLegacyV5AndV6Ledgers(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	const seedInsert = `INSERT INTO campaign_submissions (id, campaign_id, seq, dedup_key, attempt, purpose, parent_id, parent_sha256,
 		source_sha256, source_ext, family, hypothesis, cases_json, state, worker_job, retryable, gpu_ms, result_json, reason, created_at, started_at, finished_at)

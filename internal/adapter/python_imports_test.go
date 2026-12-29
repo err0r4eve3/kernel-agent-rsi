@@ -24,6 +24,7 @@ func writeTree(t *testing.T, files map[string]string) string {
 }
 
 func TestSealedFilesFollowLocalPythonImports(t *testing.T) {
+	t.Parallel()
 	root := writeTree(t, map[string]string{
 		"my_adapter/spec.json": `{"bench_cmd":["python3","{spec_dir}/run.py","--source","{source}"]}`,
 		"my_adapter/run.py": "import os, rules as r\nfrom judge import (  # noqa\n    check,\n)\n" +
@@ -54,6 +55,7 @@ func TestSealedFilesFollowLocalPythonImports(t *testing.T) {
 }
 
 func TestSharedJudgeEditChangesEveryIdentity(t *testing.T) {
+	t.Parallel()
 	for name, spec := range map[string]string{
 		"named by a command": `{"check_cmd":["python3","{spec_dir}/run.py"],"bench_cmd":["python3","{spec_dir}/run.py"]}`,
 		"harness file":       `{"check_cmd":["judge-tool"],"bench_cmd":["judge-tool"],"harness_files":["run.py"]}`,
@@ -95,6 +97,7 @@ func TestSharedJudgeEditChangesEveryIdentity(t *testing.T) {
 }
 
 func TestFingerprintIgnoresAScriptWithoutLocalImports(t *testing.T) {
+	t.Parallel()
 	root := writeTree(t, map[string]string{"spec.json": `{"bench_cmd":["python3","{spec_dir}/run.py"]}`, "run.py": "import os\n"})
 	r := &Runner{BridgeCmd: []string{"x", "adapter-cmd", "--spec", filepath.Join(root, "spec.json")}}
 	raw, err := os.ReadFile(filepath.Join(root, "spec.json"))
@@ -108,6 +111,7 @@ func TestFingerprintIgnoresAScriptWithoutLocalImports(t *testing.T) {
 }
 
 func TestSymlinkedScriptSealsItsRealSiblings(t *testing.T) {
+	t.Parallel()
 	root := writeTree(t, map[string]string{"real/run.py": "import judge\n", "real/judge.py": "", "link/x": ""})
 	if err := os.Symlink(filepath.Join(root, "real/run.py"), filepath.Join(root, "link/run.py")); err != nil {
 		t.Fatal(err)
@@ -122,6 +126,7 @@ func TestSymlinkedScriptSealsItsRealSiblings(t *testing.T) {
 }
 
 func TestShippedPythonAdaptersSealTheSharedLibrary(t *testing.T) {
+	t.Parallel()
 	root, err := filepath.Abs("../../examples")
 	if err != nil {
 		t.Fatal(err)

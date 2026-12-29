@@ -82,13 +82,13 @@ slot=$(cat %q 2>/dev/null || echo 0)
 case "$*" in
   *--query-compute-apps=pid*)
     [ -f %q ] && cat %q
-    if [ %q = "intrude" ] && [ "$slot" -ge 6 ]; then
+    if [ %q = "intrude" ] && [ "$slot" -ge 9 ]; then
       echo "%d"
     fi
     ;;
   *--query-gpu=utilization.gpu,clocks.sm*)
     clk=2040
-    if [ %q = "clock_drift" ] && [ "$slot" -ge 6 ]; then
+    if [ %q = "clock_drift" ] && [ "$slot" -ge 9 ]; then
       clk=1200
     fi
     echo "35, $clk, 45, 0x0000000000000000"
@@ -105,13 +105,13 @@ case "$*" in
   *--showpids*)
     echo "PID   PROCESS NAME"
     if [ -f %q ]; then echo "$(cat %q) python3"; fi
-    if [ %q = "intrude" ] && [ "$slot" -ge 6 ]; then
+    if [ %q = "intrude" ] && [ "$slot" -ge 9 ]; then
       echo "%d foreign"
     fi
     ;;
   *--showsclk*)
     clk=2400
-    if [ %q = "clock_drift" ] && [ "$slot" -ge 6 ]; then
+    if [ %q = "clock_drift" ] && [ "$slot" -ge 9 ]; then
       clk=1500
     fi
     echo "GPU[0] : sclk clock level: 1 (${clk}Mhz)"
@@ -132,13 +132,13 @@ case "$*" in
     else
       echo "No running process"
     fi
-    if [ %q = "intrude" ] && [ "$slot" -ge 6 ]; then
+    if [ %q = "intrude" ] && [ "$slot" -ge 9 ]; then
       echo "PID: %d"
     fi
     ;;
   *--show-clock*)
     clk=1800
-    if [ %q = "clock_drift" ] && [ "$slot" -ge 6 ]; then
+    if [ %q = "clock_drift" ] && [ "$slot" -ge 9 ]; then
       clk=1100
     fi
     echo "Clock: ${clk} MHz"

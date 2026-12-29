@@ -10,6 +10,7 @@ import (
 )
 
 func TestFrontierStorePairsEdgesPlaybookAndContextBudget(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	db, err := Open(":memory:")
 	if err != nil {
@@ -133,6 +134,7 @@ func TestFrontierStorePairsEdgesPlaybookAndContextBudget(t *testing.T) {
 }
 
 func TestStoreV4MigrationAntiPoisoningAndDualQ(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	tmpPath := t.TempDir() + "/legacy_v3.db"
 
@@ -273,6 +275,7 @@ func TestStoreV4MigrationAntiPoisoningAndDualQ(t *testing.T) {
 }
 
 func TestCrossCampaignApplicabilityScreeningAndProvisionalDemotion(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	db, err := Open(":memory:")
 	if err != nil {
@@ -365,6 +368,7 @@ func TestCrossCampaignApplicabilityScreeningAndProvisionalDemotion(t *testing.T)
 }
 
 func TestAssembleActiveContextExperienceIDsAndExclusion(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	db, err := Open(filepath.Join(t.TempDir(), "exp.db"))
 	if err != nil {
@@ -400,6 +404,7 @@ func TestAssembleActiveContextExperienceIDsAndExclusion(t *testing.T) {
 }
 
 func TestPlaybookStoreHoldoutTrailingBracketAndProvisionalProvenance(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	db, err := Open(":memory:")
 	if err != nil {

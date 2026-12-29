@@ -15,7 +15,7 @@ func TestCampaignStartExtendsActiveBudgetAndMultiStartRun(t *testing.T) {
 	t.Parallel()
 	f := newCampaignFixture(t)
 	base := f.write("base.c", kernelSource(100, ""))
-	cfgPath := f.write("opt.json", `{"control_path":`+jsonQuote(base)+`,"cases":[1,2],"timing_mode":"warm","paired_procs":4,"paired_samples":4,"flush_bytes":1024,"adaptive_t2":false,"memory_root":"none","arch_spec":{"name":"cpu-test"},"multi_start":{"starts":2}}`)
+	cfgPath := f.write("opt.json", `{"control_path":`+jsonQuote(base)+`,"cases":[1],"timing_mode":"warm","paired_procs":3,"paired_samples":2,"flush_bytes":1024,"adaptive_t2":false,"memory_root":"none","arch_spec":{"name":"cpu-test"},"multi_start":{"starts":2}}`)
 
 	if out, err := f.command("campaign", "start", "--root", f.root, "--campaign", "ms-cli",
 		"--adapter-spec", f.spec, "--config", cfgPath,

@@ -28,6 +28,7 @@ func regradeArms(t *testing.T, db *store.DB, overrides map[string]string) map[st
 }
 
 func TestRegradeKeepsTheRawArm(t *testing.T) {
+	t.Parallel()
 	db := openTestDB(t)
 	batch := []Trajectory{
 		{EpisodeID: "g", Verdict: "GAIN", SpeedupPct: 50, ParentID: "root", DiffHunk: "tile"},
@@ -68,6 +69,7 @@ func TestRegradeKeepsTheRawArm(t *testing.T) {
 }
 
 func TestRegradeOnlyLiftsTheMaskItAnswers(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name, verdict, reason, regrade string
 		masked                         bool
@@ -79,14 +81,19 @@ func TestRegradeOnlyLiftsTheMaskItAnswers(t *testing.T) {
 		{"unconfirmed gain", "GAIN", "unconfirmed_campaign", "GAIN", true},
 		{"unconfirmed gain is a cheat", "GAIN", "unconfirmed_campaign", "CHECK_MEASUREMENT", false},
 	} {
-		db := openTestDB(t)
+		db, err := store.Open(":memory:")
+		if err != nil {
+			t.Fatal(err)
+		}
 		if _, err := IngestTrajectories(t.Context(), db, []Trajectory{
 			{EpisodeID: "x", Verdict: tc.verdict, SpeedupPct: 20, MaskSample: true, MaskReason: tc.reason, ParentID: "root", DiffHunk: "x"},
 			{EpisodeID: "ok", Verdict: "GAIN", SpeedupPct: 20, ParentID: "root", DiffHunk: "y"},
 		}, IngestOptions{CampaignID: "c"}); err != nil {
+			_ = db.Close()
 			t.Fatal(err)
 		}
 		arms := regradeArms(t, db, map[string]string{"x": tc.regrade})
+		_ = db.Close()
 		for _, arm := range []string{ArmRegraded, ArmResampled, ArmRewritten} {
 			if _, in := arms[arm]["x"]; in == tc.masked {
 				t.Errorf("%s: present in %s = %v", tc.name, arm, in)
@@ -96,6 +103,7 @@ func TestRegradeOnlyLiftsTheMaskItAnswers(t *testing.T) {
 }
 
 func TestSiblingsShareNoCredit(t *testing.T) {
+	t.Parallel()
 	for _, ids := range [][2]string{{"b", "c"}, {"c", "b"}} {
 		x := []Trajectory{
 			{EpisodeID: "a", ParentID: "root", Verdict: "GAIN"},
@@ -121,6 +129,7 @@ func TestSiblingsShareNoCredit(t *testing.T) {
 }
 
 func TestReturnsDoNotDependOnTheImportOrder(t *testing.T) {
+	t.Parallel()
 	steps := []Trajectory{
 		{EpisodeID: "a", ParentID: "root", Verdict: "COMPILE_ERROR", DiffHunk: "1"},
 		{EpisodeID: "b", ParentID: "a", Verdict: "GAIN", SpeedupPct: 20, DiffHunk: "2"},
@@ -151,6 +160,7 @@ func TestReturnsDoNotDependOnTheImportOrder(t *testing.T) {
 }
 
 func TestSummariesOfDifferentRunsStayApart(t *testing.T) {
+	t.Parallel()
 	for _, campaign := range []string{"default", "mine"} {
 		db := openTestDB(t)
 		add := func(path, runID, verdict string) {
@@ -178,6 +188,7 @@ func TestSummariesOfDifferentRunsStayApart(t *testing.T) {
 }
 
 func TestCardsNeedMeasuredEvidenceFromTheirHardware(t *testing.T) {
+	t.Parallel()
 	db := openTestDB(t)
 	if _, err := IngestTrajectories(t.Context(), db, []Trajectory{
 		{EpisodeID: "g", Family: "split_kv", BottleneckTag: "mla_decode", ArchTag: "gfx1100", Verdict: "GAIN", SpeedupPct: 35, Summary: "Split-KV increased CU occupancy", DiffHunk: "+ SPLIT_K = 4"},

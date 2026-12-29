@@ -11,6 +11,7 @@ import (
 )
 
 func TestL2AppendImmutabilityTamperAndRedaction(t *testing.T) {
+	t.Parallel()
 	st := openTestMemoryStore(t)
 
 	fakeTok := "ghp_" + strings.Repeat("Z", 24)
@@ -67,6 +68,7 @@ func TestL2AppendImmutabilityTamperAndRedaction(t *testing.T) {
 }
 
 func TestL1WriteGateAndL0Budget(t *testing.T) {
+	t.Parallel()
 	st := openTestMemoryStore(t)
 
 	// Empty store must still block fabricated source IDs.
@@ -119,6 +121,7 @@ func TestL1WriteGateAndL0Budget(t *testing.T) {
 }
 
 func TestReindexRecallExcerptsAndDiff(t *testing.T) {
+	t.Parallel()
 	st := openTestMemoryStore(t)
 
 	_, err := st.AppendEpisode(EpisodeInput{
@@ -195,6 +198,7 @@ func TestReindexRecallExcerptsAndDiff(t *testing.T) {
 }
 
 func TestNonDestructiveRegrade(t *testing.T) {
+	t.Parallel()
 	st := openTestMemoryStore(t)
 
 	cold := map[string]any{"schema": "kernel-agent-rsi-cold/v1", "flush_bytes": 1024, "samples": 10, "pre_call_flushes": 10, "aggregation": "median"}
@@ -244,6 +248,7 @@ func TestNonDestructiveRegrade(t *testing.T) {
 }
 
 func TestDreamPolicyAndBypassQuarantine(t *testing.T) {
+	t.Parallel()
 	st := openTestMemoryStore(t)
 
 	if st.DreamOnlyNotes() {
@@ -311,6 +316,7 @@ func TestDreamPolicyAndBypassQuarantine(t *testing.T) {
 }
 
 func TestProvenanceWarningsSupportDuplicateAndTaint(t *testing.T) {
+	t.Parallel()
 	st := openTestMemoryStore(t)
 
 	if _, err := st.AppendEpisode(EpisodeInput{
@@ -385,6 +391,7 @@ func TestProvenanceWarningsSupportDuplicateAndTaint(t *testing.T) {
 }
 
 func TestChineseThreeTierRecall(t *testing.T) {
+	t.Parallel()
 	st := openTestMemoryStore(t)
 
 	if _, err := st.AppendEpisode(EpisodeInput{
@@ -434,6 +441,7 @@ func TestChineseThreeTierRecall(t *testing.T) {
 }
 
 func TestEpisodeArchMetadataIndexed(t *testing.T) {
+	t.Parallel()
 	vc, err := verify.NewClient("")
 	if err != nil {
 		t.Fatal(err)
@@ -499,6 +507,7 @@ func TestOpenRejectsDisabledSentinels(t *testing.T) {
 }
 
 func TestRecallForArchFiltersForeignHardwareProfiles(t *testing.T) {
+	t.Parallel()
 	vc, err := verify.NewClient("")
 	if err != nil {
 		t.Fatal(err)
@@ -542,6 +551,7 @@ func TestRecallForArchFiltersForeignHardwareProfiles(t *testing.T) {
 }
 
 func TestRecallBlocksOrphanIndexEntriesAndPropagatesErrors(t *testing.T) {
+	t.Parallel()
 	vc, err := verify.NewClient("")
 	if err != nil {
 		t.Fatal(err)

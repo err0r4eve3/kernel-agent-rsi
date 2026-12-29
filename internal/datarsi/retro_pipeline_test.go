@@ -14,6 +14,7 @@ import (
 )
 
 func TestRunRetroPipelineStratifiesAndSelfLints(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	tmp := t.TempDir()
 	dbPath := filepath.Join(tmp, "campaigns.db")
@@ -159,6 +160,7 @@ func TestRunRetroPipelineStratifiesAndSelfLints(t *testing.T) {
 }
 
 func TestRunRetroPipelineStrictPassesRL05OnCleanLedger(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	tmp := t.TempDir()
 	dbPath := filepath.Join(tmp, "clean.db")
@@ -214,6 +216,7 @@ func TestRunRetroPipelineStrictPassesRL05OnCleanLedger(t *testing.T) {
 }
 
 func TestDistillCampaignReadOnlyLegacyDBAndRound4(t *testing.T) {
+	t.Parallel()
 	if got := round4(-0.12346); got != -0.1235 {
 		t.Fatalf("round4(-0.12346) = %v, want -0.1235", got)
 	}

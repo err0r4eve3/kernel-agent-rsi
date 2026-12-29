@@ -9,6 +9,7 @@ import (
 )
 
 func TestSchema12MigrationEmptySealRejectAndAuditTables(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	dbPath := filepath.Join(t.TempDir(), "v11.db")
 
@@ -113,6 +114,7 @@ func TestSchema12MigrationEmptySealRejectAndAuditTables(t *testing.T) {
 }
 
 func TestSweepGPUMeterAndClosedWallClockFrozen(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	db, err := Open(filepath.Join(t.TempDir(), "meter.db"))
 	if err != nil {

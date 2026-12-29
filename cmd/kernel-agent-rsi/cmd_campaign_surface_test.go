@@ -395,6 +395,7 @@ func TestSoLPiEconomicRolloverModelSwitchAndParallelBucketSnapshots(t *testing.T
 }
 
 func TestCLICampaignSubmitPatchFileFusion(t *testing.T) {
+	t.Parallel()
 	f := newCampaignFixture(t)
 	base := f.write("base.c", kernelSource(100, "/* BASE */"))
 	var start search.CampaignNextView
@@ -582,6 +583,7 @@ printf 'static const int latency_us = 45;\nint kernel_run(int a) { return a + la
 }
 
 func TestCmdKBPositionalQueryAndGetWithTrailingFlags(t *testing.T) {
+	t.Parallel()
 	kbDir := filepath.Join("..", "..", "kb")
 	flags, pos := reorderTrailingFlags([]string{"dual32-argmax", "--dir", kbDir, "--limit", "3"})
 	if len(pos) != 1 || pos[0] != "dual32-argmax" || len(flags) != 4 {
@@ -596,6 +598,7 @@ func TestCmdKBPositionalQueryAndGetWithTrailingFlags(t *testing.T) {
 }
 
 func TestNormalizeCampaignWaitArgsAcceptsNumericSeconds(t *testing.T) {
+	t.Parallel()
 	got := normalizeCampaignWaitArgs("result", []string{"--campaign", "c1", "--wait", "300"})
 	want := "--campaign c1 --wait-seconds 300"
 	if strings.Join(got, " ") != want {
@@ -616,6 +619,7 @@ func TestNormalizeCampaignWaitArgsAcceptsNumericSeconds(t *testing.T) {
 }
 
 func TestPreToolUseWorkspaceSandboxHook(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	outside := t.TempDir()
 	campRoot := filepath.Join(ws, ".karsi")
@@ -663,6 +667,7 @@ func TestPreToolUseWorkspaceSandboxHook(t *testing.T) {
 }
 
 func TestClaudeMidSessionZeroUsageRolloverAndBoundary(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	campDir := filepath.Join(root, "camp-cl")
 	sessDir := filepath.Join(campDir, "sessions")
@@ -713,7 +718,7 @@ func TestClaudeMidSessionZeroUsageRolloverAndBoundary(t *testing.T) {
 func TestLauncherWallBudgetWithNoSessionTimeout(t *testing.T) {
 	t.Parallel()
 	f := newCampaignFixture(t)
-	f.start("--max-wall-seconds", "12") // enough for a loaded machine to start the agent
+	f.start("--max-wall-seconds", "7") // enough for a loaded machine to start the agent
 	agent := f.write("agent.sh", "#!/bin/sh\ntrap '' TERM\necho running\nsleep 40\necho overran\n")
 	f.run(&search.CampaignReport{}, "run", "--agent", "custom", "--session-timeout", "0", "--workspace", filepath.Join(f.dir, "ws"), "--", agent)
 	dir := filepath.Join(f.root, "c1", "sessions")
@@ -728,6 +733,7 @@ func TestLauncherWallBudgetWithNoSessionTimeout(t *testing.T) {
 }
 
 func TestRelayFastModelFollowsAgent(t *testing.T) {
+	t.Parallel()
 	l := &agentLauncher{campaign: "relay", service: &search.CampaignService{Root: t.TempDir()}, agent: "claude", model: "claude-sonnet", fastModel: "glm-5.3"}
 	if err := gateway.WriteRouteState(filepath.Join(l.service.Root, l.campaign), gateway.RouteState{Phase: "routine_repair", RecommendedTier: "fast"}); err != nil {
 		t.Fatal(err)

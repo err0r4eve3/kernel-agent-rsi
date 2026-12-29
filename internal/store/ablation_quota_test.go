@@ -9,6 +9,7 @@ import (
 )
 
 func TestAblationsAreFreeButBuyNoFreeScore(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	db, err := Open(filepath.Join(t.TempDir(), "c.db"))
 	if err != nil {

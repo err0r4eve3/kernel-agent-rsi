@@ -12,6 +12,7 @@ import (
 )
 
 func TestComputeProcessAttributionPeakBonusAntiSelfCertAndSemReg(t *testing.T) {
+	t.Parallel()
 	trajs := []Trajectory{
 		{
 			EpisodeID: "c1-0", ChainID: "c1", TurnIndex: 0,
@@ -62,6 +63,7 @@ func TestComputeProcessAttributionPeakBonusAntiSelfCertAndSemReg(t *testing.T) {
 }
 
 func TestProcessAttributionQuickFlipAndMultiHopSummary(t *testing.T) {
+	t.Parallel()
 	// 1. quick_screen_unconfirmed -> score INCORRECT triggers semanticRegression=true.
 	quickTrajs := []Trajectory{
 		{
@@ -104,6 +106,7 @@ func TestProcessAttributionQuickFlipAndMultiHopSummary(t *testing.T) {
 }
 
 func TestAuditAndExportEmitProcessCreditAndDistillIRFields(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	dir := t.TempDir()
 	db, err := store.Open(filepath.Join(dir, "campaigns.db"))

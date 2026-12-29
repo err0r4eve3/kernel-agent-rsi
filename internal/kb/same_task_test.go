@@ -6,10 +6,8 @@ import (
 )
 
 func TestSameTaskCardsAreFoundAndHeldOut(t *testing.T) {
-	st, err := Load("../../kb")
-	if err != nil {
-		t.Fatal(err)
-	}
+	t.Parallel()
+	st := loadSharedRepoKB(t)
 	for control, want := range map[string]string{
 		"/problems/dsa_sparse_attention/baseline.py": "zoo-sparse-attention-dsa",
 		"/data/chunk_delta_rule_output/reference.py": "karsi::generic.triton.deltanet-chunked-vsliced-recurrence",

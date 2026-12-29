@@ -12,6 +12,7 @@ import (
 )
 
 func TestAuditEscalatesFrictionsThatRecurAcrossCampaigns(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	dir := t.TempDir()
 	p := filepath.Join(dir, "campaigns.db")
@@ -68,6 +69,7 @@ func TestAuditEscalatesFrictionsThatRecurAcrossCampaigns(t *testing.T) {
 }
 
 func TestEveryFrictionClassHasAValidRubric(t *testing.T) {
+	t.Parallel()
 	for _, src := range []string{store.FrictionEngine, store.FrictionAgent} {
 		for _, sig := range []string{"slow-failure:x", "noisy-timing", "t0-repeat", "quick-score-flip", "stuck-loop:abab-oscillation", "infra:x", "tool:campaign_submit:x"} {
 			if err := rsi.ValidateBehavioralRubric(frictionRubric(&FrictionGroup{Source: src, Signature: sig}, []string{"s1"})); err != nil {
@@ -78,6 +80,7 @@ func TestEveryFrictionClassHasAValidRubric(t *testing.T) {
 }
 
 func TestAuditTraceVerificationAltitudeAndEfficiencyGate(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	p := filepath.Join(t.TempDir(), "campaigns.db")
 	seedAuditTestLedger(t, p) // seeds campaign "camp-audit" with real finished submissions
@@ -191,6 +194,7 @@ func TestAuditTraceVerificationAltitudeAndEfficiencyGate(t *testing.T) {
 }
 
 func TestAuditLeavesALedgerWithoutFrictionsUntouched(t *testing.T) {
+	t.Parallel()
 	p := filepath.Join(t.TempDir(), "campaigns.db")
 	seedAuditTestLedger(t, p)
 	db, err := store.Open(p)

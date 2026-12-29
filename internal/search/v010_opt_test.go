@@ -12,6 +12,7 @@ import (
 )
 
 func TestAutotuneForwardsLintPolicyAndSharedCache(t *testing.T) {
+	t.Parallel()
 	c, err := verify.NewClient("")
 	if err != nil {
 		t.Fatal(err)

@@ -35,7 +35,7 @@ func TestKilledClaudeSessionKeepsItsTokenCount(t *testing.T) {
 	defer up.Close()
 
 	f := newCampaignFixture(t)
-	f.start("--max-wall-seconds", "15")
+	f.start("--max-wall-seconds", "7")
 	f.write("claude", `#!/bin/sh
 [ "$1" = --version ] && exit 0
 echo '{"type":"assistant","message":{"usage":{"input_tokens":0,"output_tokens":0},"content":[{"type":"tool_use"}]}}'

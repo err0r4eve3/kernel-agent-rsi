@@ -28,7 +28,7 @@ func TestHelperEscape(t *testing.T) {
 		}
 	}
 	_, _ = os.Stdout.WriteString("escaped_ready\n")
-	time.Sleep(8 * time.Second)
+	time.Sleep(2 * time.Second)
 	os.Exit(0)
 }
 
@@ -72,12 +72,13 @@ func TestSecretsStrippedFromChildren(t *testing.T) {
 }
 
 func TestEscapedChildDoesNotBlockReturn(t *testing.T) {
+	t.Parallel()
 	readyMarker := filepath.Join(t.TempDir(), "escape_ready")
 	start := time.Now()
 	res, err := RunIsolated(context.Background(), RunOptions{
-		Command: []string{"/bin/sh", "-c", `"$0" -test.run=TestHelperEscape & while [ ! -f "$KARSI_TEST_ESCAPE_READY" ]; do sleep 0.02; done; echo started; sleep 6`, os.Args[0]},
+		Command: []string{"/bin/sh", "-c", `"$0" -test.run=TestHelperEscape & while [ ! -f "$KARSI_TEST_ESCAPE_READY" ]; do sleep 0.02; done; echo started; sleep 2`, os.Args[0]},
 		Env:     []string{"KARSI_TEST_ESCAPE=1", "KARSI_TEST_ESCAPE_READY=" + readyMarker},
-		Timeout: time.Second,
+		Timeout: 350 * time.Millisecond,
 	})
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("expected DeadlineExceeded, got err=%v", err)
@@ -94,6 +95,7 @@ func TestEscapedChildDoesNotBlockReturn(t *testing.T) {
 }
 
 func TestOutputIsCapped(t *testing.T) {
+	t.Parallel()
 	res, err := RunIsolated(context.Background(), RunOptions{
 		Command: []string{"/bin/sh", "-c", "head -c 70000000 /dev/zero; echo END"},
 		Timeout: 30 * time.Second,

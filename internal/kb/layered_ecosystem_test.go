@@ -1,15 +1,12 @@
 package kb
 
 import (
-	"path/filepath"
 	"testing"
 )
 
 func TestSelectLayeredEcosystemCardsC600(t *testing.T) {
-	s, err := Load(filepath.Join("..", "..", "kb"))
-	if err != nil {
-		t.Fatalf("Load kb: %v", err)
-	}
+	t.Parallel()
+	s := loadSharedRepoKB(t)
 	hits := s.SelectLayeredEcosystemCards("xcore1500", "mla_decode.py", "@T.prim_func\ndef mla(): pass", SearchOptions{})
 	if len(hits) < 3 {
 		t.Fatalf("expected >=3 layered C600 cards, got %d: %+v", len(hits), hits)
@@ -36,10 +33,8 @@ func TestSelectLayeredEcosystemCardsC600(t *testing.T) {
 }
 
 func TestSelectLayeredEcosystemCardsRDNA3DSABaseline(t *testing.T) {
-	s, err := Load(filepath.Join("..", "..", "kb"))
-	if err != nil {
-		t.Fatalf("Load kb: %v", err)
-	}
+	t.Parallel()
+	s := loadSharedRepoKB(t)
 	baseline := "def run(q_nope, q_pe, ckv_cache, kpe_cache, sparse_indices, sm_scale): pass"
 	hits := s.SelectLayeredEcosystemCards("rx7900xtx-gfx1100", "/problems/dsa_sparse_attention/baseline.py", baseline, SearchOptions{})
 	seen := map[string]bool{}

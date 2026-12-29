@@ -64,6 +64,7 @@ func trajectoryGains(t *testing.T, candidates string) map[string]Trajectory {
 }
 
 func TestSummaryImportCreditsEachStep(t *testing.T) {
+	t.Parallel()
 	got := trajectoryGains(t, `
 		{"id":"a","parent_id":"root","family":"tiling","verdict":"GAIN","speedup_pct":60,"valid":true},
 		{"id":"b","parent_id":"a","family":"unroll","verdict":"GAIN","speedup_pct":61,"valid":true},
@@ -90,6 +91,7 @@ func TestSummaryImportCreditsEachStep(t *testing.T) {
 }
 
 func TestCurateLearnsOnlyFromDecisions(t *testing.T) {
+	t.Parallel()
 	edges, playbook := curated(t, `
 		{"id":"good","parent_id":"root","family":"tiling","verdict":"GAIN","speedup_pct":60,"valid":true},
 		{"id":"slow","parent_id":"good","family":"register","verdict":"GAIN","speedup_pct":50,"valid":true},

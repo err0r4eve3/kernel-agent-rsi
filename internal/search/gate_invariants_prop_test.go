@@ -244,7 +244,6 @@ func TestPropertyReplayPermutationInvariance(t *testing.T) {
 
 func TestPropertyCloseGateTamperAndWriteFailureFailClosed(t *testing.T) {
 	t.Parallel()
-	rng := rand.New(rand.NewPCG(20261227, 4004))
 
 	// Zero-fault control above 10x (12.5x: 100us -> 8us) must confirm and pass GainGate.
 	_, ctrlRep := closeWithEvidence(t, 92, 8, nil)
@@ -252,96 +251,112 @@ func TestPropertyCloseGateTamperAndWriteFailureFailClosed(t *testing.T) {
 		t.Fatalf("sound 12.5x control failed to confirm: %+v conclusion=%q", ctrlRep.Champion, ctrlRep.Conclusion)
 	}
 
-	for trial := range 50 {
-		// Bitmask over 8 fault classes (guarantee at least one fault active).
-		mask := 1 + rng.IntN(255)
-		// Write-failure triggers (bits 6 & 7) run through dedicated DB setup path.
-		if mask&0xc0 != 0 && rng.IntN(2) == 0 {
-			ctx := context.Background()
-			svc, o, db := setupEightPairConfirmCampaign(t, "cw", 20, 80, nil)
-			wantTriggerErr := "boom-seal"
-			if mask&0x40 != 0 {
-				wantTriggerErr = "boom-review"
-				if _, err := db.Raw().ExecContext(ctx, `CREATE TRIGGER block_rev BEFORE INSERT ON reviews WHEN NEW.kind='claim' BEGIN SELECT RAISE(ABORT,'boom-review'); END`); err != nil {
+	for trial := range 16 {
+		t.Run(fmt.Sprintf("trial-%02d", trial), func(t *testing.T) {
+			t.Parallel()
+			rng := rand.New(rand.NewPCG(20261227, uint64(4004+trial)))
+			// Trials 0..7 deterministically cover each of the 8 fault bits; trials 8..15 test random combinations.
+			mask := 1 + rng.IntN(255)
+			if trial < 8 {
+				mask = 1 << trial
+			}
+			// Write-failure triggers (bits 6 & 7) run through dedicated DB setup path.
+			if mask&0xc0 != 0 && (trial < 8 || rng.IntN(2) == 0) {
+				ctx := context.Background()
+				svc, o, db := setupEightPairConfirmCampaign(t, "cw", 20, 80, nil)
+				wantTriggerErr := "boom-seal"
+				if mask&0x40 != 0 {
+					wantTriggerErr = "boom-review"
+					if _, err := db.Raw().ExecContext(ctx, `CREATE TRIGGER block_rev BEFORE INSERT ON reviews WHEN NEW.kind='claim' BEGIN SELECT RAISE(ABORT,'boom-review'); END`); err != nil {
+						_ = db.Close()
+						t.Fatal(err)
+					}
+				} else {
+					if _, err := db.Raw().ExecContext(ctx, `CREATE TRIGGER block_seal BEFORE INSERT ON sealed_manifests WHEN NEW.rel_path LIKE '%report.json' BEGIN SELECT RAISE(ABORT,'boom-seal'); END`); err != nil {
+						_ = db.Close()
+						t.Fatal(err)
+					}
+				}
+				_, closeErr := svc.close(ctx, o, "finished")
+				if closeErr == nil || !strings.Contains(closeErr.Error(), wantTriggerErr) {
+					_ = db.Close()
+					t.Fatalf("trial %d write-failure mask=%x: expected close error containing %q, got %v", trial, mask, wantTriggerErr, closeErr)
+				}
+				ok, _, err := db.GainGate(ctx, "cw")
+				if err != nil {
+					_ = db.Close()
 					t.Fatal(err)
 				}
-			} else {
-				if _, err := db.Raw().ExecContext(ctx, `CREATE TRIGGER block_seal BEFORE INSERT ON sealed_manifests WHEN NEW.rel_path LIKE '%report.json' BEGIN SELECT RAISE(ABORT,'boom-seal'); END`); err != nil {
+				if ok {
+					_ = db.Close()
+					t.Fatalf("trial %d write-failure mask=%x allowed GainGate=true", trial, mask)
+				}
+				if _, err := datarsi.CurateOnline(ctx, db, datarsi.OnlineCurateConfig{CampaignID: "cw", Scope: "cw", ArchTag: "gfx1100"}); err != nil {
+					_ = db.Close()
 					t.Fatal(err)
 				}
+				pairsFound, qerr := db.QuerySlowFastPairs(ctx, "cw", "", "", 10)
+				if qerr != nil {
+					_ = db.Close()
+					t.Fatalf("trial %d QuerySlowFastPairs: %v", trial, qerr)
+				}
+				if len(pairsFound) != 0 {
+					_ = db.Close()
+					t.Fatalf("trial %d write-failure leaked %d pairs", trial, len(pairsFound))
+				}
+				_ = db.Close()
+				return
 			}
-			_, closeErr := svc.close(ctx, o, "finished")
-			if closeErr == nil || !strings.Contains(closeErr.Error(), wantTriggerErr) {
-				t.Fatalf("trial %d write-failure mask=%x: expected close error containing %q, got %v", trial, mask, wantTriggerErr, closeErr)
+
+			// Tamper faults (bits 0..5).
+			tamperMask := mask & 0x3f
+			if tamperMask == 0 {
+				tamperMask = 1 << (trial % 6)
 			}
-			ok, _, err := db.GainGate(ctx, "cw")
+			candUs := 80.0
+			claimedPct := 20.0
+			if tamperMask&0x20 != 0 {
+				candUs = 105.0 // slow sample masquerading as CONFIRMED
+				claimedPct = 35.0
+			}
+			svc, rep := closeWithEvidence(t, claimedPct, candUs, func(row map[string]any, ev *funnel.RetestEvidence, res *ConfirmOutcome) {
+				if tamperMask&0x01 != 0 {
+					row["correct"] = false
+				}
+				if tamperMask&0x02 != 0 {
+					row["candidate_source_sha256"] = fmt.Sprintf("tampered-%d", trial)
+				}
+				if tamperMask&0x04 != 0 {
+					row["control_source_sha256"] = fmt.Sprintf("wrong-ctrl-%d", trial)
+				}
+				if tamperMask&0x08 != 0 {
+					row["native_preflight_passed"] = false
+					row["native_changed_between_preflight_and_timing"] = true
+				}
+				if tamperMask&0x10 != 0 {
+					row["pairs_us"] = row["pairs_us"].([][]float64)[:4]
+					row["schedule"] = funnel.BalancedOrder(4)
+					for _, k := range []string{"cold_protocols", "environment_protocols"} {
+						sides := row[k].(map[string]any)
+						row[k] = map[string]any{"control": sides["control"].([]any)[:4], "candidate": sides["candidate"].([]any)[:4]}
+					}
+					ev.Pairs[1] = 4
+					ev.StopReason = "full_plan"
+				}
+			})
+			if rep.Champion != nil && rep.Champion.Verdict == "CONFIRMED" {
+				t.Fatalf("trial %d tamper mask=%x escaped close-gate: %+v conclusion=%q", trial, tamperMask, rep.Champion, rep.Conclusion)
+			}
+			db, err := store.Open(store.CampaignsDBPath(svc.Root))
 			if err != nil {
 				t.Fatal(err)
 			}
-			if ok {
-				t.Fatalf("trial %d write-failure mask=%x allowed GainGate=true", trial, mask)
-			}
-			if _, err := datarsi.CurateOnline(ctx, db, datarsi.OnlineCurateConfig{CampaignID: "cw", Scope: "cw", ArchTag: "gfx1100"}); err != nil {
-				t.Fatal(err)
-			}
-			pairsFound, qerr := db.QuerySlowFastPairs(ctx, "cw", "", "", 10)
-			if qerr != nil {
-				t.Fatalf("trial %d QuerySlowFastPairs: %v", trial, qerr)
-			}
-			if len(pairsFound) != 0 {
-				t.Fatalf("trial %d write-failure leaked %d pairs", trial, len(pairsFound))
+			if ok, _, err := db.GainGate(context.Background(), "c1"); err != nil || ok {
+				_ = db.Close()
+				t.Fatalf("trial %d tamper mask=%x allowed GainGate=%v err=%v", trial, tamperMask, ok, err)
 			}
 			_ = db.Close()
-			continue
-		}
-
-		// Tamper faults (bits 0..5).
-		tamperMask := mask & 0x3f
-		if tamperMask == 0 {
-			tamperMask = 1 << (trial % 6)
-		}
-		candUs := 80.0
-		claimedPct := 20.0
-		if tamperMask&0x20 != 0 {
-			candUs = 105.0 // slow sample masquerading as CONFIRMED
-			claimedPct = 35.0
-		}
-		svc, rep := closeWithEvidence(t, claimedPct, candUs, func(row map[string]any, ev *funnel.RetestEvidence, res *ConfirmOutcome) {
-			if tamperMask&0x01 != 0 {
-				row["correct"] = false
-			}
-			if tamperMask&0x02 != 0 {
-				row["candidate_source_sha256"] = fmt.Sprintf("tampered-%d", trial)
-			}
-			if tamperMask&0x04 != 0 {
-				row["control_source_sha256"] = fmt.Sprintf("wrong-ctrl-%d", trial)
-			}
-			if tamperMask&0x08 != 0 {
-				row["native_preflight_passed"] = false
-				row["native_changed_between_preflight_and_timing"] = true
-			}
-			if tamperMask&0x10 != 0 {
-				row["pairs_us"] = row["pairs_us"].([][]float64)[:4]
-				row["schedule"] = funnel.BalancedOrder(4)
-				for _, k := range []string{"cold_protocols", "environment_protocols"} {
-					sides := row[k].(map[string]any)
-					row[k] = map[string]any{"control": sides["control"].([]any)[:4], "candidate": sides["candidate"].([]any)[:4]}
-				}
-				ev.Pairs[1] = 4
-				ev.StopReason = "full_plan"
-			}
 		})
-		if rep.Champion != nil && rep.Champion.Verdict == "CONFIRMED" {
-			t.Fatalf("trial %d tamper mask=%x escaped close-gate: %+v conclusion=%q", trial, tamperMask, rep.Champion, rep.Conclusion)
-		}
-		db, err := store.Open(store.CampaignsDBPath(svc.Root))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if ok, _, err := db.GainGate(context.Background(), "c1"); err != nil || ok {
-			t.Fatalf("trial %d tamper mask=%x allowed GainGate=%v err=%v", trial, tamperMask, ok, err)
-		}
-		_ = db.Close()
 	}
 }
 

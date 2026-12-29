@@ -12,6 +12,7 @@ import (
 )
 
 func TestCompareDualBudgetArmsFlip(t *testing.T) {
+	t.Parallel()
 	// Mirrors arXiv:2612.36303 Fig. 1: heavy agent leads at K=4 candidates, lean loop leads at B=80K billed tokens.
 	arms := []ArmBudgetCurve{
 		{
@@ -48,6 +49,7 @@ func TestCompareDualBudgetArmsFlip(t *testing.T) {
 }
 
 func TestAncestryReuseAndSessionTokens(t *testing.T) {
+	t.Parallel()
 	subs := []store.Submission{
 		{ID: "c-s0001", Purpose: "score", ParentID: "root", State: store.SubmissionDone},
 		{ID: "c-s0002", Purpose: "score", ParentID: "c-s0001", State: store.SubmissionDone},
@@ -91,6 +93,7 @@ func TestAncestryReuseAndSessionTokens(t *testing.T) {
 }
 
 func TestInScribeResidualRescueAndNoLeak(t *testing.T) {
+	t.Parallel()
 	badCases := []TeacherDiagnosis{
 		{FailureType: "implementation", Hypothesis: "ok", OverlookedEvidence: "use ```python code```", NextDirection: "fix", SuccessCheck: "pass"},
 		{FailureType: "implementation", Hypothesis: "ok", OverlookedEvidence: "EXACT_SHAPE_ROUTE dict", NextDirection: "fix", SuccessCheck: "pass"},
@@ -182,6 +185,7 @@ func TestInScribeResidualRescueAndNoLeak(t *testing.T) {
 }
 
 func TestHardeningSingletonGainCrossHostLogAndGPUFlip(t *testing.T) {
+	t.Parallel()
 	// 1. Cross-host absolute log path fallback + multi-result resumed log accumulation.
 	dir := t.TempDir()
 	sessDir := filepath.Join(dir, "sessions")

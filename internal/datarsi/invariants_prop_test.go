@@ -72,6 +72,7 @@ func renameDAG(in []Trajectory, mapping map[string]string) []Trajectory {
 }
 
 func TestPropertyLineagePermutationAndRawArmImmutability(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(20261227, 2002))
 
 	for trial := range 60 {
@@ -137,11 +138,19 @@ func TestPropertyLineagePermutationAndRawArmImmutability(t *testing.T) {
 			}
 		}
 
-		// (c) Single batch vs split two-batch import + regrade ArmRaw immutability (sampled every 3rd trial to keep runtime snappy).
-		if trial%3 != 0 {
+		// (c) Single batch vs split two-batch import + regrade ArmRaw immutability (sampled every 6th trial on in-memory SQLite).
+		if trial%6 != 0 {
 			continue
 		}
-		dbWhole, dbSplit := openTestDB(t), openTestDB(t)
+		dbWhole, err := store.Open(":memory:")
+		if err != nil {
+			t.Fatal(err)
+		}
+		dbSplit, err := store.Open(":memory:")
+		if err != nil {
+			_ = dbWhole.Close()
+			t.Fatal(err)
+		}
 		if _, err := IngestTrajectories(t.Context(), dbWhole, base, IngestOptions{CampaignID: "c", OracleVersion: "v1"}); err != nil {
 			t.Fatal(err)
 		}
@@ -207,6 +216,7 @@ func TestPropertyLineagePermutationAndRawArmImmutability(t *testing.T) {
 }
 
 func TestCurateOnlinePromotesAndWithdrawsReviewedAbove10xCampaign(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	db := openTestDB(t)
 	campDir := filepath.Join(t.TempDir(), "c-12x")

@@ -8,6 +8,7 @@ import (
 )
 
 func TestRuntimeStoreProbeEventsAndSchedulerJobs(t *testing.T) {
+	t.Parallel()
 	dbPath := filepath.Join(t.TempDir(), "runtime.db")
 	db, err := Open(dbPath)
 	if err != nil {

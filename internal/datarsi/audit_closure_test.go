@@ -11,6 +11,7 @@ import (
 )
 
 func TestCodexCachedInputTokensAndMultiStepTreeTurnIndexAndProcessCredit(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	tmp := t.TempDir()
 
@@ -76,6 +77,7 @@ func TestCodexCachedInputTokensAndMultiStepTreeTurnIndexAndProcessCredit(t *test
 }
 
 func TestParseLatestTurnUsageClaudeAndCodexParity(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 
 	// 1. Claude stream-json with 3 assistant turns + cumulative result:

@@ -7,6 +7,7 @@ import (
 )
 
 func TestClosedIndexAndMixedEffects(t *testing.T) {
+	t.Parallel()
 	st := openTestMemoryStore(t)
 
 	if _, err := st.AppendEpisode(EpisodeInput{
@@ -79,6 +80,7 @@ func TestClosedIndexAndMixedEffects(t *testing.T) {
 }
 
 func TestRefutationIsBoundToItsParent(t *testing.T) {
+	t.Parallel()
 	st := openTestMemoryStore(t)
 	for _, ep := range []EpisodeInput{
 		{ID: "bound", Kind: "experiment", Cases: []string{"1"}, Family: "tiling", Verdict: "INCORRECT", Summary: "x", Metadata: map[string]string{MetaParentSHA256: "aaa"}},

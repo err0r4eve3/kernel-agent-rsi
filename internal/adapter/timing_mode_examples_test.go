@@ -14,6 +14,7 @@ import (
 
 // Every shipped bench command that is told the flush size must also be told the timing mode.
 func TestExampleSpecsPassTimingMode(t *testing.T) {
+	t.Parallel()
 	paths, _ := filepath.Glob("../../examples/*/*.json")
 	checked := 0
 	for _, p := range paths {
@@ -81,6 +82,7 @@ static int cudaEventElapsedTime(float *ms, cudaEvent_t, cudaEvent_t) { *ms = 1; 
 `
 
 func TestExampleHarnessesFlushOnlyWhenCold(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	write := func(name, body string) string {
 		p := filepath.Join(dir, name)

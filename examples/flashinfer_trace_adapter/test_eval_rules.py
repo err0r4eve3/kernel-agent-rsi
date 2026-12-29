@@ -159,8 +159,10 @@ class EvalRulesTest(unittest.TestCase):
         except ImportError:
             self.skipTest("torch not installed on host")
 
-        # 1. Double-run determinism
+        torch.manual_seed(0)
+        # 1. Double-run determinism (pin a[0, 0]=0.25 so +0.01 exceeds 1 BF16 ULP while remaining <= atol=0.05)
         a = torch.randn(16, 16, dtype=torch.bfloat16)
+        a[0, 0] = torch.tensor(0.25, dtype=torch.bfloat16)
         b = a.clone()
         self.assertIsNone(check_double_run_determinism([a], [b], allow_atomic_tol=False))
         b[0, 0] = (b[0, 0].float() + 0.01).to(torch.bfloat16)

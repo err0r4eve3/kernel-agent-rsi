@@ -28,6 +28,7 @@ func countLines(t *testing.T, path string) int {
 // timing process, and the compile cache key contained the case ID even when the compile
 // command did not use it.
 func TestCmdAdapterCheckCachedPerBinaryAndSharedCompile(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	src := filepath.Join(tmp, "k.cu")
 	_ = os.WriteFile(src, []byte("// kernel v1\n"), 0o644)
@@ -109,6 +110,7 @@ func TestCmdAdapterCheckCachedPerBinaryAndSharedCompile(t *testing.T) {
 }
 
 func TestHarnessDigestMissingFileFails(t *testing.T) {
+	t.Parallel()
 	if _, err := HarnessDigest([]string{"/nonexistent/harness.cu"}, ""); err == nil {
 		t.Fatalf("missing harness file must be an error")
 	}
@@ -116,6 +118,7 @@ func TestHarnessDigestMissingFileFails(t *testing.T) {
 
 // Regression for review finding P0-env-guard: idle throttle bits were treated as throttling.
 func TestThrottleActiveMasksIdleBits(t *testing.T) {
+	t.Parallel()
 	cases := map[string]bool{
 		"":                   false,
 		"none":               false,
@@ -140,6 +143,7 @@ func TestThrottleActiveMasksIdleBits(t *testing.T) {
 }
 
 func TestCountPIDLines(t *testing.T) {
+	t.Parallel()
 	nv := "12345\n23456\n"
 	if n := len(probe.ParsePIDLines(nv)); n != 2 {
 		t.Fatalf("nvidia-smi pids: got %d", n)
@@ -157,6 +161,7 @@ func TestCountPIDLines(t *testing.T) {
 }
 
 func TestParseRocmPids(t *testing.T) {
+	t.Parallel()
 	if _, err := probe.ParseRocmPIDList("", "ERROR:root:Driver not initialized (amdgpu not found in modules)\n"); err == nil {
 		t.Fatalf("expected error on WSL2 driver-not-initialized output")
 	}

@@ -20,6 +20,7 @@ import (
 )
 
 func TestEffectiveCaseSpecsDerivesAndOverrides(t *testing.T) {
+	t.Parallel()
 	cfg := OptimizeConfig{
 		Cases: []int{1, 2},
 		CaseWorkloads: []verify.AttentionWorkloadSpec{
@@ -63,6 +64,7 @@ func TestEffectiveCaseSpecsDerivesAndOverrides(t *testing.T) {
 }
 
 func TestMatchRelatedEpisodesEnforcesParentHoldoutFallback(t *testing.T) {
+	t.Parallel()
 	memRoot := t.TempDir()
 	epDir := filepath.Join(memRoot, "episodes")
 	if err := os.MkdirAll(epDir, 0o755); err != nil {
@@ -81,6 +83,7 @@ func TestMatchRelatedEpisodesEnforcesParentHoldoutFallback(t *testing.T) {
 }
 
 func TestHasScoreForRequestUsesFullDedupKey(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	db, err := store.Open(filepath.Join(t.TempDir(), "c.db"))
 	if err != nil {
@@ -129,6 +132,7 @@ func TestHasScoreForRequestUsesFullDedupKey(t *testing.T) {
 }
 
 func TestEpRefEntersRatchetPoolAndEvicts(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	root := t.TempDir()
 	memDir := filepath.Join(root, "memory")
@@ -350,11 +354,7 @@ func TestEpRefEntersRatchetPoolAndEvicts(t *testing.T) {
 }
 
 func TestAutoPromotePinsSourceAndInlineAblationAvoidsWorkspaceCache(t *testing.T) {
-	if os.Getenv("KARSI_VERIFY_BIN") == "" {
-		if absV, err := filepath.Abs("../../target/release/karsi-verify"); err == nil {
-			t.Setenv("KARSI_VERIFY_BIN", absV)
-		}
-	}
+	t.Parallel()
 	ctx := context.Background()
 	dir := t.TempDir()
 	root := filepath.Join(dir, "karsi-root")

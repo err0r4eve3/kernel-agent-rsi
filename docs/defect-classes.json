@@ -157,7 +157,7 @@
       "id": "budget-accounting",
       "property": "GPU time and lock wait are charged once, before any decision that reads the budget.",
       "layer": "manual",
-      "why_manual": "A check needs a counter of the wait that is in progress. internal/proc/flock.go gets one in a change that is not merged. Add the property test when it lands.",
+      "why_manual": "The lock-wait counter is live since 6ab5148, but the sweep still decides from stored usage before it records its own wait (gpuOrWallExhausted). Add the property test for all measuring entries with that fix.",
       "occurrences": [
         {
           "review": "2026-12-27-full-review",
@@ -176,7 +176,7 @@
         {
           "review": "2026-12-29-chain-review",
           "finding": "3",
-          "what": "the time limit reads the lock wait only after the lock is taken, so waiting voids a submission",
+          "what": "waiting for the GPU lock can use up the time limit; the evaluation path is fixed in 6ab5148, the sweep path is open",
           "missed_by": "the regression test holds the lock for less than the limit",
           "status": "open"
         },

@@ -3,9 +3,8 @@
 # When you fix a line, run: go run ./scripts --classes --prune-baseline
 # To accept a new D1 or D3 violation, add a block at the end: a comment with the reason, then the line.
 # To accept a lost error (D2), put "// best-effort: <reason>" in the code.
-# legacy: 263
+# legacy: 262
 D1 adapter.MultiMeasureRequest.Timeout
-D1 adapter.ResidentWorker.Timeout
 D1 adapter.Runner.AdapterPath
 D1 bench.SWEKernelImportConfig.SourceType
 D1 bench.SWEKernelImportConfig.TargetType

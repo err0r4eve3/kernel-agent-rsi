@@ -216,4 +216,28 @@ func TestHarvestCorpusMultiSourceBackfillAndPrivacySplit(t *testing.T) {
 			t.Fatalf("recovered blob mismatch: got %q", string(gotBytes))
 		}
 	}
+
+	// Delete the raw scratch folder completely, then run HarvestCorpus on a brand-new empty root:
+	// additive preload MUST preserve all prior runs, steps, measurements, and CAS source blobs!
+	if err := os.RemoveAll(scanRoot); err != nil {
+		t.Fatal(err)
+	}
+	emptyScan := filepath.Join(tmp, "new-empty-scratch")
+	if err := os.MkdirAll(emptyScan, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	catAfterPrune, err := HarvestCorpus(ctx, HarvestOptions{
+		WorkspaceRoot: tmp,
+		DatasetDir:    datasetDir,
+		ScanRoots:     []string{emptyScan},
+	})
+	if err != nil {
+		t.Fatalf("HarvestCorpus after scratch prune: %v", err)
+	}
+	if catAfterPrune.DedupedRuns != cat.DedupedRuns || catAfterPrune.TotalSourceBlobs != cat.TotalSourceBlobs || catAfterPrune.TotalMeasurements != cat.TotalMeasurements {
+		t.Fatalf("additive HarvestCorpus lost records after scratch prune: before=%+v after=%+v", cat, catAfterPrune)
+	}
+	if err := VerifyCorpusIntegrity(datasetDir); err != nil {
+		t.Fatalf("VerifyCorpusIntegrity after scratch prune: %v", err)
+	}
 }

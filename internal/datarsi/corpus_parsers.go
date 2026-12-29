@@ -184,7 +184,7 @@ func inferMachineFromPath(originPath, archTag string) string {
 	case strings.Contains(low, "c600"):
 		return "c600-host"
 	case strings.Contains(low, "winhome") || archTag == "gfx1100":
-		return "winHome-rx7900xtx"
+		return "amd-rx7900xtx"
 	case strings.Contains(low, "a100") || archTag == "sm_80":
 		return "colab-a100"
 	case strings.Contains(low, "l4") || archTag == "sm_89":

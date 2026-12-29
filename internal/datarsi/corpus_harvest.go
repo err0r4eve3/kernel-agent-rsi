@@ -200,6 +200,9 @@ func HarvestCorpus(ctx context.Context, opts HarvestOptions) (CorpusCatalog, err
 	defer unlock()
 
 	col := newCorpusCollector(wsAbs, datasetAbs)
+	if _, err := col.preloadExistingDataset(""); err != nil {
+		return CorpusCatalog{}, err
+	}
 	var cleanRoots []string
 	for _, r := range roots {
 		absR, aerr := filepath.Abs(r)
@@ -234,6 +237,71 @@ func HarvestCorpus(ctx context.Context, opts HarvestOptions) (CorpusCatalog, err
 	return col.finalizeAndWrite(cleanRoots)
 }
 
+func (c *corpusCollector) preloadExistingDataset(replaceCampaignID string) ([]string, error) {
+	if _, serr := os.Stat(filepath.Join(c.datasetAbs, CorpusCatalogFile)); serr != nil {
+		if os.IsNotExist(serr) {
+			return nil, nil
+		}
+		return nil, serr
+	}
+	prevCat, lerr := LoadCorpusCatalog(c.datasetAbs)
+	if lerr != nil {
+		return nil, fmt.Errorf("load existing dataset catalog: %w", lerr)
+	}
+	c.filesSeen = prevCat.TotalFilesInspected
+	c.tarsSeen = prevCat.TarArchivesInspected
+	c.sqlitesSeen = prevCat.SQLiteDBsInspected
+	for _, ref := range prevCat.ExternalReferences {
+		rc := ref
+		c.extRefs[rc.Name] = &rc
+	}
+	existingRuns, rerr := ReadCorpusRuns(c.datasetAbs, "all")
+	if rerr != nil {
+		return nil, fmt.Errorf("read existing dataset runs: %w", rerr)
+	}
+	existingSteps, sterr := ReadCorpusSteps(c.datasetAbs, "all")
+	if sterr != nil {
+		return nil, fmt.Errorf("read existing dataset steps: %w", sterr)
+	}
+	existingMeas, merr := ReadCorpusMeasurements(c.datasetAbs, "all")
+	if merr != nil {
+		return nil, fmt.Errorf("read existing dataset measurements: %w", merr)
+	}
+	stepsByRun := make(map[string][]CorpusStep)
+	for _, st := range existingSteps {
+		stepsByRun[st.RunID] = append(stepsByRun[st.RunID], st)
+		if st.BlobRelPath != "" {
+			if raw, berr := ReadCorpusBlob(c.datasetAbs, st.Visibility, st.BlobRelPath, st.SourceSHA256); berr == nil {
+				c.addSourceBytes(st.BlobRelPath, st.SourceExt, raw)
+			}
+		}
+		if st.ParentBlobRelPath != "" {
+			if raw, berr := ReadCorpusBlob(c.datasetAbs, st.Visibility, st.ParentBlobRelPath, st.ParentSHA256); berr == nil {
+				c.addSourceBytes(st.ParentBlobRelPath, st.SourceExt, raw)
+			}
+		}
+	}
+	for _, r := range existingRuns {
+		if replaceCampaignID != "" && r.RunID == replaceCampaignID {
+			continue
+		}
+		inlineCnt := 0
+		if r.HasDBInlineSources {
+			inlineCnt = 1
+		}
+		c.runs[r.RunID] = &runBundle{
+			run:          r,
+			steps:        stepsByRun[r.RunID],
+			fromSQLite:   r.RecordKind == RecordKindCampaign,
+			dbInlineSrcs: inlineCnt,
+		}
+	}
+	for _, m := range existingMeas {
+		c.meas[m.MeasID] = m
+	}
+	return prevCat.ScannedRoots, nil
+}
+
 // ArchiveCampaignToDataset incrementally archives or updates a single closed campaign into datasetDir.
 // It acquires the cross-process dataset file lock so parallel workers finishing campaigns never race.
 func ArchiveCampaignToDataset(ctx context.Context, db *store.DB, campaignID, campaignDir, datasetDir, archHint string) error {
@@ -258,69 +326,12 @@ func ArchiveCampaignToDataset(ctx context.Context, db *store.DB, campaignID, cam
 
 	wsAbs, _ := os.Getwd()
 	col := newCorpusCollector(wsAbs, datasetAbs)
-
-	prevRoots := []string{sanitizePublicPath(wsAbs, datasetAbs)}
-	if _, serr := os.Stat(filepath.Join(datasetAbs, CorpusCatalogFile)); serr == nil {
-		prevCat, lerr := LoadCorpusCatalog(datasetAbs)
-		if lerr != nil {
-			return fmt.Errorf("load existing dataset catalog: %w", lerr)
-		}
-		if len(prevCat.ScannedRoots) > 0 {
-			prevRoots = prevCat.ScannedRoots
-		}
-		col.filesSeen = prevCat.TotalFilesInspected
-		col.tarsSeen = prevCat.TarArchivesInspected
-		col.sqlitesSeen = prevCat.SQLiteDBsInspected
-		for _, ref := range prevCat.ExternalReferences {
-			rc := ref
-			col.extRefs[rc.Name] = &rc
-		}
-		existingRuns, rerr := ReadCorpusRuns(datasetAbs, "all")
-		if rerr != nil {
-			return fmt.Errorf("read existing dataset runs: %w", rerr)
-		}
-		existingSteps, sterr := ReadCorpusSteps(datasetAbs, "all")
-		if sterr != nil {
-			return fmt.Errorf("read existing dataset steps: %w", sterr)
-		}
-		existingMeas, merr := ReadCorpusMeasurements(datasetAbs, "all")
-		if merr != nil {
-			return fmt.Errorf("read existing dataset measurements: %w", merr)
-		}
-		stepsByRun := make(map[string][]CorpusStep)
-		for _, st := range existingSteps {
-			stepsByRun[st.RunID] = append(stepsByRun[st.RunID], st)
-			if st.BlobRelPath != "" {
-				if raw, berr := ReadCorpusBlob(datasetAbs, st.Visibility, st.BlobRelPath, st.SourceSHA256); berr == nil {
-					col.addSourceBytes(st.BlobRelPath, st.SourceExt, raw)
-				}
-			}
-			if st.ParentBlobRelPath != "" {
-				if raw, berr := ReadCorpusBlob(datasetAbs, st.Visibility, st.ParentBlobRelPath, st.ParentSHA256); berr == nil {
-					col.addSourceBytes(st.ParentBlobRelPath, st.SourceExt, raw)
-				}
-			}
-		}
-		for _, r := range existingRuns {
-			if r.RunID == campaignID {
-				continue // will be replaced with fresh closed snapshot
-			}
-			inlineCnt := 0
-			if r.HasDBInlineSources {
-				inlineCnt = 1
-			}
-			col.runs[r.RunID] = &runBundle{
-				run:          r,
-				steps:        stepsByRun[r.RunID],
-				fromSQLite:   r.RecordKind == RecordKindCampaign,
-				dbInlineSrcs: inlineCnt,
-			}
-		}
-		for _, m := range existingMeas {
-			col.meas[m.MeasID] = m
-		}
-	} else if !os.IsNotExist(serr) {
-		return serr
+	prevRoots, err := col.preloadExistingDataset(campaignID)
+	if err != nil {
+		return err
+	}
+	if len(prevRoots) == 0 {
+		prevRoots = []string{sanitizePublicPath(wsAbs, datasetAbs)}
 	}
 
 	// Index local campaignDir sources and gateway logs before extracting the campaign row.
@@ -1215,6 +1226,9 @@ func (c *corpusCollector) finalizeAndWrite(scannedRoots []string) (CorpusCatalog
 				}
 			}
 			if vis == VisibilityPublic {
+				st.RunID = reWinHomeAlias.ReplaceAllString(st.RunID, "amd-rx7900xtx")
+				st.StepID = reWinHomeAlias.ReplaceAllString(st.StepID, "amd-rx7900xtx")
+				st.OperatorID = sanitizePublicText(st.OperatorID)
 				st.Hypothesis = sanitizePublicText(st.Hypothesis)
 				st.DiffHunk = sanitizePublicText(st.DiffHunk)
 				pubSteps = append(pubSteps, *st)
@@ -1241,6 +1255,8 @@ func (c *corpusCollector) finalizeAndWrite(scannedRoots []string) (CorpusCatalog
 
 		sort.Strings(r.ProvenanceSources)
 		if vis == VisibilityPublic {
+			r.RunID = reWinHomeAlias.ReplaceAllString(r.RunID, "amd-rx7900xtx")
+			r.OperatorID = sanitizePublicText(r.OperatorID)
 			cleanProvs := make([]string, 0, len(r.ProvenanceSources))
 			for _, p := range r.ProvenanceSources {
 				sp := sanitizePublicPath(c.wsRoot, p)
@@ -1284,6 +1300,10 @@ func (c *corpusCollector) finalizeAndWrite(scannedRoots []string) (CorpusCatalog
 		}
 		m.Visibility = vis
 		if vis == VisibilityPublic {
+			m.RunID = reWinHomeAlias.ReplaceAllString(m.RunID, "amd-rx7900xtx")
+			m.MeasID = reWinHomeAlias.ReplaceAllString(m.MeasID, "amd-rx7900xtx")
+			m.OperatorID = sanitizePublicText(m.OperatorID)
+			m.Protocol = sanitizePublicText(m.Protocol)
 			m.SourceFile = sanitizePublicPath(c.wsRoot, m.SourceFile)
 			m.MachineID = sanitizePublicText(m.MachineID)
 			m.Metrics = sanitizePublicMap(c.wsRoot, m.Metrics)

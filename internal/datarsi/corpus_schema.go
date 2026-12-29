@@ -205,6 +205,8 @@ var (
 	reSSHPassCmd     = regexp.MustCompile(`(?i)\bssh` + `pass\s+-p\b`)
 	reIPv4Literal    = regexp.MustCompile(`\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?\b`)
 	reRestrictedTerm = regexp.MustCompile(`(?i)(?:\bc600\b|\bc500\b|\bc550\b|\bn260\b|\bxcore\d*\b|\bmaca\b|\bmetax\b|\bmxc\d*\b|\bhygon\b|local-hw|\bpx-ts\b|__builtin_mxc_|\bmcruntime\b|\bmctracer\b|\bmcprofiler\b|\bmxprof\b)`)
+	reWinHomeAlias   = regexp.MustCompile(`(?i)win` + `home(?:-rx7900xtx)?`)
+	reFleetAlias     = regexp.MustCompile(`(?i)\b(?:win` + `school|meow` + `box(?:jp)?|fiber` + `state|ovh` + `kelee(?:ca)?|oci` + `chuncheon|home` + `server|cat-` + `infra|error\.` + `moe|foss` + `you|tail` + `abe0f7|karsi\.internal)\b`)
 )
 
 func classifyVisibility(archTag, machineID, operatorID string, paths ...string) string {
@@ -267,7 +269,7 @@ func sanitizePublicPath(wsRoot, p string) string {
 	if idx := strings.Index(p, "::"); idx >= 0 {
 		outer := sanitizePublicPath(wsRoot, p[:idx])
 		inner := strings.TrimLeft(filepath.ToSlash(p[idx+2:]), "./")
-		inner = reAbsHomePath.ReplaceAllString(inner, "<rel>")
+		inner = sanitizePublicText(inner)
 		return outer + "::" + inner
 	}
 	slashed := filepath.ToSlash(p)
@@ -289,7 +291,7 @@ func sanitizePublicPath(wsRoot, p string) string {
 	return sanitizePublicText(slashed)
 }
 
-// sanitizePublicText removes home paths, secrets, and IP literals from free-form text while preserving SHA-256 and metrics.
+// sanitizePublicText removes home paths, secrets, fleet nicknames, and IP literals from free-form text while preserving SHA-256 and metrics.
 func sanitizePublicText(s string) string {
 	if s == "" {
 		return ""
@@ -299,6 +301,8 @@ func sanitizePublicText(s string) string {
 	out = rePrivKeyHdr.ReplaceAllString(out, "<redacted-key>")
 	out = reSSHPassCmd.ReplaceAllString(out, "<redacted-cmd>")
 	out = reIPv4Literal.ReplaceAllString(out, "<ip>")
+	out = reWinHomeAlias.ReplaceAllString(out, "amd-rx7900xtx")
+	out = reFleetAlias.ReplaceAllString(out, "<host>")
 	if reAbsHomePath.MatchString(out) || reSecretToken.MatchString(out) {
 		out = store.Redact(out, nil)
 	}

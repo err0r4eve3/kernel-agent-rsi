@@ -27,9 +27,9 @@
 - 动手前看 `git status`；提交前只暂存自己负责的文件，禁止把并行代理未完成改动混入 commit。
 
 ## 实验数据集增量入库与本机瘦身
-- **每次实验必入库**：所有实验（本机战役、远端主机战役、独立 ABBA、计时控制与硬件微基准）收尾后必须增量并入统一四层数据集（`runs`/`steps`/`measurements`/CAS `blobs`）与三轨基准（`Calib-Bench`/`Campaign-Bench`/`Evol-Corpus`）。本机战役由 `campaign finish` 自动归档；远端或独立实验完成后执行只读回传并运行 `./bin/kernel-agent-rsi rsi harvest --out docs/dataset-catalog.json --strict`。
-- **上云 GitHub 与合规红线**：脱敏索引 `docs/dataset-catalog.json` 随主仓推送；通过 `VerifyCorpusIntegrity` 与原生 `leak-check`（0 命中）的 `public/` 数据集与 `benchmarks/` 增量推送至 GitHub 持久化；涉及受限硬件未公开参数、内部 SDK 与私有路径的 `private/` 记录严禁进入公网公开仓库。
-- **本机少留重物**：确认实验记录与源码 `blobs/` 已入库对账（`unparsed_errors = 0`）并同步至 GitHub 后，立即清理本机 `scratch/` 下的二进制构建包、`.venv`/`node_modules`、第三方克隆代码树与已入库的大型临时快照，本机仅保留代码、轻量报告与当前活跃工作态。
+- **每次实验必入库**：所有实验（本机战役、远端主机战役、独立 ABBA、计时控制与硬件微基准）收尾后必须增量并入统一四层数据集（`runs`/`steps`/`measurements`/CAS `blobs`）与三轨基准（`Calib-Bench`/`Campaign-Bench`/`Evol-Corpus`）。本机战役由 `campaign finish` 自动归档；远端或独立实验完成后执行只读回传并运行 `./scripts/sync_github_dataset.sh`（内部执行增量 `rsi harvest --strict` + 双重 `leak-check` 并推送公开仓 `err0r4eve3/karsi-dataset`）。
+- **上云 GitHub 与合规红线**：脱敏索引 `docs/dataset-catalog.json` 随主仓推送；通过 `VerifyCorpusIntegrity` 与原生 `leak-check`（0 命中）的 `public/` 数据集与 `benchmarks/` 由 `./scripts/sync_github_dataset.sh` 增量推送至公开仓库 `github.com/err0r4eve3/karsi-dataset`；涉及受限硬件未公开参数、内部 SDK 与私有路径的 `private/` 记录严禁进入公网仓库。
+- **本机少留重物**：确认实验记录与源码 `blobs/` 已入库对账（`unparsed_errors = 0`）并同步至 `err0r4eve3/karsi-dataset` 后，立即清理本机 `scratch/` 下的权重缓存、二进制构建包、`.venv`/`node_modules`、第三方克隆代码树与已入库的原始 `.db`/`.tar.gz` 快照，本机仅保留代码、轻量报告与当前活跃工作态。
 
 ## 交付与沟通
 - 在本仓库通过全部验证与 `leak-check` 后，本地 `git commit` 并直接 `git push origin main`（强推或改写历史除外）。

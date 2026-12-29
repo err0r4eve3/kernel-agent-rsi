@@ -1014,8 +1014,8 @@ fn formal_occupancy_spec(arch: &ArchSpec, t: u64, r: u64, s: u64) -> u64 {
         let alloc_r = r.div_ceil(g).saturating_mul(g);
         best = best.min(max_r / t.saturating_mul(alloc_r));
     }
-    if s > 0 {
-        best = best.min(max_s / s);
+    if let Some(by_shared_mem) = max_s.checked_div(s) {
+        best = best.min(by_shared_mem);
     }
     best
 }

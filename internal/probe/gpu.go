@@ -39,7 +39,25 @@ type GPUTelemetry struct {
 // BenignThrottleMask covers NVML GpuIdle (0x1) and ApplicationsClocksSetting (0x2).
 const BenignThrottleMask uint64 = 0x1 | 0x2
 
+// SwPowerCapMask covers NVML SwPowerCap (0x4): normal TDP power-envelope regulation on loaded GPUs.
+const SwPowerCapMask uint64 = 0x4
+
 var firstIntRe = regexp.MustCompile(`\d+`)
+
+// SwPowerCapOnly reports whether reason sets only SwPowerCap (0x4, optionally with benign idle/app-clock bits)
+// and zero thermal or hardware slowdown bits.
+func SwPowerCapOnly(reason string) bool {
+	low := strings.ToLower(strings.TrimSpace(reason))
+	if !strings.HasPrefix(low, "0x") {
+		return false
+	}
+	bits, err := strconv.ParseUint(low[2:], 16, 64)
+	if err != nil {
+		return false
+	}
+	active := bits &^ BenignThrottleMask
+	return active != 0 && (active&^SwPowerCapMask) == 0
+}
 
 // ThrottleActive reports whether an nvidia-smi throttle-reason value indicates real throttling.
 func ThrottleActive(reason string) bool {
@@ -945,10 +963,12 @@ func (g *GPUProbe) Check(ctx context.Context) Report {
 		}
 		if ThrottleActive(tel.ThrottleReasons) {
 			rep.Metrics["throttle_reasons"] = tel.ThrottleReasons
-			if rep.Status == StatusPass {
-				rep.Status = StatusWarn
+			if !SwPowerCapOnly(tel.ThrottleReasons) {
+				if rep.Status == StatusPass {
+					rep.Status = StatusWarn
+				}
+				rep.Reasons = append(rep.Reasons, fmt.Sprintf("active throttle: %s", tel.ThrottleReasons))
 			}
-			rep.Reasons = append(rep.Reasons, fmt.Sprintf("active throttle: %s", tel.ThrottleReasons))
 		}
 		if g.Config.MaxUtilPct > 0 && tel.UtilPercent > g.Config.MaxUtilPct {
 			rep.Status = StatusFail

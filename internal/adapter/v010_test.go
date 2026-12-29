@@ -131,6 +131,12 @@ func TestThrottleActiveMasksIdleBits(t *testing.T) {
 			t.Errorf("probe.ThrottleActive(%q)=%v want %v", in, got, want)
 		}
 	}
+	if !probe.SwPowerCapOnly("0x0000000000000004") || !probe.SwPowerCapOnly("0x0000000000000005") {
+		t.Errorf("expected pure 0x4/0x5 SwPowerCap to be recognized by SwPowerCapOnly")
+	}
+	if probe.SwPowerCapOnly("0x0000000000000001") || probe.SwPowerCapOnly("0x0000000000000024") {
+		t.Errorf("idle-only or thermal+SwPowerCap must not match SwPowerCapOnly")
+	}
 }
 
 func TestCountPIDLines(t *testing.T) {

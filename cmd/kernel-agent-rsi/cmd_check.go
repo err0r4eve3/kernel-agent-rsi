@@ -75,7 +75,17 @@ func cmdLeakCheck(args []string) error {
 	return nil
 }
 
+func isHelpArg(s string) bool {
+	return s == "-h" || s == "--help" || s == "help"
+}
+
 func cmdLint(args []string) error {
+	for _, a := range args {
+		if isHelpArg(a) {
+			fmt.Println("usage: lint <kernel|memory|ledger|kb|retro> <file-or-dir>")
+			return nil
+		}
+	}
 	if len(args) < 2 {
 		return fmt.Errorf("usage: lint <kernel|memory|ledger|kb|retro> <file-or-dir>")
 	}
@@ -214,6 +224,10 @@ func cmdLint(args []string) error {
 func cmdDiag(args []string) error {
 	if len(args) < 1 {
 		return fmt.Errorf("usage: diag <ptxas|sanitizer|compiler|resource-diff|numerical|ir|ir-diff> [flags]")
+	}
+	if isHelpArg(args[0]) {
+		fmt.Println("usage: diag <ptxas|sanitizer|compiler|resource-diff|numerical|ir|ir-diff> [flags]")
+		return nil
 	}
 	sub := args[0]
 	fs := flag.NewFlagSet("diag "+sub, flag.ExitOnError)

@@ -160,7 +160,7 @@ BUILT_AT=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
 
 KB_COUNT=0
 KB_JSON=""
-for f in $(find "$STAGE/kb" -type f \( -name '*.md' -o -name '*.json' \) ! -name 'index.json' | LC_ALL=C sort); do
+for f in $(find "$STAGE/kb" -type f ! -name '.*' \( -name '*.md' -o -name '*.json' \) ! -name 'index.json' ! -iname 'notice.md' ! -iname 'readme.md' ! -iname 'license.md' ! -iname 'changelog.md' ! -iname 'contributing.md' | LC_ALL=C sort); do
   [ -f "$f" ] || continue
   rel=${f#"$STAGE/kb/"}
   KB_COUNT=$((KB_COUNT + 1))

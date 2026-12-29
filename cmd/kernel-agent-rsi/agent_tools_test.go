@@ -447,7 +447,10 @@ func TestCLIFallbackHooksScopeRatchetRulesAndTrace(t *testing.T) {
 		t.Fatalf("cli kb search did not apply ratchet filter: %s", out)
 	}
 
-	// 2. lint kernel enforces evolved verifier_rules.json from active campaign scope.
+	// 2. lint kernel enforces evolved verifier_rules.json from active campaign scope, and --help prints usage instead of opening "--help".
+	if helpOut, helpErr := runCLI("lint", "kernel", "--help"); helpErr != nil || !strings.Contains(helpOut, "usage: lint") {
+		t.Fatalf("cli lint kernel --help should print usage and exit 0: err=%v out=%s", helpErr, helpOut)
+	}
 	badKernel := f.write("bad.cu", "int main() { /* FORBIDDEN_HACK_TOKEN */ return 0; }\n")
 	lintOut, lintErr := runCLI("lint", "kernel", badKernel)
 	if lintErr == nil || !strings.Contains(lintOut, "ban_custom_hack") {

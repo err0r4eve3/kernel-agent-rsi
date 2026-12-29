@@ -396,6 +396,27 @@ func (d *DB) CreateCampaign(ctx context.Context, c Campaign) error {
 	})
 }
 
+// DeleteUnstartedCampaign removes a freshly reserved campaign row (and any partial setup rows)
+// when StartLedger fails before returning a usable ledger.
+func (d *DB) DeleteUnstartedCampaign(ctx context.Context, id string) error {
+	if id == "" {
+		return nil
+	}
+	return d.WithTx(ctx, func(conn *sql.Conn) error {
+		for _, q := range []string{
+			`DELETE FROM sealed_manifests WHERE campaign_id = ?`,
+			`DELETE FROM campaign_sources WHERE campaign_id = ?`,
+			`DELETE FROM campaign_contracts WHERE campaign_id = ?`,
+			`DELETE FROM campaigns WHERE id = ?`,
+		} {
+			if _, err := conn.ExecContext(ctx, q, id); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
 // EnsureCampaign inserts the campaign if it does not already exist.
 func (d *DB) EnsureCampaign(ctx context.Context, id, name string) error {
 	if id == "" {

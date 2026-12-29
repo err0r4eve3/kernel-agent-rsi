@@ -145,6 +145,7 @@ func cmdScreen(args []string) error {
 		PairedSamples:     pairedSamples,
 		Policy:            policy,
 		ArchSpec:          arch,
+		CaseSpecs:         optCfg.EffectiveCaseSpecs(),
 		EvolvedRules:      rules,
 		Seed:              optCfg.Seed,
 		CaseWeights:       optCfg.CaseWeights,

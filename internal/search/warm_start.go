@@ -55,7 +55,7 @@ func (s *CampaignService) tryWarmStartVerifiedChampion(
 	if o == nil || o.DB == nil || !s.canRunAsyncWorker() {
 		return
 	}
-	if store.IsDisabledPath(o.spec.Optimize.MemoryRoot) {
+	if store.IsDisabledPath(o.spec.Optimize.MemoryRoot) || o.spec.Optimize.KBHoldoutSameTask {
 		return
 	}
 	// Require sufficient budget headroom before spending a warm-start re-measurement.

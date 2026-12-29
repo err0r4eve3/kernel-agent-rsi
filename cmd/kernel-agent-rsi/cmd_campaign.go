@@ -397,19 +397,24 @@ func cmdCampaign(args []string) error {
 				return out, err
 			}
 			if srep, ok := out.(search.CampaignSweepReply); ok && srep.PromotedSubmission != nil {
-				if waited, werr := s.Result(ctx, tools.CampaignResultArgs{Campaign: *id, Submission: srep.PromotedSubmission.ID}); werr == nil {
-					if wrep, wok := waited.(search.SubmissionReply); wok {
-						srep.PromotedSubmission = &wrep
-						srep.Budget = wrep.Budget
-						if wrep.State == store.SubmissionDone {
-							var vr struct {
-								Verdict string `json:"verdict"`
-							}
-							_ = json.Unmarshal(wrep.Result, &vr)
-							srep.NextStep = fmt.Sprintf("Promoted submission %s finished with verdict=%s (no campaign_result call needed).", wrep.ID, vr.Verdict)
-						}
-						return srep, nil
+				waited, werr := s.Result(ctx, tools.CampaignResultArgs{Campaign: *id, Submission: srep.PromotedSubmission.ID})
+				if werr != nil {
+					if perr := printJSON(srep); perr != nil {
+						return nil, fmt.Errorf("wait for promoted submission %s: %w (print sweep reply: %v)", srep.PromotedSubmission.ID, werr, perr)
 					}
+					return nil, fmt.Errorf("wait for promoted submission %s: %w", srep.PromotedSubmission.ID, werr)
+				}
+				if wrep, wok := waited.(search.SubmissionReply); wok {
+					srep.PromotedSubmission = &wrep
+					srep.Budget = wrep.Budget
+					if wrep.State == store.SubmissionDone {
+						var vr struct {
+							Verdict string `json:"verdict"`
+						}
+						_ = json.Unmarshal(wrep.Result, &vr)
+						srep.NextStep = fmt.Sprintf("Promoted submission %s finished with verdict=%s (no campaign_result call needed).", wrep.ID, vr.Verdict)
+					}
+					return srep, nil
 				}
 			}
 			return out, nil

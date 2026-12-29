@@ -198,6 +198,7 @@ func (r *optimizeRun) screenConfig(id, path, family string) funnel.ScreenConfig 
 		Verifier:                r.cfg.Verifier,
 		MemoryStore:             r.cfg.MemoryStore,
 		ArchSpec:                r.cfg.ArchSpec,
+		CaseSpecs:               r.cfg.EffectiveCaseSpecs(),
 		EvolvedRules:            r.evolvedRules,
 		EpisodeID:               r.episodePrefix + id,
 		SubmissionID:            id,

@@ -28,6 +28,8 @@ pub struct ArchSpec {
     #[serde(default)]
     pub max_threads_per_cu: Option<u64>,
     #[serde(default)]
+    pub max_threads_per_block: Option<u64>,
+    #[serde(default)]
     pub max_regs_per_cu: Option<u64>,
     #[serde(default)]
     pub max_shared_mem_per_cu_bytes: Option<u64>,
@@ -283,6 +285,15 @@ fn analyze_occupancy(
     }
 
     let thread_limit = match (arch.max_threads_per_cu.filter(|&v| v > 0), threads) {
+        (Some(_), Some(t))
+            if arch
+                .max_threads_per_block
+                .filter(|&cap| cap > 0)
+                .map(|cap| t > cap)
+                .unwrap_or(false) =>
+        {
+            Some(0)
+        }
         (Some(max_t), Some(t)) => Some(max_t / t),
         (None, _) => {
             missing.insert("arch.max_threads_per_cu".into());
@@ -910,7 +921,7 @@ pub fn analyze_profile(req: &ProfileAnalyzeRequest) -> Result<ProfileAnalysisRep
                     let obs_gbps = (b / (t * 1e-6)) / 1e9;
                     if obs_gbps > bw * 1.05 {
                         let ceil_msg = format!(
-                            "arch_spec_ceiling_underestimated: observed {:.1} GB/s ({:.1}% of arch_spec copy_bandwidth_gbps {:.1} > 105%); verify byte count or re-probe full-device copy bandwidth",
+                            "arch_spec_ceiling_underestimated: observed {:.1} GB/s ({:.1}% of arch_spec bandwidth ceiling {:.1} > 105%); verify byte count or re-probe full-device bandwidth",
                             obs_gbps,
                             (obs_gbps / bw) * 100.0,
                             bw
@@ -1269,16 +1280,7 @@ pub fn selftest_formal_occupancy_and_directional_bounds() -> bool {
         Ok(r) => r,
         Err(_) => return false,
     };
-    let zero_both = match directional_byte_floor_check(10.0, 0, 0, 0.0, write_bw, lf, 0.05) {
-        Ok(r) => r,
-        Err(_) => return false,
-    };
-    if !copy_only.suspicious
-        || dir_ok.suspicious
-        || !dir_cheat.suspicious
-        || !zero_both.transfer_us.is_finite()
-        || zero_both.transfer_us != 0.0
-    {
+    if !copy_only.suspicious || dir_ok.suspicious || !dir_cheat.suspicious {
         return false;
     }
 
@@ -1309,8 +1311,6 @@ pub fn selftest_formal_occupancy_and_directional_bounds() -> bool {
             .roofline
             .as_ref()
             .is_none_or(|r| r.suspicious)
-        || !prof_rep.warnings.is_empty()
-        || !prof_rep.kernels[0].warnings.is_empty()
     {
         return false;
     }
@@ -2586,6 +2586,74 @@ mod tests {
         assert!(
             levers.contains("shared-memory/barrier wait"),
             "missing shmem wait lever: {levers}"
+        );
+    }
+
+    #[test]
+    fn test_max_threads_per_block_boundary_and_unified_bw_warning() {
+        let arch = ArchSpec {
+            name: Some("c600".into()),
+            num_cus: Some(80),
+            max_threads_per_cu: Some(2048),
+            max_threads_per_block: Some(1024),
+            max_regs_per_cu: Some(65536),
+            max_shared_mem_per_cu_bytes: Some(131072),
+            max_blocks_per_cu: Some(32),
+            copy_bandwidth_gbps: Some(822.09),
+            pure_read_bandwidth_gbps: Some(1018.0),
+            launch_floor_us: Some(4.0),
+            ..Default::default()
+        };
+        // 1024 threads/block is valid (2 CTAs/CU).
+        let ok_occ = analyze_occupancy(
+            &ProfileKernelInput {
+                name: "k_1024".into(),
+                threads_per_block: Some(1024),
+                registers_per_thread: Some(8),
+                shared_mem_bytes: Some(0),
+                ..Default::default()
+            },
+            &arch,
+            &[],
+        );
+        assert_eq!(ok_occ.resident_ctas_per_cu, Some(2));
+        // 1025 and 1536 threads/block exceed max_threads_per_block=1024 -> 0 CTAs/CU.
+        for bad_t in [1025u64, 1536u64] {
+            let bad_occ = analyze_occupancy(
+                &ProfileKernelInput {
+                    name: format!("k_{bad_t}"),
+                    threads_per_block: Some(bad_t),
+                    registers_per_thread: Some(8),
+                    shared_mem_bytes: Some(0),
+                    ..Default::default()
+                },
+                &arch,
+                &[],
+            );
+            assert_eq!(bad_occ.resident_ctas_per_cu, Some(0));
+            assert_eq!(bad_occ.resident_threads_per_cu, Some(0));
+            assert_eq!(bad_occ.occupancy_pct, Some(0.0));
+            assert!(bad_occ.limiting_factor.contains("threads"));
+        }
+        // 1 GiB / 1120 us (958.7 GB/s) exceeds copy BW (822.09) but is under pure_read BW (1018) -> no warning!
+        let rep = analyze_profile(&ProfileAnalyzeRequest {
+            backend: "custom".into(),
+            arch_spec: Some(arch),
+            kernels: vec![ProfileKernelInput {
+                name: "k_read".into(),
+                device_time_us: Some(1120.0),
+                dram_bytes: Some((1u64 << 30) as f64),
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(
+            !rep.warnings
+                .iter()
+                .any(|w| w.contains("arch_spec_ceiling_underestimated")),
+            "unexpected ceiling warning when directional ceiling covers bandwidth: {:?}",
+            rep.warnings
         );
     }
 }

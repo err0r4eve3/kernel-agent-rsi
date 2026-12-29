@@ -409,6 +409,7 @@ func copyArchSpec(src *verify.ArchSpec) *verify.ArchSpec {
 	cp.NumCUs = dupU(src.NumCUs)
 	cp.WarpSize = dupU(src.WarpSize)
 	cp.MaxThreadsPerCU = dupU(src.MaxThreadsPerCU)
+	cp.MaxThreadsPerBlock = dupU(src.MaxThreadsPerBlock)
 	cp.MaxRegsPerCU = dupU(src.MaxRegsPerCU)
 	cp.MaxSharedMemPerCUBytes = dupU(src.MaxSharedMemPerCUBytes)
 	cp.MaxSharedMemPerWorkgroupBytes = dupU(src.MaxSharedMemPerWorkgroupBytes)
@@ -460,6 +461,9 @@ func syncArchSpecFromMetrics(p *HardwareProfile) {
 			changed = true
 		case "topology.max_threads_per_cu":
 			spec.MaxThreadsPerCU = uint64Ptr(uint64(math.Round(m.Value)))
+			changed = true
+		case "topology.max_threads_per_block":
+			spec.MaxThreadsPerBlock = uint64Ptr(uint64(math.Round(m.Value)))
 			changed = true
 		case "topology.max_regs_per_cu":
 			spec.MaxRegsPerCU = uint64Ptr(uint64(math.Round(m.Value)))
@@ -517,6 +521,9 @@ func (p HardwareProfile) MergeArchSpec(base *verify.ArchSpec) *verify.ArchSpec {
 		}
 		if p.ArchSpec.MaxThreadsPerCU != nil && *p.ArchSpec.MaxThreadsPerCU > 0 {
 			out.MaxThreadsPerCU = uint64Ptr(*p.ArchSpec.MaxThreadsPerCU)
+		}
+		if p.ArchSpec.MaxThreadsPerBlock != nil && *p.ArchSpec.MaxThreadsPerBlock > 0 {
+			out.MaxThreadsPerBlock = uint64Ptr(*p.ArchSpec.MaxThreadsPerBlock)
 		}
 		if p.ArchSpec.MaxRegsPerCU != nil && *p.ArchSpec.MaxRegsPerCU > 0 {
 			out.MaxRegsPerCU = uint64Ptr(*p.ArchSpec.MaxRegsPerCU)

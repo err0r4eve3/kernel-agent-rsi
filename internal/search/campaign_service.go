@@ -445,13 +445,10 @@ func (s *CampaignService) Start(ctx context.Context, a tools.CampaignStartArgs) 
 		a.Campaign = campaignSlug(stem) + "-" + time.Now().Format("20060102-150405")
 	}
 	campDir := filepath.Join(s.Root, a.Campaign)
-	if err := os.MkdirAll(campDir, 0o755); err != nil {
-		return nil, err
-	}
-	// Snapshot shared RSI verifier_rules.json into the campaign directory before sealing so post-campaign
-	// rule evolution on a sibling campaign never mutates a sealed file of an active campaign, while keeping
-	// any explicitly configured external verifier_rules_dir sealed directly against tampering.
+	// Snapshot shared RSI verifier_rules.json in memory only; StartLedger writes snapshots only AFTER
+	// atomically claiming the campaign ID so duplicate starts never clobber an existing campaign's rules.
 	var verifierRulesSHA string
+	var snapshotFiles map[string][]byte
 	if rulesDir, rulesFile := resolveCampaignVerifierRules(s.Root, spec.Optimize.VerifierRulesDir); rulesFile != "" {
 		if rb, rerr := os.ReadFile(rulesFile); rerr == nil {
 			verifierRulesSHA = hashContent(string(rb))
@@ -470,19 +467,20 @@ func (s *CampaignService) Start(ctx context.Context, a tools.CampaignStartArgs) 
 			isSharedRSIRules := strings.TrimSpace(spec.Optimize.VerifierRulesDir) == "" || cleanDir == sharedRSI1 || cleanDir == sharedRSI2
 			if isSharedRSIRules {
 				localRules := filepath.Join(campDir, filepath.Base(rulesFile))
-				if werr := os.WriteFile(localRules, rb, 0o644); werr == nil {
-					absCampDir, _ := filepath.Abs(campDir)
-					absLocalRules, _ := filepath.Abs(localRules)
-					spec.Optimize.VerifierRulesDir = absCampDir
-					cfg.VerifierRulesDir = absCampDir
-					filtered := seal[:0]
-					for _, sf := range seal {
-						if sf != rulesFile {
-							filtered = append(filtered, sf)
+				if absCampDir, aerr1 := filepath.Abs(campDir); aerr1 == nil {
+					if absLocalRules, aerr2 := filepath.Abs(localRules); aerr2 == nil {
+						snapshotFiles = map[string][]byte{absLocalRules: rb}
+						spec.Optimize.VerifierRulesDir = absCampDir
+						cfg.VerifierRulesDir = absCampDir
+						filtered := seal[:0]
+						for _, sf := range seal {
+							if sf != rulesFile {
+								filtered = append(filtered, sf)
+							}
 						}
+						seal = append(filtered, absLocalRules)
+						slices.Sort(seal)
 					}
-					seal = append(filtered, absLocalRules)
-					slices.Sort(seal)
 				}
 			}
 		}
@@ -524,7 +522,7 @@ func (s *CampaignService) Start(ctx context.Context, a tools.CampaignStartArgs) 
 	}
 	l, err := campaign.StartLedger(ctx, db, campaign.StartOptions{
 		ID: a.Campaign, Dir: campDir, BaselinePath: spec.Optimize.ControlPath,
-		ConfigJSON: string(specJSON), SealFiles: seal,
+		ConfigJSON: string(specJSON), SealFiles: seal, SnapshotFiles: snapshotFiles,
 		HarnessVersionID: harnessVersionID, SurfaceHash: surfaceHash, VerifierRulesSHA256: verifierRulesSHA,
 		Budget: campaign.Budget{MaxSubmissions: a.MaxSubmissions, MaxGPUSeconds: a.MaxGPUSeconds, MaxWallSeconds: a.MaxWallSeconds},
 	})
@@ -598,6 +596,7 @@ func (s *CampaignService) ActiveScope(ctx context.Context, campaignID string) (t
 	return tools.CampaignScope{
 		CampaignID:        o.ID,
 		ArchSpec:          cfg.ArchSpec,
+		CaseSpecs:         cfg.EffectiveCaseSpecs(),
 		LintPolicy:        cfg.LintPolicy,
 		EvolvedRules:      rules,
 		ProtectedPatterns: cfg.ProtectedPatterns,

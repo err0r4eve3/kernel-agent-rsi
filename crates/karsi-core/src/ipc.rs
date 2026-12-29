@@ -177,6 +177,36 @@ fn handle_op(op: &str, payload: Value) -> Result<Value, String> {
             let has_dir_bw =
                 inp.pure_read_bandwidth_gbps.is_some() || inp.pure_write_bandwidth_gbps.is_some();
             let res = if has_dir_bytes {
+                let (rb, wb) = match (inp.read_bytes, inp.write_bytes) {
+                    (Some(rb), Some(wb)) => {
+                        if inp.required_bytes > 0 && rb.saturating_add(wb) != inp.required_bytes {
+                            return Err(format!(
+                                "read_bytes ({rb}) + write_bytes ({wb}) != required_bytes ({})",
+                                inp.required_bytes
+                            ));
+                        }
+                        (rb, wb)
+                    }
+                    (Some(rb), None) => {
+                        if inp.required_bytes > 0 && rb != inp.required_bytes {
+                            return Err(format!(
+                                "partial read_bytes ({rb}) provided without write_bytes while required_bytes={} (supply both read_bytes and write_bytes or match required_bytes)",
+                                inp.required_bytes
+                            ));
+                        }
+                        (rb, 0)
+                    }
+                    (None, Some(wb)) => {
+                        if inp.required_bytes > 0 && wb != inp.required_bytes {
+                            return Err(format!(
+                                "partial write_bytes ({wb}) provided without read_bytes while required_bytes={} (supply both read_bytes and write_bytes or match required_bytes)",
+                                inp.required_bytes
+                            ));
+                        }
+                        (0, wb)
+                    }
+                    (None, None) => unreachable!(),
+                };
                 let r_bw = inp
                     .pure_read_bandwidth_gbps
                     .filter(|v| v.is_finite() && *v > 0.0)
@@ -187,8 +217,8 @@ fn handle_op(op: &str, payload: Value) -> Result<Value, String> {
                     .unwrap_or(inp.copy_bandwidth_gbps);
                 crate::oracle::directional_byte_floor_check(
                     inp.measured_us,
-                    inp.read_bytes.unwrap_or(0),
-                    inp.write_bytes.unwrap_or(0),
+                    rb,
+                    wb,
                     r_bw,
                     w_bw,
                     inp.launch_floor_us,
@@ -249,6 +279,36 @@ fn handle_op(op: &str, payload: Value) -> Result<Value, String> {
             let has_dir_bw =
                 inp.pure_read_bandwidth_gbps.is_some() || inp.pure_write_bandwidth_gbps.is_some();
             let res = if has_dir_bytes {
+                let (rb, wb) = match (inp.read_bytes, inp.write_bytes) {
+                    (Some(rb), Some(wb)) => {
+                        if inp.bytes > 0.0 && (rb + wb - inp.bytes).abs() > 1.0 {
+                            return Err(format!(
+                                "read_bytes ({rb}) + write_bytes ({wb}) != bytes ({})",
+                                inp.bytes
+                            ));
+                        }
+                        (rb, wb)
+                    }
+                    (Some(rb), None) => {
+                        if inp.bytes > 0.0 && (rb - inp.bytes).abs() > 1.0 {
+                            return Err(format!(
+                                "partial read_bytes ({rb}) provided without write_bytes while bytes={} (supply both read_bytes and write_bytes or match bytes)",
+                                inp.bytes
+                            ));
+                        }
+                        (rb, 0.0)
+                    }
+                    (None, Some(wb)) => {
+                        if inp.bytes > 0.0 && (wb - inp.bytes).abs() > 1.0 {
+                            return Err(format!(
+                                "partial write_bytes ({wb}) provided without read_bytes while bytes={} (supply both read_bytes and write_bytes or match bytes)",
+                                inp.bytes
+                            ));
+                        }
+                        (0.0, wb)
+                    }
+                    (None, None) => unreachable!(),
+                };
                 let r_bw = inp
                     .pure_read_bandwidth_gbps
                     .filter(|v| v.is_finite() && *v > 0.0)
@@ -260,8 +320,8 @@ fn handle_op(op: &str, payload: Value) -> Result<Value, String> {
                 crate::oracle::directional_roofline_check(
                     inp.measured_us,
                     inp.flops,
-                    inp.read_bytes.unwrap_or(0.0),
-                    inp.write_bytes.unwrap_or(0.0),
+                    rb,
+                    wb,
                     inp.peak_gflops,
                     r_bw,
                     w_bw,

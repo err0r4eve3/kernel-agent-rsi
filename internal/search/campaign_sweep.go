@@ -207,20 +207,28 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 		// only to avoid blocking Finish() on background worker polling.
 		waitBudget = MaxToolWait
 	}
-	sweepDeadline := time.Now().Add(waitBudget)
+	var sweepLockWaitMs atomic.Int64
+	sweepCtx := proc.WithLockWaitTracker(ctx, &sweepLockWaitMs)
+	sweepStart := time.Now()
+	effectiveSweepDeadline := func() time.Time {
+		return sweepStart.Add(waitBudget + time.Duration(proc.CurrentLockWaitMillis(sweepCtx))*time.Millisecond)
+	}
 	gpuOrWallExhausted := func() bool {
 		if internalPreFinish || (o.contract.MaxGPUMillis == nil && o.contract.MaxWallMillis == nil) {
 			return false
 		}
+		curWaitMs := proc.CurrentLockWaitMillis(sweepCtx)
 		if b, berr := o.budget(ctx); berr == nil {
+			netWallSec := max(int64(0), b.WallSecondsUsed-curWaitMs/1000)
 			if (b.MaxGPUSeconds != nil && b.GPUSecondsUsed >= *b.MaxGPUSeconds) ||
-				(b.MaxWallSeconds != nil && b.WallSecondsUsed >= *b.MaxWallSeconds) {
+				(b.MaxWallSeconds != nil && netWallSec >= *b.MaxWallSeconds) {
 				return true
 			}
 			// Check exact millisecond limits directly so sub-second caps are enforced.
 			if u, uerr := o.DB.GetCampaignUsage(ctx, o.ID); uerr == nil {
+				netWallMs := max(int64(0), u.WallMillis-curWaitMs)
 				if (o.contract.MaxGPUMillis != nil && u.GPUMillis >= *o.contract.MaxGPUMillis) ||
-					(o.contract.MaxWallMillis != nil && u.WallMillis >= *o.contract.MaxWallMillis) {
+					(o.contract.MaxWallMillis != nil && netWallMs >= *o.contract.MaxWallMillis) {
 					return true
 				}
 			}
@@ -228,7 +236,8 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 		return false
 	}
 	budgetReached := func() bool {
-		if time.Now().After(sweepDeadline) {
+		netElapsed := time.Since(sweepStart) - time.Duration(proc.CurrentLockWaitMillis(sweepCtx))*time.Millisecond
+		if netElapsed > waitBudget {
 			reply.TimedOutPartial = true
 			return true
 		}
@@ -257,7 +266,8 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 		tr.SourcePath = p
 		callCtx := lctx
 		var cancelTrial context.CancelFunc
-		if time.Now().After(sweepDeadline) {
+		effDeadline := effectiveSweepDeadline()
+		if time.Now().After(effDeadline) {
 			reply.TimedOutPartial = true
 			tr.Reason = "sweep wait_seconds budget reached"
 			return tr, nil, "", false
@@ -267,7 +277,7 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 			tr.Reason = "GPU or wall-clock budget exhausted during sweep"
 			return tr, nil, "", false
 		}
-		trialDeadline := sweepDeadline
+		trialDeadline := effDeadline
 		trialCap := time.Duration(0)
 		if id != "seed" {
 			trialCap = 25 * time.Second
@@ -287,7 +297,7 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 		}
 		if merr != nil {
 			if errors.Is(merr, context.DeadlineExceeded) || errors.Is(callCtx.Err(), context.DeadlineExceeded) {
-				if !time.Now().Before(sweepDeadline) {
+				if !time.Now().Before(effectiveSweepDeadline()) {
 					reply.TimedOutPartial = true
 					tr.Reason = "sweep wait_seconds budget reached during trial evaluation"
 				} else if trialCap > 0 {
@@ -393,8 +403,7 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 		}
 	}
 
-	var sweepLockWaitMs atomic.Int64
-	err = r.withDevice(proc.WithLockWaitTracker(ctx, &sweepLockWaitMs), func(lctx context.Context) error {
+	err = r.withDevice(sweepCtx, func(lctx context.Context) error {
 		meterSeq := 0
 		lctx = withSweepGPUMeter(lctx, func(elapsed time.Duration) {
 			if o.DB == nil {
@@ -421,7 +430,11 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 		// (never override cached paired-T2 baselines in synthesize mode!).
 		if mode != "synthesize" && !budgetReached() {
 			if prefRoute, hasPref := r.preferredMeasureRoute(); hasPref {
-				preCtx, cancelPre := context.WithDeadline(lctx, sweepDeadline)
+				rem := waitBudget - (time.Since(sweepStart) - time.Duration(proc.CurrentLockWaitMillis(sweepCtx))*time.Millisecond)
+				if rem < time.Second {
+					rem = time.Second
+				}
+				preCtx, cancelPre := context.WithTimeout(lctx, rem)
 				rootBase = r.baselineFor(preCtx, prefRoute, cases)
 				if parentID != "root" && len(rootBase) > 0 && !budgetReached() {
 					_, parentBase = r.parentBaselineFor(preCtx, prefRoute, parentID, parentSrc, cases)
@@ -966,7 +979,7 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 		}
 		var waitPtr *int
 		if a.WaitSeconds != nil && *a.WaitSeconds > 0 {
-			scoreWaitSec := max(30, int(time.Until(sweepDeadline)/time.Second))
+			scoreWaitSec := max(30, int(time.Until(effectiveSweepDeadline())/time.Second))
 			if capSec := int(s.wait(nil) / time.Second); capSec > 0 && scoreWaitSec > capSec {
 				scoreWaitSec = capSec
 			}

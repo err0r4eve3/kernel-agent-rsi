@@ -85,14 +85,19 @@ func (o *openCampaign) markTooLate(out *SubmissionReply, b scoreReserve) {
 	out.hints = tools.ClampHints(kept)
 }
 
-// hasScoreFor says that a score of this source is already running or judged, so asking for it starts nothing.
-func (o *openCampaign) hasScoreFor(ctx context.Context, sha string) bool {
+// hasScoreForRequest says that a score with the exact same ledger dedup key is already running or
+// judged, so asking for it reuses the existing submission instead of starting a new one.
+func (o *openCampaign) hasScoreForRequest(ctx context.Context, sha, parentSHA string, cases []int, gateSig string) bool {
+	wantKey, _, err := campaign.SubmissionDedupKey(campaign.PurposeScore, sha, parentSHA, cases, gateSig)
+	if err != nil {
+		return false
+	}
 	subs, err := o.DB.ListSubmissions(ctx, o.ID, "")
 	if err != nil {
 		return false
 	}
 	for _, s := range subs {
-		if s.Purpose == campaign.PurposeScore && s.SourceSHA256 == sha && (!s.Terminal() || s.State == store.SubmissionDone && !s.Retryable) {
+		if s.Purpose == campaign.PurposeScore && s.DedupKey == wantKey && (!s.Terminal() || s.State == store.SubmissionDone && !s.Retryable) {
 			return true
 		}
 	}

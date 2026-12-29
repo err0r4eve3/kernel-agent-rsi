@@ -8,9 +8,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -704,6 +706,7 @@ type ArchSpec struct {
 	NumCUs                        *uint64  `json:"num_cus,omitempty"`
 	WarpSize                      *uint64  `json:"warp_size,omitempty"`
 	MaxThreadsPerCU               *uint64  `json:"max_threads_per_cu,omitempty"`
+	MaxThreadsPerBlock            *uint64  `json:"max_threads_per_block,omitempty"`
 	MaxRegsPerCU                  *uint64  `json:"max_regs_per_cu,omitempty"`
 	MaxSharedMemPerCUBytes        *uint64  `json:"max_shared_mem_per_cu_bytes,omitempty"`
 	MaxSharedMemPerWorkgroupBytes *uint64  `json:"max_shared_mem_per_workgroup_bytes,omitempty"`
@@ -1015,6 +1018,129 @@ type AttentionWorkloadSpec struct {
 	GatherAmplification *float64 `json:"gather_amplification,omitempty"`
 	GridCTAs            *uint64  `json:"grid_ctas,omitempty"`
 	ResidentCTAsPerCU   *uint64  `json:"resident_ctas_per_cu,omitempty"`
+}
+
+// CasePhysicsSpec supplies theoretical hardware/workload bounds per case so T2 verdicts
+// are automatically cross-checked against ByteFloor and Roofline.
+type CasePhysicsSpec struct {
+	Flops              float64 `json:"flops,omitempty"`
+	Bytes              float64 `json:"bytes,omitempty"`
+	ReadBytes          float64 `json:"read_bytes,omitempty"`
+	WriteBytes         float64 `json:"write_bytes,omitempty"`
+	PeakGflops         float64 `json:"peak_gflops,omitempty"`
+	BandwidthGbps      float64 `json:"bandwidth_gbps,omitempty"`
+	ReadBandwidthGbps  float64 `json:"read_bandwidth_gbps,omitempty"`
+	WriteBandwidthGbps float64 `json:"write_bandwidth_gbps,omitempty"`
+	LaunchUs           float64 `json:"launch_us,omitempty"`
+	Tolerance          float64 `json:"tolerance,omitempty"`
+}
+
+// PhysicsSpecFromAttentionWorkload mirrors crates/karsi-core/src/oracle.rs:attention_roofline
+// to derive minimum directional HBM bytes and FLOPs for T2 physics checks.
+func PhysicsSpecFromAttentionWorkload(spec AttentionWorkloadSpec) (CasePhysicsSpec, bool) {
+	if spec.Batch == 0 || spec.NumHeadsQ == 0 || spec.NumHeadsKV == 0 ||
+		spec.SeqQ == 0 || spec.SeqKV == 0 || spec.HeadDimQK == 0 ||
+		spec.HeadDimV == 0 || spec.DtypeBytes == 0 {
+		return CasePhysicsSpec{}, false
+	}
+	op := strings.ToLower(strings.TrimSpace(spec.OpType))
+	var effKV float64
+	switch op {
+	case "sparse_attn":
+		if spec.TopK != nil {
+			k := *spec.TopK
+			if k > spec.SeqKV {
+				k = spec.SeqKV
+			}
+			if k < 1 {
+				k = 1
+			}
+			effKV = float64(k)
+		} else if spec.Causal && spec.SeqQ > 1 {
+			effKV = max(1.0, float64(spec.SeqKV)*0.5)
+		} else {
+			effKV = float64(spec.SeqKV)
+		}
+	case "flash_mla", "flash_attn":
+		if spec.Causal && spec.SeqQ > 1 {
+			effKV = max(1.0, float64(spec.SeqKV)*0.5)
+		} else {
+			effKV = float64(spec.SeqKV)
+		}
+	default:
+		return CasePhysicsSpec{}, false
+	}
+	b := float64(spec.Batch)
+	hq := float64(spec.NumHeadsQ)
+	hkv := float64(spec.NumHeadsKV)
+	sq := float64(spec.SeqQ)
+	dqk := float64(spec.HeadDimQK)
+	dv := float64(spec.HeadDimV)
+	db := float64(spec.DtypeBytes)
+	kvDBVal := spec.DtypeBytes
+	if spec.KVDtypeBytes != nil && *spec.KVDtypeBytes > 0 {
+		kvDBVal = *spec.KVDtypeBytes
+	}
+	kvDB := float64(kvDBVal)
+
+	flops := 2.0 * b * hq * sq * effKV * (dqk + dv)
+	qBytes := b * hq * sq * dqk * db
+	oBytes := b * hq * sq * dv * db
+	gatherAmp := 1.0
+	if spec.GatherAmplification != nil && !math.IsNaN(*spec.GatherAmplification) && !math.IsInf(*spec.GatherAmplification, 0) && *spec.GatherAmplification >= 1.0 {
+		gatherAmp = *spec.GatherAmplification
+	}
+	splits := uint64(1)
+	if spec.NumSplits != nil && *spec.NumSplits > 1 {
+		splits = *spec.NumSplits
+	}
+	splitOverhead := 0.0
+	if splits > 1 {
+		splitOverhead = 2.0 * b * hq * sq * float64(splits) * (dv*4.0 + 4.0)
+	}
+	var mlaKVBytes float64
+	if spec.HeadDimRoPE != nil {
+		dRoPE := *spec.HeadDimRoPE
+		if dRoPE > spec.HeadDimQK {
+			dRoPE = spec.HeadDimQK
+		}
+		dNope := float64(spec.HeadDimQK - dRoPE)
+		ropeDBVal := spec.DtypeBytes
+		if spec.RoPEDtypeBytes != nil && *spec.RoPEDtypeBytes > 0 {
+			ropeDBVal = *spec.RoPEDtypeBytes
+		}
+		scaleBytes := 0.0
+		if kvDBVal == 1 {
+			scaleBytes = math.Ceil(dNope/128.0) * 4.0
+		}
+		mlaKVBytes = b * effKV * (dNope*kvDB + float64(dRoPE)*float64(ropeDBVal) + scaleBytes)
+	} else {
+		mlaKVBytes = b * effKV * dqk * kvDB
+	}
+	splitHalf := 0.5 * splitOverhead
+	var readHBM, writeHBM float64
+	switch op {
+	case "flash_mla":
+		readHBM = qBytes + mlaKVBytes + splitHalf
+		writeHBM = oBytes + splitHalf
+	case "flash_attn":
+		readHBM = qBytes + (b * hkv * effKV * (dqk + dv) * kvDB) + splitHalf
+		writeHBM = oBytes + splitHalf
+	case "sparse_attn":
+		readHBM = qBytes + (b * hkv * effKV * (dqk + dv) * kvDB * gatherAmp) + (4.0 * b * sq * effKV) + splitHalf
+		writeHBM = oBytes + splitHalf
+	}
+	tol := 0.05
+	if spec.Tolerance != nil && !math.IsNaN(*spec.Tolerance) && !math.IsInf(*spec.Tolerance, 0) && *spec.Tolerance > 0 && *spec.Tolerance < 1.0 {
+		tol = *spec.Tolerance
+	}
+	return CasePhysicsSpec{
+		Flops:      flops,
+		Bytes:      readHBM + writeHBM,
+		ReadBytes:  readHBM,
+		WriteBytes: writeHBM,
+		Tolerance:  tol,
+	}, true
 }
 
 type AttentionRooflineReport struct {

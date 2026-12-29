@@ -10,20 +10,8 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
-// CasePhysicsSpec supplies optional theoretical hardware/workload bounds per case
-// so T2 verdicts are automatically cross-checked against ByteFloor and Roofline.
-type CasePhysicsSpec struct {
-	Flops              float64 `json:"flops,omitempty"`
-	Bytes              float64 `json:"bytes,omitempty"`
-	ReadBytes          float64 `json:"read_bytes,omitempty"`
-	WriteBytes         float64 `json:"write_bytes,omitempty"`
-	PeakGflops         float64 `json:"peak_gflops,omitempty"`
-	BandwidthGbps      float64 `json:"bandwidth_gbps,omitempty"`
-	ReadBandwidthGbps  float64 `json:"read_bandwidth_gbps,omitempty"`
-	WriteBandwidthGbps float64 `json:"write_bandwidth_gbps,omitempty"`
-	LaunchUs           float64 `json:"launch_us,omitempty"`
-	Tolerance          float64 `json:"tolerance,omitempty"`
-}
+// CasePhysicsSpec aliases verify.CasePhysicsSpec so L0/L1/L3/L4 share one physics contract type.
+type CasePhysicsSpec = verify.CasePhysicsSpec
 
 type ScreenConfig struct {
 	// Ctx cancels the screen and every process it started; nil means context.Background().

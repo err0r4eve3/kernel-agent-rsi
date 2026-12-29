@@ -1,6 +1,7 @@
 package search
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -640,6 +641,8 @@ type submitInternalOpts struct {
 	quotaExempt        bool
 	exemptReason       string
 	constituentParents []store.ConstituentParent
+	workspacePath      string
+	expectedSourceSHA  string
 }
 
 // Submit queues one source file from an external caller (never quota-exempt).
@@ -762,7 +765,7 @@ func (s *CampaignService) submitWithOpts(ctx context.Context, a tools.CampaignSu
 	hasUserFriction := strings.TrimSpace(a.Friction) != ""
 	wantsProfile := a.Profile || len(a.ProfileCases) > 0 || strings.TrimSpace(a.ProfilerBackend) != ""
 	if wantsProfile && !a.AutoPromote && !internalQuotaExempt {
-		if candBytes, rerr := os.ReadFile(a.Path); rerr == nil && len(candBytes) > 0 {
+		if candBytes, rerr := os.ReadFile(submitPath); rerr == nil && len(candBytes) > 0 {
 			candSHA := hashContent(string(candBytes))
 			if subs, serr := o.DB.ListSubmissions(ctx, o.ID, store.SubmissionDone); serr == nil {
 				for idx := len(subs) - 1; idx >= 0; idx-- {
@@ -779,7 +782,7 @@ func (s *CampaignService) submitWithOpts(ctx context.Context, a tools.CampaignSu
 						out.Created = &created
 						out.FusedEdits = fusedCount
 						s.captureHotspotIfNeeded(ctx, o, prev, true, a.ProfileCases, a.ProfilerBackend, &out)
-						s.finalizeSubmissionReply(ctx, o, prev, a.Path, &out)
+						s.finalizeSubmissionReply(ctx, o, prev, submitPath, &out)
 						return out, err
 					}
 					break
@@ -799,6 +802,9 @@ func (s *CampaignService) submitWithOpts(ctx context.Context, a tools.CampaignSu
 	var candSHA string
 	if candBytes, rerr := os.ReadFile(submitPath); rerr == nil {
 		candSHA = hashContent(string(candBytes))
+	}
+	if iopts.expectedSourceSHA != "" && candSHA != iopts.expectedSourceSHA {
+		return nil, fmt.Errorf("auto-promote source SHA mismatch: got %s, want %s", candSHA, iopts.expectedSourceSHA)
 	}
 	contextRefs, cerr := contextRefsForSubmission(ctx, o.Dir, s.WorkerID, candSHA, a.EvidenceRefs)
 	if cerr != nil {
@@ -826,7 +832,7 @@ func (s *CampaignService) submitWithOpts(ctx context.Context, a tools.CampaignSu
 		if err != nil {
 			return nil, err
 		}
-		if reserve.tooLate() && !o.hasScoreFor(ctx, candSHA) {
+		if reserve.tooLate() && !o.hasScoreForRequest(ctx, candSHA, parentSHA, a.Cases, gateSig) {
 			return nil, fmt.Errorf("%w: %s", store.ErrBudgetExhausted, o.tooLateStep(reserve))
 		}
 	}
@@ -867,8 +873,9 @@ func (s *CampaignService) submitWithOpts(ctx context.Context, a tools.CampaignSu
 	if err != nil {
 		return nil, err
 	}
+	wsPath := cmp.Or(iopts.workspacePath, a.Path)
 	if a.Purpose != campaign.PurposeAblate || created {
-		registerSubmissionIntent(o.Dir, s.WorkerID, a.Path, sub, created)
+		registerSubmissionIntent(o.Dir, s.WorkerID, wsPath, sub, created)
 	}
 	if !sub.Terminal() {
 		var waitDur time.Duration
@@ -892,6 +899,8 @@ func (s *CampaignService) submitWithOpts(ctx context.Context, a tools.CampaignSu
 		// Persist tentative quick attribution BEFORE promoting so asynchronous/timed-out score runs never drop it.
 		s.settleSubmissionAttribution(ctx, o, sub)
 		scoreArgs := a
+		scoreArgs.Path = o.SourcePath(sub.SourceSHA256, sub.SourceExt)
+		scoreArgs.Parent = parentID
 		scoreArgs.Purpose = campaign.PurposeScore
 		scoreArgs.Cases = nil
 		scoreArgs.AutoPromote = false
@@ -901,7 +910,10 @@ func (s *CampaignService) submitWithOpts(ctx context.Context, a tools.CampaignSu
 			maxSec := int(s.wait(nil) / time.Second)
 			scoreArgs.WaitSeconds = &maxSec
 		}
-		if promoted, perr := s.submitWithOpts(ctx, scoreArgs, submitInternalOpts{}); perr == nil {
+		if promoted, perr := s.submitWithOpts(ctx, scoreArgs, submitInternalOpts{
+			workspacePath:     wsPath,
+			expectedSourceSHA: sub.SourceSHA256,
+		}); perr == nil {
 			if prep, ok := promoted.(SubmissionReply); ok {
 				prep.AutoPromotedFrom = sub.ID
 				prep.FusedEdits = fusedCount
@@ -938,7 +950,7 @@ func (s *CampaignService) submitWithOpts(ctx context.Context, a tools.CampaignSu
 			}
 		}
 	}
-	s.finalizeSubmissionReply(ctx, o, sub, a.Path, &out)
+	s.finalizeSubmissionReply(ctx, o, sub, wsPath, &out)
 	return out, err
 }
 

@@ -45,8 +45,9 @@ type StartOptions struct {
 	ID                  string
 	Dir                 string // campaign directory: source copies and the worker queue
 	BaselinePath        string
-	ConfigJSON          string   // locked evaluation settings; workers read them back from the ledger
-	SealFiles           []string // absolute paths of the adapter, harness and checker files
+	ConfigJSON          string            // locked evaluation settings; workers read them back from the ledger
+	SealFiles           []string          // absolute paths of the adapter, harness and checker files
+	SnapshotFiles       map[string][]byte // files written into Dir only after campaign ID reservation succeeds
 	HarnessVersionID    string
 	SurfaceHash         string
 	VerifierRulesSHA256 string
@@ -88,30 +89,62 @@ func StartLedger(ctx context.Context, db *store.DB, o StartOptions) (*Ledger, er
 	if err != nil {
 		return nil, err
 	}
+	if _, err := os.Stat(o.BaselinePath); err != nil {
+		return nil, fmt.Errorf("store baseline: %w", err)
+	}
+	for _, f := range o.SealFiles {
+		if !filepath.IsAbs(f) {
+			return nil, fmt.Errorf("sealed file %q must be an absolute path", f)
+		}
+	}
+	for p := range o.SnapshotFiles {
+		if !filepath.IsAbs(p) {
+			return nil, fmt.Errorf("snapshot file %q must be an absolute path", p)
+		}
+	}
+	// Atomically claim the campaign ID BEFORE creating directories or writing snapshots so a duplicate
+	// StartLedger call can never clobber an active campaign's sealed files.
+	if err := db.CreateCampaign(ctx, store.Campaign{ID: o.ID, State: "active"}); err != nil {
+		return nil, fmt.Errorf("create campaign %q (does it already exist?): %w", o.ID, err)
+	}
+	rollback := func() {
+		_ = db.DeleteUnstartedCampaign(context.WithoutCancel(ctx), o.ID)
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		rollback()
+		return nil, err
+	}
+	for p, content := range o.SnapshotFiles {
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			rollback()
+			return nil, fmt.Errorf("create snapshot dir %s: %w", filepath.Dir(p), err)
+		}
+		if err := proc.WriteFileAtomic(p, content, 0o644); err != nil {
+			rollback()
+			return nil, fmt.Errorf("write snapshot %s: %w", p, err)
+		}
+	}
 	l := &Ledger{DB: db, ID: o.ID, Dir: dir}
 	sha, ext, err := l.putSource(o.BaselinePath)
 	if err != nil {
+		rollback()
 		return nil, fmt.Errorf("store baseline: %w", err)
 	}
 	sealed := append(slices.Clone(o.SealFiles), l.SourcePath(sha, ext))
 	rels := make([]string, 0, len(sealed))
 	for _, f := range sealed {
-		if !filepath.IsAbs(f) {
-			return nil, fmt.Errorf("sealed file %q must be an absolute path", f)
-		}
 		rels = append(rels, strings.TrimPrefix(filepath.Clean(f), "/"))
-	}
-	if err := db.CreateCampaign(ctx, store.Campaign{ID: o.ID, State: "active"}); err != nil {
-		return nil, fmt.Errorf("create campaign %q (does it already exist?): %w", o.ID, err)
 	}
 	if b, rerr := os.ReadFile(l.SourcePath(sha, ext)); rerr == nil {
 		if merr := db.PutCampaignSource(ctx, store.CampaignSource{
 			CampaignID: o.ID, SHA256: sha, Ext: ext, Role: "baseline", Content: string(b),
 		}); merr != nil {
+			rollback()
 			return nil, fmt.Errorf("mirror baseline source: %w", merr)
 		}
 	}
 	if _, err := db.RecordSealedManifest(ctx, o.ID, "/", rels); err != nil {
+		rollback()
 		return nil, err
 	}
 	// The contract row makes the campaign usable, so it is written last.
@@ -120,6 +153,7 @@ func StartLedger(ctx context.Context, db *store.DB, o StartOptions) (*Ledger, er
 		HarnessVersionID: o.HarnessVersionID, SurfaceHash: o.SurfaceHash, VerifierRulesSHA256: o.VerifierRulesSHA256,
 		MaxSubmissions: o.Budget.MaxSubmissions, MaxGPUMillis: millis(o.Budget.MaxGPUSeconds), MaxWallMillis: millis(o.Budget.MaxWallSeconds),
 	}); err != nil {
+		rollback()
 		return nil, err
 	}
 	return l, nil
@@ -621,13 +655,13 @@ func (l *Ledger) evalOne(ctx context.Context, c store.CampaignContract, s store.
 	if err != nil {
 		return Evaluation{}, err
 	}
-	runCtx := ctx
 	var lockWaitMs atomic.Int64
+	runCtx := proc.WithLockWaitTracker(ctx, &lockWaitMs)
 	var budgetTimedOut atomic.Bool
 	var stopWatchdog func()
 	if bounded {
 		var cancel context.CancelFunc
-		runCtx, cancel = context.WithCancel(ctx)
+		runCtx, cancel = context.WithCancel(runCtx)
 		watchDone := runCtx.Done()
 		done := make(chan struct{})
 		go func() {
@@ -641,7 +675,9 @@ func (l *Ledger) evalOne(ctx context.Context, c store.CampaignContract, s store.
 				case <-watchDone:
 					return
 				case <-timer.C:
-					netMs := time.Since(startWatch).Milliseconds() - lockWaitMs.Load()
+					// Read completed + currently active GPU lock waits so waiting on the lock never consumes
+					// the submission's deadline budget.
+					netMs := time.Since(startWatch).Milliseconds() - proc.CurrentLockWaitMillis(runCtx)
 					if netMs >= limitMs {
 						budgetTimedOut.Store(true)
 						cancel()
@@ -660,7 +696,6 @@ func (l *Ledger) evalOne(ctx context.Context, c store.CampaignContract, s store.
 			<-done
 		}
 	}
-	runCtx = proc.WithLockWaitTracker(runCtx, &lockWaitMs)
 	start := time.Now()
 	out, evalErr := eval(runCtx, s, l.SourcePath(s.SourceSHA256, s.SourceExt))
 	if stopWatchdog != nil {

@@ -13,47 +13,71 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
+// resolvedPhysicsSpecs merges per-case workload specs with ArchSpec ceilings and defaults so
+// checkPhysics, reuse cache keys, and recording fingerprints share the exact same physical inputs.
+func (cfg *ScreenConfig) resolvedPhysicsSpecs() map[int]CasePhysicsSpec {
+	if len(cfg.CaseSpecs) == 0 {
+		return nil
+	}
+	out := make(map[int]CasePhysicsSpec, len(cfg.CaseSpecs))
+	for cid, spec := range cfg.CaseSpecs {
+		r := spec
+		if r.Tolerance <= 0 {
+			r.Tolerance = 0.05
+		}
+		if cfg.ArchSpec != nil {
+			if r.BandwidthGbps <= 0 && cfg.ArchSpec.CopyBandwidthGBPS != nil {
+				r.BandwidthGbps = *cfg.ArchSpec.CopyBandwidthGBPS
+			}
+			if r.ReadBandwidthGbps <= 0 && cfg.ArchSpec.PureReadBandwidthGBPS != nil {
+				r.ReadBandwidthGbps = *cfg.ArchSpec.PureReadBandwidthGBPS
+			}
+			if r.WriteBandwidthGbps <= 0 && cfg.ArchSpec.PureWriteBandwidthGBPS != nil {
+				r.WriteBandwidthGbps = *cfg.ArchSpec.PureWriteBandwidthGBPS
+			}
+			if r.PeakGflops <= 0 && cfg.ArchSpec.PeakGFLOPS != nil {
+				r.PeakGflops = *cfg.ArchSpec.PeakGFLOPS
+			}
+			if r.LaunchUs <= 0 && cfg.ArchSpec.LaunchFloorUs != nil && *cfg.ArchSpec.LaunchFloorUs >= 0 {
+				r.LaunchUs = *cfg.ArchSpec.LaunchFloorUs
+			}
+		}
+		if (r.ReadBytes > 0 || r.WriteBytes > 0) && r.Bytes <= 0 {
+			r.Bytes = r.ReadBytes + r.WriteBytes
+		}
+		out[cid] = r
+	}
+	return out
+}
+
 // checkPhysics cross-checks timed cases that have CaseSpecs against ByteFloor and Roofline.
 // It returns true when any verdict was altered so the caller can recompute aggregate, UQ, and Markdown.
 func (s *screenRun) checkPhysics() bool {
 	cfg, rep := &s.cfg, &s.rep
 	changed := false
-	if len(cfg.CaseSpecs) > 0 {
+	resolved := cfg.resolvedPhysicsSpecs()
+	checkedAny := false
+	failedAny := false
+	if len(resolved) > 0 {
 		for i := range rep.Verdicts {
 			v := rep.Verdicts[i]
 			cid, cerr := strconv.Atoi(fmt.Sprintf("%v", v.Case))
 			if cerr != nil {
 				continue
 			}
-			spec, ok := cfg.CaseSpecs[cid]
+			spec, ok := resolved[cid]
 			if !ok || v.CandidateUs == nil || *v.CandidateUs <= 0 {
 				continue
 			}
 			tol := spec.Tolerance
-			if tol <= 0 {
-				tol = 0.05
-			}
 			readBw := spec.ReadBandwidthGbps
 			writeBw := spec.WriteBandwidthGbps
 			copyBw := spec.BandwidthGbps
-			if cfg.ArchSpec != nil {
-				if copyBw <= 0 && cfg.ArchSpec.CopyBandwidthGBPS != nil {
-					copyBw = *cfg.ArchSpec.CopyBandwidthGBPS
-				}
-				if readBw <= 0 && cfg.ArchSpec.PureReadBandwidthGBPS != nil {
-					readBw = *cfg.ArchSpec.PureReadBandwidthGBPS
-				}
-				if writeBw <= 0 && cfg.ArchSpec.PureWriteBandwidthGBPS != nil {
-					writeBw = *cfg.ArchSpec.PureWriteBandwidthGBPS
-				}
-			}
 			hasDirBytes := spec.ReadBytes > 0 || spec.WriteBytes > 0
 			hasDirBw := readBw > 0 || writeBw > 0
 			totalBytes := spec.Bytes
-			if hasDirBytes && totalBytes <= 0 {
-				totalBytes = spec.ReadBytes + spec.WriteBytes
-			}
 			if totalBytes > 0 && (copyBw > 0 || hasDirBw) {
+				checkedAny = true
 				var bf verify.ByteFloorResult
 				var berr error
 				if hasDirBytes || hasDirBw {
@@ -76,6 +100,7 @@ func (s *screenRun) checkPhysics() bool {
 						rep.Reason = msg
 					}
 					changed = true
+					failedAny = true
 					continue
 				}
 				if rep.ByteFloorReports == nil {
@@ -89,9 +114,11 @@ func (s *screenRun) checkPhysics() bool {
 					rep.Verdicts[i].Reasons = append(rep.Verdicts[i].Reasons, msg)
 					rep.Reason = msg
 					changed = true
+					failedAny = true
 				}
 			}
 			if totalBytes > 0 && (copyBw > 0 || hasDirBw) && spec.PeakGflops > 0 {
+				checkedAny = true
 				var rf verify.RooflineResult
 				var rerr error
 				if hasDirBytes || hasDirBw {
@@ -113,6 +140,7 @@ func (s *screenRun) checkPhysics() bool {
 						rep.Reason = msg
 					}
 					changed = true
+					failedAny = true
 					continue
 				}
 				if rep.RooflineReports == nil {
@@ -128,9 +156,18 @@ func (s *screenRun) checkPhysics() bool {
 						rep.Reason = msg
 					}
 					changed = true
+					failedAny = true
 				}
 			}
 		}
+	}
+	switch {
+	case failedAny:
+		rep.PhysicsCheckStatus = "failed"
+	case checkedAny:
+		rep.PhysicsCheckStatus = "passed"
+	default:
+		rep.PhysicsCheckStatus = "skipped_no_spec"
 	}
 	return changed
 }

@@ -23,6 +23,7 @@ type OptimizeConfig struct {
 	Cases                   []int                          `json:"cases,omitempty"`
 	CaseFeatures            [][]float64                    `json:"case_features,omitempty"`
 	CaseWorkloads           []verify.AttentionWorkloadSpec `json:"case_workloads,omitempty"`
+	CaseSpecs               map[int]verify.CasePhysicsSpec `json:"case_specs,omitempty"`
 	Strategy                Strategy                       `json:"strategy,omitempty"`
 	BeamWidth               int                            `json:"-"`
 	NumIslands              int                            `json:"-"`
@@ -110,6 +111,30 @@ type OptimizeConfig struct {
 type MultiStartConfig struct {
 	Starts     int      `json:"starts,omitempty"`
 	Structures []string `json:"structures,omitempty"`
+}
+
+// EffectiveCaseSpecs merges CaseWorkloads-derived minimum physics bounds with explicit CaseSpecs
+// overrides so every T2 entry point enforces consistent directional ByteFloor and Roofline checks.
+func (c OptimizeConfig) EffectiveCaseSpecs() map[int]verify.CasePhysicsSpec {
+	if len(c.CaseWorkloads) == 0 && len(c.CaseSpecs) == 0 {
+		return nil
+	}
+	out := make(map[int]verify.CasePhysicsSpec, max(len(c.CaseWorkloads), len(c.CaseSpecs)))
+	for i, w := range c.CaseWorkloads {
+		if i >= len(c.Cases) {
+			break
+		}
+		if spec, ok := verify.PhysicsSpecFromAttentionWorkload(w); ok {
+			out[c.Cases[i]] = spec
+		}
+	}
+	for cid, spec := range c.CaseSpecs {
+		out[cid] = spec
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 // DefaultCampaignOptimizeConfig returns the typed default OptimizeConfig used when initializing a campaign.

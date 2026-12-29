@@ -348,7 +348,9 @@ func (s *CampaignService) settleLocked(ctx context.Context, o *openCampaign, sub
 			}
 		case strings.HasPrefix(ref, "ep:"):
 			if epID := strings.TrimSpace(strings.TrimPrefix(ref, "ep:")); epID != "" {
-				memOutcomeKeys = append(memOutcomeKeys, "ep:"+epID)
+				key := "ep:" + epID
+				ratchetUpdates = append(ratchetUpdates, key)
+				memOutcomeKeys = append(memOutcomeKeys, key)
 			}
 		}
 		// kb_idx:, note_idx:, recall:, hw_*, profile: and diag* refs stay in injected_context_json for the audit trail only.

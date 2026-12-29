@@ -516,6 +516,16 @@ class TestOfficialAdapterM2(unittest.TestCase):
         self.assertGreaterEqual(stats["empty_experts"], 16)
         self.assertGreater(stats["imbalance_ratio"], 2.5)
 
+    def test_resident_replay_never_uses_sampled_checksum_shortcut(self):
+        rc = adapter.ResidentCaseCache()
+        self.assertFalse(hasattr(rc, "verified_replays"))
+        src_path = os.path.join(os.path.dirname(__file__), "karsi_official_adapter.py")
+        with open(src_path, encoding="utf-8") as f:
+            src = f.read()
+        self.assertNotIn("replay_fast_sig", src)
+        self.assertNotIn("record_replay_sig", src)
+        self.assertNotIn("verified_replays", src)
+
 
 if __name__ == "__main__":
     unittest.main()

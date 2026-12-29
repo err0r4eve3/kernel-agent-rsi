@@ -29,24 +29,23 @@ pub fn directional_byte_floor_check(
             "measured_us must be finite and positive, got {measured_us}"
         ));
     }
-    if (read_bytes > 0 || write_bytes == 0)
-        && (!read_bandwidth_gbps.is_finite() || read_bandwidth_gbps <= 0.0)
-    {
-        if write_bytes == 0
-            && read_bytes == 0
-            && write_bandwidth_gbps.is_finite()
-            && write_bandwidth_gbps > 0.0
-        {
-            // zero-byte check with valid write bandwidth
-        } else {
-            return Err(format!(
-                "read_bandwidth_gbps must be finite and positive, got {read_bandwidth_gbps}"
-            ));
-        }
+    if read_bytes > 0 && (!read_bandwidth_gbps.is_finite() || read_bandwidth_gbps <= 0.0) {
+        return Err(format!(
+            "read_bandwidth_gbps must be finite and positive when read_bytes > 0, got {read_bandwidth_gbps}"
+        ));
     }
     if write_bytes > 0 && (!write_bandwidth_gbps.is_finite() || write_bandwidth_gbps <= 0.0) {
         return Err(format!(
-            "write_bandwidth_gbps must be finite and positive, got {write_bandwidth_gbps}"
+            "write_bandwidth_gbps must be finite and positive when write_bytes > 0, got {write_bandwidth_gbps}"
+        ));
+    }
+    if read_bytes == 0
+        && write_bytes == 0
+        && !(read_bandwidth_gbps.is_finite() && read_bandwidth_gbps > 0.0)
+        && !(write_bandwidth_gbps.is_finite() && write_bandwidth_gbps > 0.0)
+    {
+        return Err(format!(
+            "at least one of read_bandwidth_gbps ({read_bandwidth_gbps}) or write_bandwidth_gbps ({write_bandwidth_gbps}) must be finite and positive"
         ));
     }
     if !launch_floor_us.is_finite() || launch_floor_us < 0.0 {
@@ -153,12 +152,14 @@ pub fn directional_roofline_check(
     {
         return Err("flops must be >= 0 and total bytes must be > 0".into());
     }
-    if !peak_gflops.is_finite()
-        || peak_gflops <= 0.0
-        || (read_bytes > 0.0 && (!read_bandwidth_gbps.is_finite() || read_bandwidth_gbps <= 0.0))
-        || (write_bytes > 0.0 && (!write_bandwidth_gbps.is_finite() || write_bandwidth_gbps <= 0.0))
-    {
-        return Err("peak_gflops and active directional bandwidth_gbps must be positive".into());
+    if !peak_gflops.is_finite() || peak_gflops <= 0.0 {
+        return Err("peak_gflops must be positive".into());
+    }
+    if read_bytes > 0.0 && (!read_bandwidth_gbps.is_finite() || read_bandwidth_gbps <= 0.0) {
+        return Err("read_bandwidth_gbps must be positive when read_bytes > 0".into());
+    }
+    if write_bytes > 0.0 && (!write_bandwidth_gbps.is_finite() || write_bandwidth_gbps <= 0.0) {
+        return Err("write_bandwidth_gbps must be positive when write_bytes > 0".into());
     }
     if !launch_us.is_finite() || launch_us < 0.0 {
         return Err("launch_us must be finite and >= 0".into());
@@ -2190,5 +2191,30 @@ mod tests {
         assert_eq!(ulp_spacing(0.0, "fp8_e4m3fnuz").unwrap(), 2.0_f64.powi(-10));
         assert_eq!(ulp_spacing(1.0, "fp8_e5m2").unwrap(), 0.25);
         assert_eq!(ulp_spacing(0.0, "fp8_e5m2").unwrap(), 2.0_f64.powi(-16));
+    }
+
+    #[test]
+    fn directional_floor_exempts_zero_traffic_direction_bandwidth() {
+        // Pure read with write_bandwidth_gbps == 0 succeeds and uses read_bandwidth_gbps only.
+        let bf = directional_byte_floor_check(1120.0, 1 << 30, 0, 1018.0, 0.0, 5.0, 0.05).unwrap();
+        assert!(
+            !bf.suspicious,
+            "pure read within read BW should pass: {bf:?}"
+        );
+        // Pure read with read_bandwidth_gbps == 0 still errors.
+        assert!(directional_byte_floor_check(1120.0, 1 << 30, 0, 0.0, 800.0, 5.0, 0.05).is_err());
+        // Directional roofline also exempts write BW when write_bytes == 0.
+        let rf = directional_roofline_check(
+            1120.0,
+            1e6,
+            (1u64 << 30) as f64,
+            0.0,
+            1e5,
+            1018.0,
+            0.0,
+            5.0,
+        )
+        .unwrap();
+        assert!(!rf.suspicious, "pure read roofline should pass: {rf:?}");
     }
 }

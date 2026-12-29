@@ -42,6 +42,7 @@ type ScreenReport struct {
 	VerdictMarkdownPath string                         `json:"verdict_markdown_path,omitempty"`
 	ByteFloorReports    map[int]verify.ByteFloorResult `json:"byte_floor_reports,omitempty"`
 	RooflineReports     map[int]verify.RooflineResult  `json:"roofline_reports,omitempty"`
+	PhysicsCheckStatus  string                         `json:"physics_check_status,omitempty"` // skipped_no_spec | passed | failed
 	PtxasReport         *verify.PtxasReport            `json:"ptxas_report,omitempty"`
 	SanitizerReport     *verify.SanitizerReport        `json:"sanitizer_report,omitempty"`
 	CompilerDiag        *verify.CompilerDiagReport     `json:"compiler_diag,omitempty"`

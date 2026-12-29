@@ -13,12 +13,15 @@ import (
 
 // reusedResult is the T2 outcome of one native binary against one control and protocol.
 type reusedResult struct {
-	ID        string                 `json:"id"`
-	SourceSHA string                 `json:"source_sha256"`
-	Verdicts  []verify.VerdictResult `json:"verdicts"`
-	Aggregate Aggregate              `json:"aggregate"`
-	Passed    bool                   `json:"passed"`
-	Reason    string                 `json:"reason,omitempty"`
+	ID                 string                         `json:"id"`
+	SourceSHA          string                         `json:"source_sha256"`
+	Verdicts           []verify.VerdictResult         `json:"verdicts"`
+	Aggregate          Aggregate                      `json:"aggregate"`
+	Passed             bool                           `json:"passed"`
+	Reason             string                         `json:"reason,omitempty"`
+	PhysicsCheckStatus string                         `json:"physics_check_status,omitempty"`
+	ByteFloorReports   map[int]verify.ByteFloorResult `json:"byte_floor_reports,omitempty"`
+	RooflineReports    map[int]verify.RooflineResult  `json:"roofline_reports,omitempty"`
 }
 
 // reuseKey identifies the binary and everything else that decides a T2 result. It is empty when the
@@ -39,7 +42,7 @@ func (s *screenRun) reuseKey() string {
 	raw, err := json.Marshal([]any{
 		s.ctrlSHA, cfg.Cases, sigs, s.envFP, cfg.Mode, cfg.Seed, cfg.TimingMode, cfg.FlushBytes,
 		cfg.PairedProcs, cfg.PairedSamples, cfg.AdaptiveT2, cfg.PromotionRule, cfg.GuardrailPct,
-		cfg.GuardrailMaxPairs, cfg.VerdictOpts, cfg.CaseWeights, cfg.CaseSpecs,
+		cfg.GuardrailMaxPairs, cfg.VerdictOpts, cfg.CaseWeights, cfg.resolvedPhysicsSpecs(),
 		cfg.ObjectiveMode, cfg.ResidentT2 && cfg.T1Resident != nil,
 	})
 	if err != nil {
@@ -78,6 +81,9 @@ func (s *screenRun) reuseBinary() (bool, error) {
 	rep.Aggregate = &agg
 	rep.Passed = hit.Passed
 	rep.ReusedFrom = hit.ID
+	rep.PhysicsCheckStatus = hit.PhysicsCheckStatus
+	rep.ByteFloorReports = hit.ByteFloorReports
+	rep.RooflineReports = hit.RooflineReports
 	rep.Reason = fmt.Sprintf("same native binary as %s on all %d case(s); its T2 result is reused", hit.ID, len(cfg.Cases))
 	if hit.Reason != "" {
 		rep.Reason += ": " + hit.Reason
@@ -106,7 +112,10 @@ func (s *screenRun) storeResult() {
 		id = "source " + sha[:min(12, len(sha))]
 	}
 	entries := loadReuseCache(cfg.ResultCacheFile)
-	entries[key] = reusedResult{ID: id, SourceSHA: sha, Verdicts: rep.Verdicts, Aggregate: *rep.Aggregate, Passed: rep.Passed, Reason: rep.Reason}
+	entries[key] = reusedResult{
+		ID: id, SourceSHA: sha, Verdicts: rep.Verdicts, Aggregate: *rep.Aggregate, Passed: rep.Passed, Reason: rep.Reason,
+		PhysicsCheckStatus: rep.PhysicsCheckStatus, ByteFloorReports: rep.ByteFloorReports, RooflineReports: rep.RooflineReports,
+	}
 	if b, err := json.Marshal(entries); err == nil {
 		_ = atomicLockedWrite(cfg.ResultCacheFile, b)
 	}

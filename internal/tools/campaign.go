@@ -231,6 +231,7 @@ type CampaignKBScopeProvider interface {
 type CampaignScope struct {
 	CampaignID        string
 	ArchSpec          *verify.ArchSpec
+	CaseSpecs         map[int]verify.CasePhysicsSpec
 	LintPolicy        *verify.PreflightPolicy
 	EvolvedRules      []harness.VerifierRule
 	ProtectedPatterns []string

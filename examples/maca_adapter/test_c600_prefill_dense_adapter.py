@@ -15,6 +15,7 @@ if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
 import c600_prefill_dense_adapter as adp
+from c600_host import strip_eval_secrets
 
 
 def _f32_to_bf16_u16(x: float) -> int:
@@ -40,7 +41,7 @@ class TestC600PrefillDenseAdapter(unittest.TestCase):
         self.assertTrue(adp.check_root_anchor_bf16_drift(root, good)["passed"])
         self.assertFalse(adp.check_root_anchor_bf16_drift(root, bad)["passed"])
 
-        cleaned = adp.strip_eval_secrets({
+        cleaned = strip_eval_secrets({
             "PATH": "/usr/bin",
             "LITELLM_API_KEY": "dummy",
             "OPENAI_SECRET": "dummy",

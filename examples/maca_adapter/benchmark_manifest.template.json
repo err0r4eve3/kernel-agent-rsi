@@ -4,6 +4,7 @@
   "mode": "python_dir",
   "backend": "maca",
   "arch_target": "xcore1500",
+  "judge_sha256": {"kernel.py": "SHA256_OF_REFERENCE_OR_TRACE_FILE"},
   "cold_flush_bytes": 16777216,
   "python_dir": {
     "module_path": "kernel.py",
@@ -19,12 +20,15 @@
     "artifact_glob": "build/*.so",
     "build_cmd": ["python3", "setup.py", "build_ext", "--inplace"],
     "symbol_fn": "forward",
+    "reference_module": "reference.py",
+    "reference_fn": "reference",
     "cases": [
       {"id": 1, "label": "prefill_tile", "args": {"m": 128, "n": 128, "k": 128}}
     ]
   },
   "json_trace": {
     "trace_path": "workloads.json",
+    "module_path": "kernel.py",
     "entry_fn": "run",
     "reference_fn": "reference",
     "case_limit": 0

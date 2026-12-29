@@ -19,7 +19,6 @@ import hashlib
 import importlib.util
 import json
 import os
-import re
 import statistics
 import sys
 import time
@@ -39,13 +38,17 @@ from karsi_py_eval import (  # noqa: E402
     classify_oom_exception as classify_oom_exc,
     detect_overlapping_output_indices,
     exact_median_us,
+    extract_triton_compile_metadata,
     export_lowered_ir_artifacts,
     fast_native_signature,
     flush_l2_readonly,
+    kernel_binaries,
     measure_synchronized_wall_us,
+    normalized_ast,
     power_of_two_fullscale_divisor,
     preload_gpu_steady,
     queue_stream_busy_guard,
+    sha256_file as _sha256_file,
     summarize_routing_skew,
 )
 
@@ -154,107 +157,6 @@ class ResidentCaseCache:
         self.verified.pop((src_sha, case, seed), None)
         data_cache.pop((case, seed), None)
         replay_cache.pop((case, seed + replay_offset), None)
-
-
-def extract_triton_compile_metadata(mod, cache_dir: str = "") -> dict:
-    """Extract max n_regs, n_spills, and shared_bytes from live Triton JIT caches and TRITON_CACHE_DIR."""
-    max_regs = None
-    max_spills = None
-    max_shared = None
-
-    def bump_int(cur, val):
-        if val is None:
-            return cur
-        try:
-            iv = int(val)
-        except Exception:
-            return cur
-        if iv < 0:
-            return cur
-        return iv if cur is None else max(cur, iv)
-
-    # 1. Inspect live Triton JITFunction / CompiledKernel objects in module namespace.
-    if mod is not None:
-        seen_objs = set()
-        stack = list(getattr(mod, "__dict__", {}).values())
-        while stack:
-            obj = stack.pop()
-            oid = id(obj)
-            if oid in seen_objs:
-                continue
-            seen_objs.add(oid)
-            # CompiledKernel direct attributes (e.g. cached in dict/tuple by candidate).
-            if hasattr(obj, "n_regs") and hasattr(obj, "n_spills"):
-                max_regs = bump_int(max_regs, getattr(obj, "n_regs", None))
-                max_spills = bump_int(max_spills, getattr(obj, "n_spills", None))
-                meta = getattr(obj, "metadata", None)
-                if meta is not None:
-                    max_shared = bump_int(max_shared, getattr(meta, "shared", None))
-            # JITFunction device_caches / cache.
-            dev_caches = getattr(obj, "device_caches", None)
-            if isinstance(dev_caches, dict):
-                for entry in dev_caches.values():
-                    cdict = entry[0] if isinstance(entry, tuple) and entry else entry
-                    if isinstance(cdict, dict):
-                        stack.extend(cdict.values())
-            raw_cache = getattr(obj, "cache", None)
-            if isinstance(raw_cache, dict):
-                for v in raw_cache.values():
-                    if isinstance(v, dict):
-                        stack.extend(v.values())
-                    else:
-                        stack.append(v)
-
-    # 2. Fallback / supplement from TRITON_CACHE_DIR JSON, PTX, and AMDGCN artifacts.
-    root = cache_dir or os.environ.get("TRITON_CACHE_DIR", "")
-    if root and os.path.isdir(root):
-        for meta_p in sorted(glob.glob(os.path.join(root, "**", "*.json"), recursive=True)):
-            try:
-                with open(meta_p) as f:
-                    m = json.load(f)
-            except Exception:
-                continue
-            if isinstance(m, dict) and ("shared" in m or "num_warps" in m):
-                if "shared" in m:
-                    max_shared = bump_int(max_shared, m.get("shared"))
-                if "n_regs" in m:
-                    max_regs = bump_int(max_regs, m.get("n_regs"))
-                if "n_spills" in m:
-                    max_spills = bump_int(max_spills, m.get("n_spills"))
-        if max_regs is None:
-            ptx_reg_re = re.compile(r"\.reg\s+\.[A-Za-z0-9_]+\s+%[A-Za-z0-9_]+<(\d+)>")
-            ptx_local_re = re.compile(r"\.local\s+\.align\s+\d+\s+\.b8\s+[A-Za-z0-9_$]+\[(\d+)\]")
-            for ptx_p in sorted(glob.glob(os.path.join(root, "**", "*.ptx"), recursive=True))[:8]:
-                try:
-                    txt = open(ptx_p, errors="ignore").read()
-                except Exception:
-                    continue
-                regs = sum(int(m.group(1)) for m in ptx_reg_re.finditer(txt))
-                if regs > 0:
-                    # Approximate 32-bit register slots when live CompiledKernel wasn't reachable.
-                    max_regs = bump_int(max_regs, min(255, regs))
-                spills = sum(int(m.group(1)) for m in ptx_local_re.finditer(txt))
-                max_spills = bump_int(max_spills, spills)
-        for amd_p in sorted(glob.glob(os.path.join(root, "**", "*.amdgcn"), recursive=True))[:8]:
-            try:
-                txt = open(amd_p, errors="ignore").read()
-            except Exception:
-                continue
-            for ln in txt.splitlines():
-                low = ln.lower()
-                if "vgpr_count:" in low:
-                    max_regs = bump_int(max_regs, ln.split(":")[-1].strip())
-                elif "private_segment_fixed_size:" in low:
-                    max_spills = bump_int(max_spills, ln.split(":")[-1].strip())
-
-    out = {}
-    if max_regs is not None:
-        out["n_regs"] = max_regs
-    if max_spills is not None:
-        out["n_spills"] = max_spills
-    if max_shared is not None:
-        out["shared_bytes"] = max_shared
-    return out
 
 
 def as_tuple(res):
@@ -1448,25 +1350,6 @@ def main(argv=None):
             tag = hashlib.sha256(fh.read()).hexdigest()[:12]
         return _load_py(path, "karsi_off_cand_" + tag)
 
-    def normalized_ast(src):
-        tree = ast.parse(src)
-        for node in ast.walk(tree):
-            body = getattr(node, "body", None)
-            if isinstance(body, list) and body and isinstance(body[0], ast.Expr) and isinstance(getattr(body[0], "value", None), ast.Constant) and isinstance(body[0].value.value, str):
-                node.body = body[1:] or [ast.Pass()]
-        return ast.dump(tree, annotate_fields=False, include_attributes=False)
-
-    def kernel_binaries():
-        root = os.environ.get("TRITON_CACHE_DIR", "")
-        files = []
-        for ext in ("*.hsaco", "*.cubin", "*.amdgcn"):
-            files += glob.glob(os.path.join(root, "**", ext), recursive=True)
-        out = []
-        for p in sorted(files):
-            with open(p, "rb") as f:
-                out.append((os.path.basename(p), hashlib.sha256(f.read()).hexdigest()))
-        return out
-
     def case_list():
         if args.cases:
             return [int(c) for c in args.cases.split(",") if c.strip()]
@@ -1905,8 +1788,7 @@ def main(argv=None):
             del sample_outs
             event_pairs = [(_EVENT(enable_timing=True), _EVENT(enable_timing=True)) for _ in range(20)]
             for e0, e1 in event_pairs:
-                if hasattr(torch.cuda, "_sleep"):
-                    torch.cuda._sleep(100_000)
+                queue_stream_busy_guard(100_000, torch_mod=torch)
                 _RECORD(e0)
                 fn(**inputs_a)
                 _RECORD(e1)
@@ -1946,13 +1828,6 @@ def main(argv=None):
                     seen_kmeta.add(kline)
                     parts.append(kline)
         print("; ".join(parts))
-
-    def _sha256_file(path):
-        h = hashlib.sha256()
-        with open(path, "rb") as f:
-            for chunk in iter(lambda: f.read(65536), b""):
-                h.update(chunk)
-        return h.hexdigest()
 
     def cmd_resident(prob):
         import collections
@@ -2136,8 +2011,7 @@ def main(argv=None):
                         del sample_outs
                         event_pairs = [(_EVENT(enable_timing=True), _EVENT(enable_timing=True)) for _ in range(15)]
                         for e0, e1 in event_pairs:
-                            if hasattr(torch.cuda, "_sleep"):
-                                torch.cuda._sleep(100_000)
+                            queue_stream_busy_guard(100_000, torch_mod=torch)
                             _RECORD(e0)
                             fn(**ia)
                             _RECORD(e1)

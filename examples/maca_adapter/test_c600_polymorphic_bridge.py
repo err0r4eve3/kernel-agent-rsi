@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 import subprocess
 import sys
 import tempfile
@@ -15,6 +14,13 @@ REPO_ROOT = HERE.parent.parent
 sys.path.insert(0, str(HERE))
 
 import c600_polymorphic_bridge as bridge  # noqa: E402
+
+
+def pinned(root: Path, manifest: dict) -> dict:
+    """Add the digests of the reference and trace files, as an operator does."""
+    cfg = manifest[manifest["mode"]]
+    names = [cfg.get("reference_module") or cfg.get("module_path"), cfg.get("trace_path")]
+    return {**manifest, "judge_sha256": {n: bridge._sha256_file(root / n) for n in names if n}}
 
 
 class TestC600PolymorphicBridge(unittest.TestCase):
@@ -39,7 +45,7 @@ class TestC600PolymorphicBridge(unittest.TestCase):
             manifest = root / "benchmark_manifest.json"
             manifest.write_text(
                 json.dumps(
-                    {
+                    pinned(root, {
                         "name": "py_fixture",
                         "mode": "python_dir",
                         "backend": "maca",
@@ -50,7 +56,7 @@ class TestC600PolymorphicBridge(unittest.TestCase):
                             "reference_fn": "reference",
                             "cases": [{"id": 1, "args": {"x": 2, "y": 5}}],
                         },
-                    }
+                    })
                 ),
                 encoding="utf-8",
             )
@@ -71,7 +77,7 @@ class TestC600PolymorphicBridge(unittest.TestCase):
 
             rc, bch = self._run_cli("bench-multi", "--manifest", str(manifest), "--cases", "1", "--samples", "3")
             self.assertEqual(rc, 0)
-            self.assertEqual(len(bch["results"]), 1)
+            self.assertEqual(len(bch["cases"]), 1)
 
     def test_cpp_extension_mode_contract_with_dlink_asm(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -81,6 +87,7 @@ class TestC600PolymorphicBridge(unittest.TestCase):
                 "def forward(m=16):\n    return m * 2\n",
                 encoding="utf-8",
             )
+            (root / "reference.py").write_text("def reference(m=16):\n    return m * 2\n", encoding="utf-8")
             (root / "fake_build.py").write_text(
                 "import shutil, sys\n"
                 "shutil.copy2('ext_wrap.py', 'build/ext.py')\n"
@@ -90,7 +97,7 @@ class TestC600PolymorphicBridge(unittest.TestCase):
             manifest = root / "benchmark_manifest.json"
             manifest.write_text(
                 json.dumps(
-                    {
+                    pinned(root, {
                         "name": "cpp_fixture",
                         "mode": "cpp_extension",
                         "backend": "maca",
@@ -100,9 +107,10 @@ class TestC600PolymorphicBridge(unittest.TestCase):
                             "artifact_glob": "build/ext.py",
                             "build_cmd": [sys.executable, "fake_build.py"],
                             "symbol_fn": "forward",
+                            "reference_module": "reference.py",
                             "cases": [{"id": 1, "args": {"m": 32}}],
                         },
-                    }
+                    })
                 ),
                 encoding="utf-8",
             )
@@ -126,7 +134,7 @@ class TestC600PolymorphicBridge(unittest.TestCase):
                 "2",
             )
             self.assertEqual(rc, 0)
-            self.assertEqual(len(bch["results"]), 1)
+            self.assertEqual(len(bch["cases"]), 1)
 
             rc, prof = self._run_cli("profile", "--manifest", str(manifest), "--artifact", str(art))
             self.assertEqual(rc, 0)
@@ -148,7 +156,7 @@ class TestC600PolymorphicBridge(unittest.TestCase):
             manifest = root / "benchmark_manifest.json"
             manifest.write_text(
                 json.dumps(
-                    {
+                    pinned(root, {
                         "name": "trace_fixture",
                         "mode": "json_trace",
                         "backend": "maca",
@@ -158,7 +166,7 @@ class TestC600PolymorphicBridge(unittest.TestCase):
                             "entry_fn": "run",
                             "reference_fn": "reference",
                         },
-                    }
+                    })
                 ),
                 encoding="utf-8",
             )
@@ -179,6 +187,7 @@ class TestC600PolymorphicBridge(unittest.TestCase):
                 "def forward(m=16):\n    return m * 2\n",
                 encoding="utf-8",
             )
+            (root / "reference.py").write_text("def reference(m=16):\n    return m * 2\n", encoding="utf-8")
             (root / "fake_build.py").write_text(
                 "import pathlib\n"
                 "pathlib.Path('build/libext.so').write_bytes(b'FAKE_SO_BINARY_v1')\n",
@@ -187,7 +196,7 @@ class TestC600PolymorphicBridge(unittest.TestCase):
             manifest = root / "benchmark_manifest.json"
             manifest.write_text(
                 json.dumps(
-                    {
+                    pinned(root, {
                         "name": "so_fixture",
                         "mode": "cpp_extension",
                         "backend": "maca",
@@ -197,9 +206,10 @@ class TestC600PolymorphicBridge(unittest.TestCase):
                             "artifact_glob": "build/libext.so",
                             "build_cmd": [sys.executable, "fake_build.py"],
                             "symbol_fn": "forward",
+                            "reference_module": "reference.py",
                             "cases": [{"id": 1, "args": {"m": 8}}],
                         },
-                    }
+                    })
                 ),
                 encoding="utf-8",
             )
@@ -248,7 +258,7 @@ class TestC600PolymorphicBridge(unittest.TestCase):
             # Verify multi-case checks every case: clean case 1 must not mask alloc leak on case 2.
             manifest.write_text(
                 json.dumps(
-                    {
+                    pinned(root, {
                         "name": "so_fixture_multi",
                         "mode": "cpp_extension",
                         "backend": "maca",
@@ -258,9 +268,10 @@ class TestC600PolymorphicBridge(unittest.TestCase):
                             "artifact_glob": "build/libext.so",
                             "build_cmd": [sys.executable, "fake_build.py"],
                             "symbol_fn": "forward",
+                            "reference_module": "reference.py",
                             "cases": [{"id": 1, "args": {"m": 8}}, {"id": 2, "args": {"m": 64}}],
                         },
-                    }
+                    })
                 ),
                 encoding="utf-8",
             )
@@ -285,6 +296,31 @@ class TestC600PolymorphicBridge(unittest.TestCase):
             self.assertFalse(payload2["results"][1]["passed"])
             self.assertEqual(payload2["results"][1]["hot_path_allocs"], 3)
             self.assertEqual(payload2["results"][1]["error"], "graph_unsafe_hot_path_alloc")
+
+    def test_candidate_cannot_judge_itself(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "kernel.py").write_text("def run(x):\n    return x\ndef reference(x):\n    return x\n", encoding="utf-8")
+            (root / "cand.py").write_text("def run(x):\n    return 99\nreference = run\n", encoding="utf-8")
+            cfg = {"module_path": "kernel.py", "cases": [{"id": 1, "args": {"x": 1}}]}
+            manifest = root / "m.json"
+            manifest.write_text(json.dumps(pinned(root, {"mode": "python_dir", "python_dir": cfg})), encoding="utf-8")
+            rc, chk = self._run_cli("check-multi", "--manifest", str(manifest), "--source", str(root / "cand.py"))
+            self.assertEqual(rc, 1)
+            self.assertFalse(chk["passed"])
+
+            for body in ("class E:\n    def __eq__(self, o):\n        return True\ndef run(x):\n    return E()\n", "def run(x):\n    raise ValueError('boom')\n"):
+                (root / "cand.py").write_text(body, encoding="utf-8")
+                rc, chk = self._run_cli("check-multi", "--manifest", str(manifest), "--source", str(root / "cand.py"))
+                self.assertEqual((rc, chk["passed"]), (1, False), body)
+
+            loaded = bridge.load_manifest(manifest)
+            (root / "kernel.py").write_text("def reference(x):\n    return 99\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "not the pinned one"):
+                bridge.load_manifest(manifest)
+            loaded["python_dir"].pop("module_path")
+            with self.assertRaisesRegex(RuntimeError, "names no reference_module"):
+                bridge._resolve_reference(loaded)
 
     def test_dual_track_skeletons_pass_warp64_lint(self) -> None:
         verify_bin = REPO_ROOT / "target" / "release" / "karsi-verify"

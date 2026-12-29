@@ -21,6 +21,12 @@ class FakeCompiledKernel:
 
 
 class TestOfficialAdapterM2(unittest.TestCase):
+    def test_scratch_size_counts_as_spill(self):
+        with tempfile.TemporaryDirectory() as td:
+            with open(os.path.join(td, "k.amdgcn"), "w") as f:
+                f.write("; ScratchSize: 512\n")
+            self.assertEqual(adapter.extract_triton_compile_metadata(None, td), {"n_spills": 512})
+
     def test_extract_triton_compile_metadata_from_live_and_disk(self):
         fake_jit = SimpleNamespace(
             device_caches={0: ({("fp16", 128): FakeCompiledKernel(96, 0, 16384)}, None)}

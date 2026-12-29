@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 )
 
 // fingerprint hashes the JSON form of parts; used to build cache keys.
@@ -16,7 +17,7 @@ func fingerprint(parts ...any) string {
 }
 
 // Fingerprint identifies the measurement protocol behind this runner: bridge command,
-// adapter file, adapter spec and harness. Results from different fingerprints differ.
+// adapter file, adapter spec, harness, and the Python scripts its commands run when those import local files. Results from different fingerprints differ.
 func (r *Runner) Fingerprint() (string, error) {
 	parts := []any{r.BridgeCmd}
 	if b, err := os.ReadFile(r.AdapterPath); err == nil {
@@ -32,6 +33,17 @@ func (r *Runner) Fingerprint() (string, error) {
 			return "", setupf("%w", err)
 		}
 		parts = append(parts, harness)
+		sealed, _, err := SealedFiles(specPath)
+		if err != nil {
+			return "", setupf("%w", err)
+		}
+		if scripts := slices.DeleteFunc(sealed, func(p string) bool { return !isPythonFile(p) }); slices.ContainsFunc(scripts, importsLocalPython) {
+			digest, err := HarnessDigest(scripts, "")
+			if err != nil {
+				return "", setupf("%w", err)
+			}
+			parts = append(parts, digest)
+		}
 	}
 	return fingerprint(parts...), nil
 }

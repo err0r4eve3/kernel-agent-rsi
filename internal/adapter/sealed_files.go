@@ -11,7 +11,7 @@ import (
 )
 
 // SealedFiles lists the absolute paths that decide how a spec judges a candidate: the spec itself, its
-// harness_files, and every existing file its commands name. A campaign pins their hashes at its start.
+// harness_files, every existing file its commands name, and the local Python files those scripts import. A campaign pins their hashes at its start.
 // missing lists files that the commands name but that do not exist yet, so nothing can pin them.
 func SealedFiles(specPath string) (files, missing []string, err error) {
 	abs, err := filepath.Abs(specPath)
@@ -39,6 +39,7 @@ func SealedFiles(specPath string) (files, missing []string, err error) {
 		}
 		files = append(files, p)
 	}
+	files = withPythonImports(files)
 	slices.Sort(files)
 	return slices.Compact(files), missing, nil
 }
@@ -70,7 +71,8 @@ func findAncestorRoot(start string) string {
 }
 
 // CommandFiles lists the regular files that commands name, resolved against dir. A file may also be part of
-// an argument, as in "sh -c" lines and --option=path. missing holds the absolute paths that do not exist.
+// an argument, as in "sh -c" lines and --option=path. Local Python imports of a named script are included.
+// missing holds the absolute paths that do not exist.
 func CommandFiles(dir string, cmds ...[]string) (files, missing []string) {
 	repoRoot := findAncestorRoot(dir)
 	add := func(word string) {
@@ -124,7 +126,7 @@ func CommandFiles(dir string, cmds ...[]string) (files, missing []string) {
 		}
 	}
 	slices.Sort(missing)
-	return files, slices.Compact(missing)
+	return withPythonImports(files), slices.Compact(missing)
 }
 
 func resolveIn(dir, p string) string {

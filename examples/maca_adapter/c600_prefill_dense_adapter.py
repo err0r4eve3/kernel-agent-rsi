@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Pure-stdlib tiered adapter bridge for C600 Soft-FP8 prefill_dense campaigns.
+"""Tiered adapter bridge for C600 Soft-FP8 prefill_dense campaigns.
 
 Absorbs the useful operational guards from the C600 V5 single-session controller while
 keeping kernel-agent-rsi's tiered quick(3 smoke) -> full(21 ABBA) early-stop funnel and
@@ -9,8 +9,8 @@ allowing multi-file/dispatch evolution instead of locking edits to a single .cu 
 from __future__ import annotations
 
 import argparse
+import functools
 import hashlib
-import io
 import json
 import math
 import mmap
@@ -18,11 +18,14 @@ import os
 import re
 import secrets
 import struct
-import subprocess
 import sys
 import tempfile
 from pathlib import Path
 from typing import Any, Callable
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import c600_host as host  # noqa: E402  (puts _shared on sys.path)
+from karsi_py_eval import exact_median_us  # noqa: E402
 
 # 21 prefill_dense cases indexed 1..21; cases 4 (qb-T768 -> byteperm), 2 (oproj-T1536 -> bring2),
 # and 7 (qkv-T768 -> qkv_native) cover all three Soft-FP8 dispatch routes for fast quick screening.
@@ -52,16 +55,7 @@ CASES: list[dict[str, Any]] = [
 
 SMOKE_CASE_IDS = (4, 2, 7)  # qb-T768 (byteperm), oproj-T1536 (bring2), qkv-T768 (qkv_native)
 _CASE_BY_ID = {c["id"]: c for c in CASES}
-
-
-def parse_case_ids(cases_arg: str) -> list[int]:
-    if not cases_arg.strip():
-        return list(SMOKE_CASE_IDS)
-    ids = [int(tok.strip()) for tok in cases_arg.split(",") if tok.strip()]
-    unknown = [i for i in ids if i not in _CASE_BY_ID]
-    if unknown:
-        raise ValueError(f"unknown case ID(s): {unknown}")
-    return ids
+parse_case_ids = functools.partial(host.parse_case_ids, known=_CASE_BY_ID, smoke=SMOKE_CASE_IDS)
 
 
 def verify_safetensors_slices(weights_path: Path, slice_specs: list[dict[str, Any]]) -> int:
@@ -156,12 +150,6 @@ def extract_maca_resource_summary(log_text: str) -> dict[str, Any]:
     }
 
 
-def strip_eval_secrets(env: dict[str, str]) -> dict[str, str]:
-    """Remove LLM API credentials before launching untrusted GPU compilation or benchmarks."""
-    secret_re = re.compile(r"(?i)(?:_KEY|_TOKEN|_SECRET|_PASSWORD|APIKEY)$")
-    return {k: v for k, v in env.items() if not secret_re.search(k)}
-
-
 def probe_session_resume(
     runner: Callable[[list[str], dict[str, str]], dict[str, Any]],
     marker: str | None = None,
@@ -215,67 +203,26 @@ def cmd_inspect(args: argparse.Namespace) -> int:
 
 
 def cmd_compile(args: argparse.Namespace) -> int:
-    src = Path(args.source)
-    out = Path(args.artifact)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    # Delegate to site-specific build command if configured via C600_BUILD_CMD; otherwise copy source manifest.
-    build_cmd = os.environ.get("C600_BUILD_CMD", "").strip()
-    if not build_cmd:
-        out.write_bytes(src.read_bytes())
-        return 0
-    env = strip_eval_secrets(dict(os.environ))
-    env["KARSI_CAND_SOURCE"] = str(src)
-    env["KARSI_CAND_ARTIFACT"] = str(out)
-    proc = subprocess.run(build_cmd, shell=True, env=env, text=True, capture_output=True)
-    if proc.returncode != 0:
-        sys.stderr.write(proc.stderr or proc.stdout)
-        return proc.returncode
-    summary = extract_maca_resource_summary(proc.stdout + "\n" + proc.stderr)
-    out.with_suffix(out.suffix + ".resources.json").write_text(json.dumps(summary), encoding="utf-8")
-    combined_diag = (proc.stdout + "\n" + proc.stderr).strip()
-    if combined_diag:
-        out.with_suffix(out.suffix + ".dlink-asm").write_text(combined_diag + "\n", encoding="utf-8")
-    diag_out = (proc.stderr or proc.stdout).strip()
-    if diag_out:
-        sys.stderr.write(diag_out + "\n")
-    return 0
+    rc, log = host.build_candidate(args, "C600_BUILD_CMD", echo=True)
+    if log is not None:
+        host.resources_path(Path(args.artifact)).write_text(json.dumps(extract_maca_resource_summary(log)), encoding="utf-8")
+    return rc
 
 
 def _run_bench_cli(case_ids: list[int], report_path: Path, *, accuracy: bool, artifact: Path, seed: str, flush_bytes: int = 0, samples: int = 0, check_graph_capture: bool = False, timing_mode: str = "cold") -> int:
-    case_names = [_CASE_BY_ID[cid]["name"] for cid in case_ids]
-    env = strip_eval_secrets(dict(os.environ))
-    env["KARSI_CAND_ARTIFACT"] = str(artifact)
-    if not accuracy:
-        env["KARSI_TIMING_MODE"] = timing_mode
-        env["KARSI_PRELOAD_MS"] = "200"
-        env["KARSI_CLEAN_L2_FLUSH"] = "1"
-    if timing_mode == "warm":
-        env["KARSI_FLUSH_BYTES"] = "0"  # also overrides an inherited request
-    elif flush_bytes > 0:
-        env["KARSI_FLUSH_BYTES"] = str(flush_bytes)
+    env = host.bench_env(accuracy=accuracy, artifact=artifact, seed=seed, flush_bytes=flush_bytes, mode=timing_mode, graph_capture=check_graph_capture)
     if samples > 0:
         env["KARSI_BENCH_SAMPLES"] = str(samples)
-    if check_graph_capture:
-        env["KARSI_CHECK_GRAPH_CAPTURE"] = "1"
-    bench_cmd = env.get("C600_BENCH_CMD", "").strip()
-    if bench_cmd:
-        cmd = bench_cmd.split()
-    else:
+    cmd = env.get("C600_BENCH_CMD", "").split()
+    if not cmd:
         bench_dir = env.get("C600_BENCH_DIR", "").strip()
         if not bench_dir:
             sys.stderr.write("missing C600_BENCH_CMD or C600_BENCH_DIR for host evaluation\n")
             return 2
         cmd = [sys.executable, "-B", "-u", str(Path(bench_dir) / "benchmark.py")]
-    cmd.extend(["--cases", *case_names, "--output", str(report_path)])
-    if accuracy:
-        cmd.append("--accuracy")
-    else:
-        cmd.append("--no-graph")
-    env["KARSI_BENCH_SEED"] = str(seed)
-    proc = subprocess.run(cmd, env=env, text=True, capture_output=True)
-    if proc.returncode != 0:
-        sys.stderr.write(proc.stderr or proc.stdout)
-    return proc.returncode
+    cmd += ["--cases", *(_CASE_BY_ID[cid]["name"] for cid in case_ids), "--output", str(report_path)]
+    cmd.append("--accuracy" if accuracy else "--no-graph")
+    return host.run_bench(cmd, env)
 
 
 def _read_u16_bf16_file(path: Path) -> list[int]:
@@ -343,21 +290,17 @@ def cmd_check_multi(args: argparse.Namespace) -> int:
     return 0
 
 
-def _timing_mode(args: argparse.Namespace) -> str:
-    return "cold" if (getattr(args, "timing_mode", "") or "cold") == "cold" else "warm"
-
-
 def cmd_bench_multi(args: argparse.Namespace) -> int:
     ids = parse_case_ids(args.cases)
     artifact = Path(args.artifact)
-    res_path = artifact.with_suffix(artifact.suffix + ".resources.json")
+    res_path = host.resources_path(artifact)
     res_info: dict[str, Any] = {}
     if res_path.is_file():
         res_info = json.loads(res_path.read_text(encoding="utf-8"))
     want_samples = int(getattr(args, "samples", 12) or 12)
     with tempfile.TemporaryDirectory(prefix="karsi-c600-bnc-") as td:
         report_path = Path(td) / "perf.json"
-        rc = _run_bench_cli(ids, report_path, accuracy=False, artifact=artifact, seed=args.seed, flush_bytes=int(getattr(args, "flush_bytes", 0) or 0), samples=want_samples, timing_mode=_timing_mode(args))
+        rc = _run_bench_cli(ids, report_path, accuracy=False, artifact=artifact, seed=args.seed, flush_bytes=int(getattr(args, "flush_bytes", 0) or 0), samples=want_samples, timing_mode=host.timing_mode(args))
         if rc != 0:
             return rc
         doc = json.loads(report_path.read_text(encoding="utf-8"))
@@ -386,20 +329,15 @@ def cmd_bench_multi(args: argparse.Namespace) -> int:
             if not all(math.isfinite(v) and v > 0 for v in durations_us):
                 sys.stderr.write(f"bench-multi case{cid} ({cname}): invalid kernel duration_us\n")
                 return 1
-            ordered = sorted(durations_us)
-            mid = len(ordered) // 2
-            median_us = ordered[mid] if len(ordered) % 2 == 1 else 0.5 * (ordered[mid - 1] + ordered[mid])
             entry: dict[str, Any] = {
                 "samples_us": durations_us,
-                "gpu_event_us": median_us,
+                "gpu_event_us": exact_median_us(durations_us),
             }
             raw_wall = soft.get("wall_us", row.get("wall_us", row.get("e2e_us")))
             if raw_wall is None:
                 call_walls = [float(c["wall_us"]) for c in sliced_calls if c.get("wall_us") is not None and math.isfinite(float(c["wall_us"])) and float(c["wall_us"]) > 0]
                 if call_walls:
-                    cw = sorted(call_walls)
-                    cm = len(cw) // 2
-                    raw_wall = cw[cm] if len(cw) % 2 == 1 else 0.5 * (cw[cm - 1] + cw[cm])
+                    raw_wall = exact_median_us(call_walls)
             if raw_wall is not None and math.isfinite(float(raw_wall)) and float(raw_wall) > 0:
                 entry["wall_us"] = float(raw_wall)
             if any("pre_call_flushed" in c or "flushed" in c for c in sliced_calls):
@@ -410,7 +348,7 @@ def cmd_bench_multi(args: argparse.Namespace) -> int:
                     entry["pre_call_flushes"] = len(durations_us)
                 else:
                     entry["pre_call_flushes"] = raw_flushes
-            if _timing_mode(args) == "warm" and entry.get("pre_call_flushes", 0) > 0:
+            if host.timing_mode(args) == "warm" and entry.get("pre_call_flushes", 0) > 0:
                 sys.stderr.write(f"bench-multi case{cid} ({cname}): host benchmark flushed in warm timing mode\n")
                 return 1
             for k in ("n_regs", "n_spills", "shared_bytes"):
@@ -422,17 +360,7 @@ def cmd_bench_multi(args: argparse.Namespace) -> int:
 
 
 def cmd_bench_single(args: argparse.Namespace) -> int:
-    cid = int(args.case)
-    buf = io.StringIO()
-    from contextlib import redirect_stdout
-
-    with redirect_stdout(buf):
-        rc = cmd_bench_multi(argparse.Namespace(artifact=args.artifact, cases=str(cid), seed=args.seed, samples=args.samples, flush_bytes=int(getattr(args, "flush_bytes", 0) or 0), timing_mode=_timing_mode(args)))
-    if rc != 0:
-        return rc
-    entry = json.loads(buf.getvalue())["cases"][str(cid)]
-    print(json.dumps(entry))
-    return 0
+    return host.bench_single(args, cmd_bench_multi)
 
 
 def cmd_profile(args: argparse.Namespace) -> int:
@@ -459,12 +387,12 @@ def cmd_profile(args: argparse.Namespace) -> int:
             rc_c = cmd_compile(argparse.Namespace(source=args.source, artifact=str(artifact)))
             if rc_c != 0:
                 return rc_c
-        asm_src = artifact.with_suffix(artifact.suffix + ".dlink-asm")
+        asm_src = host.dlink_asm_path(artifact)
         if asm_src.is_file() and getattr(args, "cache_dir", ""):
             dst_asm = cache_dir / "candidate.dlink-asm"
             dst_asm.write_text(asm_src.read_text(encoding="utf-8"), encoding="utf-8")
         res_info: dict[str, Any] = {}
-        res_path = artifact.with_suffix(artifact.suffix + ".resources.json")
+        res_path = host.resources_path(artifact)
         if res_path.is_file():
             res_info = json.loads(res_path.read_text(encoding="utf-8"))
 

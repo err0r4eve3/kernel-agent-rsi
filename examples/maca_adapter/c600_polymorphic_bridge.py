@@ -13,23 +13,19 @@ Pure-stdlib at import time; real `torch`/`mxcc` are used when present on the tar
 from __future__ import annotations
 
 import argparse
+import copy
 import glob
-import hashlib
 import importlib.util
 import json
-import os
 import shutil
-import statistics
 import subprocess
 import sys
 import time
 from pathlib import Path
 from typing import Any
 
-_SHARED_DIR = str(Path(__file__).resolve().parent.parent / "_shared")
-if _SHARED_DIR not in sys.path:
-    sys.path.insert(0, _SHARED_DIR)
-
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from c600_host import bench_single  # noqa: E402  (puts _shared on sys.path)
 from karsi_native_cpp import (  # noqa: E402
     build_native_flags,
     extract_native_resource_summary,
@@ -44,6 +40,7 @@ from karsi_py_eval import (
     measure_synchronized_wall_us,
     preload_gpu_steady,
     queue_stream_busy_guard,
+    sha256_file as _sha256_file,
 )
 
 VALID_MODES = ("python_dir", "cpp_extension", "json_trace")
@@ -57,6 +54,7 @@ def load_manifest(path: str | Path) -> dict[str, Any]:
         raise ValueError(f"unsupported manifest mode {mode!r}; expected one of {VALID_MODES}")
     data["_manifest_dir"] = str(manifest_path.parent)
     data["_manifest_path"] = str(manifest_path)
+    _verify_judge_files(data)
     return data
 
 
@@ -65,6 +63,28 @@ def _resolve_rel(manifest: dict[str, Any], rel: str) -> Path:
     if p.is_absolute():
         return p
     return Path(manifest["_manifest_dir"]) / p
+
+
+def _reference_module(manifest: dict[str, Any]) -> str:
+    cfg = manifest[manifest["mode"]]
+    return str(cfg.get("reference_module") or cfg.get("module_path") or "")
+
+
+def _verify_judge_files(manifest: dict[str, Any]) -> None:
+    """Hold the reference and the trace to the digests in the manifest.
+
+    The control plane seals the manifest but cannot see which files it names, so the digests extend that seal.
+    """
+    cfg = manifest.get(manifest["mode"]) or {}
+    pins = dict(manifest.get("judge_sha256") or {})
+    for rel in (_reference_module(manifest) if cfg else "", cfg.get("trace_path")):
+        if rel:
+            pins.setdefault(rel, "")
+    for rel, want in pins.items():
+        path = _resolve_rel(manifest, rel)
+        got = _sha256_file(path) if path.is_file() else "missing file"
+        if got != want:
+            raise ValueError(f"judge file {rel} is not the pinned one: manifest judge_sha256 has {want or 'no entry'}, disk has {got}")
 
 
 def _parse_case_ids(cases_arg: str, available: list[dict[str, Any]]) -> list[int]:
@@ -117,14 +137,6 @@ def _load_py_module(path: Path, name: str):
     return mod
 
 
-def _sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as fh:
-        for chunk in iter(lambda: fh.read(65536), b""):
-            h.update(chunk)
-    return h.hexdigest()
-
-
 def _compare_values(got: Any, want: Any, atol: float = 1e-2, rtol: float = 1e-2) -> tuple[bool, float]:
     if isinstance(got, (int, float)) and isinstance(want, (int, float)):
         diff = abs(float(got) - float(want))
@@ -149,37 +161,47 @@ def _compare_values(got: Any, want: Any, atol: float = 1e-2, rtol: float = 1e-2)
             return ok, diff
     except Exception:
         pass
-    return got == want, (0.0 if got == want else float("inf"))
+    same = type(got) is type(want) and bool(got == want)  # a foreign type could define its own equality
+    return same, (0.0 if same else float("inf"))
 
 
-def _resolve_callable(manifest: dict[str, Any], source_path: str | None, artifact_path: str | None):
+def _artifact_library(artifact_path: str | None) -> Path | None:
+    """The file the compiled artifact stands for: cmd_compile writes JSON metadata that names the real library."""
+    target = Path(artifact_path) if artifact_path else None
+    if target is None or not target.is_file():
+        return None
+    with target.open("rb") as fh:
+        is_meta = fh.read(1) == b"{"
+    if is_meta:
+        meta = json.loads(target.read_text(encoding="utf-8"))
+        target = Path(meta["so_path"]) if meta.get("so_path") else None
+    return target
+
+
+def _resolve_candidate(manifest: dict[str, Any], source_path: str | None, artifact_path: str | None):
     mode = manifest["mode"]
-    if mode == "cpp_extension":
-        cfg = manifest["cpp_extension"]
-        sym = str(cfg.get("symbol_fn") or "forward")
-        target = Path(artifact_path) if artifact_path else None
-        if target and target.is_file() and target.suffix == ".json":
-            meta = json.loads(target.read_text(encoding="utf-8"))
-            if meta.get("so_path"):
-                target = Path(meta["so_path"])
-        if target and target.is_file() and target.suffix in (".so", "", ".py"):
-            if target.suffix == ".py":
-                mod = _load_py_module(target, "karsi_poly_cpp_wrap")
-                return getattr(mod, sym), getattr(mod, cfg.get("reference_fn", "reference"), None)
-            mod = load_extension_artifact(str(target), "karsi_poly_cpp_ext")
-            return getattr(mod, sym), None
-        raise RuntimeError(f"cpp_extension artifact missing or unreadable: {artifact_path}")
-
     cfg = manifest[mode]
-    entry_fn = str(cfg.get("entry_fn") or "run")
-    ref_fn_name = str(cfg.get("reference_fn") or "reference")
+    if mode == "cpp_extension":
+        target = _artifact_library(artifact_path)
+        if target is None or not target.is_file():
+            raise RuntimeError(f"cpp_extension artifact missing or unreadable: {artifact_path}")
+        load = _load_py_module if target.suffix == ".py" else (lambda p, name: load_extension_artifact(str(p), name))
+        return getattr(load(target, "karsi_poly_cpp_ext"), str(cfg.get("symbol_fn") or "forward"))
     cand_path = Path(source_path) if source_path else _resolve_rel(manifest, cfg["module_path"])
-    mod = _load_py_module(cand_path, f"karsi_poly_{mode}_cand")
-    ref_fn = getattr(mod, ref_fn_name, None)
-    if ref_fn is None and cfg.get("module_path"):
-        ref_mod = _load_py_module(_resolve_rel(manifest, cfg["module_path"]), f"karsi_poly_{mode}_ref")
-        ref_fn = getattr(ref_mod, ref_fn_name, None)
-    return getattr(mod, entry_fn), ref_fn
+    return getattr(_load_py_module(cand_path, f"karsi_poly_{mode}_cand"), str(cfg.get("entry_fn") or "run"))
+
+
+def _resolve_reference(manifest: dict[str, Any]):
+    """Load the reference that the manifest names. A candidate never supplies its own reference."""
+    cfg = manifest[manifest["mode"]]
+    module = _reference_module(manifest)
+    if not module:
+        raise RuntimeError(f"manifest {manifest['_manifest_path']} names no reference_module, so nothing can judge the candidate")
+    name = str(cfg.get("reference_fn") or "reference")
+    fn = getattr(_load_py_module(_resolve_rel(manifest, module), "karsi_poly_reference"), name, None)
+    if fn is None:
+        raise RuntimeError(f"reference module {module} has no function {name}")
+    return fn
 
 
 def cmd_inspect(manifest: dict[str, Any], args: argparse.Namespace) -> int:
@@ -197,7 +219,12 @@ def cmd_inspect(manifest: dict[str, Any], args: argparse.Namespace) -> int:
             backend=manifest.get("backend", "maca"),
             arch_target=manifest.get("arch_target", "xcore1500"),
         )["extra_cuda_cflags"],
-        "cases": [by_id[cid] for cid in selected if cid in by_id],
+        "available": True,
+        "cases": [
+            {**by_id[cid], "case": cid, "name": by_id[cid].get("label", ""), "axes": by_id[cid].get("args") or {}, "tensors": []}
+            for cid in selected
+            if cid in by_id
+        ],
     }
     print(json.dumps(out, indent=2, sort_keys=True))
     return 0
@@ -269,23 +296,26 @@ def cmd_compile(manifest: dict[str, Any], args: argparse.Namespace) -> int:
 def cmd_check_multi(manifest: dict[str, Any], args: argparse.Namespace) -> int:
     cases = load_cases(manifest)
     selected = set(_parse_case_ids(args.cases, cases))
-    cand_fn, ref_fn = _resolve_callable(manifest, args.source, args.artifact)
+    ref_fn = _resolve_reference(manifest)
+    cand_fn = _resolve_candidate(manifest, args.source, args.artifact)
     results = []
     all_ok = True
     hot_path_allocs = None
-    for idx, c in enumerate(cases):
+    for c in cases:
         cid = int(c["id"])
         if cid not in selected:
             continue
         kwargs = dict(c.get("args") or {})
-        got = cand_fn(**kwargs)
-        if ref_fn is not None:
-            want = ref_fn(**kwargs)
-            ok, max_err = _compare_values(got, want, atol=args.atol, rtol=args.rtol)
-        else:
-            ok, max_err = (got is not None), 0.0
+        want = ref_fn(**copy.deepcopy(kwargs))  # the candidate may write to its inputs
+        error = ""
+        try:
+            ok, max_err = _compare_values(cand_fn(**copy.deepcopy(kwargs)), want, atol=args.atol, rtol=args.rtol)
+        except Exception as exc:  # keep going: the funnel trusts every case this command does not name
+            ok, max_err, error = False, float("inf"), f"{type(exc).__name__}: {exc}"
         row: dict[str, Any] = {"case": cid, "label": c.get("label", ""), "passed": ok, "max_err": max_err}
-        measured_allocs = measure_hot_path_allocs(cand_fn, kwargs)
+        if error:
+            row["error"] = error
+        measured_allocs = None if error else measure_hot_path_allocs(cand_fn, copy.deepcopy(kwargs))
         if measured_allocs is not None:
             row["hot_path_allocs"] = measured_allocs
             if hot_path_allocs is None or measured_allocs > hot_path_allocs:
@@ -294,7 +324,10 @@ def cmd_check_multi(manifest: dict[str, Any], args: argparse.Namespace) -> int:
                 ok = False
                 row["passed"] = False
                 row["error"] = "graph_unsafe_hot_path_alloc"
-        all_ok = all_ok and ok
+        if not ok:
+            all_ok = False
+            # The funnel reads the failed case from "case<id>".
+            sys.stderr.write(f"check-multi failed: case{cid}: {row.get('error') or f'max_err={max_err:.6g}'}\n")
         results.append(row)
     payload: dict[str, Any] = {"passed": all_ok, "mode": manifest["mode"], "results": results}
     if hot_path_allocs is not None:
@@ -306,7 +339,7 @@ def cmd_check_multi(manifest: dict[str, Any], args: argparse.Namespace) -> int:
 def cmd_bench_multi(manifest: dict[str, Any], args: argparse.Namespace) -> int:
     cases = load_cases(manifest)
     selected = set(_parse_case_ids(args.cases, cases))
-    cand_fn, _ = _resolve_callable(manifest, args.source, args.artifact)
+    cand_fn = _resolve_candidate(manifest, args.source, args.artifact)
     samples = max(1, int(args.samples))
     cold = (args.timing_mode or "cold") != "warm"
     default_flush = int(manifest.get("cold_flush_bytes", 16 * 1024 * 1024))
@@ -332,7 +365,7 @@ def cmd_bench_multi(manifest: dict[str, Any], args: argparse.Namespace) -> int:
     else:
         cpu_flush = None
 
-    rows = []
+    rows: dict[str, dict[str, Any]] = {}
     for c in cases:
         cid = int(c["id"])
         if cid not in selected:
@@ -387,20 +420,21 @@ def cmd_bench_multi(manifest: dict[str, Any], args: argparse.Namespace) -> int:
                 times_us.append((time.perf_counter() - t0) * 1e6)
             med_us = exact_median_us(times_us)
             wall_us = med_us
-        rows.append(
-            {
-                "case": cid,
-                "label": c.get("label", ""),
-                "median_us": round(med_us, 3),
-                "gpu_event_us": round(med_us, 3),
-                "wall_us": round(wall_us, 3),
-                "samples_us": [round(x, 3) for x in times_us],
-                "flush_bytes": eff_flush_bytes,
-                "pre_call_flushes": flushes,
-            }
-        )
-    print(json.dumps({"mode": manifest["mode"], "results": rows}, sort_keys=True))
+        rows[str(cid)] = {
+            "label": c.get("label", ""),
+            "median_us": round(med_us, 3),
+            "gpu_event_us": round(med_us, 3),
+            "wall_us": round(wall_us, 3),
+            "samples_us": [round(x, 3) for x in times_us],
+            "flush_bytes": eff_flush_bytes,
+            "pre_call_flushes": flushes,
+        }
+    print(json.dumps({"mode": manifest["mode"], "cases": rows}, sort_keys=True))
     return 0
+
+
+def cmd_bench_single(manifest: dict[str, Any], args: argparse.Namespace) -> int:
+    return bench_single(args, lambda a: cmd_bench_multi(manifest, a))
 
 
 def cmd_profile(manifest: dict[str, Any], args: argparse.Namespace) -> int:
@@ -432,11 +466,12 @@ def cmd_profile(manifest: dict[str, Any], args: argparse.Namespace) -> int:
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="C600 polymorphic three-mode benchmark bridge")
-    ap.add_argument("action", choices=["inspect", "compile", "check-multi", "bench-multi", "profile"])
+    ap.add_argument("action", choices=["inspect", "compile", "check-multi", "bench-single", "bench-multi", "profile"])
     ap.add_argument("--manifest", required=True)
     ap.add_argument("--source", default="")
     ap.add_argument("--artifact", default="")
     ap.add_argument("--cases", default="all")
+    ap.add_argument("--case", default="")
     ap.add_argument("--samples", type=int, default=5)
     ap.add_argument("--flush-bytes", type=int, default=0)
     ap.add_argument("--timing-mode", default="cold")
@@ -453,6 +488,7 @@ def main(argv: list[str] | None = None) -> int:
         "inspect": cmd_inspect,
         "compile": cmd_compile,
         "check-multi": cmd_check_multi,
+        "bench-single": cmd_bench_single,
         "bench-multi": cmd_bench_multi,
         "profile": cmd_profile,
     }

@@ -12,16 +12,21 @@ import (
 )
 
 // HarnessDigest hashes framework-owned harness files in order. Missing files are an error:
-// a spec that names a harness must be able to prove which harness judged the candidate.
+// a spec that names a harness must be able to prove which harness judged the candidate. Local Python
+// files that a harness imports are hashed after the named ones.
 func HarnessDigest(paths []string, baseDir string) (string, error) {
 	if len(paths) == 0 {
 		return "", nil
 	}
-	h := sha256.New()
-	for _, p := range paths {
+	named := make([]string, len(paths))
+	for i, p := range paths {
 		if !filepath.IsAbs(p) && baseDir != "" {
 			p = filepath.Join(baseDir, p)
 		}
+		named[i] = p
+	}
+	h := sha256.New()
+	for _, p := range withPythonImports(named) {
 		b, err := os.ReadFile(p)
 		if err != nil {
 			return "", fmt.Errorf("harness file %q: %w", p, err)

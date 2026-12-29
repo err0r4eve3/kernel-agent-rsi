@@ -42,6 +42,16 @@
       "one_offs": [
         "10"
       ]
+    },
+    {
+      "id": "2026-12-29-adapter-convergence-review",
+      "date": "2026-12-29",
+      "commit": "c789e5e",
+      "findings": 7,
+      "complete": true,
+      "one_offs": [
+        "6"
+      ]
     }
   ],
   "classes": [
@@ -132,7 +142,8 @@
       "since": "2026-12-29",
       "enforcers": [
         "internal/funnel/reuse_key_fields_test.go#TestReuseKeyCoversEveryScreenConfigField",
-        "internal/search/identity_parity_test.go#TestSingleReadSnapshotAndStoreIsolation"
+        "internal/search/identity_parity_test.go#TestSingleReadSnapshotAndStoreIsolation",
+        "internal/adapter/python_imports_test.go#TestSharedJudgeEditChangesEveryIdentity"
       ],
       "occurrences": [
         {
@@ -190,6 +201,20 @@
           "what": "campaign Submit read submitPath twice instead of pinning a single-read SourceBytes snapshot",
           "missed_by": "no property test overwrote the workspace file concurrently during Submit",
           "status": "fixed"
+        },
+        {
+          "review": "2026-12-29-adapter-convergence-review",
+          "finding": "1",
+          "what": "campaign seals, check cache keys and recording fingerprints ignored Python files that adapter scripts import",
+          "missed_by": "the seal covered only files named in the spec, and no test edited an imported file",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-29-adapter-convergence-review",
+          "finding": "2",
+          "what": "the polymorphic bridge read its reference and trace from a manifest whose targets nothing pinned",
+          "missed_by": "no test changed the reference between two measurements",
+          "status": "fixed"
         }
       ]
     },
@@ -246,7 +271,8 @@
       "since": "2026-12-29",
       "enforcers": [
         "crates/karsi-core/src/lint/selftest.rs#selftest_lint",
-        "internal/rsi/absence_gate_test.go#TestGatesRejectEmptyAndPartialEvidence"
+        "internal/rsi/absence_gate_test.go#TestGatesRejectEmptyAndPartialEvidence",
+        "internal/adapter/polymorphic_bridge_test.go#TestPolymorphicBridgeSpeaksTheAdapterProtocol"
       ],
       "occurrences": [
         {
@@ -297,6 +323,27 @@
           "what": "ML01 skipped empty episode lists, ML09 skipped empty notes dir, RL06 skipped missing layered_actions, and Roofline rejected 0-byte pure-compute",
           "missed_by": "class stayed manual without empty-input negative tests across L0 lints and physics bounds",
           "status": "fixed"
+        },
+        {
+          "review": "2026-12-29-adapter-convergence-review",
+          "finding": "4",
+          "what": "the polymorphic bridge passed a candidate when no reference existed, or used the candidate's own reference",
+          "missed_by": "no spec connected the bridge to the funnel",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-29-adapter-convergence-review",
+          "finding": "5",
+          "what": "a crash after a named failure left crashed and skipped cases reported as correct",
+          "missed_by": "no test mixed a wrong case with a crashing one",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-29-adapter-convergence-review",
+          "finding": "7",
+          "what": "a candidate that emptied its input passed, because the reference then ran on the emptied input",
+          "missed_by": "no test used a candidate that writes to its inputs",
+          "status": "fixed"
         }
       ]
     },
@@ -307,7 +354,8 @@
       "since": "2026-12-29",
       "enforcers": [
         "scripts/defect_class_check.go#scanCanonicalBuilders",
-        "internal/verify/physics_parity_test.go#TestPhysicsSpecMatchesRustAttentionRoofline"
+        "internal/verify/physics_parity_test.go#TestPhysicsSpecMatchesRustAttentionRoofline",
+        "examples/_shared/test_single_definition.py"
       ],
       "occurrences": [
         {
@@ -371,6 +419,13 @@
           "finding": "9",
           "what": "ScreenConfig, ActiveContextRequest, and ResolveVerifierRules were assembled independently across CLI, MCP, and search entries",
           "missed_by": "no D4 canonical-builder gate blocked direct composite literals outside constructors",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-29-adapter-convergence-review",
+          "finding": "3",
+          "what": "timing, hashing, credential and Triton metadata helpers had private copies in five adapters, and the Atrex copy missed ScratchSize",
+          "missed_by": "the class check scans Go only",
           "status": "fixed"
         }
       ]

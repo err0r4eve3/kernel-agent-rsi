@@ -131,12 +131,35 @@ class PreloadTest(unittest.TestCase):
                 fn, flush, sink, clock = mock.Mock(), mock.Mock(), mock.Mock(), iter(range(100))
                 torch_mock = mock.MagicMock()
                 def load(fi):
-                    with mock.patch.object(fi.time, "perf_counter", lambda: next(clock) * fi.GPU_PRELOAD_SECONDS / 4):
+                    with mock.patch.object(fi.time, "perf_counter", lambda: next(clock) * 0.2 / 4):
                         fi.preload_gpu(flush, fn, {}, cold, sink)
                 run_harness(spec_argv("bench_cmd", "cold"), load, torch=torch_mock, overrides={"preload_gpu": REAL})
                 self.assertEqual(torch_mock.sum.call_count, 3 * 8)
                 self.assertEqual(flush.zero_.call_count, 0)
                 self.assertEqual(fn.call_count, calls)
+
+
+class SyncWallTest(unittest.TestCase):
+    """The synchronized wall time alternates query sets, flushes only when cold and spends few calls on slow kernels."""
+
+    def test_repetitions_flushes_and_floor(self):
+        for gpu_us, samples, reps in ((60_000.0, 10, 1), (20_000.0, 10, 2), (5.0, 10, 3), (5.0, 2, 2), (5.0, 0, 0)):
+            for cold in (True, False):
+                with self.subTest(gpu_us=gpu_us, samples=samples, cold=cold):
+                    events, got, torch_mock = [], [], mock.MagicMock()
+                    x = mock.Mock()
+                    x.copy_.side_effect = events.append
+
+                    def measure(fi):
+                        got.append(fi.measure_fi_sync_wall_us(
+                            lambda **k: events.append("call"), {"x": x}, ["x"], {"x": "A"}, {"x": "B"},
+                            mock.Mock(), mock.Mock(), cold, samples, gpu_us, [1.0, 9.0e9]))
+
+                    run_harness(spec_argv("bench_cmd", "cold"), measure, torch=torch_mock,
+                                overrides={"_SYNC": lambda: events.append("sync")})
+                    self.assertEqual(events, sum((["AB"[w % 2], "sync", "call", "sync"] for w in range(reps)), []))
+                    self.assertEqual(torch_mock.sum.call_count, reps if cold else 0)
+                    self.assertGreaterEqual(got[0], 4.5e9)  # never below the median host call
 
 
 class BatchedCleanTimingTest(unittest.TestCase):

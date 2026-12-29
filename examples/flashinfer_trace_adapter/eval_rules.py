@@ -15,6 +15,7 @@ if _SHARED_DIR not in sys.path:
     sys.path.insert(0, _SHARED_DIR)
 
 from karsi_py_eval import (  # noqa: E402
+    _try_import_torch,
     DEFAULT_CONFIRM_SEED_OFFSET,
     DEFAULT_QUERY_B_SEED_OFFSET,
     DEFAULT_REPLAY_SEED_OFFSET,
@@ -40,6 +41,7 @@ from karsi_py_eval import (  # noqa: E402
     fast_native_signature,
     format_subkernel_hotspots,
     is_oom_exception,
+    power_of_two_fullscale_divisor,
     query_b_seed_offset,
     replay_seed_offset,
     resolve_reference_tolerance,
@@ -181,30 +183,6 @@ def resolve_candidate_allow_atomic(
             return uses_nondeterministic_atomics(sf.read())
     except Exception:
         return False
-
-
-def power_of_two_fullscale_divisor(max_abs: float, dtype_str: str = "bfloat16") -> float:
-    """Return an exact power-of-two divisor >= 1.0 normalizing floating-point samples into [-1, 1].
-
-    Dividing by 2^k shifts only the IEEE-754 exponent while preserving mantissa bits, signed ULP
-    ratios, cosine similarity, norm ratios, and (when control_max_err is scaled by the same 2^k)
-    candidate-to-control error ratios, preventing false quantile max_atol=0.05 kills when 1 BF16
-    ULP on |y| ~ 1024 equals 8.0. Discrete/integer dtypes always return 1.0.
-    """
-    import math
-
-    low = str(dtype_str or "").lower()
-    if any(tok in low for tok in ("int", "bool", "long", "short", "byte")):
-        return 1.0
-    if not math.isfinite(max_abs) or max_abs <= 1.0:
-        return 1.0
-    k = int(math.ceil(math.log2(max_abs)))
-    if k <= 0:
-        return 1.0
-    # Keep normal fp16 values safely above fp16 min normal exponent (-14); note "bfloat16" contains "float16".
-    is_fp16 = ("bfloat16" not in low and "bf16" not in low) and ("float16" in low or low in ("fp16", "f16", "torch.half"))
-    max_k = 8 if is_fp16 else 60
-    return float(2.0 ** min(k, max_k))
 
 
 def check_double_run_determinism(outs_1, outs_2, allow_atomic_tol: bool = False, atol: float = 0.0, rtol: float = 0.0):
@@ -399,15 +377,6 @@ def verify_canary_tensor(record):
 
 
 # --- MAGOS-inspired Stateful / Paged-KV History Canaries, Restored Replay & Continuous Steps ---
-
-def _try_import_torch():
-    try:
-        import torch
-
-        return torch
-    except ImportError:
-        return None
-
 
 def _is_tensor(x) -> bool:
     torch = _try_import_torch()

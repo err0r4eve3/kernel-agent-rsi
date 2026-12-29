@@ -90,10 +90,10 @@ class TimingModeTest(unittest.TestCase):
                 args = poly.parse_args(["bench-multi", "--manifest", "m", "--samples", "1", "--flush-bytes", "4096", "--timing-mode", mode])
                 out = io.StringIO()
                 with mock.patch.object(poly, "load_cases", return_value=[{"id": 1}]), mock.patch.object(
-                    poly, "_resolve_callable", return_value=(lambda: None, None)
+                    poly, "_resolve_candidate", return_value=(lambda: None)
                 ), contextlib.redirect_stdout(out):
                     self.assertEqual(poly.cmd_bench_multi({"mode": "x"}, args), 0)
-                self.assertEqual(json.loads(out.getvalue())["results"][0]["flush_bytes"], want)
+                self.assertEqual(json.loads(out.getvalue())["cases"]["1"]["flush_bytes"], want)
 
     def test_polymorphic_bridge_gpu_clean_flush_preload_and_wall_timing(self):
         for mode, want_flushes in (("cold", 3), ("warm", 0)):
@@ -108,10 +108,10 @@ class TimingModeTest(unittest.TestCase):
                 with mock.patch.dict(sys.modules, {"torch": fake_torch}), \
                         mock.patch.object(poly, "preload_gpu_steady") as preload_mock, \
                         mock.patch.object(poly, "load_cases", return_value=[{"id": 1, "label": "c1"}]), \
-                        mock.patch.object(poly, "_resolve_callable", return_value=(lambda: None, None)), \
+                        mock.patch.object(poly, "_resolve_candidate", return_value=(lambda: None)), \
                         contextlib.redirect_stdout(out):
                     self.assertEqual(poly.cmd_bench_multi({"mode": "python_dir"}, args), 0)
-                row = json.loads(out.getvalue())["results"][0]
+                row = json.loads(out.getvalue())["cases"]["1"]
                 self.assertEqual(preload_mock.call_count, 1)
                 self.assertEqual(row["pre_call_flushes"], want_flushes)
                 self.assertAlmostEqual(row["gpu_event_us"], 25.0, places=2)

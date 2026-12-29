@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Pure-stdlib tiered adapter bridge for C600 Soft-FP8 prefill_moe campaigns.
+"""Tiered adapter bridge for C600 Soft-FP8 prefill_moe campaigns.
 
 Absorbs the operational guards learned from metax-moe-agent and C600 Prefill-MoE V5:
 - zero-cost local dispatch legality gate before spending GPU rounds
@@ -13,25 +13,22 @@ Absorbs the operational guards learned from metax-moe-agent and C600 Prefill-MoE
 from __future__ import annotations
 
 import argparse
-import hashlib
+import functools
 import json
 import math
-import os
 import re
 import shutil
-import subprocess
 import sys
 import tempfile
 from pathlib import Path
 from typing import Any
 
-_SHARED_DIR = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "_shared"))
-if _SHARED_DIR not in sys.path:
-    sys.path.insert(0, _SHARED_DIR)
-
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import c600_host as host  # noqa: E402  (puts _shared on sys.path)
 from karsi_py_eval import (  # noqa: E402
     build_zipfian_topk_ids,
-    check_graph_capture,
+    exact_median_us,
+    sha256_file,
     summarize_routing_skew,
 )
 
@@ -83,22 +80,7 @@ CASES: list[dict[str, Any]] = [
 # B=512 (small-auto), B=1536 (small/v3 crossover), B=2048 (generic/range), B=8192 (packed).
 SMOKE_CASE_IDS = (1, 3, 4, 10)
 _CASE_BY_ID = {c["id"]: c for c in CASES}
-_SECRET_RE = re.compile(r"(?i)(?:_KEY|_TOKEN|_SECRET|_PASSWORD|APIKEY)$")
-
-
-def strip_eval_secrets(env: dict[str, str]) -> dict[str, str]:
-    """Remove LLM API credentials before launching untrusted GPU compilation or benchmarks."""
-    return {k: v for k, v in env.items() if not _SECRET_RE.search(k)}
-
-
-def parse_case_ids(cases_arg: str) -> list[int]:
-    if not cases_arg.strip():
-        return list(SMOKE_CASE_IDS)
-    ids = [int(tok.strip()) for tok in cases_arg.split(",") if tok.strip()]
-    unknown = [i for i in ids if i not in _CASE_BY_ID]
-    if unknown:
-        raise ValueError(f"unknown case ID(s): {unknown}")
-    return ids
+parse_case_ids = functools.partial(host.parse_case_ids, known=_CASE_BY_ID, smoke=SMOKE_CASE_IDS)
 
 
 def check_dispatch_legality(
@@ -148,11 +130,6 @@ def plan_rebuild_roles(
     return touched
 
 
-def _sha256_file(path: Path) -> tuple[int, str]:
-    raw = path.read_bytes()
-    return len(raw), hashlib.sha256(raw).hexdigest()
-
-
 def stage_native_manifest(
     base_native_dir: Path,
     sources_json: Path,
@@ -178,7 +155,7 @@ def stage_native_manifest(
         dst_so = stage_dir / orig_name
         if src_so.resolve() != dst_so.resolve():
             shutil.copy2(src_so, dst_so)
-        nbytes, digest = _sha256_file(dst_so)
+        nbytes, digest = dst_so.stat().st_size, sha256_file(dst_so)
         row["bytes"] = nbytes
         row["sha256"] = digest
 
@@ -412,26 +389,11 @@ def cmd_inspect(args: argparse.Namespace) -> int:
 
 
 def cmd_compile(args: argparse.Namespace) -> int:
-    src = Path(args.source)
-    out = Path(args.artifact)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    build_cmd = os.environ.get("C600_MOE_BUILD_CMD", "").strip()
-    if not build_cmd:
-        out.write_bytes(src.read_bytes())
-        return 0
-    env = strip_eval_secrets(dict(os.environ))
-    env["KARSI_CAND_SOURCE"] = str(src)
-    env["KARSI_CAND_ARTIFACT"] = str(out)
-    proc = subprocess.run(build_cmd, shell=True, env=env, text=True, capture_output=True)
-    if proc.returncode != 0:
-        sys.stderr.write(proc.stderr or proc.stdout)
-        return proc.returncode
-    combined_diag = (proc.stdout + "\n" + proc.stderr).strip()
-    usage = extract_moe_resource_usage(combined_diag)
-    out.with_suffix(out.suffix + ".resources.json").write_text(json.dumps(usage, indent=2), encoding="utf-8")
-    if combined_diag:
-        out.with_suffix(out.suffix + ".dlink-asm").write_text(combined_diag + "\n", encoding="utf-8")
-    return 0
+    rc, log = host.build_candidate(args, "C600_MOE_BUILD_CMD")
+    if log is not None:
+        usage = extract_moe_resource_usage(log)
+        host.resources_path(Path(args.artifact)).write_text(json.dumps(usage, indent=2), encoding="utf-8")
+    return rc
 
 
 def _run_bench_cli(
@@ -449,36 +411,17 @@ def _run_bench_cli(
     timing_mode: str = "cold",
 ) -> int:
     prof, alpha = validate_routing_profile(routing_profile, zipf_alpha)
-    batches = [str(_CASE_BY_ID[cid]["batch"]) for cid in case_ids]
-    env = strip_eval_secrets(dict(os.environ))
-    env["KARSI_CAND_ARTIFACT"] = str(artifact)
-    env["KARSI_BENCH_SEED"] = str(seed)
+    env = host.bench_env(accuracy=accuracy, artifact=artifact, seed=seed, flush_bytes=flush_bytes, mode=timing_mode, graph_capture=check_graph_capture_flag)
     env["KARSI_ROUTING_PROFILE"] = prof
     if prof == "zipf":
         env["KARSI_ZIPF_ALPHA"] = f"{alpha:.3f}"
-    if check_graph_capture_flag:
-        env["KARSI_CHECK_GRAPH_CAPTURE"] = "1"
-    if not accuracy:
-        env["KARSI_TIMING_MODE"] = timing_mode
-        env["KARSI_PRELOAD_MS"] = "200"
-        env["KARSI_CLEAN_L2_FLUSH"] = "1"
-    if timing_mode == "warm":
-        env["KARSI_FLUSH_BYTES"] = "0"  # also overrides an inherited request
-    elif flush_bytes > 0:
-        env["KARSI_FLUSH_BYTES"] = str(flush_bytes)
-    bench_cmd = env.get("C600_MOE_BENCH_CMD", "").strip()
-    if not bench_cmd:
+    cmd = env.get("C600_MOE_BENCH_CMD", "").split()
+    if not cmd:
         sys.stderr.write("missing C600_MOE_BENCH_CMD for host MoE evaluation\n")
         return 2
-    cmd = [*bench_cmd.split(), "--batches", *batches, "--output", str(report_path)]
-    if accuracy:
-        cmd.append("--accuracy")
-    else:
-        cmd.extend(["--samples", str(samples)])
-    proc = subprocess.run(cmd, env=env, text=True, capture_output=True)
-    if proc.returncode != 0:
-        sys.stderr.write(proc.stderr or proc.stdout)
-    return proc.returncode
+    cmd += ["--batches", *(str(_CASE_BY_ID[cid]["batch"]) for cid in case_ids), "--output", str(report_path)]
+    cmd += ["--accuracy"] if accuracy else ["--samples", str(samples)]
+    return host.run_bench(cmd, env)
 
 
 def cmd_check_multi(args: argparse.Namespace) -> int:
@@ -540,12 +483,9 @@ def normalize_bench_cases(
         vals = [float(v) for v in samples]
         if not all(math.isfinite(v) and v > 0 for v in vals):
             raise ValueError(f"bench-multi case {cid} (B{batch_key}) has invalid samples_us")
-        ordered = sorted(vals)
-        mid = len(ordered) // 2
-        median_us = ordered[mid] if len(ordered) % 2 == 1 else 0.5 * (ordered[mid - 1] + ordered[mid])
         entry: dict[str, Any] = {
             "samples_us": vals,
-            "gpu_event_us": median_us,
+            "gpu_event_us": exact_median_us(vals),
         }
         raw_wall = row.get("wall_us", row.get("e2e_us"))
         if raw_wall is not None and math.isfinite(float(raw_wall)) and float(raw_wall) > 0:
@@ -560,15 +500,11 @@ def normalize_bench_cases(
     return {"cases": out_cases}
 
 
-def _timing_mode(args: argparse.Namespace) -> str:
-    return "cold" if (getattr(args, "timing_mode", "") or "cold") == "cold" else "warm"
-
-
 def cmd_bench_multi(args: argparse.Namespace) -> int:
     ids = parse_case_ids(args.cases)
     artifact = Path(args.artifact)
     prof, alpha = validate_routing_profile(getattr(args, "routing_profile", "uniform"), getattr(args, "zipf_alpha", DEFAULT_ZIPF_ALPHA))
-    res_path = artifact.with_suffix(artifact.suffix + ".resources.json")
+    res_path = host.resources_path(artifact)
     res_info: list[dict[str, Any]] | None = None
     if res_path.is_file():
         res_info = json.loads(res_path.read_text(encoding="utf-8"))
@@ -584,7 +520,7 @@ def cmd_bench_multi(args: argparse.Namespace) -> int:
             flush_bytes=int(getattr(args, "flush_bytes", 0) or 0),
             routing_profile=prof,
             zipf_alpha=alpha,
-            timing_mode=_timing_mode(args),
+            timing_mode=host.timing_mode(args),
         )
         if rc != 0:
             return rc
@@ -594,7 +530,7 @@ def cmd_bench_multi(args: argparse.Namespace) -> int:
         except ValueError as exc:
             sys.stderr.write(f"{exc}\n")
             return 1
-        if _timing_mode(args) == "warm" and any(e.get("pre_call_flushes", 0) > 0 for e in normalized["cases"].values()):
+        if host.timing_mode(args) == "warm" and any(e.get("pre_call_flushes", 0) > 0 for e in normalized["cases"].values()):
             sys.stderr.write("bench-multi: host benchmark flushed in warm timing mode\n")
             return 1
         normalized["routing_profile"] = prof
@@ -605,27 +541,7 @@ def cmd_bench_multi(args: argparse.Namespace) -> int:
 
 
 def cmd_bench_single(args: argparse.Namespace) -> int:
-    import io
-    from contextlib import redirect_stdout
-
-    cid = int(args.case)
-    buf = io.StringIO()
-    with redirect_stdout(buf):
-        rc = cmd_bench_multi(argparse.Namespace(
-            artifact=args.artifact,
-            cases=str(cid),
-            seed=args.seed,
-            samples=args.samples,
-            flush_bytes=int(getattr(args, "flush_bytes", 0) or 0),
-            routing_profile=getattr(args, "routing_profile", "uniform"),
-            zipf_alpha=getattr(args, "zipf_alpha", DEFAULT_ZIPF_ALPHA),
-            timing_mode=_timing_mode(args),
-        ))
-    if rc != 0:
-        return rc
-    entry = json.loads(buf.getvalue())["cases"][str(cid)]
-    print(json.dumps(entry))
-    return 0
+    return host.bench_single(args, cmd_bench_multi)
 
 
 def cmd_profile(args: argparse.Namespace) -> int:
@@ -646,13 +562,13 @@ def cmd_profile(args: argparse.Namespace) -> int:
             rc_c = cmd_compile(argparse.Namespace(source=args.source, artifact=str(artifact)))
             if rc_c != 0:
                 return rc_c
-        asm_src = artifact.with_suffix(artifact.suffix + ".dlink-asm")
+        asm_src = host.dlink_asm_path(artifact)
         if asm_src.is_file() and getattr(args, "cache_dir", ""):
             dst_asm = cache_dir / "candidate.dlink-asm"
             dst_asm.write_text(asm_src.read_text(encoding="utf-8"), encoding="utf-8")
 
         res_info: list[dict[str, Any]] = []
-        res_path = artifact.with_suffix(artifact.suffix + ".resources.json")
+        res_path = host.resources_path(artifact)
         if res_path.is_file():
             res_info = json.loads(res_path.read_text(encoding="utf-8"))
 

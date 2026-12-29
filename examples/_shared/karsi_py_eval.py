@@ -5,6 +5,7 @@ evaluation adapters (examples/flashinfer_trace_adapter & examples/atrex_triton_a
 Pure Python stdlib at import time (PyTorch is imported lazily when available)
 so CI can run deterministic anti-cheat contract unit tests without a GPU.
 """
+import ast
 import glob
 import hashlib
 import json
@@ -1388,6 +1389,36 @@ def extract_triton_compile_metadata(mod=None, cache_dir: str = "") -> dict:
 # ---------------------------------------------------------------------------
 
 DEFAULT_GPU_PRELOAD_SECONDS = 0.2
+
+
+def normalized_ast(src):
+    tree = ast.parse(src)
+    for node in ast.walk(tree):
+        body = getattr(node, "body", None)
+        if isinstance(body, list) and body and isinstance(body[0], ast.Expr) and isinstance(getattr(body[0], "value", None), ast.Constant) and isinstance(body[0].value.value, str):
+            node.body = body[1:] or [ast.Pass()]
+    return ast.dump(tree, annotate_fields=False, include_attributes=False)
+
+
+def kernel_binaries():
+    root = os.environ.get("TRITON_CACHE_DIR", "")
+    files = []
+    for ext in ("*.hsaco", "*.cubin", "*.amdgcn"):
+        files += glob.glob(os.path.join(root, "**", ext), recursive=True)
+    out = []
+    for p in sorted(files):
+        with open(p, "rb") as f:
+            out.append((os.path.basename(p), hashlib.sha256(f.read()).hexdigest()))
+    return out
+
+
+def sha256_file(path) -> str:
+    """Stream one file through SHA-256."""
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
 
 
 def exact_median_us(values) -> float:

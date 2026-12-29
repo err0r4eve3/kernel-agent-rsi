@@ -1,0 +1,15 @@
+{
+  "compile_cmd": ["python3", "{spec_dir}/c600_polymorphic_bridge.py", "compile", "--manifest", "{spec_dir}/benchmark_manifest.template.json", "--source", "{source}", "--artifact", "{artifact}"],
+  "inspect_workloads_cmd": ["python3", "{spec_dir}/c600_polymorphic_bridge.py", "inspect", "--manifest", "{spec_dir}/benchmark_manifest.template.json", "--cases", "{cases}"],
+  "check_cmd": ["python3", "{spec_dir}/c600_polymorphic_bridge.py", "check-multi", "--manifest", "{spec_dir}/benchmark_manifest.template.json", "--source", "{source}", "--artifact", "{artifact}", "--cases", "{case}"],
+  "bench_cmd": ["python3", "{spec_dir}/c600_polymorphic_bridge.py", "bench-single", "--manifest", "{spec_dir}/benchmark_manifest.template.json", "--source", "{source}", "--artifact", "{artifact}", "--case", "{case}", "--samples", "{samples}", "--flush-bytes", "{flush_bytes}", "--timing-mode", "{timing_mode}"],
+  "check_multi_cmd": ["python3", "{spec_dir}/c600_polymorphic_bridge.py", "check-multi", "--manifest", "{spec_dir}/benchmark_manifest.template.json", "--source", "{source}", "--artifact", "{artifact}", "--cases", "{cases}"],
+  "bench_multi_cmd": ["python3", "{spec_dir}/c600_polymorphic_bridge.py", "bench-multi", "--manifest", "{spec_dir}/benchmark_manifest.template.json", "--source", "{source}", "--artifact", "{artifact}", "--cases", "{cases}", "--samples", "{samples}", "--flush-bytes", "{flush_bytes}", "--timing-mode", "{timing_mode}"],
+  "structured_errors": true,
+  "timeout_sec": 300,
+  "isolate_env": [
+    "MACA_DEVICE_ORDER=PCI_BUS_ID",
+    "TRITON_ENABLE_MACA_OPT_MOVE_DOT_OPERANDS_OUT_LOOP=1",
+    "TRITON_ENABLE_MACA_CHAIN_DOT_OPT=1"
+  ]
+}

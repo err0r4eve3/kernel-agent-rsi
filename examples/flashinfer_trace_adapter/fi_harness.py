@@ -18,7 +18,6 @@ Subcommands: compile | reference | check | check-multi | bench | bench-multi | p
 resident | describe | inspect. ``inspect`` prints statistics of the real inputs. ``resident`` serves the JSON-lines protocol of internal/adapter/resident.go.
 """
 import argparse
-import ast
 import glob
 import hashlib
 import json
@@ -62,6 +61,17 @@ from eval_rules import (  # noqa: E402
     verify_strided_canaries,
     verify_topk_index_set_parity,
     warmup_seed_offset,
+)
+from karsi_py_eval import (  # noqa: E402  (eval_rules put _shared on sys.path)
+    alloc_clean_l2_flush,
+    exact_median_us,
+    flush_l2_readonly,
+    kernel_binaries,
+    measure_synchronized_wall_us,
+    normalized_ast,
+    preload_gpu_steady,
+    queue_stream_busy_guard,
+    sha256_file as _sha256_file,
 )
 
 TL_PROBES_ENABLED = os.environ.get("KARSI_DISABLE_TL_PROBES", "0") != "1"
@@ -619,27 +629,6 @@ def reference_fn(defn):
     ns = {}
     exec(compile(defn["reference"], "<definition-reference>", "exec"), ns)  # framework-owned data
     return ns["run"]
-
-
-def normalized_ast(src):
-    tree = ast.parse(src)
-    for node in ast.walk(tree):
-        body = getattr(node, "body", None)
-        if isinstance(body, list) and body and isinstance(body[0], ast.Expr) and isinstance(getattr(body[0], "value", None), ast.Constant) and isinstance(body[0].value.value, str):
-            node.body = body[1:] or [ast.Pass()]
-    return ast.dump(tree, annotate_fields=False, include_attributes=False)
-
-
-def kernel_binaries():
-    root = os.environ.get("TRITON_CACHE_DIR", "")
-    files = []
-    for ext in ("*.hsaco", "*.cubin", "*.amdgcn"):
-        files += glob.glob(os.path.join(root, "**", ext), recursive=True)
-    out = []
-    for p in sorted(files):
-        with open(p, "rb") as f:
-            out.append((os.path.basename(p), hashlib.sha256(f.read()).hexdigest()))
-    return out
 
 
 def case_list():
@@ -1320,30 +1309,6 @@ def cold_timing(mode):
 # An idle GPU runs short kernels up to 2x slower until it has been under load for a while: on the RX 7900 XTX
 # one idle second doubled a 0.5 ms kernel. A campaign leaves the GPU idle while the model thinks, so every
 # timing path loads it first. The load is unrelated to the candidate, so both sides of a pair get the same one.
-GPU_PRELOAD_SECONDS = 0.2
-
-
-def alloc_clean_flush(flush_bytes):
-    """Allocate a non-zero L2 flush buffer and scalar reduction sink."""
-    elems = max(int(flush_bytes) // 4, 1)
-    buf = torch.ones(elems, dtype=torch.float32, device=DEVICE)
-    sink = torch.empty((), dtype=torch.float32, device=DEVICE)
-    return buf, sink
-
-
-def flush_l2_clean(flush, sink):
-    """Evict L2 / Infinity Cache via read-only reduction so dirty cache lines never
-    stall DRAM write-back inside the next timed kernel window (Triton #12554)."""
-    torch.sum(flush, dim=0, out=sink)
-
-
-def queue_warm_busy_guard(cycles=200_000):
-    """Keep the GPU stream occupied ahead of e0 in warm mode without memory traffic,
-    preventing Python/driver launch bubbles from leaking into e0..e1."""
-    if hasattr(torch.cuda, "_sleep"):
-        torch.cuda._sleep(cycles)
-
-
 def _bench_output_sig_async(res, defn):
     outs = as_tuple(res, defn)
     if not outs or not torch.is_tensor(outs[0]):
@@ -1351,28 +1316,11 @@ def _bench_output_sig_async(res, defn):
     return outs[0].detach().float().sum()
 
 
-def preload_gpu(flush, fn, inputs, cold, sink=None):
-    """Keep the GPU busy for GPU_PRELOAD_SECONDS right before the samples. These flushes are not in
-    pre_call_flushes, which must equal the sample count (validate_cold_protocol in crates/karsi-core)."""
-    if sink is None:
-        sink = torch.empty((), dtype=torch.float32, device=DEVICE)
-    end = time.perf_counter() + GPU_PRELOAD_SECONDS
-    while time.perf_counter() < end:
-        for _ in range(8):
-            flush_l2_clean(flush, sink)
-        _SYNC()
-    if not cold:  # the load evicted the inputs; one more warm-up call brings them back
-        fn(**inputs)
-        _SYNC()
-
-
-def _exact_median(vals):
-    ordered = sorted(float(v) for v in (vals or ()))
-    n = len(ordered)
-    if n == 0:
-        return 0.0
-    mid = n // 2
-    return ordered[mid] if (n % 2 == 1) else 0.5 * (ordered[mid - 1] + ordered[mid])
+def preload_gpu(flush, fn, inputs, cold, sink):
+    """Load the GPU right before the samples. These flushes are not in pre_call_flushes, which must equal
+    the sample count (validate_cold_protocol in crates/karsi-core)."""
+    # The load evicts the inputs; in warm mode one more warm-up call brings them back.
+    preload_gpu_steady(flush, sink, rewarm_fn=None if cold else lambda: fn(**inputs), sync_fn=_SYNC, torch_mod=torch)
 
 
 def measure_fi_sync_wall_us(
@@ -1390,25 +1338,26 @@ def measure_fi_sync_wall_us(
 ) -> float:
     """Measure true synchronized single-call host+device wall latency in microseconds
     with matched cold L2 read-only eviction outside the timed window."""
-    g = float(gpu_med_us)
-    h = _exact_median(host_call_us)
-    eff_s = max(int(samples), 0)
-    if eff_s <= 0:
-        return max(g, h)
-    reps = 1 if g >= 50_000.0 else (2 if g >= 10_000.0 else max(1, min(eff_s, 3)))
-    wall_vals = []
-    for w in range(reps):
+    floor = max(float(gpu_med_us), exact_median_us(host_call_us))
+    if int(samples) <= 0:
+        return floor
+
+    def next_query(w):
         src = set_a if w % 2 == 0 else set_b
         for k in fresh:
             inputs[k].copy_(src[k])
-        if cold:
-            flush_l2_clean(flush, flush_sink)
-        _SYNC()
-        wt0 = time.perf_counter()
-        fn(**inputs)
-        _SYNC()
-        wall_vals.append((time.perf_counter() - wt0) * 1e6)
-    return max(_exact_median(wall_vals), g, h)
+
+    wall = measure_synchronized_wall_us(
+        lambda: fn(**inputs),
+        cold=cold,
+        flush_buf=flush,
+        sink=flush_sink,
+        reps=1 if gpu_med_us >= 50_000.0 else 2 if gpu_med_us >= 10_000.0 else min(int(samples), 3),
+        prepare_fn=next_query,
+        sync_fn=_SYNC,
+        torch_mod=torch,
+    )
+    return max(wall, floor)
 
 
 def cmd_bench(defn):
@@ -1433,7 +1382,7 @@ def cmd_bench(defn):
         if not gc_ok:
             print(json.dumps({"samples_us": [], "pre_call_flushes": 0, "graph_capture": gc_meta, "graph_capture_passed": False, "error_stage": "graph_capture", "check_stderr": gc_err}))
             die(gc_err)
-    flush, flush_sink = alloc_clean_flush(ARGS.flush_bytes)
+    flush, flush_sink = alloc_clean_l2_flush(ARGS.flush_bytes, device=DEVICE, torch_mod=torch)
     n_samples = max(int(ARGS.samples), 0)
     event_pairs = [(_EVENT(enable_timing=True), _EVENT(enable_timing=True)) for _ in range(n_samples)]
     samples = []
@@ -1463,10 +1412,10 @@ def cmd_bench(defn):
             for k in fresh:
                 inputs[k].copy_(src[k])
             if cold:
-                flush_l2_clean(flush, flush_sink)
+                flush_l2_readonly(flush, flush_sink, torch_mod=torch)
                 flushes += 1
             else:
-                queue_warm_busy_guard()
+                queue_stream_busy_guard(torch_mod=torch)
             _RECORD(ev0)
             ht0 = time.perf_counter()
             try:
@@ -1488,7 +1437,7 @@ def cmd_bench(defn):
                     last_sig_host = _bench_output_sig(res, defn)
         _SYNC()
         samples = [float(_ELAPSED(ev0, ev1)) * 1000.0 for ev0, ev1 in event_pairs]
-        gpu_med_us = _exact_median(samples)
+        gpu_med_us = exact_median_us(samples)
         if n_samples >= 3 and ((n_samples - 1) % 2 == 0):
             if warm_sig_dev is not None and last_sig_dev is not None:
                 warm_sig = float(warm_sig_dev.item())
@@ -1593,7 +1542,7 @@ def profile_case(defn, case, wl, fn, inputs):
         _SYNC()
         event_pairs = [(_EVENT(enable_timing=True), _EVENT(enable_timing=True)) for _ in range(20)]
         for ev0, ev1 in event_pairs:
-            queue_warm_busy_guard(100_000)
+            queue_stream_busy_guard(100_000, torch_mod=torch)
             _RECORD(ev0)
             fn(**inputs)
             _RECORD(ev1)
@@ -1644,14 +1593,6 @@ def cmd_profile(defn):
     if ARGS.cache_dir:
         export_lowered_ir_artifacts([os.environ.get("TRITON_CACHE_DIR", "")], ARGS.cache_dir)
     print("; ".join([line] + profile_kernels()))
-
-
-def _sha256_file(path):
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(65536), b""):
-            h.update(chunk)
-    return h.hexdigest()
 
 
 def _load_candidate_from(path):
@@ -2005,7 +1946,7 @@ def cmd_resident(defn):
 
         need_elems = max(flush_bytes // 4, 1)
         if flush_buf[0] is None or flush_buf[1] != need_elems:
-            flush_buf[0], flush_buf[2] = alloc_clean_flush(flush_bytes)
+            flush_buf[0], flush_buf[2] = alloc_clean_l2_flush(flush_bytes, device=DEVICE, torch_mod=torch)
             flush_buf[1] = need_elems
         flush, flush_sink = flush_buf[0], flush_buf[2]
         event_pairs = [(_EVENT(enable_timing=True), _EVENT(enable_timing=True)) for _ in range(max(int(samples), 0))]
@@ -2022,9 +1963,9 @@ def cmd_resident(defn):
                 for k in fresh:
                     inputs[k].copy_(src_set[k])
                 if cold:
-                    flush_l2_clean(flush, flush_sink)
+                    flush_l2_readonly(flush, flush_sink, torch_mod=torch)
                 else:
-                    queue_warm_busy_guard()
+                    queue_stream_busy_guard(torch_mod=torch)
                 _RECORD(ev0)
                 ht0 = time.perf_counter()
                 fn(**inputs)
@@ -2032,7 +1973,7 @@ def cmd_resident(defn):
                 _RECORD(ev1)
             _SYNC()
             times = [float(_ELAPSED(ev0, ev1)) * 1000.0 for ev0, ev1 in event_pairs]
-            med_us = _exact_median(times)
+            med_us = exact_median_us(times)
             wall_med_us = measure_fi_sync_wall_us(
                 fn, inputs, fresh, set_a, set_b, flush, flush_sink, cold, samples, med_us, host_call_us
             )
@@ -2200,7 +2141,7 @@ def cmd_bench_multi(defn):
     cases = case_list()
     fn = load_candidate()
     ref_fn = reference_fn(defn)
-    flush, flush_sink = alloc_clean_flush(ARGS.flush_bytes)
+    flush, flush_sink = alloc_clean_l2_flush(ARGS.flush_bytes, device=DEVICE, torch_mod=torch)
     out = {}
     for case in cases:
         case_seed = ARGS.seed + case
@@ -2240,10 +2181,10 @@ def cmd_bench_multi(defn):
                     for k in fresh:
                         inputs[k].copy_(src[k])
                     if cold:
-                        flush_l2_clean(flush, flush_sink)
+                        flush_l2_readonly(flush, flush_sink, torch_mod=torch)
                         flushes += 1
                     else:
-                        queue_warm_busy_guard()
+                        queue_stream_busy_guard(torch_mod=torch)
                     _RECORD(ev0)
                     ht0 = time.perf_counter()
                     fn(**inputs)
@@ -2251,7 +2192,7 @@ def cmd_bench_multi(defn):
                     _RECORD(ev1)
                 _SYNC()
                 samples = [float(_ELAPSED(ev0, ev1)) * 1000.0 for ev0, ev1 in event_pairs]
-                gpu_med_us = _exact_median(samples)
+                gpu_med_us = exact_median_us(samples)
                 wall_med_us = measure_fi_sync_wall_us(
                     fn, inputs, fresh, set_a, set_b, flush, flush_sink, cold, ARGS.samples, gpu_med_us, host_call_us
                 )

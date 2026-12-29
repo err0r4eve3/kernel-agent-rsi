@@ -81,11 +81,11 @@ class TimingModeTest(unittest.TestCase):
         for timing_mode, per_case in (("warm", 0), ("cold", SAMPLES)):
             with self.subTest(command="bench_cmd", timing_mode=timing_mode):
                 replies, flushes = run_harness(spec_argv("bench_cmd", timing_mode), lambda fi: fi.cmd_bench({}))
-                self.assertEqual(flushes, per_case)
+                self.assertEqual(flushes, 2 * per_case)
                 self.assertEqual(replies[-1]["pre_call_flushes"], per_case)
             with self.subTest(command="bench_multi_cmd", timing_mode=timing_mode):
                 replies, flushes = run_harness(spec_argv("bench_multi_cmd", timing_mode), lambda fi: fi.cmd_bench_multi({}))
-                self.assertEqual(flushes, 2 * per_case)
+                self.assertEqual(flushes, 4 * per_case)
                 self.assertEqual([c["pre_call_flushes"] for c in replies[-1]["cases"].values()], [per_case] * 2)
 
     def test_resident_worker_flushes_only_when_cold(self):
@@ -99,7 +99,7 @@ class TimingModeTest(unittest.TestCase):
                     replies, flushes = run_harness(argv, lambda fi: fi.cmd_resident({}), [request])
                 self.assertTrue(replies[0]["ok"], replies[0].get("error"))
                 result = replies[0]["result"]
-                self.assertEqual(flushes, want)
+                self.assertEqual(flushes, 2 * want)
                 self.assertEqual((result["cold_protocol"] or {}).get("pre_call_flushes", 0), want)
 
 
@@ -115,7 +115,7 @@ class PreloadTest(unittest.TestCase):
                 "preload_gpu": lambda *a: events.append("load"),
                 "load_candidate": lambda: call, "_load_candidate_from": lambda path: call,
             })
-        case = ["call"] * per_case_warmups + ["load"] + ["sample", "call", "sample"] * SAMPLES
+        case = ["call"] * per_case_warmups + ["load"] + ["sample", "call", "sample"] * SAMPLES + ["call"] * min(SAMPLES, 3)
         self.assertEqual(events, case * cases)
 
     def test_every_timing_path(self):

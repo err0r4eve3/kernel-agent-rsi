@@ -25,30 +25,87 @@ const (
 type heldSlotsKey struct{}
 type lockWaitTrackerKey struct{}
 
-type lockWaitSpanTracker struct {
-	dst           *atomic.Int64
-	mu            sync.Mutex
-	completedNano int64
-	activeStarts  map[uint64]time.Time
-	nextID        uint64
+// TimeSpan represents a half-open UTC wall-clock interval [Start, End).
+type TimeSpan struct {
+	Start time.Time
+	End   time.Time
 }
 
-// WithLockWaitTracker attaches an atomic millisecond counter to ctx that accumulates time spent
+// MergeTimeSpansMillis clips intervals to [clipStart, clipEnd] (when non-zero), merges all
+// overlapping or adjacent intervals, and returns the exact union duration in milliseconds.
+func MergeTimeSpansMillis(spans []TimeSpan, clipStart, clipEnd time.Time) int64 {
+	if len(spans) == 0 {
+		return 0
+	}
+	valid := make([]TimeSpan, 0, len(spans))
+	for _, sp := range spans {
+		s, e := sp.Start, sp.End
+		if !clipStart.IsZero() && s.Before(clipStart) {
+			s = clipStart
+		}
+		if !clipEnd.IsZero() && e.After(clipEnd) {
+			e = clipEnd
+		}
+		if e.After(s) {
+			valid = append(valid, TimeSpan{Start: s, End: e})
+		}
+	}
+	if len(valid) == 0 {
+		return 0
+	}
+	slices.SortFunc(valid, func(a, b TimeSpan) int {
+		if c := a.Start.Compare(b.Start); c != 0 {
+			return c
+		}
+		return a.End.Compare(b.End)
+	})
+	var totalNano int64
+	cur := valid[0]
+	for _, sp := range valid[1:] {
+		if !sp.Start.After(cur.End) {
+			if sp.End.After(cur.End) {
+				cur.End = sp.End
+			}
+			continue
+		}
+		totalNano += cur.End.Sub(cur.Start).Nanoseconds()
+		cur = sp
+	}
+	totalNano += cur.End.Sub(cur.Start).Nanoseconds()
+	if totalNano <= 0 {
+		return 0
+	}
+	return totalNano / int64(time.Millisecond)
+}
+
+type activeWaitEntry struct {
+	monoStart time.Time
+	utcStart  time.Time
+}
+
+type lockWaitSpanTracker struct {
+	dst            *atomic.Int64
+	mu             sync.Mutex
+	completedNano  int64
+	completedSpans []TimeSpan
+	drainedCount   int
+	activeStarts   map[uint64]activeWaitEntry
+	nextID         uint64
+}
+
+// WithLockWaitTracker attaches a span and millisecond tracker to ctx that accumulates time spent
 // waiting inside non-reentrant LockSlot acquisitions. Trackers chain so nested scopes both receive
-// the waited duration, and CurrentLockWaitMillis reports completed plus currently active waits.
+// the waited intervals and durations.
 func WithLockWaitTracker(ctx context.Context, dst *atomic.Int64) context.Context {
 	if ctx == nil {
 		ctx = context.Background()
-	}
-	if dst == nil {
-		return ctx
 	}
 	prev, _ := ctx.Value(lockWaitTrackerKey{}).([]*lockWaitSpanTracker)
 	next := make([]*lockWaitSpanTracker, 0, len(prev)+1)
 	next = append(next, prev...)
 	next = append(next, &lockWaitSpanTracker{
 		dst:          dst,
-		activeStarts: make(map[uint64]time.Time),
+		activeStarts: make(map[uint64]activeWaitEntry),
 	})
 	return context.WithValue(ctx, lockWaitTrackerKey{}, next)
 }
@@ -61,6 +118,7 @@ func beginLockWait(ctx context.Context, start time.Time) func(done bool) {
 	if len(trackers) == 0 {
 		return func(bool) {}
 	}
+	utcStart := time.Now().UTC()
 	type handle struct {
 		tr *lockWaitSpanTracker
 		id uint64
@@ -73,7 +131,7 @@ func beginLockWait(ctx context.Context, start time.Time) func(done bool) {
 		tr.mu.Lock()
 		tr.nextID++
 		id := tr.nextID
-		tr.activeStarts[id] = start
+		tr.activeStarts[id] = activeWaitEntry{monoStart: start, utcStart: utcStart}
 		tr.mu.Unlock()
 		handles = append(handles, handle{tr: tr, id: id})
 	}
@@ -103,6 +161,12 @@ func beginLockWait(ctx context.Context, start time.Time) func(done bool) {
 				h.tr.mu.Lock()
 				delete(h.tr.activeStarts, h.id)
 				h.tr.completedNano += elapsed.Nanoseconds()
+				if elapsed > 0 {
+					h.tr.completedSpans = append(h.tr.completedSpans, TimeSpan{
+						Start: utcStart,
+						End:   utcStart.Add(elapsed),
+					})
+				}
 				h.tr.mu.Unlock()
 			}
 			if deltaMs > 0 && h.tr.dst != nil {
@@ -110,6 +174,77 @@ func beginLockWait(ctx context.Context, start time.Time) func(done bool) {
 			}
 		}
 	}
+}
+
+// CompletedLockWaitSpans returns all finished LockSlot wait intervals recorded on the innermost tracker of ctx.
+func CompletedLockWaitSpans(ctx context.Context) []TimeSpan {
+	if ctx == nil {
+		return nil
+	}
+	trackers, _ := ctx.Value(lockWaitTrackerKey{}).([]*lockWaitSpanTracker)
+	if len(trackers) == 0 {
+		return nil
+	}
+	tr := trackers[len(trackers)-1]
+	if tr == nil {
+		return nil
+	}
+	tr.mu.Lock()
+	out := slices.Clone(tr.completedSpans)
+	tr.mu.Unlock()
+	return out
+}
+
+// DrainLockWaitSpans returns completed LockSlot wait intervals not yet drained from the innermost tracker of ctx.
+func DrainLockWaitSpans(ctx context.Context) []TimeSpan {
+	if ctx == nil {
+		return nil
+	}
+	trackers, _ := ctx.Value(lockWaitTrackerKey{}).([]*lockWaitSpanTracker)
+	if len(trackers) == 0 {
+		return nil
+	}
+	tr := trackers[len(trackers)-1]
+	if tr == nil {
+		return nil
+	}
+	tr.mu.Lock()
+	if tr.drainedCount >= len(tr.completedSpans) {
+		tr.mu.Unlock()
+		return nil
+	}
+	out := slices.Clone(tr.completedSpans[tr.drainedCount:])
+	tr.drainedCount = len(tr.completedSpans)
+	tr.mu.Unlock()
+	return out
+}
+
+// CurrentLockWaitSpans returns finished (undrained) plus currently in-progress LockSlot wait intervals
+// on the innermost tracker of ctx.
+func CurrentLockWaitSpans(ctx context.Context) []TimeSpan {
+	if ctx == nil {
+		return nil
+	}
+	trackers, _ := ctx.Value(lockWaitTrackerKey{}).([]*lockWaitSpanTracker)
+	if len(trackers) == 0 {
+		return nil
+	}
+	tr := trackers[len(trackers)-1]
+	if tr == nil {
+		return nil
+	}
+	tr.mu.Lock()
+	out := make([]TimeSpan, 0, len(tr.completedSpans)-tr.drainedCount+len(tr.activeStarts))
+	if tr.drainedCount < len(tr.completedSpans) {
+		out = append(out, tr.completedSpans[tr.drainedCount:]...)
+	}
+	for _, entry := range tr.activeStarts {
+		if d := time.Since(entry.monoStart); d > 0 {
+			out = append(out, TimeSpan{Start: entry.utcStart, End: entry.utcStart.Add(d)})
+		}
+	}
+	tr.mu.Unlock()
+	return out
 }
 
 // CurrentLockWaitMillis returns completed plus currently in-progress LockSlot wait time in
@@ -126,11 +261,10 @@ func CurrentLockWaitMillis(ctx context.Context) int64 {
 	if tr == nil {
 		return 0
 	}
-	now := time.Now()
 	tr.mu.Lock()
 	totalNano := tr.completedNano
-	for _, st := range tr.activeStarts {
-		if d := now.Sub(st); d > 0 {
+	for _, entry := range tr.activeStarts {
+		if d := time.Since(entry.monoStart); d > 0 {
 			totalNano += d.Nanoseconds()
 		}
 	}

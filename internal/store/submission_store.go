@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"time"
 )
 
 // Submission states. An infra submission failed for a reason that is not the candidate's fault, so it
@@ -102,7 +101,9 @@ type CampaignUsage struct {
 	FreeScorePromotions int64 `json:"free_score_promotions,omitempty"`
 	FreeAblations       int64 `json:"free_ablations,omitempty"`
 	GPUMillis           int64 `json:"gpu_ms"`
+	ConfirmGPUMillis    int64 `json:"confirm_gpu_ms,omitempty"`
 	GPULockWaitMillis   int64 `json:"gpu_lock_wait_ms,omitempty"`
+	RawWallMillis       int64 `json:"raw_wall_ms,omitempty"`
 	WallMillis          int64 `json:"wall_ms"`
 }
 
@@ -324,106 +325,6 @@ func queryTableHasCols(ctx context.Context, q interface {
 	}
 }
 
-func getUsage(ctx context.Context, q rowQuerier, c CampaignContract) (CampaignUsage, error) {
-	p := queryTableHasCols(ctx, q)
-	zCol, pZCol, qCol, lwCol := "0", "0", "0", "0"
-	if p.zeroGPUT0 {
-		zCol, pZCol = "zero_gpu_t0", "p.zero_gpu_t0"
-	}
-	if p.quotaExempt {
-		qCol = "quota_exempt"
-	}
-	if p.gpuLockWait {
-		lwCol = "gpu_lock_wait_ms"
-	}
-	var u CampaignUsage
-	var gpuSubs, freeScore, t0Total, ablations int64
-	query := fmt.Sprintf(`
-		SELECT
-			COALESCE(SUM(CASE
-				WHEN state NOT IN ('infra', 'void') AND %s = 0 THEN 1
-				ELSE 0
-			END), 0),
-			COALESCE(SUM(CASE
-				WHEN purpose = 'score'
-				 AND state NOT IN ('infra', 'void')
-				 AND %s = 0
-				 AND (
-					%s = 1
-					OR EXISTS (
-						SELECT 1 FROM campaign_submissions p
-						WHERE p.campaign_id = campaign_submissions.campaign_id
-						  AND p.source_sha256 = campaign_submissions.source_sha256
-						  AND p.purpose = 'quick'
-						  AND p.state NOT IN ('infra', 'void')
-						  AND %s = 0
-					)
-				 ) THEN 1
-				ELSE 0
-			END), 0),
-			COALESCE(SUM(CASE
-				WHEN state NOT IN ('infra', 'void') AND %s = 1 THEN 1
-				ELSE 0
-			END), 0),
-			COALESCE(SUM(CASE
-				WHEN purpose = 'ablate' AND state NOT IN ('infra', 'void') AND %s = 0 THEN 1
-				ELSE 0
-			END), 0),
-			COALESCE(SUM(CASE WHEN state <> 'infra' THEN gpu_ms ELSE 0 END), 0),
-			COALESCE(SUM(%s), 0)
-		FROM campaign_submissions
-		WHERE campaign_id = ? AND purpose <> 'confirm'`, zCol, zCol, qCol, pZCol, zCol, zCol, lwCol)
-	err := q.QueryRowContext(ctx, query, c.CampaignID).
-		Scan(&gpuSubs, &freeScore, &t0Total, &ablations, &u.GPUMillis, &u.GPULockWaitMillis)
-	if err != nil {
-		return u, err
-	}
-	var hasSched int
-	if err := q.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'scheduler_jobs'`).Scan(&hasSched); err == nil && hasSched > 0 {
-		var meteredGPUMs int64
-		if err := q.QueryRowContext(ctx, `
-			SELECT COALESCE(SUM(duration_ms), 0)
-			FROM scheduler_jobs
-			WHERE campaign_id = ? AND slot IN (?, ?)`,
-			c.CampaignID, SweepGPUMeterSlot, ProfileGPUMeterSlot,
-		).Scan(&meteredGPUMs); err != nil {
-			return u, err
-		}
-		u.GPUMillis += meteredGPUMs
-		var schedLockWaitMs int64
-		if err := q.QueryRowContext(ctx, `
-			SELECT COALESCE(SUM(duration_ms), 0)
-			FROM scheduler_jobs
-			WHERE campaign_id = ? AND kind = 'gpu' AND slot = ?`,
-			c.CampaignID, GPULockWaitMeterSlot,
-		).Scan(&schedLockWaitMs); err != nil {
-			return u, err
-		}
-		u.GPULockWaitMillis += schedLockWaitMs
-	}
-	u.FreeScorePromotions = freeScore
-	u.T0Exempted = min(t0Total, MaxExemptT0Rejects)
-	t0Charged := max(int64(0), t0Total-MaxExemptT0Rejects)
-	u.FreeAblations = min(ablations, MaxFreeAblations)
-	u.Submissions = max(int64(0), gpuSubs-freeScore-u.FreeAblations) + t0Charged
-
-	start, err := time.Parse(time.RFC3339Nano, c.StartedAt)
-	if err != nil {
-		return u, fmt.Errorf("campaign start time: %w", err)
-	}
-	var closedAt sql.NullString
-	if err := q.QueryRowContext(ctx, `SELECT closed_at FROM campaigns WHERE id = ?`, c.CampaignID).Scan(&closedAt); err == nil && closedAt.Valid && closedAt.String != "" {
-		if closedTime, perr := time.Parse(time.RFC3339Nano, closedAt.String); perr == nil {
-			rawWall := max(int64(0), closedTime.Sub(start).Milliseconds())
-			u.WallMillis = max(int64(0), rawWall-u.GPULockWaitMillis)
-			return u, nil
-		}
-	}
-	rawWall := max(int64(0), time.Since(start).Milliseconds())
-	u.WallMillis = max(int64(0), rawWall-u.GPULockWaitMillis)
-	return u, nil
-}
-
 // hasQuickForHash says whether a score of this source is free. An ablation does not count: it is free itself, so
 // that ablate followed by score would get around the submission budget.
 func hasQuickForHash(ctx context.Context, q rowQuerier, campaignID, sourceSHA string) bool {
@@ -440,15 +341,6 @@ func hasQuickForHash(ctx context.Context, q rowQuerier, campaignID, sourceSHA st
 		  AND zero_gpu_t0 = 0
 		LIMIT 1`, campaignID, sourceSHA).Scan(&exists)
 	return err == nil && exists == 1
-}
-
-// GetCampaignUsage returns what the campaign has spent.
-func (d *DB) GetCampaignUsage(ctx context.Context, campaignID string) (CampaignUsage, error) {
-	c, err := d.GetCampaignContract(ctx, campaignID)
-	if err != nil {
-		return CampaignUsage{}, err
-	}
-	return getUsage(ctx, d.sql, c)
 }
 
 // checkTimeBudgets covers the budgets that running work consumes.

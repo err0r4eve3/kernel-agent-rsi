@@ -29,6 +29,7 @@ if _SHARED_DIR not in sys.path:
     sys.path.insert(0, _SHARED_DIR)
 
 from karsi_py_eval import (  # noqa: E402
+    alloc_clean_l2_flush,
     build_extreme_ragged_seqlens,
     build_zipfian_gating_logits,
     build_zipfian_topk_ids,
@@ -37,9 +38,14 @@ from karsi_py_eval import (  # noqa: E402
     check_raw_outputs_integrity,
     classify_oom_exception as classify_oom_exc,
     detect_overlapping_output_indices,
+    exact_median_us,
     export_lowered_ir_artifacts,
     fast_native_signature,
+    flush_l2_readonly,
+    measure_synchronized_wall_us,
     power_of_two_fullscale_divisor,
+    preload_gpu_steady,
+    queue_stream_busy_guard,
     summarize_routing_skew,
 )
 
@@ -1475,16 +1481,13 @@ def main(argv=None):
         step = max(1, flat.numel() // 65536)
         return float(flat[::step].float().sum())
 
-    def _make_triton_cache_clear(flush_buf):
-        try:
-            from triton import runtime
-            cache_driver = getattr(runtime.driver, "active", runtime.driver)
-            if hasattr(cache_driver, "get_empty_cache_for_benchmark"):
-                buf = cache_driver.get_empty_cache_for_benchmark()
-                return lambda: cache_driver.clear_cache(buf)
-        except Exception:
-            pass
-        return lambda: flush_buf.zero_()
+    def _ensure_clean_flush_pair(flush_buf_or_pair, default_bytes: int):
+        if isinstance(flush_buf_or_pair, tuple) and len(flush_buf_or_pair) == 2 and flush_buf_or_pair[0] is not None:
+            return flush_buf_or_pair
+        if flush_buf_or_pair is not None and torch.is_tensor(flush_buf_or_pair):
+            sink = torch.empty((), dtype=torch.float32, device=DEVICE)
+            return flush_buf_or_pair, sink
+        return alloc_clean_l2_flush(max(int(default_bytes), 4096), device=DEVICE, torch_mod=torch)
 
     def _bench_one(prob, mod, case, seed, samples, flush_buf, timing_mode="cold", cached_io=None, cached_replay=None, cached_warm=None, lazy_warm_fn=None, lazy_replay_fn=None):
         if cached_io is not None:
@@ -1501,9 +1504,9 @@ def main(argv=None):
             _, _, inputs_warm = build_single_input(prob, case, seed + wup_offset)
             warm_chk, ReleaseWarm = None, True
         fn = make_runner(mod, init_kw)
-        clear_fn = _make_triton_cache_clear(flush_buf) if timing_mode == "cold" else None
+        cold = timing_mode == "cold"
+        f_buf, f_sink = _ensure_clean_flush_pair(flush_buf, args.flush_bytes)
         gpu_times = []
-        wall_times = []
         rep_errs = []
         with torch.no_grad():
             # Warmup #1 runs untimed so Triton/PyTorch first-call JIT compilation never inflates
@@ -1517,9 +1520,6 @@ def main(argv=None):
             _SYNC()
             warm_gpu_us = float(_ELAPSED(ew0, ew1)) * 1000.0
             if warm_gpu_us >= 50_000.0:
-                # Genuine ultra-slow GPU execution (>= 50 ms pure GPU time, e.g. multi-thousand-step eager loop):
-                # 2 warmups already completed; run 2 cold-flushed A/B samples to stay within fast-iteration budgets
-                # while satisfying Rust validate_cold_protocol (samples >= 2 && pre_call_flushes == samples).
                 extra_warmups = 0
                 eff_samples = min(samples, 2) if samples >= 2 else samples
             elif warm_gpu_us >= 15_000.0:
@@ -1530,8 +1530,7 @@ def main(argv=None):
                 eff_samples = samples
             for _ in range(extra_warmups):
                 fn(**inputs_warm)
-            if extra_warmups > 0:
-                _SYNC()
+            _SYNC()
             if warm_chk is not None:
                 wmut = [k for k in warm_chk if checksum(inputs_warm[k]) != warm_chk[k]]
                 if wmut:
@@ -1540,28 +1539,44 @@ def main(argv=None):
                 del inputs_warm
                 if warm_chk is not None:
                     torch.cuda.empty_cache()
+            # Pre-allocate all timing events BEFORE the 200ms steady preload so zero host
+            # allocation gap sits between preload completion and timed stream enqueue.
             event_pairs = [(_EVENT(enable_timing=True), _EVENT(enable_timing=True)) for _ in range(eff_samples)]
-            dispatch_us = []
+            preload_gpu_steady(
+                f_buf,
+                f_sink,
+                rewarm_fn=(None if cold else (lambda: fn(**inputs_a))),
+                sync_fn=_SYNC,
+                torch_mod=torch,
+            )
+            host_call_us = []
             for s, (e0, e1) in enumerate(event_pairs):
                 inp = inputs_a if s % 2 == 0 else inputs_b
-                if clear_fn is not None:
-                    # Enqueue L2 cache clear and all sample event pairs continuously without inner
-                    # host _EV_SYNC(), then _SYNC() once after the loop — matching
-                    # atrex_bench/eval/performance.py 1-for-1 and eliminating WDDM/dxg queue-drain jitter.
-                    clear_fn()
-                elif hasattr(torch.cuda, "_sleep"):
-                    torch.cuda._sleep(200_000)
-                t_host0 = time.perf_counter()
+                if cold:
+                    # Enqueue zero-dirty read-only reduction L2 eviction without inner host syncs.
+                    flush_l2_readonly(f_buf, f_sink, torch_mod=torch)
+                else:
+                    queue_stream_busy_guard(torch_mod=torch)
                 _RECORD(e0)
+                ht0 = time.perf_counter()
                 fn(**inp)
+                host_call_us.append((time.perf_counter() - ht0) * 1e6)
                 _RECORD(e1)
-                t_host1 = time.perf_counter()
-                dispatch_us.append((t_host1 - t_host0) * 1e6)
             _SYNC()
-            for s, (e0, e1) in enumerate(event_pairs):
-                g_us = float(_ELAPSED(e0, e1)) * 1000.0
-                gpu_times.append(g_us)
-                wall_times.append(g_us + dispatch_us[s])
+            for e0, e1 in event_pairs:
+                gpu_times.append(float(_ELAPSED(e0, e1)) * 1000.0)
+            gpu_med = exact_median_us(gpu_times)
+            sync_wall_med = measure_synchronized_wall_us(
+                lambda: fn(**inputs_a),
+                cold=cold,
+                flush_buf=f_buf,
+                sink=f_sink,
+                reps=min(eff_samples, 3),
+                est_gpu_us=gpu_med,
+                sync_fn=_SYNC,
+                torch_mod=torch,
+            )
+            wall_med = max(float(sync_wall_med), float(gpu_med), exact_median_us(host_call_us))
 
             # Untimed post-benchmark replay check with fresh offset seed (inside same timing process).
             rep_chk, release_rep = None, False
@@ -1596,7 +1611,6 @@ def main(argv=None):
                     torch.cuda.empty_cache()
             if warm_mut_err:
                 rep_errs.append(f"mutated read-only input(s) during benchmark: {sorted(set(warm_mut_err))}")
-        wall_med = float(statistics.median(wall_times)) if wall_times else 0.0
         return gpu_times, rep_errs, wall_med
 
     def cmd_compile(prob):
@@ -1824,7 +1838,7 @@ def main(argv=None):
         timing_mode = args.timing_mode or "cold"
         mod = load_candidate_mod(args.source)
         c_ok, c_err = run_corner_checks(prob, mod, DEVICE)
-        flush = torch.empty(max(args.flush_bytes // 4, 1), dtype=torch.float32, device=DEVICE)
+        flush = alloc_clean_l2_flush(max(args.flush_bytes, 4096), device=DEVICE, torch_mod=torch)
         times, rep_errs, wall_med = _bench_one(prob, mod, args.case, args.seed, args.samples, flush, timing_mode)
         meta = extract_triton_compile_metadata(mod)
         payload = _decorate_bench_entry({"pre_call_flushes": len(times) if timing_mode == "cold" else 0}, times, wall_med, meta, c_ok, c_err)
@@ -1838,7 +1852,7 @@ def main(argv=None):
         cases = case_list()
         mod = load_candidate_mod(args.source)
         c_ok, c_err = run_corner_checks(prob, mod, DEVICE)
-        flush = torch.empty(max(args.flush_bytes // 4, 1), dtype=torch.float32, device=DEVICE)
+        flush = alloc_clean_l2_flush(max(args.flush_bytes, 4096), device=DEVICE, torch_mod=torch)
         out = {}
         raw_entries = {}
         for case in cases:
@@ -2346,7 +2360,7 @@ def main(argv=None):
 
                 need = max(flush_bytes // 4, 1)
                 if flush_buf[0] is None or flush_buf[1] != need:
-                    flush_buf[0] = torch.empty(need, dtype=torch.float32, device=DEVICE)
+                    flush_buf[0] = alloc_clean_l2_flush(max(flush_bytes, 4096), device=DEVICE, torch_mod=torch)
                     flush_buf[1] = need
                 heavy_case = (_tensors_nbytes(ia) + _tensors_nbytes(ib)) >= (256 << 20)
                 if heavy_case:

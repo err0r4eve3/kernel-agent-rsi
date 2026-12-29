@@ -683,12 +683,14 @@ func (l *Ledger) evalOne(ctx context.Context, c store.CampaignContract, s store.
 	if bounded {
 		var cancel context.CancelFunc
 		runCtx, cancel = context.WithCancel(runCtx)
+		watchCtx := runCtx
 		watchDone := runCtx.Done()
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
 			limitMs := limit.Milliseconds()
 			startWatch := time.Now()
+			startWatchUTC := time.Now().UTC()
 			timer := time.NewTimer(limit)
 			defer timer.Stop()
 			for {
@@ -696,9 +698,11 @@ func (l *Ledger) evalOne(ctx context.Context, c store.CampaignContract, s store.
 				case <-watchDone:
 					return
 				case <-timer.C:
-					// Read completed + currently active GPU lock waits so waiting on the lock never consumes
-					// the submission's deadline budget.
-					netMs := time.Since(startWatch).Milliseconds() - proc.CurrentLockWaitMillis(runCtx)
+					liveWait := proc.MergeTimeSpansMillis(proc.CurrentLockWaitSpans(watchCtx), startWatchUTC, time.Now().UTC())
+					if liveWait == 0 {
+						liveWait = proc.CurrentLockWaitMillis(watchCtx)
+					}
+					netMs := time.Since(startWatch).Milliseconds() - liveWait
 					if netMs >= limitMs {
 						budgetTimedOut.Store(true)
 						cancel()
@@ -718,11 +722,22 @@ func (l *Ledger) evalOne(ctx context.Context, c store.CampaignContract, s store.
 		}
 	}
 	start := time.Now()
+	startUTC := time.Now().UTC()
 	out, evalErr := eval(runCtx, s, l.SourcePath(s.SourceSHA256, s.SourceExt))
+	endUTC := time.Now().UTC()
 	if stopWatchdog != nil {
 		stopWatchdog()
 	}
-	waited := lockWaitMs.Load()
+	spans := proc.CompletedLockWaitSpans(runCtx)
+	waited := proc.MergeTimeSpansMillis(spans, startUTC, endUTC)
+	if waited == 0 {
+		waited = lockWaitMs.Load()
+	}
+	if len(spans) > 0 && l.DB != nil {
+		if rerr := l.DB.RecordGPULockWaitSpans(context.WithoutCancel(ctx), l.ID, "sub-lock-"+s.ID, s.ID, spans); rerr != nil {
+			return Evaluation{}, fmt.Errorf("record gpu lock wait spans: %w", rerr)
+		}
+	}
 	out.GPULockWaitMillis += waited
 	if !out.ZeroGPUT0 {
 		if out.GPUMillis == 0 {
@@ -734,7 +749,9 @@ func (l *Ledger) evalOne(ctx context.Context, c store.CampaignContract, s store.
 	}
 	switch sealErr := l.VerifySealed(ctx, s); {
 	case sealErr != nil:
-		return refuse(store.SubmissionVoid, sealErr.Error(), out.GPUMillis)
+		ev, _ := refuse(store.SubmissionVoid, sealErr.Error(), out.GPUMillis)
+		ev.GPULockWaitMillis = out.GPULockWaitMillis
+		return ev, nil
 	case budgetTimedOut.Load() || errors.Is(runCtx.Err(), context.DeadlineExceeded):
 		ev, _ := refuse(store.SubmissionVoid, "stopped: the campaign's time budget ran out during this evaluation", out.GPUMillis)
 		ev.GPULockWaitMillis = out.GPULockWaitMillis

@@ -147,6 +147,9 @@ func openCampaignRun(ctx context.Context, cfg OptimizeConfig, measure bool) (*op
 	if err != nil {
 		return nil, err
 	}
+	if r.ledgerDB == nil {
+		r.ledgerDB = cfg.Store
+	}
 	r.userProfileSummary = strings.TrimSpace(cfg.ProfileSummary) != ""
 	if err := r.applyLedger(ctx); err != nil {
 		return nil, err

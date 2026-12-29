@@ -76,6 +76,9 @@ func (s *screenRun) judge() (Aggregate, error) {
 			return Aggregate{}, err
 		}
 		applyOrderBiasGuard(vres.Verdicts, s.schedule, opts.FloorPct)
+		if s.residentT2 {
+			downgradeResidentEnvJitterToNoisy(s.rows, vres.Verdicts)
+		}
 		rep.Verdicts = vres.Verdicts
 		agg = AggregateVerdictsWithMode(vres.Verdicts, cfg.CaseWeights, cfg.ObjectiveMode)
 		nUncertain = countUncertainVerdicts(vres.Verdicts)

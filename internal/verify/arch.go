@@ -43,7 +43,7 @@ type ArchClass struct {
 
 // macaChips maps MetaX product numbers to the offload architecture that the compiler and the hardware
 // profiles use.
-var macaChips = map[string]string{"c500": "xcore1000", "c550": "xcore1000", "c600": "xcore1500"}
+var macaChips = map[string]string{"c500": "xcore1000", "c550": "xcore1000", "c600": "xcore1500", "n260": "xcore1020"}
 
 // generations maps the names of a hardware generation to its class and to the chips it covers.
 var generations = map[string]struct {
@@ -95,8 +95,8 @@ func ClassifyArch(name string) ArchClass {
 	toks := strings.FieldsFunc(strings.ToLower(name), func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsDigit(r) })
 	var vendor, generation ArchClass
 	for i, t := range toks {
-		if m, ok := strings.CutPrefix(t, "mx"); ok && strings.HasPrefix(m, "c") && len(m) > 1 {
-			t = m // MXC600 is the C600
+		if m, ok := strings.CutPrefix(t, "mx"); ok && (strings.HasPrefix(m, "c") || strings.HasPrefix(m, "n")) && len(m) > 1 {
+			t = m // MXC600 is the C600; MXN260 is the N260
 		}
 		for product, chip := range macaChips {
 			if strings.HasPrefix(t, product) {

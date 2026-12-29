@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
@@ -17,6 +18,7 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/patch"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/probe"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/profiler"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/scheduler"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
@@ -511,13 +513,30 @@ func (r *optimizeRun) runProfile(ctx context.Context, srcPath string, cases []in
 	}
 	cacheDir := r.sourceCacheDir(srcPath)
 	runLocked := func(sctx context.Context) error {
-		lctx, unlock, err := adapter.LockDevice(sctx, r.defaultDev)
+		var profWaitMs atomic.Int64
+		trackCtx := proc.WithLockWaitTracker(sctx, &profWaitMs)
+		lctx, unlock, err := adapter.LockDevice(trackCtx, r.defaultDev)
+		if spans := proc.CompletedLockWaitSpans(trackCtx); len(spans) > 0 && r.ledgerDB != nil && r.campaignID != "" {
+			prefix := fmt.Sprintf("prof-lock-%s-%d", r.campaignID, time.Now().UTC().UnixNano())
+			if rerr := r.ledgerDB.RecordGPULockWaitSpans(context.WithoutCancel(sctx), r.campaignID, prefix, "", spans); rerr != nil {
+				recordEngineRSIFailure(context.WithoutCancel(sctx), r.ledgerDB, r.campaignID, "profile:lock_wait_span_failed", rerr)
+			}
+		}
 		if err != nil {
 			usedBackend, text, reason = "none", "", "GPU lock: "+err.Error()
 			return err
 		}
 		defer unlock()
+		tProf := time.Now()
 		usedBackend, text, reason = r.runProfileLocked(lctx, srcPath, cases, eff, cacheDir)
+		netProfMs := time.Since(tProf).Milliseconds()
+		if netProfMs > 0 && r.ledgerDB != nil && r.campaignID != "" && eff != "none" &&
+			(usedBackend != "none" || lctx.Err() != nil || len(r.effectiveProfileCmd()) > 0 || r.cfg.T1Resident != nil || !r.isSyntheticAdapter()) {
+			jid := fmt.Sprintf("prof-gpu-%s-%d", r.campaignID, time.Now().UTC().UnixNano())
+			if rerr := r.ledgerDB.RecordProfileGPUMillis(context.WithoutCancel(sctx), r.campaignID, jid, netProfMs); rerr != nil {
+				recordEngineRSIFailure(context.WithoutCancel(sctx), r.ledgerDB, r.campaignID, "profile:gpu_meter_failed", rerr)
+			}
+		}
 		return nil
 	}
 	if r.sched != nil {

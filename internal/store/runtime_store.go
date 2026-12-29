@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 )
 
 // ProbeEvent is one persisted record emitted by internal/probe.
@@ -140,12 +142,16 @@ FROM probe_events ORDER BY id DESC LIMIT ?`, cExpr, sExpr), limit)
 const SweepGPUMeterSlot = "sweep-gpu-meter"
 
 // ProfileGPUMeterSlot marks scheduler_jobs rows that meter out-of-band hotspot profiling GPU time
-// (captureHotspotIfNeeded) so GetCampaignUsage includes profiling work in MaxGPUMillis budgets.
+// so GetCampaignUsage includes profiling work in MaxGPUMillis budgets.
 const ProfileGPUMeterSlot = "profile-gpu-meter"
 
 // GPULockWaitMeterSlot marks scheduler_jobs rows that meter cross-process GPU lock wait outside
 // campaign_submissions (for example inspectOnce, warm-start profiling, and campaign_sweep).
 const GPULockWaitMeterSlot = "gpu-lock-wait-meter"
+
+// LockWaitSpanPreflight identifies scheduler_jobs rows carrying exact [created_at, updated_at]
+// UTC lock-wait intervals so GetCampaignUsage deduplicates concurrent waits via interval union.
+const LockWaitSpanPreflight = "lock_wait_span"
 
 // RecordSweepGPUMillis persists one uncached sweep GPU measurement into scheduler_jobs so
 // campaign GPU budgets account for sweep trials that never become submissions.
@@ -176,21 +182,34 @@ func (d *DB) recordMeterSlotMillis(ctx context.Context, campaignID, jobID, kind,
 	})
 }
 
-// RecordGPULockWaitMillis records lock-wait milliseconds incurred outside a submission row so
-// GetCampaignUsage excludes them from campaign wall-clock budgets while keeping them visible.
-func (d *DB) RecordGPULockWaitMillis(ctx context.Context, campaignID, jobID string, waitMs int64) error {
-	if waitMs <= 0 {
+// RecordGPULockWaitSpans persists exact UTC [Start, End] lock-wait intervals into scheduler_jobs.
+// When ownerSubmissionID is non-empty, ErrorText links the span to that submission so GetCampaignUsage
+// merges concurrent intervals across submissions and auxiliary jobs without double-counting scalar columns.
+func (d *DB) RecordGPULockWaitSpans(ctx context.Context, campaignID, jobPrefix, ownerSubmissionID string, spans []proc.TimeSpan) error {
+	if d == nil || d.sql == nil || strings.TrimSpace(campaignID) == "" || len(spans) == 0 {
 		return nil
 	}
-	return d.UpsertSchedulerJob(ctx, SchedulerJob{
-		JobID:           jobID,
-		CampaignID:      campaignID,
-		Kind:            "gpu",
-		Slot:            GPULockWaitMeterSlot,
-		State:           "SUCCEEDED",
-		PreflightStatus: "lock_wait",
-		DurationMs:      waitMs,
-	})
+	for idx, sp := range spans {
+		if !sp.End.After(sp.Start) {
+			continue
+		}
+		durMs := sp.End.Sub(sp.Start).Milliseconds()
+		if err := d.UpsertSchedulerJob(ctx, SchedulerJob{
+			JobID:           fmt.Sprintf("%s-%d", jobPrefix, idx),
+			CampaignID:      campaignID,
+			Kind:            "gpu",
+			Slot:            GPULockWaitMeterSlot,
+			State:           "SUCCEEDED",
+			PreflightStatus: LockWaitSpanPreflight,
+			ErrorText:       strings.TrimSpace(ownerSubmissionID),
+			DurationMs:      durMs,
+			CreatedAt:       sp.Start.UTC().Format("2006-01-02T15:04:05.999999999Z07:00"),
+			UpdatedAt:       sp.End.UTC().Format("2006-01-02T15:04:05.999999999Z07:00"),
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // UpsertSchedulerJob inserts or updates a scheduler job state receipt.

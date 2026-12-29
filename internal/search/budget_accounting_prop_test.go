@@ -7,9 +7,11 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/campaign"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/tools"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
@@ -40,12 +42,14 @@ func TestBudgetAccountingAcrossSubmitSweepAndProfile(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	baseUTC := time.Now().UTC().Add(-2 * time.Second)
 	if err := db.CreateCampaignContract(ctx, store.CampaignContract{
 		CampaignID:     "budget-prop",
 		ConfigJSON:     `{}`,
 		BaselineSHA256: "b",
 		MaxGPUMillis:   &maxGPUMs,
 		MaxWallMillis:  &maxWallMs,
+		StartedAt:      baseUTC.Format(time.RFC3339Nano),
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -55,8 +59,10 @@ func TestBudgetAccountingAcrossSubmitSweepAndProfile(t *testing.T) {
 	if err := db.RecordSweepGPUMillis(ctx, "budget-prop", "sweep-1", 210); err != nil {
 		t.Fatalf("RecordSweepGPUMillis: %v", err)
 	}
-	if err := db.RecordGPULockWaitMillis(ctx, "budget-prop", "lock-1", 400); err != nil {
-		t.Fatalf("RecordGPULockWaitMillis: %v", err)
+	if err := db.RecordGPULockWaitSpans(ctx, "budget-prop", "lock-1", "", []proc.TimeSpan{
+		{Start: baseUTC, End: baseUTC.Add(400 * time.Millisecond)},
+	}); err != nil {
+		t.Fatalf("RecordGPULockWaitSpans: %v", err)
 	}
 	usage, err := db.GetCampaignUsage(ctx, "budget-prop")
 	if err != nil {
@@ -76,7 +82,7 @@ func TestBudgetAccountingAcrossSubmitSweepAndProfile(t *testing.T) {
 			MaxWallMillis: &maxWallMs,
 		},
 	}
-	if !oc.isGPUOrWallExhausted(ctx, 0) {
+	if !oc.isGPUOrWallExhausted(ctx, nil) {
 		t.Fatalf("expected sub-second cap (530ms >= 500ms) to report exhausted")
 	}
 
@@ -143,11 +149,18 @@ else:
 		t.Fatal(err)
 	}
 	// Lock wait exceeding MaxWallSeconds is excluded from net WallMillis so shared-GPU contention does not false-expire.
-	if err := o2.DB.RecordGPULockWaitMillis(ctx, o2.ID, "lock-over", 2500); err != nil {
+	start2, err := time.Parse(time.RFC3339Nano, o2.contract.StartedAt)
+	if err != nil {
 		close2()
 		t.Fatal(err)
 	}
-	if o2.isGPUOrWallExhausted(ctx, 0) {
+	if err := o2.DB.RecordGPULockWaitSpans(ctx, o2.ID, "lock-over", "", []proc.TimeSpan{
+		{Start: start2, End: start2.Add(5 * time.Second)},
+	}); err != nil {
+		close2()
+		t.Fatal(err)
+	}
+	if o2.isGPUOrWallExhausted(ctx, nil) {
 		close2()
 		t.Fatalf("expected lock wait (2500ms) to be excluded from net wall clock budget")
 	}
@@ -156,7 +169,7 @@ else:
 		close2()
 		t.Fatal(err)
 	}
-	if !o2.isGPUOrWallExhausted(ctx, 0) {
+	if !o2.isGPUOrWallExhausted(ctx, nil) {
 		close2()
 		t.Fatalf("expected GPU exhaustion when profile GPU meter (1000ms) hits MaxGPUMillis (1000ms)")
 	}

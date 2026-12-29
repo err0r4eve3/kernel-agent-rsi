@@ -160,6 +160,8 @@ pub struct PairedRow {
     #[serde(default)]
     pub pairs_us: Option<Vec<Value>>,
     #[serde(default)]
+    pub wall_pairs_us: Option<Vec<Value>>,
+    #[serde(default)]
     pub cold_protocols: Option<Value>,
     #[serde(default)]
     pub environment_protocols: Option<Value>,
@@ -596,6 +598,7 @@ fn has_opposing_prior_runs(prior: Option<&[String]>, mean_red: f64, margin: f64)
 
 pub fn evaluate_case(row: &PairedRow, opts: &VerdictOptions) -> VerdictResult {
     let pairs_raw = row.pairs_us.as_deref().unwrap_or(&[]);
+    let mut parsed_gpu_pairs: Vec<[f64; 2]> = Vec::new();
     let mut ctrl_us: Option<f64> = None;
     let mut cand_us: Option<f64> = None;
     let mut reductions: Vec<f64> = Vec::new();
@@ -620,8 +623,34 @@ pub fn evaluate_case(row: &PairedRow, opts: &VerdictOptions) -> VerdictResult {
                 mean_red = Some(mr);
                 margin = Some(mg);
                 reductions = reds;
+                parsed_gpu_pairs = pairs;
             }
             Err(err) => timing_error = Some(err),
+        }
+    }
+
+    let mut parsed_wall_pairs: Option<Vec<[f64; 2]>> = None;
+    if let Some(wall_raw) = row.wall_pairs_us.as_deref().filter(|w| !w.is_empty()) {
+        if wall_raw.len() != pairs_raw.len() {
+            if timing_error.is_none() {
+                timing_error = Some(format!(
+                    "wall_pairs_us count {} != pairs_us count {}",
+                    wall_raw.len(),
+                    pairs_raw.len()
+                ));
+            }
+        } else {
+            match parse_pairs(wall_raw).and_then(|wp| {
+                let _ = compute_pair_reductions(&wp)?;
+                Ok(wp)
+            }) {
+                Ok(wp) => parsed_wall_pairs = Some(wp),
+                Err(err) => {
+                    if timing_error.is_none() {
+                        timing_error = Some(format!("wall_pairs_us: {err}"));
+                    }
+                }
+            }
         }
     }
 
@@ -850,8 +879,38 @@ pub fn evaluate_case(row: &PairedRow, opts: &VerdictOptions) -> VerdictResult {
         );
     }
 
-    // 9. Confirmed GAIN or REGRESSION.
+    // 9. Confirmed GAIN or REGRESSION (with Host-Overhead Gaming Guard on synchronized wall_pairs_us).
     if mr > mg {
+        if let Some(ref wpairs) = parsed_wall_pairs {
+            if wpairs.len() == parsed_gpu_pairs.len() && !wpairs.is_empty() {
+                if let Ok(wall_reds) = compute_pair_reductions(wpairs) {
+                    let mean_wall_red = wall_reds.iter().sum::<f64>() / (wall_reds.len() as f64);
+                    let mut oh_deltas = Vec::with_capacity(wpairs.len());
+                    for (gp, wp) in parsed_gpu_pairs.iter().zip(wpairs.iter()) {
+                        let ctrl_oh = (wp[0] - gp[0]).max(0.0);
+                        let cand_oh = (wp[1] - gp[1]).max(0.0);
+                        oh_deltas.push(cand_oh - ctrl_oh);
+                    }
+                    let med_oh_delta = median(&oh_deltas);
+                    let oh_limit_us = (0.15 * ctrl_us.unwrap_or(0.0)).max(25.0);
+                    if mean_wall_red < -2.0 && med_oh_delta > oh_limit_us {
+                        let wall_margin =
+                            compute_margin(&wall_reds, opts.floor_pct, eff_sigma_mult);
+                        let blocked_verdict = if mean_wall_red < -wall_margin {
+                            Verdict::Regression
+                        } else {
+                            Verdict::Inconclusive
+                        };
+                        return emit(
+                            blocked_verdict,
+                            vec![format!(
+                                "host_overhead_gaming: device reduction {mr:+.2}% masked +{med_oh_delta:.1}us host overhead regression (synchronized wall change {mean_wall_red:+.2}%)"
+                            )],
+                        );
+                    }
+                }
+            }
+        }
         emit(
             Verdict::Gain,
             vec![format!("mean reduction {mr:+.2}% exceeds margin ±{mg:.2}%")],
@@ -904,6 +963,7 @@ pub fn selftest_verdict_formal() -> bool {
             native_changed_between_preflight_and_timing: Some(false),
             native_preflight_passed: Some(true),
             pairs_us: Some(pairs.into_iter().map(|p| json!([p[0], p[1]])).collect()),
+            wall_pairs_us: None,
             cold_protocols: Some(
                 json!({"control": vec![cold.clone(); n], "candidate": vec![cold; n]}),
             ),
@@ -952,6 +1012,18 @@ pub fn selftest_verdict_formal() -> bool {
     let m4 = compute_margin(&reds, 0.5, bonferroni_z(3.0, 4));
     let m16 = compute_margin(&reds, 0.5, bonferroni_z(3.0, 16));
     if !(m1 <= m4 && m4 <= m16) {
+        return false;
+    }
+
+    // 4b. Host-overhead gaming guard: device GAIN masked by +120us host overhead & slower wall_us is rejected.
+    let mut gamed_row = mk_row(vec![[100.0, 80.0]; 4]);
+    gamed_row.wall_pairs_us = Some(vec![json!([110.0, 210.0]); 4]);
+    if evaluate_case(&gamed_row, &def).verdict == Verdict::Gain {
+        return false;
+    }
+    let mut clean_wall_row = mk_row(vec![[100.0, 80.0]; 4]);
+    clean_wall_row.wall_pairs_us = Some(vec![json!([110.0, 92.0]); 4]);
+    if evaluate_case(&clean_wall_row, &def).verdict != Verdict::Gain {
         return false;
     }
 
@@ -1179,6 +1251,7 @@ mod tests {
                 json!([49.9, 45.9]),
                 json!([50.1, 46.0]),
             ]),
+            wall_pairs_us: None,
             cold_protocols: Some(json!({
                 "control": [cold.clone(), cold.clone(), cold.clone(), cold.clone()],
                 "candidate": [cold.clone(), cold.clone(), cold.clone(), cold],

@@ -106,7 +106,7 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 	if err := o.VerifySealed(ctx); err != nil {
 		return nil, err
 	}
-	if !internalPreFinish && o.isGPUOrWallExhausted(ctx, 0) {
+	if !internalPreFinish && o.isGPUOrWallExhausted(ctx, nil) {
 		return nil, fmt.Errorf("%w: GPU or wall-clock budget exhausted before sweep", store.ErrBudgetExhausted)
 	}
 
@@ -205,18 +205,38 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 	var sweepLockWaitMs atomic.Int64
 	sweepCtx := proc.WithLockWaitTracker(ctx, &sweepLockWaitMs)
 	sweepStart := time.Now()
+	// Bound total wall-clock inside sweep to MaxToolWait so adding lock-wait allowance never trips MCP's 120s timeout.
+	hardCeiling := sweepStart.Add(max(waitBudget, MaxToolWait))
 	effectiveSweepDeadline := func() time.Time {
-		return sweepStart.Add(waitBudget + time.Duration(proc.CurrentLockWaitMillis(sweepCtx))*time.Millisecond)
+		d := sweepStart.Add(waitBudget + time.Duration(proc.CurrentLockWaitMillis(sweepCtx))*time.Millisecond)
+		if d.After(hardCeiling) {
+			return hardCeiling
+		}
+		return d
+	}
+	var lockBatchSeq atomic.Int64
+	flushSweepLockSpans := func() {
+		if o.DB == nil {
+			return
+		}
+		spans := proc.DrainLockWaitSpans(sweepCtx)
+		if len(spans) == 0 {
+			return
+		}
+		seq := lockBatchSeq.Add(1)
+		prefix := fmt.Sprintf("sweep-lock-%s-%d-%d", o.ID, time.Now().UTC().UnixNano(), seq)
+		if merr := o.DB.RecordGPULockWaitSpans(context.WithoutCancel(ctx), o.ID, prefix, "", spans); merr != nil {
+			recordEngineRSIFailure(context.WithoutCancel(ctx), o.DB, o.ID, "sweep:lock_wait_meter_failed", merr)
+		}
 	}
 	gpuOrWallExhausted := func() bool {
 		if internalPreFinish {
 			return false
 		}
-		return o.isGPUOrWallExhausted(ctx, proc.CurrentLockWaitMillis(sweepCtx))
+		return o.isGPUOrWallExhausted(ctx, proc.CurrentLockWaitSpans(sweepCtx))
 	}
 	budgetReached := func() bool {
-		netElapsed := time.Since(sweepStart) - time.Duration(proc.CurrentLockWaitMillis(sweepCtx))*time.Millisecond
-		if netElapsed > waitBudget {
+		if !time.Now().Before(effectiveSweepDeadline()) {
 			reply.TimedOutPartial = true
 			return true
 		}
@@ -383,6 +403,7 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 	}
 
 	err = r.withDevice(sweepCtx, func(lctx context.Context) error {
+		flushSweepLockSpans()
 		meterSeq := 0
 		lctx = withSweepGPUMeter(lctx, func(elapsed time.Duration) {
 			if o.DB == nil {
@@ -835,12 +856,7 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 		_ = activeRoute
 		return nil
 	})
-	if waited := sweepLockWaitMs.Load(); waited > 0 && o.DB != nil {
-		jid := fmt.Sprintf("sweep-lock-%s-%d", o.ID, time.Now().UTC().UnixNano())
-		if merr := o.DB.RecordGPULockWaitMillis(context.WithoutCancel(ctx), o.ID, jid, waited); merr != nil {
-			recordEngineRSIFailure(context.WithoutCancel(ctx), o.DB, o.ID, "sweep:lock_wait_meter_failed", merr)
-		}
-	}
+	flushSweepLockSpans()
 	if err != nil {
 		return nil, err
 	}

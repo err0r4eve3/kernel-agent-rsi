@@ -47,7 +47,15 @@ func TestGPULockWaitAccountingAndLegacyCompat(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.RecordGPULockWaitMillis(ctx, "lw-camp", "inspect-wait-1", 1500); err != nil {
+	if err := db.UpsertSchedulerJob(ctx, SchedulerJob{
+		JobID:           "inspect-wait-1",
+		CampaignID:      "lw-camp",
+		Kind:            "gpu",
+		Slot:            GPULockWaitMeterSlot,
+		State:           "SUCCEEDED",
+		PreflightStatus: "lock_wait",
+		DurationMs:      1500,
+	}); err != nil {
 		t.Fatal(err)
 	}
 	// Verify cross-connection persistence after reopen.

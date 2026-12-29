@@ -247,6 +247,8 @@ def _run_bench_cli(case_ids: list[int], report_path: Path, *, accuracy: bool, ar
     env["KARSI_CAND_ARTIFACT"] = str(artifact)
     if not accuracy:
         env["KARSI_TIMING_MODE"] = timing_mode
+        env["KARSI_PRELOAD_MS"] = "200"
+        env["KARSI_CLEAN_L2_FLUSH"] = "1"
     if timing_mode == "warm":
         env["KARSI_FLUSH_BYTES"] = "0"  # also overrides an inherited request
     elif flush_bytes > 0:
@@ -391,6 +393,15 @@ def cmd_bench_multi(args: argparse.Namespace) -> int:
                 "samples_us": durations_us,
                 "gpu_event_us": median_us,
             }
+            raw_wall = soft.get("wall_us", row.get("wall_us", row.get("e2e_us")))
+            if raw_wall is None:
+                call_walls = [float(c["wall_us"]) for c in sliced_calls if c.get("wall_us") is not None and math.isfinite(float(c["wall_us"])) and float(c["wall_us"]) > 0]
+                if call_walls:
+                    cw = sorted(call_walls)
+                    cm = len(cw) // 2
+                    raw_wall = cw[cm] if len(cw) % 2 == 1 else 0.5 * (cw[cm - 1] + cw[cm])
+            if raw_wall is not None and math.isfinite(float(raw_wall)) and float(raw_wall) > 0:
+                entry["wall_us"] = float(raw_wall)
             if any("pre_call_flushed" in c or "flushed" in c for c in sliced_calls):
                 entry["pre_call_flushes"] = sum(1 for c in sliced_calls if bool(c.get("pre_call_flushed", c.get("flushed", False))))
             elif "pre_call_flushes" in soft or "pre_call_flushes" in row:

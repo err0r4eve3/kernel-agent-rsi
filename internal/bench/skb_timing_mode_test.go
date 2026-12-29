@@ -43,7 +43,9 @@ torch.cuda.Event.return_value.elapsed_time.return_value = 0.001
 sys.modules["torch"] = torch
 sys.argv = sys.argv[1:]
 runpy.run_path(sys.argv[0], run_name="__main__")
-sys.stderr.write("flushes=%d\n" % torch.empty.return_value.fill_.call_count)
+assert torch.empty.return_value.fill_.call_count == 0, "dirty empty().fill_ L2 flush prohibited"
+assert torch.ones.return_value.fill_.call_count == 0, "dirty ones().fill_ L2 flush prohibited"
+sys.stderr.write("flushes=%d\n" % torch.sum.call_count)
 `)
 	raw, err := os.ReadFile(task.AdapterSpec)
 	if err != nil {
@@ -56,8 +58,8 @@ sys.stderr.write("flushes=%d\n" % torch.empty.return_value.fill_.call_count)
 	for _, tc := range []struct {
 		key, mode, flushes string
 	}{
-		{"bench_cmd", "warm", "flushes=0"}, {"bench_cmd", "cold", "flushes=3"},
-		{"bench_multi_cmd", "warm", "flushes=0"}, {"bench_multi_cmd", "cold", "flushes=6"},
+		{"bench_cmd", "warm", "flushes=0"}, {"bench_cmd", "cold", "flushes=6"},
+		{"bench_multi_cmd", "warm", "flushes=0"}, {"bench_multi_cmd", "cold", "flushes=12"},
 	} {
 		r := strings.NewReplacer("{spec_dir}", task.ExportedDir, "{source}", filepath.Join(entry, "source.py"), "{case}", "1", "{cases}", "1,2",
 			"{seed}", "7", "{cache_dir}", "", "{samples}", "3", "{flush_bytes}", "4096", "{timing_mode}", tc.mode)

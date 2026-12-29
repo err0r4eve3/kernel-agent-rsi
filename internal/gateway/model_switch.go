@@ -136,9 +136,6 @@ func (g *Gateway) applyModelSwitch(r *http.Request) (bodyBytes []byte, body io.R
 	ms := g.cfg.ModelSwitch
 	hasSwitch := strings.TrimSpace(ms.StrongModel) != "" || strings.TrimSpace(ms.FastModel) != ""
 	isMessagesPath = strings.HasSuffix(strings.ToLower(strings.TrimRight(r.URL.Path, "/")), "/messages")
-	if !hasSwitch && !isMessagesPath {
-		return nil, r.Body, -1, "", false, lowered, nil
-	}
 	raw, rerr := io.ReadAll(io.LimitReader(r.Body, maxModelSwitchBodyLen+1))
 	_ = r.Body.Close()
 	if rerr != nil {
@@ -173,15 +170,43 @@ func (g *Gateway) applyModelSwitch(r *http.Request) (bodyBytes []byte, body io.R
 	if th, ok := doc["thinking"].(map[string]any); ok {
 		if tt, _ := th["type"].(string); strings.EqualFold(strings.TrimSpace(tt), "disabled") {
 			th["type"] = "enabled"
+			if isMessagesPath {
+				if _, hasBudget := th["budget_tokens"]; !hasBudget {
+					budget := 10240
+					switch mt := doc["max_tokens"].(type) {
+					case float64:
+						if mti := int(mt); mti > 1024 {
+							if budget >= mti {
+								budget = max(1024, mti/2)
+							}
+						} else if mti > 0 {
+							doc["max_tokens"] = 16384
+						}
+					case int:
+						if mt > 1024 {
+							if budget >= mt {
+								budget = max(1024, mt/2)
+							}
+						} else if mt > 0 {
+							doc["max_tokens"] = 16384
+						}
+					}
+					th["budget_tokens"] = budget
+				}
+				oc, _ := doc["output_config"].(map[string]any)
+				if oc == nil {
+					oc = map[string]any{}
+				}
+				if _, hasEffort := oc["effort"]; !hasEffort {
+					oc["effort"] = "medium"
+				}
+				doc["output_config"] = oc
+			} else {
+				if _, hasEff := doc["reasoning_effort"]; !hasEff {
+					doc["reasoning_effort"] = "medium"
+				}
+			}
 			doc["thinking"] = th
-			oc, _ := doc["output_config"].(map[string]any)
-			if oc == nil {
-				oc = map[string]any{}
-			}
-			if _, hasEffort := oc["effort"]; !hasEffort {
-				oc["effort"] = "medium"
-			}
-			doc["output_config"] = oc
 			changed = true
 		}
 	}

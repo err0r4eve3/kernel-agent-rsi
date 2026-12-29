@@ -460,6 +460,8 @@ def _run_bench_cli(
         env["KARSI_CHECK_GRAPH_CAPTURE"] = "1"
     if not accuracy:
         env["KARSI_TIMING_MODE"] = timing_mode
+        env["KARSI_PRELOAD_MS"] = "200"
+        env["KARSI_CLEAN_L2_FLUSH"] = "1"
     if timing_mode == "warm":
         env["KARSI_FLUSH_BYTES"] = "0"  # also overrides an inherited request
     elif flush_bytes > 0:
@@ -538,10 +540,16 @@ def normalize_bench_cases(
         vals = [float(v) for v in samples]
         if not all(math.isfinite(v) and v > 0 for v in vals):
             raise ValueError(f"bench-multi case {cid} (B{batch_key}) has invalid samples_us")
+        ordered = sorted(vals)
+        mid = len(ordered) // 2
+        median_us = ordered[mid] if len(ordered) % 2 == 1 else 0.5 * (ordered[mid - 1] + ordered[mid])
         entry: dict[str, Any] = {
             "samples_us": vals,
-            "gpu_event_us": sum(vals) / len(vals),
+            "gpu_event_us": median_us,
         }
+        raw_wall = row.get("wall_us", row.get("e2e_us"))
+        if raw_wall is not None and math.isfinite(float(raw_wall)) and float(raw_wall) > 0:
+            entry["wall_us"] = float(raw_wall)
         if "pre_call_flushes" in row:
             entry["pre_call_flushes"] = int(row["pre_call_flushes"])
         if res_info:

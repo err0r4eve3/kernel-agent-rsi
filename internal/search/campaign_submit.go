@@ -12,7 +12,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync/atomic"
 	"time"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
@@ -1110,24 +1109,7 @@ func (s *CampaignService) captureHotspotIfNeeded(ctx context.Context, o *openCam
 	}
 	platformHint := strings.TrimSpace(campaignArchName(r.cfg) + " " + r.cfg.Monitor)
 	effBackend, gateNote := gateAutoProfilerBackend(reqBackend, platformHint, sub, countPriorVendorProfiles(o.Dir), isStagnationPivot)
-	var profLockWaitMs atomic.Int64
-	pctx := proc.WithLockWaitTracker(ctx, &profLockWaitMs)
-	profStart := time.Now()
-	usedBackend, prof, _ := r.runProfile(pctx, srcPath, cases, effBackend)
-	profElapsedMs := time.Since(profStart).Milliseconds()
-	waitedMs := profLockWaitMs.Load()
-	if waitedMs > 0 && o.DB != nil {
-		jid := fmt.Sprintf("profile-lock-%s-%d", sub.ID, time.Now().UTC().UnixNano())
-		if merr := o.DB.RecordGPULockWaitMillis(context.WithoutCancel(ctx), o.ID, jid, waitedMs); merr != nil {
-			recordEngineRSIFailure(context.WithoutCancel(ctx), o.DB, o.ID, "profile:lock_wait_meter_failed", merr)
-		}
-	}
-	if netProfMs := max(int64(0), profElapsedMs-waitedMs); netProfMs > 0 && o.DB != nil {
-		jid := fmt.Sprintf("profile-gpu-%s-%d", sub.ID, time.Now().UTC().UnixNano())
-		if merr := o.DB.RecordProfileGPUMillis(context.WithoutCancel(ctx), o.ID, jid, netProfMs); merr != nil {
-			recordEngineRSIFailure(context.WithoutCancel(ctx), o.DB, o.ID, "profile:gpu_meter_failed", merr)
-		}
-	}
+	usedBackend, prof, _ := r.runProfile(ctx, srcPath, cases, effBackend)
 	if strings.TrimSpace(prof) == "" {
 		return
 	}

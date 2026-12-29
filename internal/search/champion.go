@@ -81,6 +81,7 @@ func (r *optimizeRun) confirmChampion(ctx context.Context) error {
 		cfg.T1PruneMaxRegressionPct = 0
 		cfg.T1PruneAuditRate = 0
 		cfg.AdaptiveT2 = false
+		cfg.EarlyStopLambda = nil
 		cfg.ResultCacheFile = ""
 		cfg.Confirmation = true
 		rep, err := r.screen(ctx, cfg)

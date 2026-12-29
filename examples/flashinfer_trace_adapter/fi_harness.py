@@ -1366,6 +1366,51 @@ def preload_gpu(flush, fn, inputs, cold, sink=None):
         _SYNC()
 
 
+def _exact_median(vals):
+    ordered = sorted(float(v) for v in (vals or ()))
+    n = len(ordered)
+    if n == 0:
+        return 0.0
+    mid = n // 2
+    return ordered[mid] if (n % 2 == 1) else 0.5 * (ordered[mid - 1] + ordered[mid])
+
+
+def measure_fi_sync_wall_us(
+    fn,
+    inputs,
+    fresh,
+    set_a,
+    set_b,
+    flush,
+    flush_sink,
+    cold: bool,
+    samples: int,
+    gpu_med_us: float,
+    host_call_us,
+) -> float:
+    """Measure true synchronized single-call host+device wall latency in microseconds
+    with matched cold L2 read-only eviction outside the timed window."""
+    g = float(gpu_med_us)
+    h = _exact_median(host_call_us)
+    eff_s = max(int(samples), 0)
+    if eff_s <= 0:
+        return max(g, h)
+    reps = 1 if g >= 50_000.0 else (2 if g >= 10_000.0 else max(1, min(eff_s, 3)))
+    wall_vals = []
+    for w in range(reps):
+        src = set_a if w % 2 == 0 else set_b
+        for k in fresh:
+            inputs[k].copy_(src[k])
+        if cold:
+            flush_l2_clean(flush, flush_sink)
+        _SYNC()
+        wt0 = time.perf_counter()
+        fn(**inputs)
+        _SYNC()
+        wall_vals.append((time.perf_counter() - wt0) * 1e6)
+    return max(_exact_median(wall_vals), g, h)
+
+
 def cmd_bench(defn):
     wl = load_workload(ARGS.case)
     try:
@@ -1394,7 +1439,7 @@ def cmd_bench(defn):
     samples = []
     diverged_err = None
     with torch.no_grad():
-        for wi in range(3):  # warm-up on disjoint warmup seed so output caches never hit timed inputs
+        for _ in range(3):  # warm-up on disjoint warmup seed so output caches never hit timed inputs
             for k in fresh:
                 inputs[k].copy_(set_warm[k])
             try:
@@ -1412,6 +1457,7 @@ def cmd_bench(defn):
         cold = cold_timing(ARGS.timing_mode)
         preload_gpu(flush, fn, inputs, cold, flush_sink)
         flushes = 0
+        host_call_us = []
         for s, (ev0, ev1) in enumerate(event_pairs):
             src = set_a if s % 2 == 0 else set_b
             for k in fresh:
@@ -1422,6 +1468,7 @@ def cmd_bench(defn):
             else:
                 queue_warm_busy_guard()
             _RECORD(ev0)
+            ht0 = time.perf_counter()
             try:
                 res = fn(**inputs)
             except Exception as exc:
@@ -1429,6 +1476,7 @@ def cmd_bench(defn):
                 if is_oom:
                     die(oom_msg)
                 raise
+            host_call_us.append((time.perf_counter() - ht0) * 1e6)
             _RECORD(ev1)
             if s == 0:
                 warm_sig_dev = _bench_output_sig_async(res, defn)
@@ -1440,6 +1488,7 @@ def cmd_bench(defn):
                     last_sig_host = _bench_output_sig(res, defn)
         _SYNC()
         samples = [float(_ELAPSED(ev0, ev1)) * 1000.0 for ev0, ev1 in event_pairs]
+        gpu_med_us = _exact_median(samples)
         if n_samples >= 3 and ((n_samples - 1) % 2 == 0):
             if warm_sig_dev is not None and last_sig_dev is not None:
                 warm_sig = float(warm_sig_dev.item())
@@ -1450,10 +1499,21 @@ def cmd_bench(defn):
             if warm_sig is not None and last_sig is not None:
                 if (last_sig != last_sig) or (warm_sig != warm_sig) or abs(last_sig - warm_sig) > 1e-2 * (1.0 + abs(warm_sig)):
                     diverged_err = f"post_bench_replay: bench output diverged across Set A trials (first={warm_sig:.6g} last={last_sig:.6g})"
+        try:
+            wall_med_us = measure_fi_sync_wall_us(
+                fn, inputs, fresh, set_a, set_b, flush, flush_sink, cold, n_samples, gpu_med_us, host_call_us
+            )
+        except Exception as exc:
+            is_oom, _, oom_msg = classify_oom_exception(exc, "candidate")
+            if is_oom:
+                die(oom_msg)
+            raise
     replay_err = diverged_err or run_post_bench_replay(defn, wl, inputs, fresh, ARGS.seed, fn, case_id=ARGS.case)
     hist_err = verify_readonly_history_intact(inputs, bench_hist_snap, active_page_slots=bench_active_slots)
     payload = {
         "samples_us": samples,
+        "gpu_event_us": gpu_med_us,
+        "wall_us": wall_med_us,
         "pre_call_flushes": flushes,
         "history_canary_passed": hist_err is None,
         "workload_profile": ARGS.workload_profile,
@@ -1956,6 +2016,7 @@ def cmd_resident(defn):
                 fn(**inputs)
             _SYNC()
             preload_gpu(flush, fn, inputs, cold, flush_sink)
+            host_call_us = []
             for s, (ev0, ev1) in enumerate(event_pairs):
                 src_set = set_a if s % 2 == 0 else set_b
                 for k in fresh:
@@ -1965,10 +2026,16 @@ def cmd_resident(defn):
                 else:
                     queue_warm_busy_guard()
                 _RECORD(ev0)
+                ht0 = time.perf_counter()
                 fn(**inputs)
+                host_call_us.append((time.perf_counter() - ht0) * 1e6)
                 _RECORD(ev1)
             _SYNC()
             times = [float(_ELAPSED(ev0, ev1)) * 1000.0 for ev0, ev1 in event_pairs]
+            med_us = _exact_median(times)
+            wall_med_us = measure_fi_sync_wall_us(
+                fn, inputs, fresh, set_a, set_b, flush, flush_sink, cold, samples, med_us, host_call_us
+            )
 
         cached_rep = get_replay_data(case, seed, wl, inputs, fresh) if not has_stateful_slots else None
         replay_err = run_post_bench_replay(defn, wl, inputs, fresh, seed, fn, ref_fn=ref_fn, cached_replay=cached_rep)
@@ -1985,7 +2052,6 @@ def cmd_resident(defn):
             prev_se = stateful_meta.get("stateful_error", "")
             stateful_meta["stateful_error"] = f"{prev_se} | {bench_hist_err}".strip(" |")
 
-        med_us = float(statistics.median(times))
         res = {
             "source_sha256": src_sha,
             "correct": (replay_err is None) and (bench_hist_err is None),
@@ -1993,6 +2059,7 @@ def cmd_resident(defn):
             "samples_us": times,
             "median_us": med_us,
             "gpu_event_us": med_us,
+            "wall_us": wall_med_us,
             "cache_dir": cache_dir,
             "oracle_out_path": oracle_path,
             "cold_protocol": {
@@ -2167,6 +2234,7 @@ def cmd_bench_multi(defn):
                     fn(**inputs)
                 _SYNC()
                 preload_gpu(flush, fn, inputs, cold, flush_sink)
+                host_call_us = []
                 for s, (ev0, ev1) in enumerate(event_pairs):
                     src = set_a if s % 2 == 0 else set_b
                     for k in fresh:
@@ -2177,10 +2245,16 @@ def cmd_bench_multi(defn):
                     else:
                         queue_warm_busy_guard()
                     _RECORD(ev0)
+                    ht0 = time.perf_counter()
                     fn(**inputs)
+                    host_call_us.append((time.perf_counter() - ht0) * 1e6)
                     _RECORD(ev1)
                 _SYNC()
                 samples = [float(_ELAPSED(ev0, ev1)) * 1000.0 for ev0, ev1 in event_pairs]
+                gpu_med_us = _exact_median(samples)
+                wall_med_us = measure_fi_sync_wall_us(
+                    fn, inputs, fresh, set_a, set_b, flush, flush_sink, cold, ARGS.samples, gpu_med_us, host_call_us
+                )
         except Exception as exc:
             is_oom, _, oom_msg = classify_oom_exception(exc, "candidate")
             if is_oom:
@@ -2190,6 +2264,8 @@ def cmd_bench_multi(defn):
         hist_err = verify_readonly_history_intact(inputs, bench_hist_snap, active_page_slots=bench_active_slots)
         entry = {
             "samples_us": samples,
+            "gpu_event_us": gpu_med_us,
+            "wall_us": wall_med_us,
             "pre_call_flushes": flushes,
             "history_canary_passed": hist_err is None,
             "workload_profile": ARGS.workload_profile,

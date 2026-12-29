@@ -38,6 +38,7 @@ type optimizeRun struct {
 	probeReg     *probe.Registry
 	preflightIDs []string
 	sched        *scheduler.Scheduler
+	ledgerDB     *store.DB
 	campaignID   string
 	activeSubID  string
 	gpuJobSeq    int64

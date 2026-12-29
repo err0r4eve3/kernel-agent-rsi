@@ -38,7 +38,9 @@ torch.cuda.is_available.return_value = True
 torch.cuda.Event.return_value.elapsed_time.return_value = 0.001
 torch.isfinite.return_value.all.return_value.item.return_value = True
 torch.randn.return_value.float.return_value.__sub__.return_value.abs.return_value.max.return_value.item.return_value = 0.0
-torch.empty.return_value.fill_.side_effect = lambda _v: sys.stderr.write("FLUSH\n")
+torch.empty.return_value.fill_.side_effect = lambda _v: sys.exit("dirty fill_ L2 flush prohibited")
+torch.ones.return_value.fill_.side_effect = lambda _v: sys.exit("dirty fill_ L2 flush prohibited")
+torch.sum.side_effect = lambda *a, **k: sys.stderr.write("FLUSH\n")
 sys.modules["torch"] = torch
 sys.argv = sys.argv[1:]
 runpy.run_path(sys.argv[0], run_name="__main__")
@@ -120,8 +122,13 @@ void launch_kernel(const float *a, const float *b, float *out, size_t n, cudaStr
 				if !strings.Contains(string(out), fmt.Sprintf(`"pre_call_flushes": %d`, want)) && !strings.Contains(string(out), fmt.Sprintf(`"pre_call_flushes":%d`, want)) {
 					t.Errorf("mode %q: want %d reported flushes, got %s", mode, want, out)
 				}
-				if got := strings.Count(stderr.String(), "FLUSH"); backend != "c" && got != want {
-					t.Errorf("mode %q: %d real flushes, want %d", mode, got, want)
+				wantReal := want
+				if backend == "triton" {
+					// Triton scaffold flushes before each of the 3 event-timed samples and each of the 3 synchronized wall samples.
+					wantReal = 2 * want
+				}
+				if got := strings.Count(stderr.String(), "FLUSH"); backend != "c" && got != wantReal {
+					t.Errorf("mode %q: %d real flushes, want %d", mode, got, wantReal)
 				}
 			}
 		})

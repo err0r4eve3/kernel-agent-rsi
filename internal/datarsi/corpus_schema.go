@@ -41,6 +41,7 @@ const (
 // HarvestOptions configures read-only multi-source harvesting into DatasetDir.
 type HarvestOptions struct {
 	WorkspaceRoot string   `json:"workspace_root"`
+	RuntimeRoot   string   `json:"runtime_root"` // scanned by default together with scratch and docs of the workspace
 	DatasetDir    string   `json:"dataset_dir"`
 	ScanRoots     []string `json:"scan_roots"`
 }

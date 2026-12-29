@@ -143,7 +143,8 @@ elif a.cmd == "bench-multi":
 	}
 
 	svc := &CampaignService{
-		Root: karsiRoot,
+		Root:      karsiRoot,
+		WorkerCmd: idleWorkerCmd, // pumpQueue does the work; without this the queue runs the campaign ID as a program
 		Prepare: func(a tools.CampaignStartArgs) (CampaignSpec, []string, error) {
 			return CampaignSpec{
 				Optimize: OptimizeConfig{

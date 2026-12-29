@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -15,6 +16,19 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/tools"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
+
+// releaseAfterWait calls unlock once a caller that uses the returned context has waited for a lock slot for hold.
+// A timer from the start of the call would also count the work before the wait, which grows with the machine load.
+func releaseAfterWait(ctx context.Context, hold time.Duration, unlock func()) context.Context {
+	var waited atomic.Int64
+	go func() {
+		defer unlock()
+		for end := time.Now().Add(time.Minute); waited.Load() < hold.Milliseconds() && time.Now().Before(end); {
+			time.Sleep(10 * time.Millisecond)
+		}
+	}()
+	return proc.WithLockWaitTracker(ctx, &waited)
+}
 
 func TestSweepAndCloseExactBudgetAccounting(t *testing.T) {
 	t.Setenv(proc.GPULockDirEnv, t.TempDir())
@@ -94,9 +108,10 @@ esac
 		},
 	}
 
-	// Part A: Sweep waiting on GPU lock longer than MaxWallSeconds (2s limit, 2.3s external lock hold)
+	// Part A: Sweep waiting on GPU lock longer than MaxWallSeconds (5s limit, 5.25s external lock hold)
 	// must NOT treat lock wait as wall-budget exhaustion, and must record the lock-wait span in DB.
-	maxWall := int64(2)
+	// The 5s also have to cover the work outside the lock on a loaded machine under -race.
+	maxWall := int64(5)
 	maxGPU := int64(30)
 	if _, err := svc.Start(ctx, tools.CampaignStartArgs{
 		Campaign:       "c-sweep-lock",
@@ -111,13 +126,10 @@ esac
 	if err != nil {
 		t.Fatal(err)
 	}
-	go func() {
-		time.Sleep(2250 * time.Millisecond)
-		unlockExt()
-	}()
+	sweepWaitCtx := releaseAfterWait(ctx, 5250*time.Millisecond, unlockExt)
 
 	maxTrials := 1
-	rawSweep, err := svc.Sweep(ctx, tools.CampaignSweepArgs{
+	rawSweep, err := svc.Sweep(sweepWaitCtx, tools.CampaignSweepArgs{
 		Campaign:  "c-sweep-lock",
 		Mode:      "knobs",
 		Parent:    "root",
@@ -134,8 +146,8 @@ esac
 	if sweepRep.TrialsEvaluated < 1 {
 		t.Fatalf("expected >=1 sweep trial evaluated after lock wait, got %d", sweepRep.TrialsEvaluated)
 	}
-	if sweepRep.Budget.GPULockWaitSeconds < 2 {
-		t.Fatalf("expected Sweep budget to record >=2s lock wait, got %ds (budget=%+v)", sweepRep.Budget.GPULockWaitSeconds, sweepRep.Budget)
+	if sweepRep.Budget.GPULockWaitSeconds < maxWall {
+		t.Fatalf("expected Sweep budget to record >=5s lock wait, got %ds (budget=%+v)", sweepRep.Budget.GPULockWaitSeconds, sweepRep.Budget)
 	}
 	dbCheck, err := store.Open(filepath.Join(root, "campaigns.db"))
 	if err != nil {
@@ -146,8 +158,8 @@ esac
 	if err != nil {
 		t.Fatal(err)
 	}
-	if uSweep.GPULockWaitMillis < 2000 || uSweep.WallMillis >= 2000 {
-		t.Fatalf("expected sweep usage lock_wait>=2000ms and net wall<2000ms, got %+v", uSweep)
+	if uSweep.GPULockWaitMillis < 1000*maxWall || uSweep.WallMillis >= 1000*maxWall {
+		t.Fatalf("expected sweep usage lock_wait>=5000ms and net wall<5000ms, got %+v", uSweep)
 	}
 
 	// Part B: Sealed report.json on Finish (with real score + confirm) matches subsequent DB reads 1-for-1,
@@ -179,11 +191,7 @@ esac
 	if err != nil {
 		t.Fatal(err)
 	}
-	go func() {
-		time.Sleep(1150 * time.Millisecond)
-		unlockScore()
-	}()
-	if err := svc.Worker(ctx, "c-exact-close", "w-score"); err != nil {
+	if err := svc.Worker(releaseAfterWait(ctx, 1150*time.Millisecond, unlockScore), "c-exact-close", "w-score"); err != nil {
 		t.Fatalf("Worker(score): %v", err)
 	}
 

@@ -174,7 +174,7 @@ func HarvestCorpus(ctx context.Context, opts HarvestOptions) (CorpusCatalog, err
 	}
 	datasetDir := strings.TrimSpace(opts.DatasetDir)
 	if datasetDir == "" {
-		datasetDir = store.DatasetDir("")
+		datasetDir = store.DatasetDir(opts.RuntimeRoot)
 	}
 	datasetAbs, err := filepath.Abs(datasetDir)
 	if err != nil {
@@ -182,8 +182,11 @@ func HarvestCorpus(ctx context.Context, opts HarvestOptions) (CorpusCatalog, err
 	}
 	roots := opts.ScanRoots
 	if len(roots) == 0 {
-		for _, cand := range []string{".karsi", "scratch", "docs"} {
-			full := filepath.Join(wsAbs, cand)
+		runtimeRoot := store.ResolveRoot(opts.RuntimeRoot)
+		if !filepath.IsAbs(runtimeRoot) {
+			runtimeRoot = filepath.Join(wsAbs, runtimeRoot)
+		}
+		for _, full := range []string{runtimeRoot, filepath.Join(wsAbs, "scratch"), filepath.Join(wsAbs, "docs")} {
 			if _, serr := os.Stat(full); serr == nil {
 				roots = append(roots, full)
 			}
@@ -193,7 +196,7 @@ func HarvestCorpus(ctx context.Context, opts HarvestOptions) (CorpusCatalog, err
 	if err := os.MkdirAll(datasetAbs, 0o755); err != nil {
 		return CorpusCatalog{}, err
 	}
-	unlock, err := proc.LockFile(ctx, filepath.Join(datasetAbs, ".dataset.lock"))
+	unlock, err := LockDataset(ctx, datasetAbs)
 	if err != nil {
 		return CorpusCatalog{}, err
 	}
@@ -383,6 +386,12 @@ func isLegacyPromotableHardwareRun(r CorpusRun, oldID string) bool {
 	return false
 }
 
+// LockDataset keeps writers out of the dataset in dir. A writer replaces the tables one by one and the catalog last,
+// so a reader that checks the tables against the catalog needs the lock too.
+func LockDataset(ctx context.Context, dir string) (unlock func(), err error) {
+	return proc.LockFile(ctx, filepath.Join(dir, ".dataset.lock"))
+}
+
 // ArchiveCampaignToDataset incrementally archives or updates a single closed campaign into datasetDir.
 // It acquires the cross-process dataset file lock so parallel workers finishing campaigns never race.
 func ArchiveCampaignToDataset(ctx context.Context, db *store.DB, campaignID, campaignDir, datasetDir, archHint string) error {
@@ -399,7 +408,7 @@ func ArchiveCampaignToDataset(ctx context.Context, db *store.DB, campaignID, cam
 	if err := os.MkdirAll(datasetAbs, 0o755); err != nil {
 		return err
 	}
-	unlock, err := proc.LockFile(ctx, filepath.Join(datasetAbs, ".dataset.lock"))
+	unlock, err := LockDataset(ctx, datasetAbs)
 	if err != nil {
 		return err
 	}

@@ -879,7 +879,7 @@ func (l *agentLauncher) runSingleWorker(ctx context.Context, totalWorkers int) e
 
 // cmdCampaignRun works through a campaign without supervision. Once the budget is used up, it re-tests the
 // best kernel, closes the campaign and prints the final report.
-func cmdCampaignRun(args []string) error {
+func cmdCampaignRun(args []string) (retErr error) {
 	fs := flag.NewFlagSet("campaign run", flag.ExitOnError)
 	root := fs.String("root", defaultCampaignRoot(), "directory of all campaigns (env KARSI_CAMPAIGN_ROOT)")
 	retryDelay := 30 * time.Second
@@ -944,11 +944,11 @@ func cmdCampaignRun(args []string) error {
 	if b := st.Budget; b.MaxSubmissions == nil && b.MaxGPUSeconds == nil && b.MaxWallSeconds == nil && l.maxSessions == 0 {
 		return errors.New("this campaign has no budget, so the launcher would never stop; pass --max-sessions")
 	}
-	cleanupExclusive, _, prepErr := l.service.PrepareAutonomousRun(ctx, l.campaign, l.proxyUpstream, l.model)
+	release, _, prepErr := l.service.PrepareAutonomousRun(ctx, l.campaign, l.proxyUpstream, l.model)
 	if prepErr != nil {
 		return prepErr
 	}
-	defer cleanupExclusive()
+	defer func() { retErr = errors.Join(retErr, release()) }()
 	runErr := l.run(ctx)
 	if ctx.Err() != nil {
 		return fmt.Errorf("interrupted; campaign %s is still active, run the same command to continue it", l.campaign)
@@ -961,49 +961,52 @@ func cmdCampaignRun(args []string) error {
 		if (runErr == nil || errors.Is(runErr, context.Canceled)) && l.workers > 1 && l.earlyWinRooflinePct > 0 && l.service != nil {
 			if ew, ewErr := l.service.CheckEarlyWin(ctx, l.campaign, l.earlyWinRooflinePct); ewErr == nil && ew.Reached {
 				fmt.Fprintf(os.Stderr, "campaign %s converged via early-win (%s); running finish confirmation\n", l.campaign, ew.Reason)
-				runErr = nil
-				goto finishLoop
+				return l.finishUnattended(ctx, l.campaign, nil, release)
 			}
 		}
 		fmt.Fprintf(os.Stderr, "campaign %s is still active: run the same command to continue it, or campaign finish to re-test the best kernel and close it\n", l.campaign)
 		return runErr
 	}
-finishLoop:
+	return l.finishUnattended(ctx, l.campaign, runErr, release)
+}
+
+// finishUnattended closes the campaign, checks the close, gives the GPU back, and prints the report. The GPU goes
+// back before the report is printed, so that the receipt shows a failure of the exit command.
+func (l *agentLauncher) finishUnattended(ctx context.Context, campaignID string, runErr error, release func() error) error {
 	for {
-		out, err := l.service.Finish(ctx, tools.CampaignFinishArgs{Campaign: l.campaign})
+		out, err := l.service.Finish(ctx, tools.CampaignFinishArgs{Campaign: campaignID})
 		if err != nil {
 			return errors.Join(runErr, err)
 		}
-		if rep := out.(search.CampaignReport); rep.State == "closed" || len(rep.Pending) == 0 {
-			autoRec := rep.Autonomy
-			if autoRec == nil {
-				if settled, aerr := l.service.SettleAutonomousClose(ctx, l.campaign); aerr == nil {
-					autoRec = &settled
-					rep.Autonomy = autoRec
-				} else {
-					runErr = errors.Join(runErr, aerr)
-				}
-			}
-			if autoRec != nil && (!autoRec.AuditPassed || !autoRec.RetroLintPassed) {
-				runErr = errors.Join(runErr, fmt.Errorf("autonomous close verification failed (audit=%v retro_lint=%v): %v", autoRec.AuditPassed, autoRec.RetroLintPassed, autoRec.Warnings))
-			}
-			return errors.Join(runErr, printJSON(rep))
+		rep := out.(search.CampaignReport)
+		if rep.State != "closed" && len(rep.Pending) > 0 {
+			continue
 		}
+		// Finish settles a close by itself, except for an abandoned or an empty campaign.
+		if rep.Autonomy == nil {
+			var receipt search.AutonomousCloseReceipt
+			receipt, err = l.service.SettleAutonomousClose(ctx, campaignID)
+			rep.Autonomy = &receipt
+		}
+		if xerr := release(); xerr != nil {
+			rep.Autonomy.Warnings = append(rep.Autonomy.Warnings, xerr.Error())
+		}
+		return errors.Join(runErr, err, rep.Autonomy.Err(), printJSON(rep))
 	}
 }
 
-func (l *agentLauncher) runMultiStart(ctx context.Context, plan search.MultiStartPlan) error {
+func (l *agentLauncher) runMultiStart(ctx context.Context, plan search.MultiStartPlan) (retErr error) {
 	if len(plan.Campaigns) < 2 {
 		return errors.New("multi-start plan needs at least 2 campaigns")
 	}
 	if l.maxSessions == 0 && plan.Stage1WallSeconds == 0 && plan.Stage1MaxSubmissions == nil && plan.Stage1MaxGPUSeconds == nil {
 		return errors.New("this campaign has no budget, so the launcher would never stop; pass --max-sessions")
 	}
-	cleanupExclusive, _, prepErr := l.service.PrepareAutonomousRun(ctx, plan.Campaigns[0], l.proxyUpstream, l.model)
+	release, _, prepErr := l.service.PrepareAutonomousRun(ctx, plan.Campaigns[0], l.proxyUpstream, l.model)
 	if prepErr != nil {
 		return prepErr
 	}
-	defer cleanupExclusive()
+	defer func() { retErr = errors.Join(retErr, release()) }()
 	children := make([]*agentLauncher, len(plan.Campaigns))
 	for i, cid := range plan.Campaigns {
 		child := *l
@@ -1102,25 +1105,5 @@ func (l *agentLauncher) runMultiStart(ctx context.Context, plan search.MultiStar
 		fmt.Fprintf(os.Stderr, "multi-start winner %s is still active: run again to continue or campaign finish to close\n", winner.campaign)
 		return runErr
 	}
-	for {
-		out, err := l.service.Finish(ctx, tools.CampaignFinishArgs{Campaign: winner.campaign})
-		if err != nil {
-			return errors.Join(runErr, err)
-		}
-		if rep := out.(search.CampaignReport); rep.State == "closed" || len(rep.Pending) == 0 {
-			autoRec := rep.Autonomy
-			if autoRec == nil {
-				if settled, aerr := l.service.SettleAutonomousClose(ctx, winner.campaign); aerr == nil {
-					autoRec = &settled
-					rep.Autonomy = autoRec
-				} else {
-					runErr = errors.Join(runErr, aerr)
-				}
-			}
-			if autoRec != nil && (!autoRec.AuditPassed || !autoRec.RetroLintPassed) {
-				runErr = errors.Join(runErr, fmt.Errorf("autonomous close verification failed (audit=%v retro_lint=%v): %v", autoRec.AuditPassed, autoRec.RetroLintPassed, autoRec.Warnings))
-			}
-			return errors.Join(runErr, printJSON(rep))
-		}
-	}
+	return l.finishUnattended(ctx, winner.campaign, runErr, release)
 }

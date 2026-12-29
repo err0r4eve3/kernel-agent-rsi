@@ -892,12 +892,18 @@ func cmdRSIHarvest(ctx context.Context, o *rsiOptions) error {
 	}
 	scanRoots := splitCSV(o.dbPath)
 	cat, err := datarsi.HarvestCorpus(ctx, datarsi.HarvestOptions{
-		DatasetDir: outDir,
-		ScanRoots:  scanRoots,
+		RuntimeRoot: o.root,
+		DatasetDir:  outDir,
+		ScanRoots:   scanRoots,
 	})
 	if err != nil {
 		return err
 	}
+	unlock, err := datarsi.LockDataset(ctx, outDir)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	if err := datarsi.VerifyCorpusIntegrity(outDir); err != nil {
 		return fmt.Errorf("corpus integrity failed: %w", err)
 	}

@@ -63,7 +63,7 @@ func newRunState(ctx context.Context, cfg OptimizeConfig) (*optimizeRun, error) 
 			})
 		}
 	}
-	r.opContract = r.cfg.resolveOperatorContract()
+	r.opContract = r.cfg.resolveOperatorContract().WithInterpreter(r.cfg.Adapter.Python())
 	r.initEpisodePrefix()
 	r.initProbes()
 	if err := r.initCampaign(ctx); err != nil {

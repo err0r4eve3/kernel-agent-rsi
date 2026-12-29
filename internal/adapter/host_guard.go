@@ -9,6 +9,8 @@ import (
 // HostGuardConfig defines optional host RAM and runnable-process thresholds
 // used to prevent compile-phase OOM kills (when GPU utilization still reads 0%),
 // plus optional exclusive-benchmark enter/exit hooks executed around autonomous runs.
+// The exit command runs only after an enter command that succeeded: an enter command that fails must undo its own steps,
+// because the resource may belong to someone else.
 type HostGuardConfig struct {
 	MinFreeMemMB      int      `json:"min_free_mem_mb,omitempty"`
 	MaxRunnableProcs  int      `json:"max_runnable_procs,omitempty"`

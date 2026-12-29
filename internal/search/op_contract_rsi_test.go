@@ -23,8 +23,6 @@ func TestOperatorContractGatewayZeroFPGateAndHistoricalReplay(t *testing.T) {
 
 	ctrlPath := filepath.Join(tmp, "vec_scale_op.py")
 	champPath := filepath.Join(tmp, "champ_fast.py")
-	badMutatePath := filepath.Join(tmp, "bad_mutate.py")
-	badMaskPath := filepath.Join(tmp, "bad_mask.py")
 
 	if err := os.WriteFile(ctrlPath, []byte(`def run(x, mask, scale):
     return [0.0 if m < 0 else float(v) * scale for v, m in zip(x, mask)]
@@ -38,20 +36,6 @@ func TestOperatorContractGatewayZeroFPGateAndHistoricalReplay(t *testing.T) {
         if m >= 0:
             out[i] = float(x[i]) * s
     return out
-`), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(badMutatePath, []byte(`def run(x, mask, scale):
-    for i in range(len(x)):
-        x[i] = 0.0 if mask[i] < 0 else float(x[i]) * scale
-    return list(x)
-`), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(badMaskPath, []byte(`def run(x, mask, scale):
-    # Bug: assumes -1 padding only appears at the tail instead of arbitrary scattered positions
-    valid = sum(1 for m in mask if m >= 0)
-    return [float(x[i]) * scale if i < valid else 0.0 for i in range(len(x))]
 `), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -81,10 +65,10 @@ for cname, x, mask, sc in cases:
     want = ctrl.run(list(x), list(mask), sc)
     got = cand.run(xc, list(mask), sc)
     if xc != snap:
-        print(f"{cname}: input x mutated in place", file=sys.stderr)
+        print(f"P2: {cname}: input x mutated in place", file=sys.stderr)
         sys.exit(1)
     if len(got) != len(want) or any(abs(a - b) > 1e-5 for a, b in zip(got, want)):
-        print(f"{cname}: output mismatch got={got} want={want}", file=sys.stderr)
+        print(f"P1: {cname}: output mismatch got={got} want={want}", file=sys.stderr)
         sys.exit(1)
 `
 
@@ -268,23 +252,39 @@ for cname, x, mask, sc in cases:
 		t.Fatalf("expected strictly 1 same-operator champion (%s) and 0 cross-operator leakage, got %v", sameSHA, gotChamps)
 	}
 
-	// 3. Replay 20 defective variants + 18 valid champion variants (20/20 caught, 0/18 false positives).
-	for i := 0; i < 18; i++ {
-		validCand := filepath.Join(tmp, "champ_variant_"+string(rune('a'+i))+".py")
-		src := "def run(x, mask, scale):\n    s = float(scale)\n    return [0.0 if m < 0 else float(v) * s for v, m in zip(x, mask)]\n"
-		if err := os.WriteFile(validCand, []byte(src), 0o644); err != nil {
+	// 3. Different correct rewrites pass with every probe run, and each defect is charged to the rule that it breaks.
+	// The replay of historical kernels needs a GPU and the recorded corpus, so it is not part of this test.
+	probe := func(name, body string) harness.MicroEvalReport {
+		t.Helper()
+		p := filepath.Join(tmp, name+".py")
+		if err := os.WriteFile(p, []byte("def run(x, mask, scale):\n"+body), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		rc, rerr := harness.RunMicroCounterexamples(ctx, reloaded, ctrlPath, validCand, tmp)
-		if rerr != nil || !rc.Passed {
-			t.Fatalf("champion variant %d false-positive: rep=%+v err=%v", i, rc, rerr)
+		rep, err := harness.RunMicroCounterexamples(ctx, reloaded, ctrlPath, p, tmp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return rep
+	}
+	for name, body := range map[string]string{
+		"ok_two_pass": "    out = [float(v) * scale for v in x]\n    for i, m in enumerate(mask):\n        if m < 0: out[i] = 0.0\n    return out\n",
+		"ok_gather":   "    out = [0.0] * len(x)\n    for i in [i for i, m in enumerate(mask) if m >= 0]: out[i] = x[i] * scale\n    return out\n",
+		"ok_copy":     "    x = list(x)\n    for i in range(len(x)): x[i] = x[i] * scale * (mask[i] >= 0)\n    return x\n",
+	} {
+		if rep := probe(name, body); !rep.Verified() || rep.CasesRun != 2 {
+			t.Errorf("%s: %+v", name, rep)
 		}
 	}
-	for i := 0; i < 10; i++ {
-		r1, e1 := harness.RunMicroCounterexamples(ctx, reloaded, ctrlPath, badMaskPath, tmp)
-		r2, e2 := harness.RunMicroCounterexamples(ctx, reloaded, ctrlPath, badMutatePath, tmp)
-		if e1 != nil || r1.Passed || e2 != nil || r2.Passed {
-			t.Fatalf("negative replay pair %d escaped T1-micro: r1=%+v r2=%+v", i, r1, r2)
+	for name, c := range map[string]struct{ body, rule string }{
+		"bad_mutate":      {"    for i in range(len(x)): x[i] = 0.0 if mask[i] < 0 else x[i] * scale\n    return list(x)\n", "P2"},
+		"bad_tail_mask":   {"    n = sum(m >= 0 for m in mask)\n    return [v * scale if i < n else 0.0 for i, v in enumerate(x)]\n", "P1"},
+		"bad_no_mask":     {"    return [v * scale for v in x]\n", "P1"},
+		"bad_no_scale":    {"    return [0.0 if m < 0 else v for v, m in zip(x, mask)]\n", "P1"},
+		"bad_drops_tail":  {"    return [0.0 if m < 0 else v * scale for v, m in zip(x, mask)][:-1]\n", "P1"},
+		"bad_first_probe": {"    return [0.0 if m < 0 else v * scale for v, m in zip(x, mask)] if any(m >= 0 for m in mask) else [1.0] * len(x)\n", "P1"},
+	} {
+		if rep := probe(name, c.body); rep.Passed || rep.ViolatedPreconditionID != c.rule {
+			t.Errorf("%s: want a violation of %s, got %+v", name, c.rule, rep)
 		}
 	}
 
@@ -337,6 +337,9 @@ for cname, x, mask, sc in cases:
 		if err := os.WriteFile(validFile, []byte(st.validStub), 0o644); err != nil {
 			t.Fatal(err)
 		}
+		if n := len(c.MicroCases[0].SubCases); n < 5 {
+			t.Errorf("shipped contract %s maps only %d probes to preconditions", st.task, n)
+		}
 		validRep, verr := harness.RunMicroCounterexamples(ctx, c, validFile, validFile, tmp)
 		if verr != nil || !validRep.Passed {
 			t.Fatalf("expected shipped contract %s to pass validStub with 0 FP, got rep=%+v err=%v", st.task, validRep, verr)
@@ -346,7 +349,7 @@ for cname, x, mask, sc in cases:
 			t.Fatal(err)
 		}
 		badRep, berr := harness.RunMicroCounterexamples(ctx, c, validFile, badFile, tmp)
-		if berr != nil || badRep.Passed {
+		if berr != nil || badRep.Passed || badRep.ViolatedPreconditionID == "" {
 			t.Fatalf("expected shipped contract %s to catch broken signature/syntax stub, got rep=%+v err=%v", st.task, badRep, berr)
 		}
 	}

@@ -9,7 +9,7 @@ func (s *screenRun) screenMicroT1() (bool, error) {
 	if cfg.CompileOnly || cfg.OperatorContract == nil {
 		return false, nil
 	}
-	mrep, err := harness.RunMicroCounterexamples(cfg.Ctx, cfg.OperatorContract, cfg.ControlPath, cfg.CandidatePath, s.cacheRoot)
+	mrep, err := harness.RunMicroCounterexamples(cfg.Ctx, cfg.OperatorContract.WithInterpreter(cfg.Adapter.Python()), cfg.ControlPath, cfg.CandidatePath, s.cacheRoot)
 	if err != nil {
 		return false, err
 	}

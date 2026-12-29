@@ -2272,6 +2272,8 @@ func runBlobAndRouterParityCheck(root string) int {
 //   - Non-test Go files outside internal/store/paths.go must never build canonical storage filenames
 //     ("enforcers.json", "verifier_rules.json", "ratchet_pool.json", "ratchet_evicted.json",
 //     "campaigns.db", "kb-evidence.jsonl") via ad-hoc filepath.Join literals.
+//   - Outside internal/store, no value may be the literal ".karsi": it ignores --root and KARSI_ROOT. A map key
+//     is allowed, because lists of directories to skip use the name and not the location.
 func runStorageTopologyCheck(root string) int {
 	bad := 0
 	if rawGI, err := os.ReadFile(filepath.Join(root, ".gitignore")); err == nil {
@@ -2320,7 +2322,16 @@ func runStorageTopologyCheck(root string) int {
 			if perr != nil {
 				return nil
 			}
+			mapKeys := make(map[ast.Expr]bool)
 			ast.Inspect(af, func(n ast.Node) bool {
+				if kv, ok := n.(*ast.KeyValueExpr); ok {
+					mapKeys[kv.Key] = true
+				}
+				if bl, ok := n.(*ast.BasicLit); ok && bl.Value == `".karsi"` && !mapKeys[bl] && !strings.HasPrefix(rel, "internal/store/") {
+					fmt.Printf("FAIL [C21 storage-topology-closure] %s:%d literal \".karsi\" ignores --root and KARSI_ROOT; use store.ResolveRoot\n",
+						rel, fset.Position(bl.Pos()).Line)
+					bad++
+				}
 				ce, ok := n.(*ast.CallExpr)
 				if !ok {
 					return true

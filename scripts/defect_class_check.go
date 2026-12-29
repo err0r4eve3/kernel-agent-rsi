@@ -310,6 +310,37 @@ func changesState(f *types.Func) bool {
 	return false
 }
 
+// commandResult gives the position of the result of f that tells whether an external command succeeded, or -1.
+// A command that exits non-zero gives a nil error when the result has an ExitCode field, so the field counts there.
+func commandResult(f *types.Func) int {
+	sig, ok := f.Type().(*types.Signature)
+	if !ok {
+		return -1
+	}
+	if f.Pkg() != nil && f.Pkg().Path() == "os/exec" && returnsError(f) {
+		switch f.Name() {
+		case "Run", "Output", "CombinedOutput":
+			return sig.Results().Len() - 1
+		}
+	}
+	for i := range sig.Results().Len() {
+		t := sig.Results().At(i).Type()
+		if p, ok := t.(*types.Pointer); ok {
+			t = p.Elem()
+		}
+		if st, ok := t.Underlying().(*types.Struct); ok && returnsError(f) {
+			fields := map[string]bool{}
+			for j := range st.NumFields() {
+				fields[st.Field(j).Name()] = true
+			}
+			if fields["ExitCode"] && fields["Stderr"] { // a stored job record has an exit code but no output
+				return i
+			}
+		}
+	}
+	return -1
+}
+
 // stateWriters finds every module function that writes a file or a database, directly or through a call.
 func (s *classScan) stateWriters() map[*types.Func]bool {
 	callers := map[*types.Func][]*types.Func{}
@@ -361,6 +392,7 @@ func (s *classScan) stateWriters() map[*types.Func]bool {
 //   - it is assigned to _, or the call is a bare, defer, or go statement
 //   - the only test of it is "err == nil", on an if that has no else and does not leave the block
 //   - "err != nil" returns a nil error and does not read err
+//   - an external command runs and the result with its exit code is thrown away
 //
 // It does not see calls through an interface, and errors that are read but then ignored.
 func (s *classScan) scanLostErrors() {
@@ -399,6 +431,42 @@ func (s *classScan) lostErrorsIn(pi *pkgInfo, writers map[*types.Func]bool, wher
 			s.add("D2", where+" -> "+callee.Name(), at, "the call changes stored state and its error is not read")
 		}
 	}
+	command := func(e ast.Expr, lhs []ast.Expr, at token.Pos) {
+		c, ok := e.(*ast.CallExpr)
+		if !ok {
+			return
+		}
+		callee := calleeOf(pi.info, c)
+		if callee == nil {
+			return
+		}
+		i := commandResult(callee)
+		if i < 0 {
+			return
+		}
+		s.checked["D2"]++
+		if i < len(lhs) {
+			if id, ok := lhs[i].(*ast.Ident); !ok || id.Name != "_" {
+				return
+			}
+		}
+		s.add("D2", where+" -> "+callee.Name(), at, "the external command can fail and its exit status is not read")
+	}
+	ast.Inspect(body, func(n ast.Node) bool {
+		switch v := n.(type) {
+		case *ast.ExprStmt:
+			command(v.X, nil, v.Pos())
+		case *ast.DeferStmt:
+			command(v.Call, nil, v.Pos())
+		case *ast.GoStmt:
+			command(v.Call, nil, v.Pos())
+		case *ast.AssignStmt:
+			if len(v.Rhs) == 1 {
+				command(v.Rhs[0], v.Lhs, v.Pos())
+			}
+		}
+		return true
+	})
 	ast.Inspect(body, func(n ast.Node) bool {
 		switch v := n.(type) {
 		case *ast.ExprStmt:

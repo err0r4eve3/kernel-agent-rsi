@@ -618,7 +618,7 @@ func (s *CampaignService) ActiveKBScope(ctx context.Context, campaignID string) 
 		if v == "GAIN" || v == "PASS_FASTER" || v == "CONFIRMED" {
 			opts.Stage = "refine"
 		}
-		if v == "FAIL_CHECK" || strings.Contains(sub.ResultJSON, `"stage":"oracle"`) || strings.Contains(sub.ResultJSON, "FAIL_CHECK") {
+		if failedCheck(sub) || strings.Contains(sub.ResultJSON, `"stage":"oracle"`) || strings.Contains(sub.ResultJSON, "FAIL_CHECK") {
 			hasPrecFail = true
 		}
 		if b, _, _ := classifySubmissionBottleneck(sub.ResultJSON); b != "" {

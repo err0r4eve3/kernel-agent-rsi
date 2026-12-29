@@ -327,6 +327,21 @@ func (o *openCampaign) reply(ctx context.Context, s store.Submission) (Submissio
 	return out, err
 }
 
+// failedCheck says that the judge ran the kernel and its results were wrong. A score names this INCORRECT, and a
+// quick test may have only the stage.
+func failedCheck(s store.Submission) bool {
+	var res struct {
+		Verdict    string `json:"verdict"`
+		ErrorStage string `json:"error_stage"`
+	}
+	_ = json.Unmarshal([]byte(s.ResultJSON), &res)
+	switch res.Verdict {
+	case "INCORRECT", "INCORRECT_ORACLE", "FAIL_CHECK", "FAIL_CORNER_CHECK":
+		return true
+	}
+	return res.Verdict == "" && res.ErrorStage == "check"
+}
+
 func resultVerdict(s store.Submission) string {
 	var res struct {
 		Verdict string `json:"verdict"`

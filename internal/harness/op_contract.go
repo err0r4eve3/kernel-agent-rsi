@@ -44,6 +44,14 @@ type MicroCounterexampleSpec struct {
 	CheckCmd       []string `json:"check_cmd,omitempty"`
 	ScriptBody     string   `json:"script_body,omitempty"`
 	TimeoutMillis  int      `json:"timeout_ms,omitempty"`
+	// SubCases names the probes that one script runs in a single process. See attributeMicroFailure.
+	SubCases []MicroSubCase `json:"sub_cases,omitempty"`
+}
+
+// MicroSubCase maps one probe inside a suite script to the precondition that it tests.
+type MicroSubCase struct {
+	Name           string `json:"name"`
+	PreconditionID string `json:"precondition_id"`
 }
 
 // OperatorContract bundles formal preconditions and process-isolated micro-counterexamples for one operator.
@@ -59,6 +67,21 @@ type OperatorContract struct {
 	SourceOrigin         string                    `json:"source_origin,omitempty"`
 	UpdatedAt            string                    `json:"updated_at"`
 	SHA256               string                    `json:"sha256"`
+	// interpreter replaces a bare python in RunnerCmd. It belongs to the host, so the digest leaves it out.
+	interpreter string
+}
+
+// ErrContractUnverified means that nothing refuted the contract, but some of its checks did not run.
+var ErrContractUnverified = errors.New("operator contract is not verified")
+
+// WithInterpreter returns a copy that runs its Python probes with python. An empty python changes nothing.
+func (c *OperatorContract) WithInterpreter(python string) *OperatorContract {
+	if c == nil || python == "" {
+		return c
+	}
+	out := *c
+	out.interpreter = python
+	return &out
 }
 
 // MicroEvalReport captures the outcome of static precondition checks and isolated micro-counterexample probes.
@@ -72,10 +95,19 @@ type MicroEvalReport struct {
 	PreconditionStatement  string `json:"precondition_statement,omitempty"`
 	Diagnostic             string `json:"diagnostic,omitempty"`
 	ElapsedMillis          int64  `json:"elapsed_ms"`
+	// Unverified tells why a report without a failure proves nothing, for example because probes were skipped.
+	Unverified string `json:"unverified,omitempty"`
 }
+
+// Verified reports whether every check of the contract ran and passed. Passed alone only means "not refuted":
+// it lets a candidate go on to the full check, and must never be recorded as evidence.
+func (r MicroEvalReport) Verified() bool { return r.Passed && r.Unverified == "" }
 
 // SummaryLine formats a single-line whitebox diagnosis suitable for funnel Reason and campaign submit receipts.
 func (r MicroEvalReport) SummaryLine() string {
+	if r.Passed && r.Unverified != "" {
+		return fmt.Sprintf("T1-micro not verified (%d probe(s) ran, %d skipped): %s", r.CasesRun, r.CasesSkipped, r.Unverified)
+	}
 	if r.Passed {
 		return fmt.Sprintf("T1-micro passed (%d counterexample probe(s) in %dms)", r.CasesRun, r.ElapsedMillis)
 	}
@@ -142,6 +174,11 @@ func ValidateOperatorContract(c OperatorContract) error {
 		}
 		if mc.PreconditionID != "" && len(knownPre) > 0 && !knownPre[mc.PreconditionID] {
 			return fmt.Errorf("micro_case %q references unknown precondition_id %q", mc.Name, mc.PreconditionID)
+		}
+		for _, sc := range mc.SubCases {
+			if strings.TrimSpace(sc.Name) == "" || !knownPre[sc.PreconditionID] {
+				return fmt.Errorf("micro_case %q has a sub_case %q with unknown precondition_id %q", mc.Name, sc.Name, sc.PreconditionID)
+			}
 		}
 	}
 	return nil
@@ -350,7 +387,7 @@ func (c *OperatorContract) preconditionStatement(id string) string {
 	return ""
 }
 
-var ctrlContractCompatCache sync.Map // key: contractSHA + ":" + ctrlSHA -> bool
+var ctrlContractCompatCache sync.Map // key: contract digest, control digest and interpreter -> bool
 
 func isControlCompatibleWithContract(ctx context.Context, c *OperatorContract, controlPath, workDir string) bool {
 	if c == nil || strings.TrimSpace(controlPath) == "" {
@@ -363,13 +400,20 @@ func isControlCompatibleWithContract(ctx context.Context, c *OperatorContract, c
 	if c.ControlVerifiedSHA != "" && c.ControlVerifiedSHA == ctrlSHA {
 		return true
 	}
-	cacheKey := c.SHA256 + ":" + ctrlSHA
+	// The ratchet passes one-check contracts without a stored digest, so the key needs a computed one.
+	digest, err := computeContractDigest(*c)
+	if err != nil {
+		return false
+	}
+	cacheKey := digest + ":" + ctrlSHA + ":" + c.interpreter
 	if v, ok := ctrlContractCompatCache.Load(cacheKey); ok {
 		return v.(bool)
 	}
 	rep, rerr := runMicroCounterexamplesRaw(ctx, c, controlPath, controlPath, workDir)
 	compat := rerr == nil && rep.Passed
-	ctrlContractCompatCache.Store(cacheKey, compat)
+	if rerr == nil && ctx.Err() == nil { // a cancelled probe says nothing about the contract
+		ctrlContractCompatCache.Store(cacheKey, compat)
+	}
 	return compat
 }
 
@@ -383,7 +427,12 @@ func RunMicroCounterexamples(ctx context.Context, c *OperatorContract, controlPa
 	}
 	if strings.TrimSpace(controlPath) != "" && filepath.Clean(controlPath) != filepath.Clean(candidatePath) {
 		if !isControlCompatibleWithContract(ctx, c, controlPath, workDir) {
-			return MicroEvalReport{Passed: true, Stage: "skipped_incompatible_control"}, nil
+			return MicroEvalReport{
+				Passed:       true,
+				Stage:        "skipped_incompatible_control",
+				CasesSkipped: len(c.MicroCases),
+				Unverified:   "the control itself fails this contract, so no check ran",
+			}, nil
 		}
 	}
 	return runMicroCounterexamplesRaw(ctx, c, controlPath, candidatePath, workDir)
@@ -399,10 +448,12 @@ func runMicroCounterexamplesRaw(ctx context.Context, c *OperatorContract, contro
 		return MicroEvalReport{}, err
 	}
 	candSrc := string(candBytes)
+	checks := len(c.MicroCases)
 	for _, p := range c.Preconditions {
 		if strings.TrimSpace(p.StaticPattern) == "" {
 			continue
 		}
+		checks++
 		re, cerr := regexp.Compile(p.StaticPattern)
 		if cerr != nil {
 			return MicroEvalReport{}, cerr
@@ -431,7 +482,11 @@ func runMicroCounterexamplesRaw(ctx context.Context, c *OperatorContract, contro
 	}
 
 	if len(c.MicroCases) == 0 {
-		return MicroEvalReport{Passed: true, Stage: "static", ElapsedMillis: time.Since(start).Milliseconds()}, nil
+		rep := MicroEvalReport{Passed: true, Stage: "static", ElapsedMillis: time.Since(start).Milliseconds()}
+		if checks == 0 {
+			rep.Unverified = "the contract has no static pattern and no probe"
+		}
+		return rep, nil
 	}
 	if strings.TrimSpace(workDir) == "" {
 		tmp, terr := os.MkdirTemp("", "karsi-micro-*")
@@ -472,6 +527,7 @@ func runMicroCounterexamplesRaw(ctx context.Context, c *OperatorContract, contro
 		}
 		argv := buildMicroArgv(c, mc, absCtrl, absCand, scriptPath, probeDir)
 		if len(argv) == 0 {
+			skipped++
 			continue
 		}
 		timeoutMs := mc.TimeoutMillis
@@ -504,6 +560,7 @@ func runMicroCounterexamplesRaw(ctx context.Context, c *OperatorContract, contro
 			} else if diag == "" && rerr != nil {
 				diag = rerr.Error()
 			}
+			failedCase, preID := c.attributeMicroFailure(mc, string(res.Stderr))
 			if len(diag) > 600 {
 				diag = diag[:600] + "..."
 			}
@@ -517,21 +574,57 @@ func runMicroCounterexamplesRaw(ctx context.Context, c *OperatorContract, contro
 				Stage:                  "micro",
 				CasesRun:               ran,
 				CasesSkipped:           skipped,
-				FailedCase:             mc.Name,
-				ViolatedPreconditionID: mc.PreconditionID,
-				PreconditionStatement:  c.preconditionStatement(mc.PreconditionID),
+				FailedCase:             failedCase,
+				ViolatedPreconditionID: preID,
+				PreconditionStatement:  c.preconditionStatement(preID),
 				Diagnostic:             diag,
 				ElapsedMillis:          time.Since(start).Milliseconds(),
 			}, nil
 		}
 	}
-	return MicroEvalReport{
+	rep := MicroEvalReport{
 		Passed:        true,
 		Stage:         "micro",
 		CasesRun:      ran,
 		CasesSkipped:  skipped,
 		ElapsedMillis: time.Since(start).Milliseconds(),
-	}, nil
+	}
+	if skipped > 0 {
+		rep.Unverified = "probes were skipped, usually because the interpreter has no torch or no GPU"
+	}
+	return rep, nil
+}
+
+// attributeMicroFailure reads which probe failed and which precondition it tests from the stderr of a probe.
+// A failure line is "[<precondition id>: ][<sub-case name>: ]<message>", and the last such line counts. The
+// labels of the micro-case itself are the fallback.
+func (c *OperatorContract) attributeMicroFailure(mc MicroCounterexampleSpec, stderr string) (caseName, preID string) {
+	lines := strings.Split(stderr, "\n")
+	for _, line := range slices.Backward(lines) {
+		caseName, preID = mc.Name, ""
+		found := false
+		for {
+			label, rest, ok := strings.Cut(strings.TrimSpace(line), ": ")
+			if !ok {
+				break
+			}
+			if preID == "" && c.preconditionStatement(label) != "" {
+				preID = label
+			} else if i := slices.IndexFunc(mc.SubCases, func(sc MicroSubCase) bool { return sc.Name == label }); i >= 0 {
+				caseName = label
+				if preID == "" {
+					preID = mc.SubCases[i].PreconditionID
+				}
+			} else {
+				break
+			}
+			found, line = true, rest
+		}
+		if found {
+			return caseName, preID
+		}
+	}
+	return mc.Name, mc.PreconditionID
 }
 
 func buildMicroArgv(c *OperatorContract, mc MicroCounterexampleSpec, ctrlPath, candPath, scriptPath, workDir string) []string {
@@ -556,6 +649,9 @@ func buildMicroArgv(c *OperatorContract, mc MicroCounterexampleSpec, ctrlPath, c
 	for i, arg := range tpl {
 		out[i] = repl.Replace(arg)
 	}
+	if len(out) > 0 && c.interpreter != "" && (out[0] == "python3" || out[0] == "python") {
+		out[0] = c.interpreter
+	}
 	return out
 }
 
@@ -569,7 +665,8 @@ func fileSHA256Hex(path string) (string, error) {
 }
 
 // VerifyContractZeroFP gates an OperatorContract against the baseline/reference control source and
-// every supplied CONFIRMED champion kernel, rejecting any contract with >0 false positives.
+// every supplied CONFIRMED champion kernel, rejecting any contract with >0 false positives. It records the digest
+// of a source only when every check ran on it, and returns ErrContractUnverified when a check did not run.
 func VerifyContractZeroFP(ctx context.Context, c *OperatorContract, controlPath string, championPaths []string, workDir string) error {
 	if c == nil {
 		return errors.New("nil operator contract")
@@ -577,6 +674,7 @@ func VerifyContractZeroFP(ctx context.Context, c *OperatorContract, controlPath 
 	if err := ValidateOperatorContract(*c); err != nil {
 		return err
 	}
+	unverified := ""
 	if strings.TrimSpace(controlPath) != "" {
 		rep, err := RunMicroCounterexamples(ctx, c, controlPath, controlPath, workDir)
 		if err != nil {
@@ -585,7 +683,9 @@ func VerifyContractZeroFP(ctx context.Context, c *OperatorContract, controlPath 
 		if !rep.Passed {
 			return fmt.Errorf("contract false-positive on baseline/reference control (%s)", rep.SummaryLine())
 		}
-		if sha, serr := fileSHA256Hex(controlPath); serr == nil {
+		if !rep.Verified() {
+			unverified = "control: " + rep.SummaryLine()
+		} else if sha, serr := fileSHA256Hex(controlPath); serr == nil {
 			c.ControlVerifiedSHA = sha
 		}
 	}
@@ -604,16 +704,21 @@ func VerifyContractZeroFP(ctx context.Context, c *OperatorContract, controlPath 
 		if !rep.Passed {
 			return fmt.Errorf("contract false-positive on CONFIRMED champion %s (%s)", filepath.Base(champ), rep.SummaryLine())
 		}
-		if sha, serr := fileSHA256Hex(champ); serr == nil && !slices.Contains(c.VerifiedChampionSHAs, sha) {
+		if !rep.Verified() {
+			unverified = "champion " + filepath.Base(champ) + ": " + rep.SummaryLine()
+		} else if sha, serr := fileSHA256Hex(champ); serr == nil && !slices.Contains(c.VerifiedChampionSHAs, sha) {
 			c.VerifiedChampionSHAs = append(c.VerifiedChampionSHAs, sha)
 		}
 	}
 	slices.Sort(c.VerifiedChampionSHAs)
+	if unverified != "" {
+		return fmt.Errorf("%w: %s", ErrContractUnverified, unverified)
+	}
 	return nil
 }
 
 // RatchetContractAgainstChampion prunes any static precondition or micro-case that false-positives on a
-// newly CONFIRMED champion kernel and records the champion's SHA-256.
+// newly CONFIRMED champion kernel. It records the champion's SHA-256 only when every remaining check ran.
 func RatchetContractAgainstChampion(ctx context.Context, c *OperatorContract, controlPath, championPath, workDir string) (pruned []string, changed bool, err error) {
 	if c == nil || strings.TrimSpace(championPath) == "" {
 		return nil, false, nil
@@ -625,13 +730,15 @@ func RatchetContractAgainstChampion(ctx context.Context, c *OperatorContract, co
 	if slices.Contains(c.VerifiedChampionSHAs, champSHA) {
 		return nil, false, nil
 	}
+	verified := 0
+	allRan := true
 	var keptPre []PreconditionSpec
 	for _, p := range c.Preconditions {
 		if strings.TrimSpace(p.StaticPattern) == "" {
 			keptPre = append(keptPre, p)
 			continue
 		}
-		single := OperatorContract{Task: c.Task, Preconditions: []PreconditionSpec{p}}
+		single := OperatorContract{Task: c.Task, Preconditions: []PreconditionSpec{p}, interpreter: c.interpreter}
 		rep, rerr := RunMicroCounterexamples(ctx, &single, controlPath, championPath, workDir)
 		if rerr != nil {
 			return pruned, changed, rerr
@@ -641,6 +748,10 @@ func RatchetContractAgainstChampion(ctx context.Context, c *OperatorContract, co
 			p.StaticPattern = ""
 			p.StaticMustNotMatch = false
 			changed = true
+		} else if rep.Verified() {
+			verified++
+		} else {
+			allRan = false
 		}
 		keptPre = append(keptPre, p)
 	}
@@ -653,6 +764,7 @@ func RatchetContractAgainstChampion(ctx context.Context, c *OperatorContract, co
 			RunnerCmd:     c.RunnerCmd,
 			Preconditions: c.Preconditions,
 			MicroCases:    []MicroCounterexampleSpec{mc},
+			interpreter:   c.interpreter,
 		}
 		rep, rerr := RunMicroCounterexamples(ctx, &single, controlPath, championPath, workDir)
 		if rerr != nil {
@@ -663,9 +775,17 @@ func RatchetContractAgainstChampion(ctx context.Context, c *OperatorContract, co
 			changed = true
 			continue
 		}
+		if rep.Verified() {
+			verified++
+		} else {
+			allRan = false
+		}
 		keptCases = append(keptCases, mc)
 	}
 	c.MicroCases = keptCases
+	if !allRan || verified == 0 {
+		return pruned, changed, nil
+	}
 	c.VerifiedChampionSHAs = append(c.VerifiedChampionSHAs, champSHA)
 	slices.Sort(c.VerifiedChampionSHAs)
 	c.VerifiedChampionSHAs = slices.Compact(c.VerifiedChampionSHAs)

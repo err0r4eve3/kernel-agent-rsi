@@ -52,6 +52,29 @@
       "one_offs": [
         "6"
       ]
+    },
+    {
+      "id": "2026-12-29-codex-convergence-review",
+      "date": "2026-12-29",
+      "commit": "046e12b",
+      "findings": 11,
+      "complete": true,
+      "one_offs": [
+        "6",
+        "10"
+      ]
+    },
+    {
+      "id": "2026-12-29-codex-fix-diff-review",
+      "date": "2026-12-29",
+      "commit": "f4ed7ec",
+      "findings": 6,
+      "complete": true,
+      "one_offs": [
+        "1",
+        "2",
+        "6"
+      ]
     }
   ],
   "classes": [
@@ -102,7 +125,8 @@
       "layer": "check",
       "since": "2026-12-29",
       "enforcers": [
-        "scripts/defect_class_check.go#scanLostErrors"
+        "scripts/defect_class_check.go#scanLostErrors",
+        "internal/search/campaign_autonomy_test.go#TestCloseReceiptAcceptsOnlyACompleteClose"
       ],
       "occurrences": [
         {
@@ -132,6 +156,27 @@
           "what": "retro_pipeline reg.Save, maybeDream AppendRSIEvents, and AutoPromote errors were swallowed",
           "missed_by": "error drops were masked by baseline entries or blank discards without friction logging",
           "status": "fixed"
+        },
+        {
+          "review": "2026-12-29-codex-convergence-review",
+          "finding": "1",
+          "what": "an unattended run exited with 0 when the dataset archive failed, and the receipt had no warning",
+          "missed_by": "the failure was in the friction ledger, and no test compared the exit code with the ledger",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-29-codex-convergence-review",
+          "finding": "2",
+          "what": "the result of exclusive_exit_cmd was thrown away, so exit code 42 left no trace",
+          "missed_by": "D2 saw only calls that write a file or a database, not external commands",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-29-codex-fix-diff-review",
+          "finding": "5",
+          "what": "the failure of the exit command was only in the printed report, so a later finish reported success",
+          "missed_by": "the end-to-end test broke the archive and the exit command together",
+          "status": "fixed"
         }
       ]
     },
@@ -143,7 +188,10 @@
       "enforcers": [
         "internal/funnel/reuse_key_fields_test.go#TestReuseKeyCoversEveryScreenConfigField",
         "internal/search/identity_parity_test.go#TestSingleReadSnapshotAndStoreIsolation",
-        "internal/adapter/python_imports_test.go#TestSharedJudgeEditChangesEveryIdentity"
+        "internal/adapter/python_imports_test.go#TestSharedJudgeEditChangesEveryIdentity",
+        "internal/datarsi/corpus_harvest_test.go#TestHarvestScansTheGivenRuntimeRoot",
+        "internal/search/campaign_autonomy_test.go#TestReceiptNeedsAContractVerifiedOnItsOwnControl",
+        "internal/adapter/interpreter_test.go#TestJudgePythonDoesNotDependOnTheDirectory"
       ],
       "occurrences": [
         {
@@ -215,6 +263,34 @@
           "what": "the polymorphic bridge read its reference and trace from a manifest whose targets nothing pinned",
           "missed_by": "no test changed the reference between two measurements",
           "status": "fixed"
+        },
+        {
+          "review": "2026-12-29-codex-convergence-review",
+          "finding": "7",
+          "what": "the harvest default scanned .karsi in the current directory and ignored --root",
+          "missed_by": "C21 checked only path joins, not a bare directory literal",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-29-codex-convergence-review",
+          "finding": "8",
+          "what": "the compatibility cache of the contract ratchet used one empty digest for all one-check contracts",
+          "missed_by": "no test had two checks with different control results",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-29-codex-fix-diff-review",
+          "finding": "3",
+          "what": "the receipt accepted a contract that was verified on another control",
+          "missed_by": "no test used two controls",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-29-codex-fix-diff-review",
+          "finding": "4",
+          "what": "a relative interpreter path of the judge was run from the probe directory",
+          "missed_by": "all shipped specs use absolute paths",
+          "status": "fixed"
         }
       ]
     },
@@ -272,7 +348,9 @@
       "enforcers": [
         "crates/karsi-core/src/lint/selftest.rs#selftest_lint",
         "internal/rsi/absence_gate_test.go#TestGatesRejectEmptyAndPartialEvidence",
-        "internal/adapter/polymorphic_bridge_test.go#TestPolymorphicBridgeSpeaksTheAdapterProtocol"
+        "internal/adapter/polymorphic_bridge_test.go#TestPolymorphicBridgeSpeaksTheAdapterProtocol",
+        "internal/harness/op_contract_test.go#TestUncheckedContractIsNeverRecordedAsVerified",
+        "internal/harness/op_contract_test.go#TestShippedContractsRunEveryProbeWithItsStrides"
       ],
       "occurrences": [
         {
@@ -343,6 +421,27 @@
           "finding": "7",
           "what": "a candidate that emptied its input passed, because the reference then ran on the emptied input",
           "missed_by": "no test used a candidate that writes to its inputs",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-29-codex-convergence-review",
+          "finding": "3",
+          "what": "a contract whose probes were all skipped was recorded as verified, and the system python3 without torch skipped them all",
+          "missed_by": "the gate tests did not cover skipped probes",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-29-codex-convergence-review",
+          "finding": "4",
+          "what": "the replay of 20 bad and 18 good kernels repeated two bad samples and one good sample",
+          "missed_by": "the test counted loop iterations, not distinct samples",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-29-codex-convergence-review",
+          "finding": "5",
+          "what": "Tensor.clone() packed the strided views, and one driver skipped its stride probe by name, so 8 of 20 past bad kernels passed on the GPU",
+          "missed_by": "no test looked at the inputs that the shipped driver gives to the candidate",
           "status": "fixed"
         }
       ]
@@ -426,6 +525,20 @@
           "finding": "3",
           "what": "timing, hashing, credential and Triton metadata helpers had private copies in five adapters, and the Atrex copy missed ScratchSize",
           "missed_by": "the class check scans Go only",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-29-codex-convergence-review",
+          "finding": "9",
+          "what": "campaign run and multi-start each decided by themselves if an unattended close passed",
+          "missed_by": "D4 covers builders of values only",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-29-codex-convergence-review",
+          "finding": "11",
+          "what": "the close looked for escaped bad kernels by the verdict FAIL_CHECK, but a score writes INCORRECT, so the contract never learned from them",
+          "missed_by": "the test of this step used hand-written results",
           "status": "fixed"
         }
       ]

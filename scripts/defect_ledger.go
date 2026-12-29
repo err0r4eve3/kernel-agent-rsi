@@ -422,6 +422,9 @@ func runClassSelftest() int {
 	want := []string{
 		"D1 lib.ScreenConfig.CaseSpecs",
 		"D2 lib.PersistReview -> InsertReview",
+		"D2 lib.leaveGPU -> Run",
+		"D2 lib.leaveGPU -> RunHook",
+		"D2 lib.leaveGPU -> RunHook #2",
 		"D2 lib.saveState -> InsertReview",
 		"D2 lib.saveState -> InsertReview #2",
 		"D2 lib.saveState -> InsertReview #3",
@@ -518,6 +521,7 @@ func classFixture(fixed bool) map[string]string {
 import (
 	"encoding/json"
 	"os"
+	"os/exec"
 )
 
 type ScreenConfig struct {
@@ -561,6 +565,36 @@ func swallow() error {
 	return nil
 }
 
+// JobRow is a stored record: the caller may ignore it.
+type JobRow struct{ ExitCode int }
+
+func Enqueue() (JobRow, error) { return JobRow{}, nil }
+
+type RunResult struct {
+	ExitCode int
+	Stderr   []byte
+}
+
+func RunHook() (RunResult, error) { return RunResult{ExitCode: 1, Stderr: []byte("x")}, nil }
+
+func leaveGPU() error {
+	if _, err := Enqueue(); err != nil {
+		return err
+	}
+` + pick(`	_, _ = RunHook()
+	_ = exec.Command("true").Run()
+	_, err := RunHook()
+	return err
+`, `	if err := exec.Command("true").Run(); err != nil {
+		return err
+	}
+	res, err := RunHook()
+	if err == nil && res.ExitCode != 0 {
+		return os.ErrInvalid
+	}
+	return err
+`) + `}
+
 func retry() error {
 	for range 3 {
 		if err := InsertReview(); err == nil {
@@ -588,7 +622,7 @@ type QueryRequest struct {
 
 func NewQueryRequest(scope string) QueryRequest { return QueryRequest{Scope: scope} }
 
-func Screen(c ScreenConfig) int { saveState(); return len(c.CaseSpecs) + len(c.EvolvedRules) + len(c.Path) }
+func Screen(c ScreenConfig) int { saveState(); if leaveGPU() != nil { return 0 }; return len(c.CaseSpecs) + len(c.EvolvedRules) + len(c.Path) }
 `,
 		"cmd/app/main.go": `package main
 

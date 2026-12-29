@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/campaign"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/gateway"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/harness"
@@ -29,6 +30,15 @@ type ContractExtractOptions struct {
 	Model             string
 	AllowNoAPIKey     bool
 	WorkDir           string
+	Python            string // interpreter of the judge; empty keeps the one of the contract
+}
+
+// judgePython returns the interpreter that the sealed adapter spec uses for its checks.
+func (cs CampaignSpec) judgePython() string {
+	if cs.AdapterSpec == "" {
+		return ""
+	}
+	return (&adapter.Runner{BridgeCmd: []string{"--spec", cs.AdapterSpec}}).Python()
 }
 
 func (c OptimizeConfig) runtimeRootDir() string {
@@ -122,7 +132,7 @@ func ExtractAndGateOperatorContract(ctx context.Context, opts ContractExtractOpt
 		seedSection = sb.String()
 	}
 
-	sysPrompt := "You extract formal operator preconditions and deterministic process-isolated micro-counterexamples. Return ONLY valid JSON matching schema karsi-op-contract/v1 with keys: schema, task, signature, preconditions ([{id, category, statement}]), and micro_cases ([{name, precondition_id, summary, script_body}]). Every micro_case must pass 100% on the reference/control implementation and exit non-zero only on genuine semantic/indexing/numerical/purity violations."
+	sysPrompt := "You extract formal operator preconditions and deterministic process-isolated micro-counterexamples. Return ONLY valid JSON matching schema karsi-op-contract/v1 with keys: schema, task, signature, preconditions ([{id, category, statement}]), and micro_cases ([{name, precondition_id, summary, script_body}]). Every micro_case must pass 100% on the reference/control implementation and exit non-zero only on genuine semantic/indexing/numerical/purity violations. On a violation, print one line \"<precondition id>: <message>\" to stderr. Exit with code 77 only when the host lacks torch or a GPU, and decide that before you load the candidate. Tensor.clone() packs a non-contiguous view, so copy the storage with its offset and strides when a probe tests strides."
 	userPrompt := fmt.Sprintf("Task: %s\nReference / Control (%s):\n```\n%s\n```%s",
 		task, filepath.Base(opts.ControlPath), clipMiddle(string(ctrlBytes), 8000), seedSection)
 
@@ -157,6 +167,7 @@ func ExtractAndGateOperatorContract(ctx context.Context, opts ContractExtractOpt
 	if opts.ExistingContract != nil {
 		contract = mergeOperatorContracts(*opts.ExistingContract, contract, origin)
 	}
+	contract = *contract.WithInterpreter(opts.Python)
 	if err := harness.VerifyContractZeroFP(ctx, &contract, opts.ControlPath, opts.ChampionPaths, opts.WorkDir); err != nil {
 		return harness.OperatorContract{}, "", fmt.Errorf("zero-FP contract gate rejected extracted contract: %w", err)
 	}
@@ -246,8 +257,8 @@ func shouldEnsureCampaignContract(root string, cfg OptimizeConfig) bool {
 	if task == "" {
 		return false
 	}
-	if _, err := os.Stat(store.ContractPath(root, task)); err == nil {
-		return false
+	if existing, err := harness.LoadOperatorContract(store.ContractPath(root, task)); err == nil && existing != nil {
+		return true // cheap when it is already verified on this control
 	}
 	shipped, _, err := harness.DiscoverOperatorContract("", cfg.ControlPath, task)
 	return err == nil && shipped != nil
@@ -276,22 +287,38 @@ func (s *CampaignService) EnsureCampaignContract(ctx context.Context, campaignID
 		return nil, "", nil
 	}
 	runtimePath := store.ContractPath(s.Root, task)
-	if existing, lerr := harness.LoadOperatorContract(runtimePath); lerr == nil && existing != nil {
-		return existing, runtimePath, nil
-	}
+	python := o.spec.judgePython()
 
 	ctrlPath := o.SourcePath(o.contract.BaselineSHA256, filepath.Ext(o.baseline))
 	if _, serr := os.Stat(ctrlPath); serr != nil {
 		ctrlPath = o.baseline
 	}
+	champs := s.collectConfirmedChampionSources(ctx, o.DB, task, filepath.Ext(o.baseline))
 
-	// 1. Check colocated or shipped adapter contracts first and copy into <root>/contracts/<task>.json after 0-FP verification.
+	// 1. A contract of an earlier campaign is used as it is, and stamped once its checks have run on this control.
+	if existing, lerr := harness.LoadOperatorContract(runtimePath); lerr == nil && existing != nil {
+		if existing.ControlVerifiedSHA == o.contract.BaselineSHA256 {
+			return existing, runtimePath, nil
+		}
+		existing = existing.WithInterpreter(python)
+		if verr := harness.VerifyContractZeroFP(ctx, existing, ctrlPath, champs, filepath.Join(o.Dir, "eval")); verr != nil {
+			recordEngineRSIFailure(context.WithoutCancel(ctx), o.DB, o.ID, "contract:runtime_not_verified", verr)
+			return existing, runtimePath, nil
+		}
+		saved, werr := harness.SaveOperatorContract(runtimePath, *existing)
+		if werr != nil {
+			return existing, runtimePath, werr
+		}
+		return &saved, runtimePath, nil
+	}
+
+	// 2. Check colocated or shipped adapter contracts and copy into <root>/contracts/<task>.json after 0-FP verification.
 	shipped, shippedPath, derr := harness.DiscoverOperatorContract("", o.spec.Optimize.ControlPath, task)
 	if (derr != nil || shipped == nil) && o.baseline != o.spec.Optimize.ControlPath {
 		shipped, shippedPath, derr = harness.DiscoverOperatorContract("", o.baseline, task)
 	}
 	if derr == nil && shipped != nil && shippedPath != runtimePath {
-		champs := s.collectConfirmedChampionSources(ctx, o.DB, task, filepath.Ext(o.baseline))
+		shipped = shipped.WithInterpreter(python)
 		if verr := harness.VerifyContractZeroFP(ctx, shipped, ctrlPath, champs, filepath.Join(o.Dir, "eval")); verr == nil {
 			saved, werr := harness.SaveOperatorContract(runtimePath, *shipped)
 			if werr != nil {
@@ -300,10 +327,14 @@ func (s *CampaignService) EnsureCampaignContract(ctx context.Context, campaignID
 			return &saved, runtimePath, nil
 		} else {
 			recordEngineRSIFailure(context.WithoutCancel(ctx), o.DB, o.ID, "contract:shipped_zero_fp_failed", verr)
+			if errors.Is(verr, harness.ErrContractUnverified) {
+				// Its static checks still help. Without a copy under root, the next campaign tries again.
+				return shipped, shippedPath, nil
+			}
 		}
 	}
 
-	// 2. Otherwise extract S0 via internal/gateway when an upstream LLM endpoint is configured.
+	// 3. Otherwise extract S0 via internal/gateway when an upstream LLM endpoint is configured.
 	if strings.TrimSpace(baseURL) == "" {
 		baseURL = strings.TrimSpace(os.Getenv("KARSI_LLM_BASE_URL"))
 		if baseURL == "" {
@@ -316,7 +347,6 @@ func (s *CampaignService) EnsureCampaignContract(ctx context.Context, campaignID
 	if strings.TrimSpace(baseURL) == "" || strings.TrimSpace(model) == "" {
 		return nil, "", nil
 	}
-	champs := s.collectConfirmedChampionSources(ctx, o.DB, task, filepath.Ext(o.baseline))
 	saved, path, err := ExtractAndGateOperatorContract(ctx, ContractExtractOptions{
 		RuntimeRoot:   s.Root,
 		Task:          task,
@@ -326,6 +356,7 @@ func (s *CampaignService) EnsureCampaignContract(ctx context.Context, campaignID
 		Model:         model,
 		AllowNoAPIKey: os.Getenv("OPENAI_API_KEY") == "",
 		WorkDir:       filepath.Join(o.Dir, "eval"),
+		Python:        python,
 	})
 	if err != nil {
 		return nil, "", err
@@ -416,6 +447,7 @@ func (s *CampaignService) settleCampaignContractOnClose(ctx context.Context, o *
 	if err != nil {
 		return err
 	}
+	contract = contract.WithInterpreter(o.spec.judgePython())
 	ctrlPath := o.SourcePath(o.contract.BaselineSHA256, filepath.Ext(o.baseline))
 	if _, serr := os.Stat(ctrlPath); serr != nil {
 		ctrlPath = o.baseline
@@ -442,7 +474,7 @@ func (s *CampaignService) settleCampaignContractOnClose(ctx context.Context, o *
 		if rerr != nil {
 			return rerr
 		}
-		if changed || func() bool { _, serr := os.Stat(cPath); return serr != nil }() {
+		if changed {
 			saved, werr := harness.SaveOperatorContract(cPath, *contract)
 			if werr != nil {
 				return werr
@@ -465,7 +497,7 @@ func (s *CampaignService) settleCampaignContractOnClose(ctx context.Context, o *
 		if sub.Purpose != campaign.PurposeQuick && sub.Purpose != campaign.PurposeScore {
 			continue
 		}
-		if resultVerdict(sub) != "FAIL_CHECK" || strings.Contains(sub.ResultJSON, `"T1_MICRO"`) {
+		if !failedCheck(sub) || extractWhiteboxMicroFeedback(sub) != "" { // a probe already catches it
 			continue
 		}
 		if src, ok, gerr := o.DB.GetCampaignSource(ctx, o.ID, sub.SourceSHA256); gerr == nil && ok && strings.TrimSpace(src.Content) != "" {
@@ -490,8 +522,11 @@ func (s *CampaignService) settleCampaignContractOnClose(ctx context.Context, o *
 		Model:             model,
 		AllowNoAPIKey:     os.Getenv("OPENAI_API_KEY") == "",
 		WorkDir:           filepath.Join(o.Dir, "eval"),
+		Python:            o.spec.judgePython(),
 	})
-	return err
+	// The close does not depend on this optional step, and a retry at every finish would pay for the model again.
+	recordEngineRSIFailure(ctx, o.DB, o.ID, "contract:s1_extract_failed", err)
+	return nil
 }
 
 func extractWhiteboxMicroFeedback(sub store.Submission) string {

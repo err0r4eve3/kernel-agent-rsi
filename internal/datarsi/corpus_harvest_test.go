@@ -319,6 +319,30 @@ func TestHarvestCorpusMultiSourceBackfillAndPrivacySplit(t *testing.T) {
 	}
 }
 
+// rsi harvest --root <dir> must read the ledgers under <dir>, not the .karsi of the working directory.
+func TestHarvestScansTheGivenRuntimeRoot(t *testing.T) {
+	ws, root := t.TempDir(), filepath.Join(t.TempDir(), "runtime")
+	for dir, op := range map[string]string{root: "wanted_op", filepath.Join(ws, ".karsi"): "foreign_op"} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		line := `{"lesson":"stall","arch":["gfx1100"],"operators":"` + op + `","evidence":"x"}` + "\n"
+		if err := os.WriteFile(filepath.Join(dir, "lessons.jsonl"), []byte(line), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cat, err := HarvestCorpus(context.Background(), HarvestOptions{WorkspaceRoot: ws, RuntimeRoot: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cat.ScannedRoots) != 1 || cat.ScannedRoots[0] != "runtime" || cat.TotalFilesInspected != 1 {
+		t.Fatalf("scanned %v, %d files", cat.ScannedRoots, cat.TotalFilesInspected)
+	}
+	if _, err := LoadCorpusCatalog(filepath.Join(root, "dataset")); err != nil {
+		t.Fatalf("the dataset is not under the runtime root: %v", err)
+	}
+}
+
 func TestParseCampaignConfigHintsAndN260OperatorInference(t *testing.T) {
 	cfg := `{"control_path":"/opt/llm/karsi-n260/ops_corpus/block_scaled_mm/baseline.cu","_model":"glm-5.3","kb_holdout_same_task":true,"arch_spec":{"name":"xcore1020"}}`
 	arch, op, model, holdout := parseCampaignConfigHints(cfg)

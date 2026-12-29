@@ -263,7 +263,7 @@ EOF
 	if rep.State != "closed" || rep.Champion == nil || rep.Champion.Verdict != "CONFIRMED" {
 		t.Fatalf("expected CONFIRMED closed autonomous campaign, got %+v", rep)
 	}
-	if rep.Autonomy == nil || !rep.Autonomy.AuditPassed || !rep.Autonomy.RetroLintPassed || !rep.Autonomy.CloseEpochSettled || rep.Autonomy.ContractPath == "" || rep.Autonomy.ContractSHA256 == "" {
+	if rep.Autonomy == nil || !rep.Autonomy.AuditPassed || !rep.Autonomy.RetroLintPassed || !rep.Autonomy.CloseEpochSettled || rep.Autonomy.ContractPath == "" || rep.Autonomy.ContractSHA256 == "" || !rep.Autonomy.ContractVerified {
 		t.Fatalf("expected unattended audit_passed=true, retro_lint_passed=true, close_epoch_settled=true, and contract digest set, got autonomy=%+v", rep.Autonomy)
 	}
 	if _, serr := os.Stat(enterMark); serr != nil {
@@ -329,6 +329,48 @@ EOF
 	}
 	if msRep.Autonomy == nil || !msRep.Autonomy.AuditPassed || !msRep.Autonomy.RetroLintPassed || !msRep.Autonomy.CloseEpochSettled {
 		t.Fatalf("expected multi-start autonomy report settled cleanly, got %+v", msRep.Autonomy)
+	}
+}
+
+// An unattended run whose archive and exclusive-exit steps fail must not exit with 0.
+func TestCampaignRunFailsWhenCloseStepsFail(t *testing.T) {
+	f := newCampaignFixture(t)
+	base := f.write("op.c", kernelSource(100, ""))
+	cfg := f.write("cfg.json", `{"cases": [1], "timing_mode": "warm", "paired_procs": 4, "paired_samples": 4, "flush_bytes": 1024,
+  "host_guard": {"exclusive_enter_cmd": ["/bin/sh", "-c", "exit 0"], "exclusive_exit_cmd": ["/bin/sh", "-c", "echo stuck >&2; exit 42"]}}`)
+	runFixtureCLI(t, f, "campaign", "start", "--root", f.root, "--campaign", "c", "--baseline", base, "--adapter-spec", f.spec, "--config", cfg, "--max-submissions", "1")
+	if err := os.WriteFile(store.DatasetDir(f.root), []byte("not a directory"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cand := f.write("cand.c", kernelSource(40, ""))
+	cmd := f.command("campaign", "run", "--root", f.root, "--campaign", "c", "--workspace", filepath.Join(f.dir, "ws"), "--max-sessions", "1", "--agent", "custom", "--",
+		f.bin, "campaign", "submit", "--root", f.root, "--campaign", "c", "--path", cand, "--parent", "root", "--purpose", "score", "--family", "tiling", "--hypothesis", "h", "--wait")
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	if err := cmd.Run(); err == nil {
+		t.Errorf("campaign run exited with 0:\n%s", stdout.String())
+	}
+	var rep search.CampaignReport
+	if err := json.Unmarshal(stdout.Bytes(), &rep); err != nil || rep.Autonomy == nil {
+		t.Fatalf("no report: %v\n%s\n%s", err, stdout.String(), stderr.String())
+	}
+	got := strings.Join(rep.Autonomy.Warnings, "\n")
+	for _, want := range []string{"rsi:dataset_archive_failed", "exclusive_exit_cmd", "exit=42", "stuck"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("the receipt lacks %q:\n%s", want, got)
+		}
+	}
+
+	// The failed receipt must not be reused once the cause is gone.
+	if err := os.Remove(store.DatasetDir(f.root)); err != nil {
+		t.Fatal(err)
+	}
+	rep = search.CampaignReport{}
+	if err := json.Unmarshal([]byte(runFixtureCLI(t, f, "campaign", "finish", "--root", f.root, "--campaign", "c")), &rep); err != nil {
+		t.Fatal(err)
+	}
+	if rep.Autonomy == nil || rep.Autonomy.Err() != nil {
+		t.Errorf("finish did not repair the close: %+v", rep.Autonomy)
 	}
 }
 

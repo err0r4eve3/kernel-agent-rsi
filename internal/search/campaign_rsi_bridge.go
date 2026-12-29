@@ -876,11 +876,12 @@ func (s *CampaignService) learnFromClosed(ctx context.Context, o *openCampaign, 
 
 const closeEpochMarker = "close-epoch.done"
 
-// resumeLearning learns from a supported campaign whose process stopped between closing and learning.
+// resumeLearning learns from a closed campaign whose process stopped, or whose close epoch failed, before it had
+// learned. As at the close itself, only a supported gain is confirmed.
 func (s *CampaignService) resumeLearning(ctx context.Context, o *openCampaign) error {
 	ok, _, err := o.DB.GainGate(ctx, o.ID)
-	if err == nil && ok {
-		s.learnFromClosed(context.WithoutCancel(ctx), o, true)
+	if err == nil {
+		s.learnFromClosed(context.WithoutCancel(ctx), o, ok)
 	}
 	return err
 }

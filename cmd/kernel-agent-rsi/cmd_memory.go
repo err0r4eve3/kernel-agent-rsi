@@ -339,16 +339,17 @@ func memoryEpisodeCmd(st *memory.Store, sub string, o *memoryOptions, cctx cliCa
 			observeCLIError(cctx, hasCamp, "recall", err)
 			return err
 		}
-		var lookupKeys []string
+		var exposed []string
 		for _, h := range hits {
 			if h.Layer == "note" {
-				lookupKeys = append(lookupKeys, "note:"+h.ID)
+				exposed = append(exposed, "note:"+h.ID)
 			} else if h.Layer == "episode" {
-				lookupKeys = append(lookupKeys, "ep:"+h.ID)
+				exposed = append(exposed, "ep:"+h.ID)
 			}
 		}
-		if len(lookupKeys) > 0 {
-			_ = st.RecordLookup(lookupKeys...)
+		if len(exposed) > 0 {
+			// best-effort: a lost search-hit count changes no rank, and the caller still needs its hits
+			_ = st.RecordExposure(exposed...)
 		}
 		observeCLIRead(cctx, hasCamp, "recall", map[string]any{"query": o.query}, hits)
 		return printJSON(hits)

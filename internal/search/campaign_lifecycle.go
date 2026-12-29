@@ -254,13 +254,18 @@ func (s *CampaignService) tryPreFinishBestQuickPromote(ctx context.Context, o *o
 	if strings.TrimSpace(parentID) == "" {
 		parentID = "root"
 	}
+	// Memory keeps this text as the technique of a confirmed gain, so the agent's own hypothesis goes first.
+	hyp := fmt.Sprintf("Pre-finish auto-promotion of best quick winner %s (%.3fx geomean)", bestSub.ID, bestGeo)
+	if h := strings.TrimSpace(bestSub.Hypothesis); h != "" {
+		hyp = h + " (" + hyp + ")"
+	}
 	raw, err := s.submitWithOpts(ctx, tools.CampaignSubmitArgs{
 		Campaign:    o.ID,
 		Path:        srcPath,
 		Parent:      parentID,
 		Purpose:     campaign.PurposeScore,
 		Family:      bestSub.Family,
-		Hypothesis:  fmt.Sprintf("Pre-finish auto-promotion of best quick winner %s (%.3fx geomean)", bestSub.ID, bestGeo),
+		Hypothesis:  hyp,
 		WaitSeconds: waitSec,
 	}, submitInternalOpts{quotaExempt: true, exemptReason: store.ExemptPreFinishQuick, skipWorkspaceRegister: true})
 	if err != nil {

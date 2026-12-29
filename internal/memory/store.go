@@ -106,6 +106,7 @@ type RecallHit struct {
 	Title          string          `json:"title"`
 	Score          float64         `json:"score"`
 	Snippet        string          `json:"snippet"`
+	AsOf           string          `json:"as_of,omitempty"` // day of the newest evidence
 	Sources        []string        `json:"sources,omitempty"`
 	SourceExcerpts []SourceExcerpt `json:"source_excerpts,omitempty"`
 }
@@ -1103,7 +1104,7 @@ func formatEpisodeRecallSnippet(ep Episode, maxRunes int) string {
 		sb.WriteString(strings.Join(hdr, " "))
 		sb.WriteString("] ")
 	}
-	sb.WriteString(strings.TrimSpace(ep.Summary))
+	sb.WriteString(ep.Outcome())
 	if hyp := strings.TrimSpace(ep.Content); hyp != "" {
 		flat := strings.Join(strings.Fields(hyp), " ")
 		sb.WriteString(" | ")

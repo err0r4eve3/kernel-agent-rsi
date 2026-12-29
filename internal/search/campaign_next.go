@@ -247,7 +247,9 @@ func (s *CampaignService) Next(ctx context.Context, a tools.CampaignNextArgs) (a
 	if err != nil {
 		return nil, err
 	}
+	firstScreen := true // until the agent submits; a warm start is the engine's own submission
 	for _, sub := range subs {
+		firstScreen = firstScreen && sub.ExemptReason == exemptWarmStart
 		switch {
 		case !sub.Terminal():
 			out.Pending = append(out.Pending, sub.ID)
@@ -262,7 +264,7 @@ func (s *CampaignService) Next(ctx context.Context, a tools.CampaignNextArgs) (a
 			}
 		}
 	}
-	if len(out.Recent) == 0 && len(out.Pending) == 0 {
+	if firstScreen {
 		out.T0Redlines = buildT0Redlines(o.spec.Optimize)
 		out.RecommendedKBCards = firstScreenKBIndex(r.cfg.KBStore, out.Arch, o.spec.Optimize.ControlPath, snap.parentSource, store.RSIDir(s.Root), o.spec.Optimize.KBHoldoutSameTask)
 		if !o.spec.Optimize.KBHoldoutSameTask {

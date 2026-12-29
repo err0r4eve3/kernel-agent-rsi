@@ -1,10 +1,12 @@
 package rsi
 
 import (
+	"cmp"
 	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -289,10 +291,28 @@ func mergeUniqueLines(primary, inherited []string, blockedEpIDs map[string]bool)
 	return out
 }
 
+// maxLessonRunes bounds the hypothesis text of one bullet; the median recorded hypothesis has about 175.
+const maxLessonRunes = 200
+
+// ruleText returns a rule bullet without the episode tags, to compare rules that differ only in their anchor.
+func ruleText(line string) string {
+	if i := strings.IndexByte(line, '`'); i >= 0 {
+		return line[i:]
+	}
+	return line
+}
+
+// buildConditionalSearchRules puts rules that an episode supports first. A generic rule only fills a slot
+// (proposal, diagnosis, switching) that has no such rule, so generations do not pile up copies of it.
 func buildConditionalSearchRules(k dreamGroupKey, eps []memory.Episode, inheritedRules []string, blockedEpIDs map[string]bool) []string {
 	scope := k.fam
 	if k.arch != "" {
 		scope = fmt.Sprintf("%s [arch=%s]", k.fam, k.arch)
+	}
+	generic := []struct{ slot, text string }{
+		{"`SWITCHING`", fmt.Sprintf("`SWITCHING`: When a new %s layout requires preprocessing or >=2 consecutive edits stall -> price both extra scans and kernel launches against bounded tile/residency repair before full rewrite.", scope)},
+		{"`DIAGNOSIS`", fmt.Sprintf("`DIAGNOSIS`: When a claimed %s fast path alters launch or tile geometry -> verify host dispatch, device dispatch, and tail masks agree before full paired scoring.", scope)},
+		{"`PROPOSAL`", fmt.Sprintf("`PROPOSAL`: When %s stalls on local parameter tweaks -> preserve verified arithmetic core and vary operand residency, contiguous vector grouping, or producer-consumer handoff.", scope)},
 	}
 	var fresh []string
 	hasProposal, hasDiag, hasSwitch := false, false, false
@@ -303,38 +323,90 @@ func buildConditionalSearchRules(k dreamGroupKey, eps []memory.Episode, inherite
 		if anchorID == "" && id != "" {
 			anchorID = id
 		}
-		sum := oneLineField(ep.Summary)
-		if len(sum) > 140 {
-			sum = sum[:137] + "..."
-		}
+		lesson := ep.Lesson(maxLessonRunes)
 		switch ep.Verdict {
 		case "GAIN":
-			if !hasProposal && isConfirmedGainEpisode(ep) {
+			// A gain without a hypothesis proposes nothing; it stays a bullet under Verified Gains.
+			if !hasProposal && ep.NamesTechnique() && isConfirmedGainEpisode(ep) {
 				hasProposal = true
-				fresh = append(fresh, fmt.Sprintf("- [%s] `PROPOSAL`: When optimizing %s -> prioritize structural pattern (%s); except when target bucket is >=75%% roofline-saturated.", id, scope, sum))
+				fresh = append(fresh, fmt.Sprintf("- [%s] `PROPOSAL`: When optimizing %s -> prioritize structural pattern (%s); except when target bucket is >=75%% roofline-saturated.", id, scope, lesson))
 			}
 		case "COMPILE_ERROR", "SANITIZER_ERROR", "INCORRECT", "REJECTED_T0", "CHECK_MEASUREMENT":
 			if !hasDiag {
 				hasDiag = true
-				fresh = append(fresh, fmt.Sprintf("- [%s] `DIAGNOSIS`: When %s hits %s -> verify host/device dispatch geometry, bounds, and types against (%s) before spending another GPU run.", id, scope, ep.Verdict, sum))
+				fresh = append(fresh, fmt.Sprintf("- [%s] `DIAGNOSIS`: When %s hits %s -> verify host/device dispatch geometry, bounds, and types against (%s) before spending another GPU run.", id, scope, ep.Verdict, lesson))
 			}
 		case "REGRESSION":
 			if !hasSwitch {
 				hasSwitch = true
-				fresh = append(fresh, fmt.Sprintf("- [%s] `SWITCHING`: When %s regresses (%s) -> price extra global-memory scans + kernel launches against stage ceiling and pivot parent instead of retuning tile sizes.", id, scope, sum))
+				fresh = append(fresh, fmt.Sprintf("- [%s] `SWITCHING`: When %s regresses (%s) -> price extra global-memory scans + kernel launches against stage ceiling and pivot parent instead of retuning tile sizes.", id, scope, lesson))
 			}
 		}
 	}
-	if !hasSwitch && anchorID != "" {
-		fresh = append(fresh, fmt.Sprintf("- [%s] `SWITCHING`: When a new %s layout requires preprocessing or >=2 consecutive edits stall -> price both extra scans and kernel launches against bounded tile/residency repair before full rewrite.", anchorID, scope))
+
+	seen := make(map[string]bool)
+	for _, g := range generic {
+		seen[g.text] = true
 	}
-	if !hasDiag && anchorID != "" {
-		fresh = append(fresh, fmt.Sprintf("- [%s] `DIAGNOSIS`: When a claimed %s fast path alters launch or tile geometry -> verify host dispatch, device dispatch, and tail masks agree before full paired scoring.", anchorID, scope))
+	for _, l := range fresh {
+		seen[ruleText(l)] = true
 	}
-	if !hasProposal && anchorID != "" {
-		fresh = append(fresh, fmt.Sprintf("- [%s] `PROPOSAL`: When %s stalls on local parameter tweaks -> preserve verified arithmetic core and vary operand residency, contiguous vector grouping, or producer-consumer handoff.", anchorID, scope))
+	var supported []string
+	for _, l := range inheritedRules {
+		if t := ruleText(l); !seen[t] && !memory.NamesOnlySourceHash(l) {
+			seen[t] = true
+			supported = append(supported, l)
+		}
 	}
-	return mergeUniqueLines(fresh, inheritedRules, blockedEpIDs)
+	out := mergeUniqueLines(fresh, supported, blockedEpIDs)
+	for _, g := range generic {
+		filled := slices.ContainsFunc(out, func(l string) bool { return strings.HasPrefix(ruleText(l), g.slot) })
+		if !filled && anchorID != "" {
+			out = append(out, fmt.Sprintf("- [%s] %s", anchorID, g.text))
+		}
+	}
+	return out
+}
+
+// newestEvidenceDate returns the day of the newest episode, or fallback when none has a usable timestamp.
+// Dream reads old evidence again; the run date would make every note look freshly verified.
+func newestEvidenceDate(eps []memory.Episode, fallback string) string {
+	newest := ""
+	for _, ep := range eps {
+		newest = max(newest, ep.EvidenceDate())
+	}
+	if newest == "" {
+		return fallback
+	}
+	return newest
+}
+
+// dropFlaggedLines removes the body lines that memlint rejects. Bullets quote agent hypotheses, and the gate
+// rejects the whole run for one bad line, which would stop consolidation until someone edits the ledger.
+func dropFlaggedLines(store *memory.Store, content string) (string, error) {
+	if store.Verifier == nil {
+		return content, nil
+	}
+	rep, err := store.Verifier.LintMemory(content, verify.MemoryLintConfig{})
+	if err != nil {
+		return "", err
+	}
+	flagged := make(map[int]bool)
+	for _, d := range rep.Diagnostics {
+		if strings.EqualFold(d.Severity, "error") {
+			flagged[d.Line] = true
+		}
+	}
+	if len(flagged) == 0 {
+		return content, nil
+	}
+	var kept []string
+	for i, line := range strings.Split(content, "\n") {
+		if !flagged[i+1] || !strings.HasPrefix(line, "- ") {
+			kept = append(kept, line)
+		}
+	}
+	return strings.Join(kept, "\n"), nil
 }
 
 func clampNoteBytes(content string, maxBytes int) (string, bool) {
@@ -364,6 +436,31 @@ func clampNoteBytes(content string, maxBytes int) (string, bool) {
 		return "", false
 	}
 	return out, true
+}
+
+// rankStagedNotes orders notes for the byte budget: settled outcomes, reads, confirmed gains, then the newest
+// evidence. Without the last two, a store with no usage history kept the families that sort first by name.
+func rankStagedNotes(list []StagedNote, stats map[string]memory.UsageStat) {
+	now := time.Now()
+	stat := func(n StagedNote) memory.UsageStat {
+		return stats[memory.NormalizeUsageKey("note:"+memory.SafeID(strings.TrimSuffix(n.Slug, ".md")))]
+	}
+	hasGain := func(n StagedNote) int {
+		if strings.Contains(n.Content, "\n## Verified Gains") {
+			return 1
+		}
+		return 0
+	}
+	slices.SortStableFunc(list, func(a, b StagedNote) int {
+		sa, sb := stat(a), stat(b)
+		return cmp.Or(
+			cmp.Compare(sb.HelpfulCount-sb.HarmfulCount, sa.HelpfulCount-sa.HarmfulCount),
+			cmp.Compare(sb.RecentUsage(now), sa.RecentUsage(now)),
+			cmp.Compare(hasGain(b), hasGain(a)),
+			cmp.Compare(verifiedDate(b.Content), verifiedDate(a.Content)),
+			cmp.Compare(a.Slug, b.Slug),
+		)
+	})
 }
 
 func enforceDreamPolicyBudget(updated []StagedNote, inherited []StagedNote, maxTotal int) []StagedNote {
@@ -607,21 +704,19 @@ func synthesizeDeterministic(episodes []memory.Episode, liveNotes map[string]str
 			if isAdHocEpisode(ep) {
 				sumText := oneLineField(ep.Summary)
 				if c := oneLineField(ep.Content); c != "" && c != sumText {
-					if len(c) > 160 {
-						c = c[:157] + "..."
-					}
-					sumText = sumText + " — " + c
+					sumText = sumText + " — " + memory.ClipRunes(c, 160)
 				}
 				otherLines = append(otherLines, fmt.Sprintf("- %s[%s] `OBSERVATION`: %s%s [ad-hoc note]", prefix, oneLineField(ep.ID), sumText, handles))
 				continue
 			}
-			line := fmt.Sprintf("- %s[%s] `%s`: %s%s", prefix, oneLineField(ep.ID), v, oneLineField(ep.Summary), handles)
+			lesson := ep.Lesson(maxLessonRunes)
+			line := fmt.Sprintf("- %s[%s] `%s`: %s%s", prefix, oneLineField(ep.ID), v, lesson, handles)
 			switch v {
 			case "GAIN":
 				if isConfirmedGainEpisode(ep) {
 					gainLines = append(gainLines, line)
 				} else {
-					otherLines = append(otherLines, fmt.Sprintf("- %s[%s] (provisional-unconfirmed) `%s`: %s%s", prefix, oneLineField(ep.ID), v, oneLineField(ep.Summary), handles))
+					otherLines = append(otherLines, fmt.Sprintf("- %s[%s] (provisional-unconfirmed) `%s`: %s%s", prefix, oneLineField(ep.ID), v, lesson, handles))
 				}
 			case "COMPILE_ERROR", "SANITIZER_ERROR", "INCORRECT", "REGRESSION", "REJECTED_T0", "CHECK_MEASUREMENT":
 				antiLines = append(antiLines, line)
@@ -653,7 +748,13 @@ func synthesizeDeterministic(episodes []memory.Episode, liveNotes map[string]str
 
 		var sb strings.Builder
 		sb.WriteString("---\n")
-		sb.WriteString("verified: " + today + "\n")
+		verified := newestEvidenceDate(eps, today)
+		if hasParent && slices.ContainsFunc(parent.sources, func(id string) bool {
+			return !slices.ContainsFunc(eps, func(ep memory.Episode) bool { return oneLineField(ep.ID) == id })
+		}) { // only the parent knows the date of a source that is not in this batch
+			verified = max(verified, verifiedDate(parent.raw))
+		}
+		sb.WriteString("verified: " + verified + "\n")
 		if k.arch != "" {
 			sb.WriteString("arch: " + k.arch + "\n")
 		}
@@ -669,10 +770,11 @@ func synthesizeDeterministic(episodes []memory.Episode, liveNotes map[string]str
 			sb.WriteString(fmt.Sprintf("# Family: %s [arch=%s] (gains=%d, fails=%d)\n", k.fam, k.arch, gains, fails))
 		}
 		sb.WriteString("\n> Scope: directional summary only; inspect L2 sources in frontmatter for exact per-case timings and diffs.\n")
-		appendBoundedSection(&sb, "## Conditional Search Rules (proposal / diagnosis / switching)", ruleLines)
+		// Evidence goes first, because clampNoteBytes cuts from the end.
 		appendBoundedSection(&sb, "## Verified Gains (technique-card)", gainLines)
 		appendBoundedSection(&sb, "## Deterministic Anti-Strategies (anti-strategy)", antiLines)
 		appendBoundedSection(&sb, "## Observations", otherLines)
+		appendBoundedSection(&sb, "## Conditional Search Rules (proposal / diagnosis / switching)", ruleLines)
 		updated = append(updated, StagedNote{
 			Slug:    slug,
 			Content: sb.String(),
@@ -708,12 +810,16 @@ func synthesizeDeterministic(episodes []memory.Episode, liveNotes map[string]str
 			rules := mergeUniqueLines(nil, pn.rules, blockedEpIDs)
 			obs := mergeUniqueLines(nil, pn.obs, blockedEpIDs)
 			var sb strings.Builder
-			sb.WriteString("---\nverified: " + today + "\nsources:\n" + strings.Join(keptSrc, "\n") + "\n---\n\n")
+			verified := verifiedDate(pn.raw)
+			if verified == "" {
+				verified = today
+			}
+			sb.WriteString("---\nverified: " + verified + "\nsources:\n" + strings.Join(keptSrc, "\n") + "\n---\n\n")
 			sb.WriteString(fmt.Sprintf("# Inherited Policy: %s (gains=%d, fails=%d)\n", pn.slug, len(gains), len(antis)))
-			appendBoundedSection(&sb, "## Conditional Search Rules (proposal / diagnosis / switching)", rules)
 			appendBoundedSection(&sb, "## Verified Gains (technique-card)", gains)
 			appendBoundedSection(&sb, "## Deterministic Anti-Strategies (anti-strategy)", antis)
 			appendBoundedSection(&sb, "## Observations", obs)
+			appendBoundedSection(&sb, "## Conditional Search Rules (proposal / diagnosis / switching)", rules)
 			rawContent = sb.String()
 		}
 		inherited = append(inherited, StagedNote{
@@ -721,25 +827,8 @@ func synthesizeDeterministic(episodes []memory.Episode, liveNotes map[string]str
 			Content: rawContent,
 		})
 	}
-	if len(stats) > 0 {
-		rankNotesByUtility := func(list []StagedNote) {
-			sort.SliceStable(list, func(i, j int) bool {
-				si := stats[memory.NormalizeUsageKey("note:"+memory.SafeID(strings.TrimSuffix(list[i].Slug, ".md")))]
-				sj := stats[memory.NormalizeUsageKey("note:"+memory.SafeID(strings.TrimSuffix(list[j].Slug, ".md")))]
-				ni := si.HelpfulCount - si.HarmfulCount
-				nj := sj.HelpfulCount - sj.HarmfulCount
-				if ni != nj {
-					return ni > nj
-				}
-				if si.UsageCount != sj.UsageCount {
-					return si.UsageCount > sj.UsageCount
-				}
-				return list[i].Slug < list[j].Slug
-			})
-		}
-		rankNotesByUtility(updated)
-		rankNotesByUtility(inherited)
-	}
+	rankStagedNotes(updated, stats)
+	rankStagedNotes(inherited, stats)
 	return enforceDreamPolicyBudget(updated, inherited, maxDreamTotalBytes), nil
 }
 
@@ -867,24 +956,17 @@ func Dream(store *memory.Store, runID string, synth Synthesizer) (DreamResult, e
 	} else {
 		candidates, err = synth(effective, parents)
 		if err == nil && len(stats) > 0 && len(candidates) > 1 {
-			sort.SliceStable(candidates, func(i, j int) bool {
-				si := stats[memory.NormalizeUsageKey("note:"+memory.SafeID(strings.TrimSuffix(candidates[i].Slug, ".md")))]
-				sj := stats[memory.NormalizeUsageKey("note:"+memory.SafeID(strings.TrimSuffix(candidates[j].Slug, ".md")))]
-				ni := si.HelpfulCount - si.HarmfulCount
-				nj := sj.HelpfulCount - sj.HarmfulCount
-				if ni != nj {
-					return ni > nj
-				}
-				if si.UsageCount != sj.UsageCount {
-					return si.UsageCount > sj.UsageCount
-				}
-				return candidates[i].Slug < candidates[j].Slug
-			})
+			rankStagedNotes(candidates, stats)
 			candidates = enforceDreamPolicyBudget(candidates, nil, maxDreamTotalBytes)
 		}
 	}
 	if err != nil {
 		return DreamResult{}, err
+	}
+	for i := range candidates {
+		if candidates[i].Content, err = dropFlaggedLines(store, candidates[i].Content); err != nil {
+			return DreamResult{}, err
+		}
 	}
 	replaced := make(map[string]bool, len(candidates))
 	for _, cand := range candidates {

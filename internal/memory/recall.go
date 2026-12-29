@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
@@ -37,9 +38,13 @@ type MemoryReadResult struct {
 	TotalLines     int      `json:"total_lines"`
 	Truncated      bool     `json:"truncated,omitempty"`
 	NextLineOffset int      `json:"next_line_offset,omitempty"`
+	AsOf           string   `json:"as_of,omitempty"` // day of the newest evidence
 	Content        string   `json:"content"`
 	Sources        []string `json:"sources,omitempty"`
 }
+
+// bulletTagsRe matches the "[arch] [episode] " tags in front of the verdict of a Dream bullet.
+var bulletTagsRe = regexp.MustCompile("^(?:\\[[^\\]]+\\] )+(?:\\(provisional-unconfirmed\\) )?`")
 
 var titleArchBracketRe = regexp.MustCompile(`(?i)\[arch=([^\]]+)\]`)
 
@@ -346,8 +351,13 @@ func (s *Store) RecallWithOptions(query string, opts RecallOptions) ([]RecallHit
 		if hits[i].Layer == "episode" {
 			if ep, ok := epMap[hits[i].ID]; ok {
 				hits[i].Snippet = formatEpisodeRecallSnippet(ep, 420)
+				hits[i].AsOf = ep.EvidenceDate()
 			}
 			continue
+		}
+		if hits[i].Layer == "note" {
+			fm, _ := splitFrontmatterFields(noteContents[hits[i].ID])
+			hits[i].AsOf = fm["verified"]
 		}
 		if hits[i].Layer != "note" || len(hits[i].Sources) == 0 {
 			continue
@@ -360,9 +370,9 @@ func (s *Store) RecallWithOptions(query string, opts RecallOptions) ([]RecallHit
 			if !ok {
 				continue
 			}
-			raw := ep.Summary
+			raw := ep.Outcome()
 			if ep.Content != "" {
-				raw = ep.Summary + " | " + ep.Content
+				raw += " | " + ep.Content
 			}
 			if len([]rune(raw)) > maxExcerptChars {
 				raw = string([]rune(raw)[:maxExcerptChars]) + "…"
@@ -435,7 +445,10 @@ func (s *Store) ReadItem(id string, lineOffset, maxLines int, opts RecallOptions
 			if ok, reason := isItemAllowed("note", noteName, raw, epMap, old, opts); !ok {
 				return MemoryReadResult{}, fmt.Errorf("note %q blocked: %s", noteName, reason)
 			}
-			return sliceMemoryLines("note", noteName, extractNoteTitle(noteName, raw), raw, parseSourcesFrontmatter(raw), lineOffset, maxLines), nil
+			res := sliceMemoryLines("note", noteName, extractNoteTitle(noteName, raw), raw, parseSourcesFrontmatter(raw), lineOffset, maxLines)
+			fm, _ := splitFrontmatterFields(raw)
+			res.AsOf = fm["verified"]
+			return res, nil
 		}
 		if wantNoteOnly {
 			return MemoryReadResult{}, fmt.Errorf("note %q not found", cleanID)
@@ -451,7 +464,9 @@ func (s *Store) ReadItem(id string, lineOffset, maxLines int, opts RecallOptions
 		return MemoryReadResult{}, fmt.Errorf("episode %q blocked: %s", ep.ID, reason)
 	}
 	full := formatEpisodeFullText(ep)
-	return sliceMemoryLines("episode", ep.ID, ep.Summary, full, []string{ep.ID}, lineOffset, maxLines), nil
+	res := sliceMemoryLines("episode", ep.ID, ep.Outcome(), full, []string{ep.ID}, lineOffset, maxLines)
+	res.AsOf = ep.EvidenceDate()
+	return res, nil
 }
 
 func formatEpisodeFullText(ep Episode) string {
@@ -604,11 +619,20 @@ func extractNoteHook(body string, maxRunes int) string {
 		}
 	}
 	candidate = strings.Join(strings.Fields(candidate), " ")
+	candidate = bulletTagsRe.ReplaceAllStringFunc(candidate, stripBulletTags) // the route already names the note and its arch
 	runes := []rune(candidate)
 	if len(runes) > maxRunes {
 		return string(runes[:maxRunes-1]) + "…"
 	}
 	return candidate
+}
+
+// stripBulletTags keeps the unconfirmed mark, because the hook must not present such a gain as verified.
+func stripBulletTags(tags string) string {
+	if strings.Contains(tags, "(provisional-unconfirmed)") {
+		return "(provisional-unconfirmed) `"
+	}
+	return "`"
 }
 
 func classifyNoteSignalTier(body string) int {
@@ -687,6 +711,7 @@ func (s *Store) rankedActiveNotes(opts RecallOptions, checkScope bool) ([]ranked
 		epMap[ep.ID] = ep
 	}
 	usageStats, _ := s.UsageStats()
+	now := time.Now()
 
 	s.mu.RLock()
 	var entries []rankedNoteEntry
@@ -716,7 +741,7 @@ func (s *Store) rankedActiveNotes(opts RecallOptions, checkScope bool) ([]ranked
 			hook:       extractNoteHook(body, 120),
 			verified:   fm["verified"],
 			net:        st.net(),
-			usage:      st.UsageCount,
+			usage:      st.RecentUsage(now),
 			signalTier: classifyNoteSignalTier(body),
 		})
 	}

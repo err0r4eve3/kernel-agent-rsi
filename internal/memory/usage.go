@@ -16,10 +16,22 @@ import (
 
 // UsageStat tracks lookup frequency and settled outcome feedback for one L1 note or L2 episode.
 type UsageStat struct {
-	UsageCount   int    `json:"usage_count"`
-	HelpfulCount int    `json:"helpful_count"`
-	HarmfulCount int    `json:"harmful_count"`
-	LastUsedAt   string `json:"last_used_at,omitempty"`
+	UsageCount    int    `json:"usage_count"`              // explicit reads by ID
+	ExposureCount int    `json:"exposure_count,omitempty"` // search hits; never raises the rank
+	HelpfulCount  int    `json:"helpful_count"`
+	HarmfulCount  int    `json:"harmful_count"`
+	LastUsedAt    string `json:"last_used_at,omitempty"`
+}
+
+// maxUnusedAge is how long a read keeps lifting the rank of an item. Settled outcomes do not expire.
+const maxUnusedAge = 30 * 24 * time.Hour
+
+// RecentUsage returns UsageCount, or 0 once the item was not used for maxUnusedAge.
+func (st UsageStat) RecentUsage(now time.Time) int {
+	if last, err := time.Parse(time.RFC3339, st.LastUsedAt); err == nil && now.Sub(last) > maxUnusedAge {
+		return 0
+	}
+	return st.UsageCount
 }
 
 func (st UsageStat) net() int {
@@ -35,7 +47,7 @@ func utilityMultiplier(st UsageStat) float64 {
 		}
 		return m
 	}
-	return 1.0 + 0.08*float64(min(net, 5)) + 0.02*float64(min(st.UsageCount, 10))
+	return 1.0 + 0.08*float64(min(net, 5)) + 0.02*float64(min(st.RecentUsage(time.Now()), 10))
 }
 
 func (s *Store) usageStatsPath() string {
@@ -111,7 +123,15 @@ func (s *Store) UsageStats() (map[string]UsageStat, error) {
 	return readUsageStatsFile(s.usageStatsPath())
 }
 
-// RecordLookup increments UsageCount and refreshes LastUsedAt for recalled/read notes and episodes.
+// RecordExposure counts search hits. A hit is not a use: if it raised the rank, items that rank high
+// would keep themselves there.
+func (s *Store) RecordExposure(keys ...string) error {
+	return s.updateUsageStats(keys, func(st *UsageStat, _ string) {
+		st.ExposureCount++
+	})
+}
+
+// RecordLookup increments UsageCount and refreshes LastUsedAt for notes and episodes that were read by ID.
 func (s *Store) RecordLookup(keys ...string) error {
 	return s.updateUsageStats(keys, func(st *UsageStat, now string) {
 		st.UsageCount++

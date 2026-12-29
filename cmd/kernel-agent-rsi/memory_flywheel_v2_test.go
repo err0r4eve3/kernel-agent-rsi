@@ -114,6 +114,9 @@ func TestMemoryFlywheelArchHoldoutAndCitationRatchet(t *testing.T) {
 		t.Fatalf("MCP recall isolation failed: %s", searchRes)
 	}
 	readRes := callText(t, srv, "recall", map[string]any{"id": "sm89-good.md", "line_offset": 1, "max_lines": 4})
+	if !strings.Contains(searchRes, `"as_of":"2026-12-29"`) || !strings.Contains(readRes, `"as_of":"2026-12-29"`) {
+		t.Fatalf("MCP recall lacks the evidence date: %s\n%s", searchRes, readRes)
+	}
 	if !strings.Contains(readRes, `"truncated":true`) || !strings.Contains(readRes, `"next_line_offset":5`) {
 		t.Fatalf("MCP recall progressive ReadItem failed: %s", readRes)
 	}
@@ -138,8 +141,8 @@ func TestMemoryFlywheelArchHoldoutAndCitationRatchet(t *testing.T) {
 	}
 	stats, err := ms2.UsageStats()
 	_ = ms2.Close()
-	if err != nil || stats["note:sm89-good"].UsageCount < 2 {
-		t.Fatalf("expected usage_count >= 2 for note:sm89-good, got %+v err=%v", stats, err)
+	if got := stats["note:sm89-good"]; err != nil || got.UsageCount != 1 || got.ExposureCount != 1 {
+		t.Fatalf("expected one read and one search hit for note:sm89-good, got %+v err=%v", stats, err)
 	}
 
 	// 4. Real CLI memory recall matches MCP isolation and blocks cross-arch/holdout direct id read.

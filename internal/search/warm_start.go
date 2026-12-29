@@ -19,6 +19,9 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
+// exemptWarmStart marks the re-measured champion of an earlier campaign, which the engine submits by itself.
+const exemptWarmStart = "kb_warm_start"
+
 const (
 	minWarmStartPriorGainPct  = 5.0
 	minWarmStartGPUBudgetSecs = 120
@@ -102,7 +105,7 @@ func (s *CampaignService) tryWarmStartVerifiedChampion(
 		Family:       "kb-warm-start",
 		Hypothesis:   fmt.Sprintf("re-measure verified prior champion from %s (prior confirmed +%.1f%%)", best.campaignID, best.gainPct),
 		QuotaExempt:  true,
-		ExemptReason: "kb_warm_start",
+		ExemptReason: exemptWarmStart,
 	})
 	if serr != nil {
 		recordEngineRSIFailure(ctx, o.DB, o.ID, "warmstart:submit_failed", serr)

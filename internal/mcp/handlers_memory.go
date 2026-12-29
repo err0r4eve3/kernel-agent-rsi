@@ -77,17 +77,18 @@ func (s *Server) toolRecall(argsRaw json.RawMessage) map[string]any {
 	if hits == nil {
 		hits = []memory.RecallHit{}
 	}
-	var lookupKeys []string
+	var exposed []string
 	for _, h := range hits {
 		switch h.Layer {
 		case "note":
-			lookupKeys = append(lookupKeys, "note:"+h.ID)
+			exposed = append(exposed, "note:"+h.ID)
 		case "episode":
-			lookupKeys = append(lookupKeys, "ep:"+h.ID)
+			exposed = append(exposed, "ep:"+h.ID)
 		}
 	}
-	if len(lookupKeys) > 0 {
-		_ = mem.RecordLookup(lookupKeys...)
+	if len(exposed) > 0 {
+		// best-effort: a lost search-hit count changes no rank, and the caller still needs its hits
+		_ = mem.RecordExposure(exposed...)
 	}
 	return wrapToolResult(map[string]any{"hits": hits}, false)
 }

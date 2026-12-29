@@ -3,6 +3,7 @@ package search
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -275,34 +276,35 @@ func (r *optimizeRun) updateStagingLocked(c *candidateEval) {
 	}
 }
 
-// maybeDream runs the periodic memory self-evolution: dream -> gate (outside $HOME, real replay cases) -> apply.
+// maybeDream runs the periodic memory self-evolution via the unified Dream -> Gate -> Apply path.
 func (r *optimizeRun) maybeDream() {
 	r.episodesSinceDream++
-	if r.cfg.MemoryStore != nil && r.cfg.RSIDreamInterval > 0 && r.episodesSinceDream >= r.cfg.RSIDreamInterval {
-		r.episodesSinceDream = 0
-		runID := fmt.Sprintf("auto-%d", time.Now().UTC().UnixNano())
-		if dr, derr := rsi.Dream(r.cfg.MemoryStore, runID, rsi.DeterministicSynthesizer); derr == nil {
-			eps, _ := r.cfg.MemoryStore.ListEpisodes()
-			cases := rsi.BuildAutoReplayCases(memory.EffectiveEpisodes(eps))
-			if len(cases) == 0 {
-				return // the notes stay staged
-			}
-			if gr, gerr := rsi.RunGate(r.cfg.MemoryStore, rsi.GateConfig{
-				RunID:               runID,
-				StagingDir:          dr.StagingDir,
-				Cases:               cases,
-				RequireNoMemoryFail: true,
-				StrictSources:       len(eps) > 0,
-			}); gerr == nil {
-				evs := []store.RSIEvent{gr.Event()}
-				if gr.Passed && rsi.Apply(r.cfg.MemoryStore, runID) == nil {
-					r.sum.Telemetry.RSIGatesPassed++
-					evs = append(evs, store.RSIEvent{Layer: store.RSILayerGate, Kind: "apply", SubjectID: runID, Delta: 1})
-				}
-				if r.cfg.Store != nil {
-					_ = r.cfg.Store.AppendRSIEvents(context.Background(), evs...)
-				}
-			}
+	if r.cfg.MemoryStore == nil || r.cfg.RSIDreamInterval <= 0 || r.episodesSinceDream < r.cfg.RSIDreamInterval {
+		return
+	}
+	r.episodesSinceDream = 0
+	rsiDir := ""
+	if r.cfg.StateFile != "" {
+		rsiDir = store.RSIDir(filepath.Dir(filepath.Dir(r.cfg.StateFile)))
+	}
+	res, err := rsi.RunDreamGateApply(r.cfg.MemoryStore, rsi.DreamApplyConfig{
+		RunID:               fmt.Sprintf("auto-%d", time.Now().UTC().UnixNano()),
+		RSIDir:              rsiDir,
+		RequireNoMemoryFail: true,
+		AcquireLock:         true,
+	})
+	if err != nil {
+		if r.cfg.Store != nil {
+			recordEngineRSIFailure(context.Background(), r.cfg.Store, r.campaignID, "rsi:auto_dream_failed", err)
+		}
+		return
+	}
+	if res.Applied {
+		r.sum.Telemetry.RSIGatesPassed++
+	}
+	if r.cfg.Store != nil && len(res.Events) > 0 {
+		if aerr := r.cfg.Store.AppendRSIEvents(context.Background(), res.Events...); aerr != nil {
+			recordEngineRSIFailure(context.Background(), r.cfg.Store, r.campaignID, "rsi:append_events_failed", aerr)
 		}
 	}
 }

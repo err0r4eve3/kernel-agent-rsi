@@ -1196,6 +1196,64 @@ func computeCampaignServiceReachableCalls(rt *repoTypes, searchRelDir string) (q
 			}
 		}
 	}
+	// Expand transitive intra-module calls so converging helpers inside L1/L2 packages
+	// (e.g. internal/rsi.RunDreamGateApply calling RunGate/Apply) remains truthfully reachable.
+	modCalleeAdj := map[string]map[string]bool{}
+	for rel, mpi := range rt.pkgs {
+		if mpi == nil || mpi.info == nil || rel == searchRelDir {
+			continue
+		}
+		for _, af := range mpi.files {
+			for _, decl := range af.Decls {
+				fd, ok := decl.(*ast.FuncDecl)
+				if !ok || fd.Name == nil || fd.Body == nil || fd.Recv != nil {
+					continue
+				}
+				src := rel + "." + fd.Name.Name
+				if modCalleeAdj[src] == nil {
+					modCalleeAdj[src] = map[string]bool{}
+				}
+				ast.Inspect(fd.Body, func(n ast.Node) bool {
+					ce, ok := n.(*ast.CallExpr)
+					if !ok {
+						return true
+					}
+					var sel *ast.Ident
+					switch fn := ce.Fun.(type) {
+					case *ast.Ident:
+						sel = fn
+					case *ast.SelectorExpr:
+						sel = fn.Sel
+					}
+					if sel == nil {
+						return true
+					}
+					if obj, ok := mpi.info.Uses[sel].(*types.Func); ok && obj != nil && obj.Pkg() != nil {
+						pkgPath := obj.Pkg().Path()
+						if rt.modPath != "" && strings.HasPrefix(pkgPath, rt.modPath+"/") {
+							pkgPath = strings.TrimPrefix(pkgPath, rt.modPath+"/")
+							modCalleeAdj[src][pkgPath+"."+obj.Name()] = true
+						}
+					}
+					return true
+				})
+			}
+		}
+	}
+	var qWork []string
+	for eq := range qualified {
+		qWork = append(qWork, eq)
+	}
+	for len(qWork) > 0 {
+		cur := qWork[0]
+		qWork = qWork[1:]
+		for nxt := range modCalleeAdj[cur] {
+			if !qualified[nxt] {
+				qualified[nxt] = true
+				qWork = append(qWork, nxt)
+			}
+		}
+	}
 	return qualified, bare, allIdents
 }
 

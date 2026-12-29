@@ -43,7 +43,6 @@ var notInReuseKey = map[string]string{
 	// The field decides if there is a lookup.
 	"ResultCacheFile": "the cache itself", "DisableIdenticalBinaryShortCircuit": "it turns the cache off",
 	"Confirmation": "T2 reads it: a confirmation must be fresh, so it has no ResultCacheFile",
-	"ArchSpec":     "T2 reads it: OPEN: review 2026-12-29 #12. The physics check reads it, so a corrected profile reuses the old result",
 }
 
 func reuseKeyOf(cfg ScreenConfig) string {
@@ -58,6 +57,8 @@ func fillNonZero(v reflect.Value) bool {
 		v.SetBool(true)
 	case reflect.Int, reflect.Int64:
 		v.SetInt(v.Int() + 1)
+	case reflect.Uint64:
+		v.SetUint(v.Uint() + 1)
 	case reflect.Float64:
 		v.SetFloat(v.Float() + 1.5)
 	case reflect.String:

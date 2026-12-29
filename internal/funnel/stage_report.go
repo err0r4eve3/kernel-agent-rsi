@@ -117,7 +117,7 @@ func (s *screenRun) checkPhysics() bool {
 					failedAny = true
 				}
 			}
-			if totalBytes > 0 && (copyBw > 0 || hasDirBw) && spec.PeakGflops > 0 {
+			if spec.PeakGflops > 0 && (spec.Flops > 0 || (totalBytes > 0 && (copyBw > 0 || hasDirBw))) {
 				checkedAny = true
 				var rf verify.RooflineResult
 				var rerr error

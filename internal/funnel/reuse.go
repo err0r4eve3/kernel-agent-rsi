@@ -42,7 +42,7 @@ func (s *screenRun) reuseKey() string {
 	raw, err := json.Marshal([]any{
 		s.ctrlSHA, cfg.Cases, sigs, s.envFP, cfg.Mode, cfg.Seed, cfg.TimingMode, cfg.FlushBytes,
 		cfg.PairedProcs, cfg.PairedSamples, cfg.AdaptiveT2, cfg.PromotionRule, cfg.GuardrailPct,
-		cfg.GuardrailMaxPairs, cfg.VerdictOpts, cfg.CaseWeights, cfg.resolvedPhysicsSpecs(),
+		cfg.GuardrailMaxPairs, cfg.VerdictOpts, cfg.CaseWeights, cfg.ArchSpec, cfg.resolvedPhysicsSpecs(),
 		cfg.ObjectiveMode, cfg.ResidentT2 && cfg.T1Resident != nil,
 	})
 	if err != nil {

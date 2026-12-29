@@ -3,10 +3,34 @@ package verify
 import (
 	"cmp"
 	"fmt"
+	"path/filepath"
 	"slices"
 	"strings"
 	"unicode"
 )
+
+// IsConcreteArchTag reports whether tag identifies a real hardware architecture rather than an empty or placeholder label.
+func IsConcreteArchTag(tag string) bool {
+	t := strings.ToLower(strings.TrimSpace(tag))
+	return t != "" && t != "unknown" && t != "unknown-arch" && t != "none" && t != "generic"
+}
+
+// CanonicalTaskName normalizes a kernel source path or operator name across memory, KB, and store holdout gates.
+func CanonicalTaskName(pathOrName string) string {
+	raw := strings.TrimSpace(pathOrName)
+	if raw == "" {
+		return ""
+	}
+	base := strings.ToLower(filepath.Base(raw))
+	stem := strings.TrimSuffix(base, filepath.Ext(base))
+	switch stem {
+	case "", "baseline", "reference", "kernel", "solution", "model":
+		if dir := strings.ToLower(filepath.Base(filepath.Dir(raw))); dir != "" && dir != "." && dir != "/" {
+			return dir
+		}
+	}
+	return stem
+}
 
 // ArchClass is what a hardware name says about the target. ClassifyArch is the only place that reads
 // hardware names; compare two names with SameArch, never as strings.

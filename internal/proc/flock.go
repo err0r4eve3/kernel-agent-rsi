@@ -53,13 +53,13 @@ func WithLockWaitTracker(ctx context.Context, dst *atomic.Int64) context.Context
 	return context.WithValue(ctx, lockWaitTrackerKey{}, next)
 }
 
-func beginLockWait(ctx context.Context, start time.Time) func() {
+func beginLockWait(ctx context.Context, start time.Time) func(done bool) {
 	if ctx == nil {
-		return func() {}
+		return func(bool) {}
 	}
 	trackers, _ := ctx.Value(lockWaitTrackerKey{}).([]*lockWaitSpanTracker)
 	if len(trackers) == 0 {
-		return func() {}
+		return func(bool) {}
 	}
 	type handle struct {
 		tr *lockWaitSpanTracker
@@ -77,24 +77,38 @@ func beginLockWait(ctx context.Context, start time.Time) func() {
 		tr.mu.Unlock()
 		handles = append(handles, handle{tr: tr, id: id})
 	}
-	var once sync.Once
-	return func() {
-		once.Do(func() {
-			elapsed := time.Since(start)
-			if elapsed < 0 {
-				elapsed = 0
-			}
-			waitMs := elapsed.Milliseconds()
-			for _, h := range handles {
+	var mu sync.Mutex
+	var flushedMs int64
+	var finished bool
+	return func(done bool) {
+		mu.Lock()
+		defer mu.Unlock()
+		if finished {
+			return
+		}
+		elapsed := time.Since(start)
+		if elapsed < 0 {
+			elapsed = 0
+		}
+		curMs := elapsed.Milliseconds()
+		deltaMs := curMs - flushedMs
+		if deltaMs > 0 {
+			flushedMs = curMs
+		}
+		if done {
+			finished = true
+		}
+		for _, h := range handles {
+			if done {
 				h.tr.mu.Lock()
 				delete(h.tr.activeStarts, h.id)
 				h.tr.completedNano += elapsed.Nanoseconds()
 				h.tr.mu.Unlock()
-				if waitMs > 0 && h.tr.dst != nil {
-					h.tr.dst.Add(waitMs)
-				}
 			}
-		})
+			if deltaMs > 0 && h.tr.dst != nil {
+				h.tr.dst.Add(deltaMs)
+			}
+		}
 	}
 }
 
@@ -297,24 +311,32 @@ func LockSlot(ctx context.Context, slot string) (context.Context, func(), error)
 	if aerr != nil {
 		absDir = dir
 	}
-	endWait := beginLockWait(ctx, time.Now())
+	waitStart := time.Now()
+	endWait := beginLockWait(ctx, waitStart)
 	memKey := absDir + "::" + token
 	v, _ := processSlots.LoadOrStore(memKey, make(chan struct{}, 1))
 	ch := v.(chan struct{})
-	select {
-	case ch <- struct{}{}:
-	case <-ctx.Done():
-		endWait()
-		return ctx, nil, ctx.Err()
+waitChLoop:
+	for {
+		select {
+		case ch <- struct{}{}:
+			endWait(false)
+			break waitChLoop
+		case <-ctx.Done():
+			endWait(true)
+			return ctx, nil, ctx.Err()
+		case <-time.After(lockPoll):
+			endWait(false)
+		}
 	}
 	lockPath := filepath.Join(absDir, "gpu-"+token+".lock")
-	unlockFile, err := lockFileWithTick(ctx, lockPath, nil)
+	unlockFile, err := lockFileWithTick(ctx, lockPath, func() { endWait(false) })
 	if err != nil {
 		<-ch
-		endWait()
+		endWait(true)
 		return ctx, nil, err
 	}
-	endWait()
+	endWait(true)
 	now := time.Now()
 	_ = os.Chtimes(lockPath, now, now) // a fresh time keeps /tmp cleaners away from a lock in use
 	prev, _ := ctx.Value(heldSlotsKey{}).([]string)

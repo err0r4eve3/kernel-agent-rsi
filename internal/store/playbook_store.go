@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"sort"
@@ -52,7 +53,48 @@ type ActiveContextRequest struct {
 	MaxPitfalls           int
 	MaxBullets            int
 	MaxImportedBullets    int             // cap on cross-scope / provisional bullets when applicability context is present (default 6)
-	ExcludedExperienceIDs map[string]bool // optional ratchet-evicted experience IDs (bare or "exp:"-prefixed)
+	HoldoutTask           string          // exclude pairs, edges, and bullets originating from the same canonical task
+	ExcludedExperienceIDs map[string]bool // optional ratchet-evicted IDs (bare, "exp:", "pair:", or "pb-" prefixed)
+}
+
+func (d *DB) heldOutCampaigns(ctx context.Context, holdoutTask string) map[string]bool {
+	hold := verify.CanonicalTaskName(holdoutTask)
+	if d == nil || d.sql == nil || hold == "" {
+		return nil
+	}
+	out := make(map[string]bool)
+	rows, err := d.sql.QueryContext(ctx, `SELECT campaign_id, config_json FROM campaign_contracts`)
+	if err != nil {
+		return out
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid, cfgJSON string
+		if rows.Scan(&cid, &cfgJSON) != nil {
+			continue
+		}
+		if verify.CanonicalTaskName(cid) == hold {
+			out[cid] = true
+			continue
+		}
+		var doc struct {
+			ControlPath string `json:"control_path"`
+			TaskName    string `json:"task_name"`
+			Optimize    struct {
+				ControlPath string `json:"control_path"`
+				TaskName    string `json:"task_name"`
+			} `json:"optimize"`
+		}
+		if json.Unmarshal([]byte(cfgJSON), &doc) == nil {
+			for _, cand := range []string{doc.TaskName, doc.ControlPath, doc.Optimize.TaskName, doc.Optimize.ControlPath} {
+				if cand != "" && verify.CanonicalTaskName(cand) == hold {
+					out[cid] = true
+					break
+				}
+			}
+		}
+	}
+	return out
 }
 
 // PlaybookTransferRequest configures applicability-screened cross-campaign playbook warm-start.
@@ -349,6 +391,10 @@ func (d *DB) AssembleActiveContext(ctx context.Context, req ActiveContextRequest
 		return true
 	}
 
+	heldOut := d.heldOutCampaigns(ctx, req.HoldoutTask)
+	holdCanon := verify.CanonicalTaskName(req.HoldoutTask)
+	holdLow := strings.ToLower(holdCanon)
+
 	pairs, err := d.QuerySlowFastPairsRanked(ctx, SlowFastQuery{
 		CampaignID:         req.CampaignID,
 		BottleneckTag:      req.BottleneckTag,
@@ -357,6 +403,8 @@ func (d *DB) AssembleActiveContext(ctx context.Context, req ActiveContextRequest
 		StrictHardwareVeto: req.StrictHardwareVeto,
 		Mode:               req.RetrievalMode,
 		Limit:              req.MaxPairs,
+		HoldoutTask:        req.HoldoutTask,
+		ExcludedIDs:        req.ExcludedExperienceIDs,
 	})
 	if err != nil {
 		return out, err
@@ -386,6 +434,9 @@ func (d *DB) AssembleActiveContext(ctx context.Context, req ActiveContextRequest
 		pitfalls = pitfalls[:req.MaxPitfalls]
 	}
 	for _, e := range pitfalls {
+		if heldOut[e.CampaignID] || (e.EvidenceNodeID != "" && (req.ExcludedExperienceIDs[e.EvidenceNodeID] || req.ExcludedExperienceIDs["ep:"+e.EvidenceNodeID])) {
+			continue
+		}
 		chunk := fmt.Sprintf("[AVOID %s] strategy=%s outcome=%s class=%s delta=%+.3f\n", e.BottleneckTag, e.Strategy, e.Outcome, e.FailClass, e.SOLDelta)
 		if tryAppend(chunk) {
 			out.EdgesIncluded++
@@ -440,6 +491,12 @@ func (d *DB) AssembleActiveContext(ctx context.Context, req ActiveContextRequest
 				continue
 			}
 			seenBullet[bl.ID] = true
+			if req.ExcludedExperienceIDs[bl.ID] || heldOut[bl.LastCampaignID] {
+				continue
+			}
+			if holdLow != "" && strings.Contains(strings.ToLower(bl.Content), holdLow) {
+				continue
+			}
 			isImported := bl.Scope != localScope || strings.EqualFold(bl.Section, "provisional")
 			if !isImported {
 				if _, blocked := BulletApplicabilityScore(bl.Content, req.ArchTag, req.BottleneckTag, req.WorkloadTags); blocked {
@@ -507,10 +564,13 @@ func (d *DB) AssembleActiveContext(ctx context.Context, req ActiveContextRequest
 				if added >= 3 {
 					break
 				}
-				if req.ExcludedExperienceIDs[ex.ID] || req.ExcludedExperienceIDs["exp:"+ex.ID] {
+				if heldOut[ex.TaskID] || req.ExcludedExperienceIDs[ex.ID] || req.ExcludedExperienceIDs["exp:"+ex.ID] {
 					continue
 				}
 				body := ex.Title + " " + ex.Summary + " " + ex.Tags
+				if holdLow != "" && (strings.Contains(strings.ToLower(body), holdLow) || verify.CanonicalTaskName(ex.TaskID) == holdCanon) {
+					continue
+				}
 				if _, blocked := BulletApplicabilityScore(body, req.ArchTag, req.BottleneckTag, req.WorkloadTags); blocked {
 					continue
 				}

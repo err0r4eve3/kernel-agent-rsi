@@ -206,6 +206,21 @@ type CampaignBudget struct {
 // Spent says that no new kernel can become the best candidate, so the campaign should be finished.
 func (b CampaignBudget) Spent() bool { return b.Exhausted || b.TooLateToScore }
 
+// isGPUOrWallExhausted compares millisecond GPU and net wall usage (excluding active lock wait)
+// against locked contract limits so sub-second quotas never truncate to 0 >= 0.
+func (o *openCampaign) isGPUOrWallExhausted(ctx context.Context, activeLockWaitMs int64) bool {
+	if o == nil || o.DB == nil || (o.contract.MaxGPUMillis == nil && o.contract.MaxWallMillis == nil) {
+		return false
+	}
+	u, err := o.DB.GetCampaignUsage(ctx, o.ID)
+	if err != nil {
+		return false
+	}
+	netWallMs := max(int64(0), u.WallMillis-activeLockWaitMs)
+	return (o.contract.MaxGPUMillis != nil && u.GPUMillis >= *o.contract.MaxGPUMillis) ||
+		(o.contract.MaxWallMillis != nil && netWallMs >= *o.contract.MaxWallMillis)
+}
+
 // Progress shows whether an agent is at work. It has a limit wherever the budget has one: a free score that is
 // repeated after NOISY does not count, or a launcher would never see an idle agent.
 func (b CampaignBudget) Progress() int64 { return b.SubmissionsUsed + b.FreeAblations }
@@ -245,8 +260,7 @@ func (o *openCampaign) budget(ctx context.Context) (CampaignBudget, error) {
 }
 
 func isValidCampaignArchTag(tag string) bool {
-	t := strings.ToLower(strings.TrimSpace(tag))
-	return t != "" && t != "unknown" && t != "unknown-arch" && t != "none"
+	return verify.IsConcreteArchTag(tag)
 }
 
 func requiresGPUArch(cfg OptimizeConfig) bool {
@@ -597,6 +611,9 @@ func (s *CampaignService) ActiveScope(ctx context.Context, campaignID string) (t
 		CampaignID:        o.ID,
 		ArchSpec:          cfg.ArchSpec,
 		CaseSpecs:         cfg.EffectiveCaseSpecs(),
+		CaseWeights:       cfg.CaseWeights,
+		ObjectiveMode:     cfg.ObjectiveMode,
+		Seed:              cfg.Seed,
 		LintPolicy:        cfg.LintPolicy,
 		EvolvedRules:      rules,
 		ProtectedPatterns: cfg.ProtectedPatterns,

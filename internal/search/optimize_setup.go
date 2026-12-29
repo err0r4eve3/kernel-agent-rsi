@@ -734,6 +734,7 @@ func (r *optimizeRun) initLongHorizon(ctx context.Context) {
 		}
 		r.lh = newLongHorizonEngine(ctx, r.cfg.Store, r.campaignID, lhArchTag, r.cfg.NumIslands)
 		r.lh.waveWidth = r.cfg.WaveWidth
+		r.lh.holdoutTask = holdoutTask(r.cfg)
 		r.lh.baselineUs = r.baselineUs
 		if r.cfg.StateFile != "" {
 			r.lh.rsiDir = store.RSIDir(filepath.Dir(filepath.Dir(r.cfg.StateFile)))
@@ -759,6 +760,9 @@ func (r *optimizeRun) addIRDiagnosis() {
 	if r.cfg.IRFilePath != "" && r.cfg.Verifier != nil {
 		if irBytes, err := os.ReadFile(r.cfg.IRFilePath); err == nil {
 			if irRep, derr := r.cfg.Verifier.DiagnoseIR(string(irBytes), "auto"); derr == nil && irRep.Summary != "" {
+				if strings.Contains(r.cfg.ProfileSummary, irRep.Summary) {
+					return
+				}
 				if r.cfg.ProfileSummary != "" {
 					r.cfg.ProfileSummary += "\n"
 				}

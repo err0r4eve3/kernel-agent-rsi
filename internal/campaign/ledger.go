@@ -107,28 +107,27 @@ func StartLedger(ctx context.Context, db *store.DB, o StartOptions) (*Ledger, er
 	if err := db.CreateCampaign(ctx, store.Campaign{ID: o.ID, State: "active"}); err != nil {
 		return nil, fmt.Errorf("create campaign %q (does it already exist?): %w", o.ID, err)
 	}
-	rollback := func() {
-		_ = db.DeleteUnstartedCampaign(context.WithoutCancel(ctx), o.ID)
+	rollback := func(cause error) error {
+		if rerr := db.DeleteUnstartedCampaign(context.WithoutCancel(ctx), o.ID); rerr != nil {
+			return fmt.Errorf("%w (rollback unstarted campaign %q: %v)", cause, o.ID, rerr)
+		}
+		return cause
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
-		rollback()
-		return nil, err
+		return nil, rollback(err)
 	}
 	for p, content := range o.SnapshotFiles {
 		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-			rollback()
-			return nil, fmt.Errorf("create snapshot dir %s: %w", filepath.Dir(p), err)
+			return nil, rollback(fmt.Errorf("create snapshot dir %s: %w", filepath.Dir(p), err))
 		}
 		if err := proc.WriteFileAtomic(p, content, 0o644); err != nil {
-			rollback()
-			return nil, fmt.Errorf("write snapshot %s: %w", p, err)
+			return nil, rollback(fmt.Errorf("write snapshot %s: %w", p, err))
 		}
 	}
 	l := &Ledger{DB: db, ID: o.ID, Dir: dir}
 	sha, ext, err := l.putSource(o.BaselinePath)
 	if err != nil {
-		rollback()
-		return nil, fmt.Errorf("store baseline: %w", err)
+		return nil, rollback(fmt.Errorf("store baseline: %w", err))
 	}
 	sealed := append(slices.Clone(o.SealFiles), l.SourcePath(sha, ext))
 	rels := make([]string, 0, len(sealed))
@@ -139,13 +138,11 @@ func StartLedger(ctx context.Context, db *store.DB, o StartOptions) (*Ledger, er
 		if merr := db.PutCampaignSource(ctx, store.CampaignSource{
 			CampaignID: o.ID, SHA256: sha, Ext: ext, Role: "baseline", Content: string(b),
 		}); merr != nil {
-			rollback()
-			return nil, fmt.Errorf("mirror baseline source: %w", merr)
+			return nil, rollback(fmt.Errorf("mirror baseline source: %w", merr))
 		}
 	}
 	if _, err := db.RecordSealedManifest(ctx, o.ID, "/", rels); err != nil {
-		rollback()
-		return nil, err
+		return nil, rollback(err)
 	}
 	// The contract row makes the campaign usable, so it is written last.
 	if err := db.CreateCampaignContract(ctx, store.CampaignContract{
@@ -153,8 +150,7 @@ func StartLedger(ctx context.Context, db *store.DB, o StartOptions) (*Ledger, er
 		HarnessVersionID: o.HarnessVersionID, SurfaceHash: o.SurfaceHash, VerifierRulesSHA256: o.VerifierRulesSHA256,
 		MaxSubmissions: o.Budget.MaxSubmissions, MaxGPUMillis: millis(o.Budget.MaxGPUSeconds), MaxWallMillis: millis(o.Budget.MaxWallSeconds),
 	}); err != nil {
-		rollback()
-		return nil, err
+		return nil, rollback(err)
 	}
 	return l, nil
 }
@@ -181,20 +177,34 @@ func (l *Ledger) SourcePath(sha, ext string) string {
 
 // StoreSourceRole copies path into the content-addressed source store and mirrors its content into SQLite campaign_sources.
 func (l *Ledger) StoreSourceRole(ctx context.Context, path, role string) (sha, ext string, err error) {
-	sha, ext, err = l.putSource(path)
+	b, err := os.ReadFile(path)
 	if err != nil {
 		return "", "", err
 	}
+	return l.storeSourceBytesRole(ctx, b, filepath.Ext(path), path, role)
+}
+
+func (l *Ledger) storeSourceBytesRole(ctx context.Context, b []byte, ext, label, role string) (sha, outExt string, err error) {
+	if len(b) == 0 {
+		return "", "", fmt.Errorf("%s is empty", label)
+	}
+	sha, outExt = sourceHash(b), ext
+	dst := l.SourcePath(sha, outExt)
+	if old, rerr := os.ReadFile(dst); rerr == nil {
+		if sourceHash(old) != sha {
+			return "", "", fmt.Errorf("%w: %s", ErrTampered, dst)
+		}
+	} else if werr := proc.WriteFileAtomic(dst, b, 0o444); werr != nil {
+		return "", "", werr
+	}
 	if l.DB != nil && l.ID != "" {
-		if b, rerr := os.ReadFile(l.SourcePath(sha, ext)); rerr == nil {
-			if merr := l.DB.PutCampaignSource(ctx, store.CampaignSource{
-				CampaignID: l.ID, SHA256: sha, Ext: ext, Role: role, Content: string(b),
-			}); merr != nil {
-				return "", "", merr
-			}
+		if merr := l.DB.PutCampaignSource(ctx, store.CampaignSource{
+			CampaignID: l.ID, SHA256: sha, Ext: outExt, Role: role, Content: string(b),
+		}); merr != nil {
+			return "", "", merr
 		}
 	}
-	return sha, ext, nil
+	return sha, outExt, nil
 }
 
 // SealFiles pins additional runtime artifacts (workloads.json, candidate sources, report.json, paired.json)
@@ -279,6 +289,8 @@ func (l *Ledger) VerifySealed(ctx context.Context, sources ...store.Submission) 
 // SubmitRequest is one piece of work for the campaign.
 type SubmitRequest struct {
 	Path               string
+	SourceBytes        []byte // optional pre-read snapshot; prevents TOCTOU second read of Path
+	SourceExt          string // optional extension used when SourceBytes is supplied
 	Purpose            string
 	ParentID           string
 	ParentSHA          string
@@ -327,7 +339,16 @@ func (l *Ledger) Submit(ctx context.Context, r SubmitRequest) (s store.Submissio
 	} else if r.Purpose == PurposeAblate {
 		role = "ablate"
 	}
-	sha, ext, err := l.StoreSourceRole(ctx, r.Path, role)
+	var sha, ext string
+	if len(r.SourceBytes) > 0 {
+		outExt := r.SourceExt
+		if outExt == "" {
+			outExt = filepath.Ext(r.Path)
+		}
+		sha, ext, err = l.storeSourceBytesRole(ctx, r.SourceBytes, outExt, r.Path, role)
+	} else {
+		sha, ext, err = l.StoreSourceRole(ctx, r.Path, role)
+	}
 	if err != nil {
 		return s, false, fmt.Errorf("store candidate: %w", err)
 	}

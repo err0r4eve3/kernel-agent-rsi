@@ -32,6 +32,16 @@
         "18"
       ],
       "dirty": "uncommitted white-box proof changes in the main checkout; findings 1, 2, 8-13 are marked as touched by them"
+    },
+    {
+      "id": "2026-12-29-arch-rsi-review",
+      "date": "2026-12-29",
+      "commit": "bad4db7",
+      "findings": 10,
+      "complete": true,
+      "one_offs": [
+        "10"
+      ]
     }
   ],
   "classes": [
@@ -42,7 +52,8 @@
       "since": "2026-12-29",
       "enforcers": [
         "scripts/defect_class_check.go#scanUnwiredFields",
-        "scripts/defect_class_check.go#scanEntryParity"
+        "scripts/defect_class_check.go#scanEntryParity",
+        "scripts/defect_class_check.go#scanCanonicalBuilders"
       ],
       "occurrences": [
         {
@@ -64,7 +75,14 @@
           "finding": "2",
           "what": "no production entry sets ScreenConfig.CaseSpecs, so the T2 physics check never runs",
           "missed_by": "C6 does not cover ScreenConfig, and tests set the field themselves",
-          "status": "open"
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-29-arch-rsi-review",
+          "finding": "1",
+          "what": "RunAutotune drops CaseSpecs and ignores TuneConfig.Scheduler",
+          "missed_by": "autotune assembled ScreenConfig manually instead of calling BuildScreenConfig",
+          "status": "fixed"
         }
       ]
     },
@@ -96,7 +114,14 @@
           "finding": "16",
           "what": "campaign sweep --promote --wait returns success when Result fails",
           "missed_by": "C15 does not scan cmd/ and does not match an if err == nil without else",
-          "status": "open"
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-29-arch-rsi-review",
+          "finding": "2",
+          "what": "retro_pipeline reg.Save, maybeDream AppendRSIEvents, and AutoPromote errors were swallowed",
+          "missed_by": "error drops were masked by baseline entries or blank discards without friction logging",
+          "status": "fixed"
         }
       ]
     },
@@ -106,7 +131,8 @@
       "layer": "property-test",
       "since": "2026-12-29",
       "enforcers": [
-        "internal/funnel/reuse_key_fields_test.go#TestReuseKeyCoversEveryScreenConfigField"
+        "internal/funnel/reuse_key_fields_test.go#TestReuseKeyCoversEveryScreenConfigField",
+        "internal/search/identity_parity_test.go#TestSingleReadSnapshotAndStoreIsolation"
       ],
       "occurrences": [
         {
@@ -128,36 +154,53 @@
           "finding": "4",
           "what": "auto-promote reads the workspace file again, so score can measure another source than quick",
           "missed_by": "no check compares the two hashes",
-          "status": "open"
+          "status": "fixed"
         },
         {
           "review": "2026-12-29-chain-review",
           "finding": "5",
           "what": "an inline ablation looks up the workspace source and returns an old result",
           "missed_by": "no check compares the lookup source with the submitted source",
-          "status": "open"
+          "status": "fixed"
         },
         {
           "review": "2026-12-29-chain-review",
           "finding": "12",
           "what": "since b7fae1c, the physics check reads ArchSpec, and the T2 reuse key leaves it out",
           "missed_by": "the tests named the fields that they checked",
-          "status": "open"
+          "status": "fixed"
         },
         {
           "review": "2026-12-29-chain-review",
           "finding": "15",
           "what": "the score reserve uses only the source hash, while the ledger key also has parent, cases, and gate",
           "missed_by": "two places build the key",
-          "status": "open"
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-29-arch-rsi-review",
+          "finding": "3",
+          "what": "AssembleActiveContext and longHorizonEngine bypassed holdout and ratchet exclusions across pairs, edges, and bullets",
+          "missed_by": "no test populated all four retrieval channels together under HoldoutTask and ratchet_pool.json",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-29-arch-rsi-review",
+          "finding": "4",
+          "what": "campaign Submit read submitPath twice instead of pinning a single-read SourceBytes snapshot",
+          "missed_by": "no property test overwrote the workspace file concurrently during Submit",
+          "status": "fixed"
         }
       ]
     },
     {
       "id": "budget-accounting",
       "property": "GPU time and lock wait are charged once, before any decision that reads the budget.",
-      "layer": "manual",
-      "why_manual": "The lock-wait counter is live since 6ab5148, but the sweep still decides from stored usage before it records its own wait (gpuOrWallExhausted). Add the property test for all measuring entries with that fix.",
+      "layer": "property-test",
+      "since": "2026-12-29",
+      "enforcers": [
+        "internal/search/budget_accounting_prop_test.go#TestBudgetAccountingAcrossSubmitSweepAndProfile"
+      ],
       "occurrences": [
         {
           "review": "2026-12-27-full-review",
@@ -178,22 +221,33 @@
           "finding": "3",
           "what": "waiting for the GPU lock can use up the time limit; the evaluation path is fixed in 6ab5148, the sweep path is open",
           "missed_by": "the regression test holds the lock for less than the limit",
-          "status": "open"
+          "status": "fixed"
         },
         {
           "review": "2026-12-29-chain-review",
           "finding": "17",
           "what": "the offline ledger check leaves out sweep and lock-wait rows, and passes on no input",
           "missed_by": "the script is in scratch/ and has no gate",
-          "status": "open"
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-29-arch-rsi-review",
+          "finding": "5",
+          "what": "captureHotspotIfNeeded escaped GetCampaignUsage, ZeroGPUT0 ran baseline profiling before T0 check, and Sweep truncated sub-second GPU quotas",
+          "missed_by": "class stayed manual without a cross-entry millisecond budget property test",
+          "status": "fixed"
         }
       ]
     },
     {
       "id": "absence-as-pass",
       "property": "Missing, partial, or sampled evidence gives an unknown or failed result, never a pass.",
-      "layer": "manual",
-      "why_manual": "Whether data is complete depends on the meaning of each gate. Review must ask what each gate returns for empty and partial input.",
+      "layer": "property-test",
+      "since": "2026-12-29",
+      "enforcers": [
+        "crates/karsi-core/src/lint/selftest.rs#selftest_lint",
+        "internal/rsi/absence_gate_test.go#TestGatesRejectEmptyAndPartialEvidence"
+      ],
       "occurrences": [
         {
           "review": "2026-12-27-full-review",
@@ -228,22 +282,33 @@
           "finding": "1",
           "what": "a resident replay compares a sampled sum and misses a wrong value between samples",
           "missed_by": "the tests have no output that is wrong only on the second call",
-          "status": "open"
+          "status": "fixed"
         },
         {
           "review": "2026-12-29-chain-review",
           "finding": "9",
           "what": "since b7fae1c, a partial byte count replaces the total, and the physics bound drops from 1311 to 5 us",
           "missed_by": "no test compares the parts with the total",
-          "status": "open"
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-29-arch-rsi-review",
+          "finding": "6",
+          "what": "ML01 skipped empty episode lists, ML09 skipped empty notes dir, RL06 skipped missing layered_actions, and Roofline rejected 0-byte pure-compute",
+          "missed_by": "class stayed manual without empty-input negative tests across L0 lints and physics bounds",
+          "status": "fixed"
         }
       ]
     },
     {
       "id": "divergent-copies",
       "property": "One rule has one implementation, and all entries call it.",
-      "layer": "manual",
-      "why_manual": "Two copies of a rule rarely look alike in code. When a class member is found, merge the copies; that removes the defect by structure.",
+      "layer": "check",
+      "since": "2026-12-29",
+      "enforcers": [
+        "scripts/defect_class_check.go#scanCanonicalBuilders",
+        "internal/verify/physics_parity_test.go#TestPhysicsSpecMatchesRustAttentionRoofline"
+      ],
       "occurrences": [
         {
           "review": "2026-12-27-sibling-audit",
@@ -264,28 +329,49 @@
           "finding": "7",
           "what": "same-task holdout filters knowledge cards, but warm start still submits the old champion",
           "missed_by": "each entry has its own filter",
-          "status": "open"
+          "status": "fixed"
         },
         {
           "review": "2026-12-29-chain-review",
           "finding": "8",
           "what": "the failure receipt filters same-task episodes by MetaTask only, while recall also uses Parent",
           "missed_by": "each entry has its own filter",
-          "status": "open"
+          "status": "fixed"
         },
         {
           "review": "2026-12-29-chain-review",
           "finding": "10",
           "what": "the byte floor and the ceiling warning choose different bandwidths",
           "missed_by": "each function chooses the bandwidth itself",
-          "status": "open"
+          "status": "fixed"
         },
         {
           "review": "2026-12-29-chain-review",
           "finding": "13",
           "what": "a note excerpt shows sources that the recall filter rejects",
           "missed_by": "each entry has its own filter",
-          "status": "open"
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-29-arch-rsi-review",
+          "finding": "7",
+          "what": "Go PhysicsSpecFromAttentionWorkload truncated float bytes while Rust attention_roofline rounded them",
+          "missed_by": "no cross-language parity test compared Go CasePhysicsSpec against Rust AttentionRoofline",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-29-arch-rsi-review",
+          "finding": "8",
+          "what": "three divergent Dream->Gate->Apply paths existed and none passed empirical RatchetItems",
+          "missed_by": "class stayed manual without converging Dream orchestration into RunDreamGateApply",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-29-arch-rsi-review",
+          "finding": "9",
+          "what": "ScreenConfig, ActiveContextRequest, and ResolveVerifierRules were assembled independently across CLI, MCP, and search entries",
+          "missed_by": "no D4 canonical-builder gate blocked direct composite literals outside constructors",
+          "status": "fixed"
         }
       ]
     }

@@ -710,12 +710,8 @@ func (s *Store) WriteNote(slug, content string, cfg verify.MemoryLintConfig) (ve
 		ids = append(ids, ep.ID)
 	}
 	if len(cfg.KnownEpisodeIDs) == 0 {
-		if len(ids) == 0 {
-			// Ensure Rust memlint still flags fabricated `sources:` when the L2 store is empty.
-			cfg.KnownEpisodeIDs = []string{"__empty_store_no_episodes__"}
-		} else {
-			cfg.KnownEpisodeIDs = ids
-		}
+		cfg.KnownEpisodeIDs = ids
+		cfg.CheckKnownEpisodes = true
 	}
 	cfg.IsL0Index = false
 
@@ -849,10 +845,6 @@ func (s *Store) SyncNotes() ([]NoteAudit, error) {
 			epMap[ep.ID] = ep
 			ids = append(ids, ep.ID)
 		}
-		knownIDs := ids
-		if len(knownIDs) == 0 {
-			knownIDs = []string{"__empty_store_no_episodes__"}
-		}
 		policy, _ := s.Policy()
 		_, peers, _ := s.ListNotes()
 		for _, dn := range toCheck {
@@ -865,8 +857,9 @@ func (s *Store) SyncNotes() ([]NoteAudit, error) {
 				raw = string(b)
 			}
 			rep, lerr := s.Verifier.LintMemory(raw, verify.MemoryLintConfig{
-				KnownEpisodeIDs: knownIDs,
-				IsL0Index:       false,
+				KnownEpisodeIDs:    ids,
+				CheckKnownEpisodes: true,
+				IsL0Index:          false,
 			})
 			if lerr != nil {
 				continue

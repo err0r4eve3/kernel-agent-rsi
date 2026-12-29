@@ -125,35 +125,28 @@ func cmdScreen(args []string) error {
 	}
 	ctx, stop := interruptContext()
 	defer stop()
-	rep, err := funnel.RunScreen(funnel.ScreenConfig{
-		Ctx:               ctx,
-		ControlPath:       *ctrl,
-		CandidatePath:     *cand,
-		Cases:             cases,
-		Adapter:           ar,
-		Verifier:          c,
-		MemoryStore:       st,
-		CacheFile:         *cacheFile,
-		OutputDir:         *outDir,
-		SkipT0:            *skipT0,
-		CompileOnly:       *compileOnly,
-		Monitor:           monitor,
-		DeviceIndex:       *devIdx,
-		TimingMode:        timingMode,
-		FlushBytes:        optCfg.FlushBytes,
-		PairedProcs:       pairedProcs,
-		PairedSamples:     pairedSamples,
-		Policy:            policy,
-		ArchSpec:          arch,
-		CaseSpecs:         optCfg.EffectiveCaseSpecs(),
-		EvolvedRules:      rules,
-		Seed:              optCfg.Seed,
-		CaseWeights:       optCfg.CaseWeights,
-		PromotionRule:     *promotionRule,
-		GuardrailPct:      *guardrailPct,
-		GuardrailMaxPairs: optCfg.GuardrailMaxPairs,
-		RecordFile:        *recordFile,
-	})
+	sc := optCfg.BuildScreenConfig(ctx, *cand)
+	sc.ControlPath = *ctrl
+	sc.Cases = cases
+	sc.Adapter = ar
+	sc.Verifier = c
+	sc.MemoryStore = st
+	sc.CacheFile = *cacheFile
+	sc.OutputDir = *outDir
+	sc.SkipT0 = *skipT0
+	sc.CompileOnly = *compileOnly
+	sc.Monitor = monitor
+	sc.DeviceIndex = *devIdx
+	sc.TimingMode = timingMode
+	sc.PairedProcs = pairedProcs
+	sc.PairedSamples = pairedSamples
+	sc.Policy = policy
+	sc.ArchSpec = arch
+	sc.EvolvedRules = rules
+	sc.PromotionRule = *promotionRule
+	sc.GuardrailPct = *guardrailPct
+	sc.RecordFile = *recordFile
+	rep, err := funnel.RunScreen(sc)
 	if err != nil {
 		return err
 	}
@@ -263,27 +256,37 @@ func cmdAutotune(args []string) error {
 	}
 	sched := scheduler.New(nil, nil)
 	rep, err := search.RunAutotune(search.TuneConfig{
-		Ctx:             ctx,
-		TemplatePath:    *tmpl,
-		ControlPath:     *ctrl,
-		Cases:           cases,
-		Space:           space,
-		Adapter:         ar,
-		Verifier:        c,
-		MemoryStore:     st,
-		ArchSpec:        arch,
-		Policy:          policy,
-		EvolvedRules:    rules,
-		MultiFidelity:   *multiFidelity,
-		PromoteTopK:     2,
-		OutputDir:       *outDir,
-		SkipT0:          optCfg.SkipT0,
-		TimingMode:      optCfg.TimingMode,
-		FlushBytes:      optCfg.FlushBytes,
-		DeviceIndices:   optCfg.DeviceIndices,
-		SharedCacheRoot: sharedCache,
-		RecordFile:      recordFile,
-		Scheduler:       sched,
+		Ctx:               ctx,
+		TemplatePath:      *tmpl,
+		ControlPath:       *ctrl,
+		Cases:             cases,
+		Space:             space,
+		Adapter:           ar,
+		Verifier:          c,
+		MemoryStore:       st,
+		ArchSpec:          arch,
+		CaseSpecs:         optCfg.EffectiveCaseSpecs(),
+		Policy:            policy,
+		EvolvedRules:      rules,
+		ObjectiveMode:     optCfg.ObjectiveMode,
+		CaseWeights:       optCfg.CaseWeights,
+		Seed:              optCfg.Seed,
+		MultiFidelity:     *multiFidelity,
+		PromoteTopK:       2,
+		OutputDir:         *outDir,
+		SkipT0:            optCfg.SkipT0,
+		TimingMode:        optCfg.TimingMode,
+		FlushBytes:        optCfg.FlushBytes,
+		PairedProcs:       optCfg.PairedProcs,
+		PairedSample:      optCfg.PairedSamples,
+		Monitor:           optCfg.Monitor,
+		DeviceIndices:     optCfg.DeviceIndices,
+		SharedCacheRoot:   sharedCache,
+		RecordFile:        recordFile,
+		Scheduler:         sched,
+		PromotionRule:     optCfg.PromotionRule,
+		GuardrailPct:      optCfg.GuardrailPct,
+		GuardrailMaxPairs: optCfg.GuardrailMaxPairs,
 	})
 	if err != nil {
 		return err

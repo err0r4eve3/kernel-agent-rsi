@@ -167,29 +167,8 @@ func extractRecallResultRefs(resultText string) []string {
 }
 
 func resolveCampaignVerifierRules(root, currentDir string) (dir string, rulesPath string) {
-	var candidates []string
-	if strings.TrimSpace(currentDir) != "" && !store.IsDisabledPath(currentDir) {
-		candidates = append(candidates, strings.TrimSpace(currentDir))
-	}
-	if strings.TrimSpace(root) != "" {
-		candidates = append(candidates,
-			store.RSIDir(root),
-			filepath.Join(harness.LiveHarnessDir(root), "kb"),
-		)
-	}
-	for _, cand := range candidates {
-		rp := harness.VerifierRulesPath(cand)
-		if _, err := os.Stat(rp); err == nil {
-			if absDir, aerr := filepath.Abs(cand); aerr == nil {
-				cand = absDir
-			}
-			if absRP, aerr := filepath.Abs(rp); aerr == nil {
-				rp = absRP
-			}
-			return cand, rp
-		}
-	}
-	return currentDir, ""
+	dir, rulesPath, _, _ = harness.ResolveVerifierRules(root, currentDir)
+	return dir, rulesPath
 }
 
 func (s *CampaignService) activeHintPolicy() harness.HintPolicy {
@@ -609,7 +588,7 @@ func eligibleForGateRetest(prev store.Submission, curGateSig string, curFloorPct
 func (s *CampaignService) checkStuckBreaker(
 	ctx context.Context,
 	o *openCampaign,
-	purpose, candPath, parentID, parentSHA, parentSrc, family string,
+	purpose, candPath string, candBytes []byte, parentID, parentSHA, parentSrc, family string,
 	cases []int,
 	hasUserFriction, internalQuotaExempt bool,
 ) (*SubmissionReply, bool) {
@@ -620,18 +599,17 @@ func (s *CampaignService) checkStuckBreaker(
 	if !pol.EnableStuckBreaker {
 		return nil, false
 	}
-	srcBytes, err := os.ReadFile(candPath)
-	if err != nil || len(srcBytes) == 0 {
+	if len(candBytes) == 0 {
 		return nil, false
 	}
-	candSHA := hashContent(string(srcBytes))
-	normCases := append([]int{}, cases...)
-	slices.Sort(normCases)
-	normCases = slices.Compact(normCases)
-	cj, _ := json.Marshal(normCases)
+	candSHA := hashContent(string(candBytes))
 	gateSig := activeGateSignature(o)
 	curFloorPct := activeFloorPct(o)
-	candDedupKey := strings.Join([]string{purpose, candSHA, parentSHA, string(cj)}, "|")
+	candDedupKey, _, kerr := campaign.SubmissionDedupKey(purpose, candSHA, parentSHA, cases, "")
+	if kerr != nil {
+		return nil, false
+	}
+	candDedupKeyWithGate, _, _ := campaign.SubmissionDedupKey(purpose, candSHA, parentSHA, cases, gateSig)
 
 	subs, err := o.DB.ListSubmissions(ctx, o.ID, "")
 	if err != nil || len(subs) == 0 {
@@ -655,7 +633,7 @@ func (s *CampaignService) checkStuckBreaker(
 		if eligibleForGateRetest(prev, gateSig, curFloorPct) {
 			return nil, false
 		}
-		if !prev.Retryable && (prev.DedupKey == candDedupKey || prev.DedupKey == candDedupKey+"|gate="+gateSig) && hasUserFriction {
+		if !prev.Retryable && (prev.DedupKey == candDedupKey || prev.DedupKey == candDedupKeyWithGate) && hasUserFriction {
 			// Idempotent client retry carrying user friction report: let o.Submit deduplicate silently.
 			return nil, false
 		}
@@ -680,8 +658,8 @@ func (s *CampaignService) checkStuckBreaker(
 		}
 	} else if parentID != "" && parentID != "root" && parentSrc != "" && !hasUserFriction && candSHA != parentSHA &&
 		strings.EqualFold(filepath.Ext(candPath), ".py") &&
-		patch.HasTritonJITWithoutLoops(parentSrc) && patch.HasTritonJITWithoutLoops(string(srcBytes)) &&
-		patch.CanonicalTritonEquivHash(string(srcBytes)) == patch.CanonicalTritonEquivHash(parentSrc) {
+		patch.HasTritonJITWithoutLoops(parentSrc) && patch.HasTritonJITWithoutLoops(string(candBytes)) &&
+		patch.CanonicalTritonEquivHash(string(candBytes)) == patch.CanonicalTritonEquivHash(parentSrc) {
 		var parentSub store.Submission
 		foundParent := false
 		for i := len(nonT0) - 1; i >= 0; i-- {
@@ -852,12 +830,18 @@ func (s *CampaignService) injectBottleneckMicroCard(ctx context.Context, o *open
 	}
 
 	if o.DB != nil {
+		var evicted map[string]bool
+		if s.Root != "" {
+			evicted, _ = kb.LoadRatchetFilter(store.RSIDir(s.Root))
+		}
 		pairs, perr := o.DB.QuerySlowFastPairsRanked(ctx, store.SlowFastQuery{
 			ArchTag:            arch,
 			BottleneckTag:      sub.Family,
 			StrictHardwareVeto: arch != "",
 			Mode:               "q2",
 			Limit:              1,
+			HoldoutTask:        holdoutTask(o.spec.Optimize),
+			ExcludedIDs:        evicted,
 		})
 		if perr == nil && len(pairs) > 0 {
 			p := pairs[0]
@@ -933,9 +917,10 @@ func (s *CampaignService) runCloseEpochRSI(ctx context.Context, o *openCampaign)
 	}
 	if strings.TrimSpace(s.Root) != "" {
 		if _, err := harness.EvolveVerifierRules(settleCtx, o.DB, harness.RuleEvolutionConfig{
-			CampaignID: o.ID,
-			StateDir:   store.RSIDir(s.Root),
-			MinRepeats: 2,
+			CampaignID:   o.ID,
+			StateDir:     store.RSIDir(s.Root),
+			MinRepeats:   2,
+			EnforcerPath: store.EnforcersPath(s.Root),
 		}); err != nil {
 			failed("rsi:evolve_verifier_rules_failed", err)
 		}

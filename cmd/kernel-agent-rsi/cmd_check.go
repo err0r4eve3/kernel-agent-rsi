@@ -182,11 +182,8 @@ func cmdLint(args []string) error {
 		if hasCamp && cctx.scope.MemoryRoot != "" && !store.IsDisabledPath(cctx.scope.MemoryRoot) {
 			if st, merr := memory.Open(cctx.scope.MemoryRoot, c); merr == nil {
 				if ids, ierr := st.KnownEpisodeIDs(); ierr == nil {
-					if len(ids) == 0 {
-						cfg.KnownEpisodeIDs = []string{"__empty_store_no_episodes__"}
-					} else {
-						cfg.KnownEpisodeIDs = ids
-					}
+					cfg.KnownEpisodeIDs = ids
+					cfg.CheckKnownEpisodes = true
 				}
 				_ = st.Close()
 			}

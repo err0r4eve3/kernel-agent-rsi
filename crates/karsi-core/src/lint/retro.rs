@@ -151,8 +151,20 @@ fn lint_retro_json(content: &str, val: &Value) -> LintReport {
     // RL05: provenance anchor
     check_rl05_provenance(content, &mut diags);
 
-    // RL06: layered_actions
-    if let Some(actions) = obj.get("layered_actions").and_then(Value::as_array) {
+    // RL06: layered_actions (missing or non-array is an absence-as-pass error)
+    let Some(actions) = obj.get("layered_actions").and_then(Value::as_array) else {
+        diags.push(LintDiagnostic {
+            rule_id: "RL06".into(),
+            severity: Severity::Error,
+            line: 1,
+            message: "unlayered-or-unescalated-sedimentation: missing or non-array layered_actions"
+                .into(),
+            excerpt: String::new(),
+        });
+        check_rl07_relative_time(content, &mut diags);
+        return build_report("retro", diags);
+    };
+    {
         for (i, item) in actions.iter().enumerate() {
             let Some(a) = item.as_object() else {
                 diags.push(LintDiagnostic {

@@ -267,9 +267,6 @@ func RunGate(live *memory.Store, cfg GateConfig) (GateReceipt, error) {
 	}
 
 	// Lint & overlay every staged candidate note via Rust memlint.
-	if len(knownIDs) == 0 {
-		knownIDs = []string{"__empty_store_no_episodes__"}
-	}
 	for _, ent := range entries {
 		if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".md") {
 			continue
@@ -287,8 +284,9 @@ func RunGate(live *memory.Store, cfg GateConfig) (GateReceipt, error) {
 			continue
 		}
 		lrep, err := live.Verifier.LintMemory(string(b), verify.MemoryLintConfig{
-			KnownEpisodeIDs: knownIDs,
-			StrictSources:   cfg.StrictSources,
+			KnownEpisodeIDs:    knownIDs,
+			StrictSources:      cfg.StrictSources,
+			CheckKnownEpisodes: true,
 		})
 		if err != nil {
 			return rec, err
@@ -305,23 +303,34 @@ func RunGate(live *memory.Store, cfg GateConfig) (GateReceipt, error) {
 
 	// Enforce Ratchet non-divergence (active capacity cap C, N_min negative-contribution eviction,
 	// and Curator Dead Region judge calibration) on the candidate note pool before evaluation.
-	ratchetPool := cfg.RatchetItems
-	if len(ratchetPool) == 0 {
-		if candEntries, rerr := os.ReadDir(filepath.Join(candDir, "notes")); rerr == nil {
-			for _, ce := range candEntries {
-				if ce.IsDir() || !strings.HasSuffix(ce.Name(), ".md") {
-					continue
+	ratchetPool := slices.Clone(cfg.RatchetItems)
+	seenRatchet := make(map[string]int, len(ratchetPool))
+	for i, it := range ratchetPool {
+		seenRatchet[it.ID] = i
+	}
+	if candEntries, rerr := os.ReadDir(filepath.Join(candDir, "notes")); rerr == nil {
+		for _, ce := range candEntries {
+			if ce.IsDir() || !strings.HasSuffix(ce.Name(), ".md") {
+				continue
+			}
+			b, err := os.ReadFile(filepath.Join(candDir, "notes", ce.Name()))
+			if err != nil {
+				return rec, err
+			}
+			id := strings.TrimSuffix(ce.Name(), ".md")
+			_, staged := rec.StagedHashes[ce.Name()]
+			isFresh := staged && string(b) != liveNotes[ce.Name()]
+			if idx, ok := seenRatchet[id]; ok {
+				ratchetPool[idx].fresh = ratchetPool[idx].fresh || isFresh
+				if ratchetPool[idx].LastUpdated == "" {
+					ratchetPool[idx].LastUpdated = verifiedDate(string(b))
 				}
-				// No per-note trials are recorded anywhere, so only recency can order notes.
-				b, err := os.ReadFile(filepath.Join(candDir, "notes", ce.Name()))
-				if err != nil {
-					return rec, err
-				}
-				_, staged := rec.StagedHashes[ce.Name()]
+			} else {
+				seenRatchet[id] = len(ratchetPool)
 				ratchetPool = append(ratchetPool, RatchetItem{
-					ID:          strings.TrimSuffix(ce.Name(), ".md"),
+					ID:          id,
 					LastUpdated: verifiedDate(string(b)),
-					fresh:       staged && string(b) != liveNotes[ce.Name()],
+					fresh:       isFresh,
 				})
 			}
 		}

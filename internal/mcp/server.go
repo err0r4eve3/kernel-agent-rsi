@@ -17,6 +17,7 @@ import (
 	"syscall"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/harness"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/tools"
@@ -170,6 +171,10 @@ func (s *Server) scope(campaignID string) (tools.CampaignScope, error) {
 	}
 	sc, err := p.ActiveScope(context.Background(), campaignID)
 	if errors.Is(err, tools.ErrNoCampaign) {
+		root := store.DefaultRoot()
+		if _, _, rules, rerr := harness.ResolveVerifierRules(root, ""); rerr == nil && len(rules) > 0 {
+			return tools.CampaignScope{EvolvedRules: rules}, nil
+		}
 		return tools.CampaignScope{}, nil
 	}
 	return sc, err

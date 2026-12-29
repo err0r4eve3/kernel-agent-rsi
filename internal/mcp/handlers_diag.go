@@ -52,11 +52,8 @@ func (s *Server) toolLint(argsRaw json.RawMessage) map[string]any {
 			if err != nil {
 				return wrapToolResult(map[string]any{"error": err.Error()}, true)
 			}
-			if len(ids) == 0 {
-				cfg.KnownEpisodeIDs = []string{"__empty_store_no_episodes__"}
-			} else {
-				cfg.KnownEpisodeIDs = ids
-			}
+			cfg.CheckKnownEpisodes = true
+			cfg.KnownEpisodeIDs = ids
 		}
 		rep, err = s.Verifier.LintMemory(args.Content, cfg)
 	case "ledger":

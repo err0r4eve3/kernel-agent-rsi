@@ -116,27 +116,27 @@ func (s *Server) toolScreen(argsRaw json.RawMessage) map[string]any {
 		return wrapToolResult(map[string]any{"error": merr.Error()}, true)
 	}
 	defer closeMem()
-	rep, err := funnel.RunScreen(funnel.ScreenConfig{
-		ArchSpec:        sc.ArchSpec,
-		CaseSpecs:       sc.CaseSpecs,
-		Policy:          sc.LintPolicy,
-		EvolvedRules:    sc.EvolvedRules,
-		ControlPath:     args.ControlPath,
-		CandidatePath:   args.CandidatePath,
-		Cases:           args.Cases,
-		CacheFile:       args.CacheFile,
-		CompileOnly:     args.CompileOnly,
-		Monitor:         args.Monitor,
-		TimingMode:      args.TimingMode,
-		FlushBytes:      args.FlushBytes,
-		Family:          args.Family,
-		OracleVersion:   args.OracleVersion,
-		Adapter:         s.Adapter,
-		Verifier:        s.Verifier,
-		MemoryStore:     mem,
-		EarlyStopLambda: &lam,
-		VerdictOpts:     verify.VerdictOptions{AllowIdenticalCases: allowIdent},
-	})
+	cfg := funnel.NewScreenConfig(context.Background(), args.ControlPath, args.CandidatePath, args.Cases)
+	cfg.ArchSpec = sc.ArchSpec
+	cfg.CaseSpecs = sc.CaseSpecs
+	cfg.CaseWeights = sc.CaseWeights
+	cfg.ObjectiveMode = sc.ObjectiveMode
+	cfg.Seed = sc.Seed
+	cfg.Policy = sc.LintPolicy
+	cfg.EvolvedRules = sc.EvolvedRules
+	cfg.CacheFile = args.CacheFile
+	cfg.CompileOnly = args.CompileOnly
+	cfg.Monitor = args.Monitor
+	cfg.TimingMode = args.TimingMode
+	cfg.FlushBytes = args.FlushBytes
+	cfg.Family = args.Family
+	cfg.OracleVersion = args.OracleVersion
+	cfg.Adapter = s.Adapter
+	cfg.Verifier = s.Verifier
+	cfg.MemoryStore = mem
+	cfg.EarlyStopLambda = &lam
+	cfg.VerdictOpts = verify.VerdictOptions{AllowIdenticalCases: allowIdent}
+	rep, err := funnel.RunScreen(cfg)
 	if err != nil {
 		return wrapToolResult(map[string]any{"error": err.Error()}, true)
 	}

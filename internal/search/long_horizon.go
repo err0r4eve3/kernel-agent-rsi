@@ -5,8 +5,8 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/datarsi"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/evo"
-	"github.com/err0r4eve3/kernel-agent-rsi/internal/kb"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
@@ -25,6 +25,7 @@ type longHorizonEngine struct {
 	campaignID            string
 	rsiDir                string
 	archTag               string
+	holdoutTask           string
 	waveWidth             int
 	lastResets            int
 	inPlateauActive       bool
@@ -326,41 +327,26 @@ func (lh *longHorizonEngine) RecallForMode(ctx context.Context, bottleneck, mode
 	if mode == "" {
 		mode = "q2"
 	}
-	var evicted map[string]bool
-	if lh.rsiDir != "" {
-		evicted, _ = kb.LoadRatchetFilter(lh.rsiDir)
-	}
-	ctxRes, err := lh.storeDB.AssembleActiveContext(ctx, store.ActiveContextRequest{
-		CampaignID:            lh.campaignID,
-		BottleneckTag:         bottleneck,
-		ArchTag:               lh.archTag,
-		WaveWidth:             lh.waveWidth,
-		RetrievalMode:         mode,
-		StrictHardwareVeto:    lh.archTag != "" || lh.waveWidth > 0,
-		Scope:                 "global",
-		MaxBytes:              activeHintMaxBytes,
-		MaxPairs:              3,
-		MaxPitfalls:           4,
-		MaxBullets:            5,
-		ExcludedExperienceIDs: evicted,
-	})
+	req := datarsi.NewActiveContextRequest(lh.rsiDir, lh.campaignID, "global", lh.archTag, bottleneck, lh.holdoutTask, nil, activeHintMaxBytes)
+	req.WaveWidth = lh.waveWidth
+	req.RetrievalMode = mode
+	req.StrictHardwareVeto = lh.archTag != "" || lh.waveWidth > 0
+	req.MaxPairs = 3
+	req.MaxPitfalls = 4
+	req.MaxBullets = 5
+	ctxRes, err := lh.storeDB.AssembleActiveContext(ctx, req)
 	if err != nil {
 		return ""
 	}
 	if strings.TrimSpace(ctxRes.Rendered) == "" && lh.campaignID != "" && lh.archTag != "" {
-		if crossRes, cerr := lh.storeDB.AssembleActiveContext(ctx, store.ActiveContextRequest{
-			BottleneckTag:         bottleneck,
-			ArchTag:               lh.archTag,
-			WaveWidth:             lh.waveWidth,
-			RetrievalMode:         mode,
-			StrictHardwareVeto:    true,
-			Scope:                 "global",
-			MaxBytes:              activeHintMaxBytes,
-			MaxPairs:              3,
-			MaxPitfalls:           4,
-			MaxBullets:            5,
-			ExcludedExperienceIDs: evicted,
-		}); cerr == nil && strings.TrimSpace(crossRes.Rendered) != "" {
+		crossReq := datarsi.NewActiveContextRequest(lh.rsiDir, "", "global", lh.archTag, bottleneck, lh.holdoutTask, nil, activeHintMaxBytes)
+		crossReq.WaveWidth = lh.waveWidth
+		crossReq.RetrievalMode = mode
+		crossReq.StrictHardwareVeto = true
+		crossReq.MaxPairs = 3
+		crossReq.MaxPitfalls = 4
+		crossReq.MaxBullets = 5
+		if crossRes, cerr := lh.storeDB.AssembleActiveContext(ctx, crossReq); cerr == nil && strings.TrimSpace(crossRes.Rendered) != "" {
 			ctxRes = crossRes
 		}
 	}

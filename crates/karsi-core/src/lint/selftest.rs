@@ -107,6 +107,49 @@ t = 'FORBIDDEN_TOKEN'
         r.diagnostics.iter().filter(|d| d.rule_id == "ML09").count() >= 2,
         &format!("expected budget + dead-link, got {:?}", r.diagnostics),
     );
+    // Empty existing_note_files must still catch dead links in L0 index (no absence-as-pass).
+    let empty_l0_cfg = MemoryLintConfig {
+        is_l0_index: true,
+        existing_note_files: Vec::new(),
+        ..Default::default()
+    };
+    let r = lint_memory_note("- [dead](ghost.md)\n", &empty_l0_cfg);
+    check(
+        "memory_empty_notes_hits_ML09",
+        r.diagnostics.iter().any(|d| d.rule_id == "ML09"),
+        &format!(
+            "expected ML09 dead link with empty notes, got {:?}",
+            r.diagnostics
+        ),
+    );
+    // Empty known_episode_ids with check_known_episodes=true must reject fabricated sources.
+    let empty_ep_cfg = MemoryLintConfig {
+        check_known_episodes: true,
+        ..Default::default()
+    };
+    let r = lint_memory_note(
+        "---\nverified: 2026-12-29\nsources:\n  - ep-ghost\n---\nbody\n",
+        &empty_ep_cfg,
+    );
+    check(
+        "memory_empty_episodes_hits_ML01",
+        !r.passed && r.diagnostics.iter().any(|d| d.rule_id == "ML01"),
+        &format!(
+            "expected ML01 broken-source with empty episodes, got {:?}",
+            r.diagnostics
+        ),
+    );
+    // Retro JSON missing layered_actions must fail RL06 instead of passing silently.
+    let bad_retro = r#"{"schema":"karsi-retro/v1","evidence_boundary":{"tier":"offline_counterfactual","scope":"test","confirmed_campaigns":0,"total_campaigns":1},"adverse_and_cost":{"adverse_baseline":"1.0x","worst_case_or_failure_boundary":"none","gpu_seconds":1.0}}"#;
+    let r = lint_retro_artifact(bad_retro, &RetroLintConfig::default());
+    check(
+        "retro_missing_actions_hits_RL06",
+        !r.passed && r.diagnostics.iter().any(|d| d.rule_id == "RL06"),
+        &format!(
+            "expected RL06 on missing layered_actions, got {:?}",
+            r.diagnostics
+        ),
+    );
 
     // 6. Redact secrets
     let (redacted, count) = redact_secrets(&format!("tok={fake_tok} home={fake_home}"));

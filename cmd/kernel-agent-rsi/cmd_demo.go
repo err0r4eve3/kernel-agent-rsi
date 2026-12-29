@@ -133,24 +133,20 @@ func demoFunnel(c *verify.Client, store *memory.Store, tmp string) error {
 	lam := 0.5
 	ctx, stop := interruptContext()
 	defer stop()
-	srep, err := funnel.RunScreen(funnel.ScreenConfig{
-		Ctx:             ctx,
-		ControlPath:     ctrlFile,
-		CandidatePath:   fastFile,
-		Cases:           []int{1, 2, 3},
-		Adapter:         ar,
-		Verifier:        c,
-		MemoryStore:     store,
-		EpisodeID:       "ep-demo-funnel",
-		CacheFile:       filepath.Join(tmp, "cache.json"),
-		OutputDir:       filepath.Join(tmp, "funnel-out"),
-		SkipT0:          true,
-		EarlyStopLambda: &lam,
-		ScreenSamples:   4,
-		PairedProcs:     4,
-		PairedSamples:   6,
-		FlushBytes:      1024 * 1024,
-	})
+	cfg := funnel.NewScreenConfig(ctx, ctrlFile, fastFile, []int{1, 2, 3})
+	cfg.Adapter = ar
+	cfg.Verifier = c
+	cfg.MemoryStore = store
+	cfg.EpisodeID = "ep-demo-funnel"
+	cfg.CacheFile = filepath.Join(tmp, "cache.json")
+	cfg.OutputDir = filepath.Join(tmp, "funnel-out")
+	cfg.SkipT0 = true
+	cfg.EarlyStopLambda = &lam
+	cfg.ScreenSamples = 4
+	cfg.PairedProcs = 4
+	cfg.PairedSamples = 6
+	cfg.FlushBytes = 1024 * 1024
+	srep, err := funnel.RunScreen(cfg)
 	if err != nil {
 		return err
 	}

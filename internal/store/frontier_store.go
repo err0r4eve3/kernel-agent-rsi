@@ -39,7 +39,7 @@ type SlowFastPair struct {
 	CreatedAt         string
 }
 
-// SlowFastQuery configures ranked retrieval with hardware/wave-width veto and Q1/Q2 mode.
+// SlowFastQuery configures ranked retrieval with hardware/wave-width veto, holdout/ratchet isolation, and Q1/Q2 mode.
 type SlowFastQuery struct {
 	CampaignID         string
 	BottleneckTag      string
@@ -48,6 +48,8 @@ type SlowFastQuery struct {
 	StrictHardwareVeto bool
 	Mode               string // "q1" (compile/fix feasibility) | "q2" (latency gain, default)
 	Limit              int
+	HoldoutTask        string          // exclude pairs from campaigns optimizing the same canonical task
+	ExcludedIDs        map[string]bool // optional ratchet-evicted IDs ("pair:<id>" or bare "<id>")
 }
 
 // ExperienceEdge records one (bottleneck -> strategy -> outcome) edge
@@ -180,6 +182,7 @@ func (d *DB) QuerySlowFastPairsRanked(ctx context.Context, qReq SlowFastQuery) (
 	             q1_feasibility, q2_latency_gain, consecutive_fails, active, created_at
 	      FROM slow_fast_pairs WHERE ` + strings.Join(conds, " AND ") + ` ORDER BY ` + orderBy
 
+	heldOut := d.heldOutCampaigns(ctx, qReq.HoldoutTask)
 	rows, err := d.sql.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
@@ -203,12 +206,23 @@ func (d *DB) QuerySlowFastPairsRanked(ctx context.Context, qReq SlowFastQuery) (
 		if !hardwareMatches(p, qReq) {
 			continue
 		}
+		if heldOut[p.CampaignID] || isPairExcluded(p.ID, qReq.ExcludedIDs) {
+			continue
+		}
 		p.Verified = ver != 0
 		p.MonotoneAllShapes = mono != 0
 		p.Active = act != 0
 		out = append(out, p)
 	}
 	return out, rows.Err()
+}
+
+func isPairExcluded(id int64, excluded map[string]bool) bool {
+	if len(excluded) == 0 {
+		return false
+	}
+	idStr := fmt.Sprintf("%d", id)
+	return excluded["pair:"+idStr] || excluded[idStr]
 }
 
 // hardwareMatches applies the arch and wave-width veto. Without the strict veto, a row that does not name

@@ -86,6 +86,7 @@ type TuneConfig struct {
 	Store           *store.DB
 	StudyID         string
 	ArchSpec        *verify.ArchSpec
+	CaseSpecs       map[int]verify.CasePhysicsSpec
 	EvolvedRules    []harness.VerifierRule
 	ObjectiveMode   string
 	MultiFidelity   bool
@@ -220,8 +221,23 @@ func (t *tuner) eval(idx int, params map[string]string, t1Only bool, devIdx int)
 		return TuneTrial{}, err
 	}
 	var srep funnel.ScreenReport
+	sc := t.screenConfig(idx, candPath, t1Only, devIdx)
 	err := retryInfra(t.cfg.Ctx, func() (err error) {
-		srep, err = funnel.RunScreen(t.screenConfig(idx, candPath, t1Only, devIdx))
+		if t.cfg.Scheduler == nil {
+			srep, err = funnel.RunScreen(sc)
+			return err
+		}
+		_, err = t.cfg.Scheduler.Submit(t.cfg.Ctx, scheduler.WorkItem{
+			ID:   fmt.Sprintf("%s-tune-%03d", nonEmpty(t.cfg.StudyID, "autotune"), idx),
+			Kind: scheduler.ResourceGPU,
+			Slot: fmt.Sprintf("slot-%d", devIdx),
+			Execute: func(sctx context.Context) error {
+				sc.Ctx = sctx
+				var ferr error
+				srep, ferr = funnel.RunScreen(sc)
+				return ferr
+			},
+		})
 		return err
 	})
 	if err != nil {
@@ -258,42 +274,40 @@ func (t *tuner) eval(idx int, params map[string]string, t1Only bool, devIdx int)
 
 func (t *tuner) screenConfig(idx int, candPath string, t1Only bool, devIdx int) funnel.ScreenConfig {
 	lam := 0.5
-	sc := funnel.ScreenConfig{
-		Ctx:             t.cfg.Ctx,
-		ControlPath:     t.cfg.ControlPath,
-		CandidatePath:   candPath,
-		Cases:           t.cfg.Cases,
-		Adapter:         t.cfg.Adapter,
-		T1Resident:      t.cfg.T1Resident,
-		Verifier:        t.cfg.Verifier,
-		MemoryStore:     t.cfg.MemoryStore,
-		Parent:          t.cfg.EpisodeParent,
-		ArchSpec:        t.cfg.ArchSpec,
-		EvolvedRules:    t.cfg.EvolvedRules,
-		ObjectiveMode:   t.cfg.ObjectiveMode,
-		Family:          memory.FamilySweep,
-		CacheFile:       t.cacheFile,
-		OutputDir:       filepath.Join(t.outDir, fmt.Sprintf("out_%03d", idx)),
-		SharedCacheRoot: t.cfg.SharedCacheRoot,
-		Policy:          t.cfg.Policy,
-		CaseWeights:     t.cfg.CaseWeights,
-		Seed:            t.cfg.Seed,
-		SkipT0:          t.cfg.SkipT0,
-		T1Only:          t1Only,
-		TimingMode:      t.cfg.TimingMode,
-		FlushBytes:      t.cfg.FlushBytes,
-		PairedProcs:     t.cfg.PairedProcs,
-		PairedSamples:   t.cfg.PairedSample,
-		Monitor:         t.cfg.Monitor,
-		DeviceIndex:     devIdx,
-		EarlyStopLambda: &lam,
-
-		RecordFile:        t.cfg.RecordFile,
-		ResultCacheFile:   t.cfg.ResultCacheFile,
+	sc := OptimizeConfig{
+		ControlPath:       t.cfg.ControlPath,
+		Cases:             t.cfg.Cases,
+		Adapter:           t.cfg.Adapter,
+		T1Resident:        t.cfg.T1Resident,
+		Verifier:          t.cfg.Verifier,
+		MemoryStore:       t.cfg.MemoryStore,
+		ArchSpec:          t.cfg.ArchSpec,
+		CaseSpecs:         t.cfg.CaseSpecs,
+		ObjectiveMode:     t.cfg.ObjectiveMode,
+		LintPolicy:        t.cfg.Policy,
+		CaseWeights:       t.cfg.CaseWeights,
+		Seed:              t.cfg.Seed,
+		SkipT0:            t.cfg.SkipT0,
+		TimingMode:        t.cfg.TimingMode,
+		FlushBytes:        t.cfg.FlushBytes,
+		PairedProcs:       t.cfg.PairedProcs,
+		PairedSamples:     t.cfg.PairedSample,
+		Monitor:           t.cfg.Monitor,
 		PromotionRule:     t.cfg.PromotionRule,
 		GuardrailPct:      t.cfg.GuardrailPct,
 		GuardrailMaxPairs: t.cfg.GuardrailMaxPairs,
-	}
+	}.BuildScreenConfig(t.cfg.Ctx, candPath)
+	sc.Parent = t.cfg.EpisodeParent
+	sc.EvolvedRules = t.cfg.EvolvedRules
+	sc.Family = memory.FamilySweep
+	sc.CacheFile = t.cacheFile
+	sc.OutputDir = filepath.Join(t.outDir, fmt.Sprintf("out_%03d", idx))
+	sc.SharedCacheRoot = t.cfg.SharedCacheRoot
+	sc.T1Only = t1Only
+	sc.DeviceIndex = devIdx
+	sc.EarlyStopLambda = &lam
+	sc.RecordFile = t.cfg.RecordFile
+	sc.ResultCacheFile = t.cfg.ResultCacheFile
 	if t1Only {
 		sc.MemoryStore = nil
 	}

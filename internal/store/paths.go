@@ -70,6 +70,11 @@ func RSIDir(root string) string {
 	return filepath.Join(ResolveRoot(root), "rsi")
 }
 
+// EnforcersPath returns the canonical enforcer registry JSON path under <root>/rsi.
+func EnforcersPath(root string) string {
+	return filepath.Join(RSIDir(root), "enforcers.json")
+}
+
 // IsDisabledPath reports whether a configured directory is one of the words that switch it off.
 // An empty value is not disabled: it means the default directory.
 func IsDisabledPath(p string) bool {

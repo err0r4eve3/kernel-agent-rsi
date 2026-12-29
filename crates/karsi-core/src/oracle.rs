@@ -84,8 +84,10 @@ pub fn directional_byte_floor_check(
         threshold_us,
         ratio_to_floor: if floor_us > 0.0 {
             measured_us / floor_us
+        } else if measured_us <= 0.0 {
+            1.0
         } else {
-            f64::INFINITY
+            0.0
         },
         suspicious,
     })
@@ -148,9 +150,9 @@ pub fn directional_roofline_check(
         || !write_bytes.is_finite()
         || write_bytes < 0.0
         || !bytes.is_finite()
-        || bytes <= 0.0
+        || (bytes <= 0.0 && flops <= 0.0)
     {
-        return Err("flops must be >= 0 and total bytes must be > 0".into());
+        return Err("flops must be > 0 or total bytes must be > 0".into());
     }
     if !peak_gflops.is_finite() || peak_gflops <= 0.0 {
         return Err("peak_gflops must be positive".into());
@@ -164,9 +166,11 @@ pub fn directional_roofline_check(
     if !launch_us.is_finite() || launch_us < 0.0 {
         return Err("launch_us must be finite and >= 0".into());
     }
-    let arithmetic_intensity = flops / bytes;
+    let arithmetic_intensity = if bytes > 0.0 { flops / bytes } else { 0.0 };
     let compute_us = flops / (peak_gflops * 1e3);
-    let memory_us = if write_bytes == 0.0 {
+    let memory_us = if read_bytes == 0.0 && write_bytes == 0.0 {
+        0.0
+    } else if write_bytes == 0.0 {
         read_bytes / (read_bandwidth_gbps * 1e3)
     } else if read_bytes == 0.0 {
         write_bytes / (write_bandwidth_gbps * 1e3)
@@ -205,15 +209,19 @@ pub fn roofline_check(
     bandwidth_gbps: f64,
     launch_us: f64,
 ) -> Result<RooflineResult, String> {
-    if !flops.is_finite() || flops < 0.0 || !bytes.is_finite() || bytes <= 0.0 {
-        return Err("flops must be >= 0 and bytes must be > 0".into());
-    }
-    if !peak_gflops.is_finite()
-        || peak_gflops <= 0.0
-        || !bandwidth_gbps.is_finite()
-        || bandwidth_gbps <= 0.0
+    if !flops.is_finite()
+        || flops < 0.0
+        || !bytes.is_finite()
+        || bytes < 0.0
+        || (bytes <= 0.0 && flops <= 0.0)
     {
-        return Err("peak_gflops and bandwidth_gbps must be positive".into());
+        return Err("flops must be > 0 or bytes must be > 0".into());
+    }
+    if !peak_gflops.is_finite() || peak_gflops <= 0.0 {
+        return Err("peak_gflops must be positive".into());
+    }
+    if bytes > 0.0 && (!bandwidth_gbps.is_finite() || bandwidth_gbps <= 0.0) {
+        return Err("bandwidth_gbps must be positive when bytes > 0".into());
     }
     directional_roofline_check(
         measured_us,

@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
@@ -59,6 +60,7 @@ type SubmissionReply struct {
 	FusedAppliedFrom string               `json:"fused_applied_from,omitempty"` // "workspace" or "parent" when inline edits applied
 	PatchEconomy     string               `json:"patch_economy,omitempty"`      // compact warning when inline edits echoed excessive unchanged lines
 	AutoPromotedFrom string               `json:"auto_promoted_from,omitempty"` // quick submission ID that auto-promoted to free score
+	AutoPromoteError string               `json:"auto_promote_error,omitempty"` // explicit reason when auto_promote=true failed instead of silently dropping
 	HotspotProfile   string               `json:"hotspot_profile,omitempty"`    // captured profiler hotspot & lowered-IR diagnosis
 	StuckBroken      bool                 `json:"stuck_broken,omitempty"`       // true: duplicate/ABAB loop intercepted at zero quota
 	EscapeParentID   string               `json:"escape_parent_id,omitempty"`   // recommended parent when StuckBreaker triggers
@@ -638,11 +640,12 @@ func mixedEffectNextStep(s store.Submission) string {
 }
 
 type submitInternalOpts struct {
-	quotaExempt        bool
-	exemptReason       string
-	constituentParents []store.ConstituentParent
-	workspacePath      string
-	expectedSourceSHA  string
+	quotaExempt           bool
+	exemptReason          string
+	constituentParents    []store.ConstituentParent
+	workspacePath         string
+	skipWorkspaceRegister bool
+	expectedSourceSHA     string
 }
 
 // Submit queues one source file from an external caller (never quota-exempt).
@@ -763,34 +766,39 @@ func (s *CampaignService) submitWithOpts(ctx context.Context, a tools.CampaignSu
 		}
 	}
 	hasUserFriction := strings.TrimSpace(a.Friction) != ""
+	candBytes, rerr := os.ReadFile(submitPath)
+	if rerr != nil {
+		return nil, fmt.Errorf("read candidate source %s: %w", submitPath, rerr)
+	}
+	candSHA := hashContent(string(candBytes))
 	wantsProfile := a.Profile || len(a.ProfileCases) > 0 || strings.TrimSpace(a.ProfilerBackend) != ""
-	if wantsProfile && !a.AutoPromote && !internalQuotaExempt {
-		if candBytes, rerr := os.ReadFile(submitPath); rerr == nil && len(candBytes) > 0 {
-			candSHA := hashContent(string(candBytes))
-			if subs, serr := o.DB.ListSubmissions(ctx, o.ID, store.SubmissionDone); serr == nil {
-				for idx := len(subs) - 1; idx >= 0; idx-- {
-					prev := subs[idx]
-					if prev.SourceSHA256 != candSHA || prev.Purpose != a.Purpose || prev.ParentID != parentID ||
-						!sameRequestedCases(prev.CasesJSON, a.Cases) || !submissionPassedCorrectness(prev) {
-						continue
-					}
-					alreadyProfiled := submissionProfileWithDir(o.Dir, prev) != "" &&
-						!strings.HasPrefix(submissionProfileWithDir(o.Dir, prev), "not available:")
-					if !alreadyProfiled || len(a.ProfileCases) > 0 || strings.TrimSpace(a.ProfilerBackend) != "" {
-						created := false
-						out, err := o.reply(ctx, prev)
-						out.Created = &created
-						out.FusedEdits = fusedCount
-						s.captureHotspotIfNeeded(ctx, o, prev, true, a.ProfileCases, a.ProfilerBackend, &out)
-						s.finalizeSubmissionReply(ctx, o, prev, submitPath, &out)
-						return out, err
-					}
-					break
+	if wantsProfile && !a.AutoPromote && !internalQuotaExempt && len(candBytes) > 0 {
+		if subs, serr := o.DB.ListSubmissions(ctx, o.ID, store.SubmissionDone); serr == nil {
+			for idx := len(subs) - 1; idx >= 0; idx-- {
+				prev := subs[idx]
+				if prev.SourceSHA256 != candSHA || prev.Purpose != a.Purpose || prev.ParentID != parentID ||
+					!sameRequestedCases(prev.CasesJSON, a.Cases) || !submissionPassedCorrectness(prev) {
+					continue
 				}
+				alreadyProfiled := submissionProfileWithDir(o.Dir, prev) != "" &&
+					!strings.HasPrefix(submissionProfileWithDir(o.Dir, prev), "not available:")
+				if !alreadyProfiled || len(a.ProfileCases) > 0 || strings.TrimSpace(a.ProfilerBackend) != "" {
+					created := false
+					out, err := o.reply(ctx, prev)
+					out.Created = &created
+					out.FusedEdits = fusedCount
+					s.captureHotspotIfNeeded(ctx, o, prev, true, a.ProfileCases, a.ProfilerBackend, &out)
+					s.finalizeSubmissionReply(ctx, o, prev, submitPath, &out)
+					return out, err
+				}
+				break
 			}
 		}
 	}
-	if stuckRep, blocked := s.checkStuckBreaker(ctx, o, a.Purpose, submitPath, parentID, parentSHA, string(parentSrc), a.Family, a.Cases, hasUserFriction, internalQuotaExempt); blocked {
+	if iopts.expectedSourceSHA != "" && candSHA != iopts.expectedSourceSHA {
+		return nil, fmt.Errorf("auto-promote source SHA mismatch: got %s, want %s", candSHA, iopts.expectedSourceSHA)
+	}
+	if stuckRep, blocked := s.checkStuckBreaker(ctx, o, a.Purpose, submitPath, candBytes, parentID, parentSHA, string(parentSrc), a.Family, a.Cases, hasUserFriction, internalQuotaExempt); blocked {
 		if strings.TrimSpace(a.Friction) != "" {
 			_, _, _ = o.DB.RecordFriction(ctx, agentFriction(o.ID, tools.CampaignFrictionArgs{
 				Kind: "other", Text: a.Friction, Submission: stuckRep.ID, Evidence: "reported with campaign_submit of " + filepath.Base(submitPath),
@@ -798,13 +806,6 @@ func (s *CampaignService) submitWithOpts(ctx context.Context, a tools.CampaignSu
 		}
 		recordAndCollectTeamDelta(o.Dir, s.WorkerID, submitPath, store.Submission{}, s.activeHintPolicy(), stuckRep)
 		return *stuckRep, nil
-	}
-	var candSHA string
-	if candBytes, rerr := os.ReadFile(submitPath); rerr == nil {
-		candSHA = hashContent(string(candBytes))
-	}
-	if iopts.expectedSourceSHA != "" && candSHA != iopts.expectedSourceSHA {
-		return nil, fmt.Errorf("auto-promote source SHA mismatch: got %s, want %s", candSHA, iopts.expectedSourceSHA)
 	}
 	contextRefs, cerr := contextRefsForSubmission(ctx, o.Dir, s.WorkerID, candSHA, a.EvidenceRefs)
 	if cerr != nil {
@@ -857,7 +858,7 @@ func (s *CampaignService) submitWithOpts(ctx context.Context, a tools.CampaignSu
 		}
 	}
 	sub, created, err := o.Submit(ctx, campaign.SubmitRequest{
-		Path: submitPath, Purpose: a.Purpose, ParentID: parentID, ParentSHA: parentSHA,
+		Path: submitPath, SourceBytes: candBytes, SourceExt: filepath.Ext(submitPath), Purpose: a.Purpose, ParentID: parentID, ParentSHA: parentSHA,
 		Family: a.Family, Hypothesis: a.Hypothesis, EvidenceRefs: appendRefs(nil, a.EvidenceRefs...),
 		ConstituentParents: iopts.constituentParents, InjectedContext: contextRefs,
 		Cases: a.Cases, QuotaExempt: internalQuotaExempt, ExemptReason: iopts.exemptReason, GateSignature: gateSig,
@@ -874,7 +875,7 @@ func (s *CampaignService) submitWithOpts(ctx context.Context, a tools.CampaignSu
 		return nil, err
 	}
 	wsPath := cmp.Or(iopts.workspacePath, a.Path)
-	if a.Purpose != campaign.PurposeAblate || created {
+	if (a.Purpose != campaign.PurposeAblate || created) && !iopts.skipWorkspaceRegister {
 		registerSubmissionIntent(o.Dir, s.WorkerID, wsPath, sub, created)
 	}
 	if !sub.Terminal() {
@@ -895,6 +896,7 @@ func (s *CampaignService) submitWithOpts(ctx context.Context, a tools.CampaignSu
 			}
 		}
 	}
+	var autoPromoteErr string
 	if a.AutoPromote && a.Purpose == campaign.PurposeQuick && sub.State == store.SubmissionDone && quickEligibleForAutoPromote(sub) {
 		// Persist tentative quick attribution BEFORE promoting so asynchronous/timed-out score runs never drop it.
 		s.settleSubmissionAttribution(ctx, o, sub)
@@ -910,26 +912,37 @@ func (s *CampaignService) submitWithOpts(ctx context.Context, a tools.CampaignSu
 			maxSec := int(s.wait(nil) / time.Second)
 			scoreArgs.WaitSeconds = &maxSec
 		}
-		if promoted, perr := s.submitWithOpts(ctx, scoreArgs, submitInternalOpts{
-			workspacePath:     wsPath,
-			expectedSourceSHA: sub.SourceSHA256,
-		}); perr == nil {
-			if prep, ok := promoted.(SubmissionReply); ok {
-				prep.AutoPromotedFrom = sub.ID
-				prep.FusedEdits = fusedCount
-				prep.FusedAppliedFrom = fusedFrom
-				if economyHint != "" {
-					prep.PatchEconomy = economyHint
-					prep.hints = tools.ClampHints(append([]string{economyHint}, prep.hints...))
-				}
-				return prep, nil
+		promoted, perr := s.submitWithOpts(ctx, scoreArgs, submitInternalOpts{
+			workspacePath:         wsPath,
+			skipWorkspaceRegister: iopts.skipWorkspaceRegister,
+			expectedSourceSHA:     sub.SourceSHA256,
+		})
+		if perr != nil {
+			autoPromoteErr = perr.Error()
+			if !errors.Is(perr, store.ErrBudgetExhausted) {
+				recordEngineRSIFailure(ctx, o.DB, o.ID, "submit:auto_promote_failed", perr)
 			}
+		} else if prep, ok := promoted.(SubmissionReply); ok {
+			prep.AutoPromotedFrom = sub.ID
+			prep.FusedEdits = fusedCount
+			prep.FusedAppliedFrom = fusedFrom
+			if economyHint != "" {
+				prep.PatchEconomy = economyHint
+				prep.hints = tools.ClampHints(append([]string{economyHint}, prep.hints...))
+			}
+			return prep, nil
 		}
 	}
 	out, err := o.reply(ctx, sub)
 	out.Created = &created
 	out.FusedEdits = fusedCount
 	out.FusedAppliedFrom = fusedFrom
+	if autoPromoteErr != "" {
+		out.AutoPromoteError = autoPromoteErr
+		msg := "auto_promote skipped/failed: " + autoPromoteErr
+		out.NextStep = msg + ". " + out.NextStep
+		out.hints = tools.ClampHints(append([]string{msg}, out.hints...))
+	}
 	if economyHint != "" {
 		out.PatchEconomy = economyHint
 		out.hints = tools.ClampHints(append([]string{economyHint}, out.hints...))
@@ -1097,7 +1110,24 @@ func (s *CampaignService) captureHotspotIfNeeded(ctx context.Context, o *openCam
 	}
 	platformHint := strings.TrimSpace(campaignArchName(r.cfg) + " " + r.cfg.Monitor)
 	effBackend, gateNote := gateAutoProfilerBackend(reqBackend, platformHint, sub, countPriorVendorProfiles(o.Dir), isStagnationPivot)
-	usedBackend, prof, _ := r.runProfile(ctx, srcPath, cases, effBackend)
+	var profLockWaitMs atomic.Int64
+	pctx := proc.WithLockWaitTracker(ctx, &profLockWaitMs)
+	profStart := time.Now()
+	usedBackend, prof, _ := r.runProfile(pctx, srcPath, cases, effBackend)
+	profElapsedMs := time.Since(profStart).Milliseconds()
+	waitedMs := profLockWaitMs.Load()
+	if waitedMs > 0 && o.DB != nil {
+		jid := fmt.Sprintf("profile-lock-%s-%d", sub.ID, time.Now().UTC().UnixNano())
+		if merr := o.DB.RecordGPULockWaitMillis(context.WithoutCancel(ctx), o.ID, jid, waitedMs); merr != nil {
+			recordEngineRSIFailure(context.WithoutCancel(ctx), o.DB, o.ID, "profile:lock_wait_meter_failed", merr)
+		}
+	}
+	if netProfMs := max(int64(0), profElapsedMs-waitedMs); netProfMs > 0 && usedBackend != "" && usedBackend != "none" && o.DB != nil {
+		jid := fmt.Sprintf("profile-gpu-%s-%d", sub.ID, time.Now().UTC().UnixNano())
+		if merr := o.DB.RecordProfileGPUMillis(context.WithoutCancel(ctx), o.ID, jid, netProfMs); merr != nil {
+			recordEngineRSIFailure(context.WithoutCancel(ctx), o.DB, o.ID, "profile:gpu_meter_failed", merr)
+		}
+	}
 	if strings.TrimSpace(prof) == "" {
 		return
 	}

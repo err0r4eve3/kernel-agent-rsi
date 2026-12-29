@@ -225,6 +225,11 @@ func throttleNextHints(dir string, v CampaignNextView) []string {
 			))
 		}
 	}
+	if len(v.ActiveFrictions) > 0 && wm["friction:active"].LastCount != len(v.ActiveFrictions) {
+		wm["friction:active"] = watermarkEntry{LastCount: len(v.ActiveFrictions), Step: 1}
+		dirty = true
+		hints = append(hints, "[ActiveFriction] "+v.ActiveFrictions[0])
+	}
 	if len(v.AnchorCases) > 0 && wm["anchors:fast"].Step == 0 {
 		wm["anchors:fast"] = watermarkEntry{LastCount: len(v.AnchorCases), Step: 1}
 		dirty = true

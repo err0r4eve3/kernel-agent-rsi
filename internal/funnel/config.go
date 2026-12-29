@@ -13,6 +13,16 @@ import (
 // CasePhysicsSpec aliases verify.CasePhysicsSpec so L0/L1/L3/L4 share one physics contract type.
 type CasePhysicsSpec = verify.CasePhysicsSpec
 
+// NewScreenConfig is the canonical constructor for ScreenConfig across all production entries.
+func NewScreenConfig(ctx context.Context, controlPath, candidatePath string, cases []int) ScreenConfig {
+	return ScreenConfig{
+		Ctx:           ctx,
+		ControlPath:   controlPath,
+		CandidatePath: candidatePath,
+		Cases:         cases,
+	}
+}
+
 type ScreenConfig struct {
 	// Ctx cancels the screen and every process it started; nil means context.Background().
 	Ctx            context.Context

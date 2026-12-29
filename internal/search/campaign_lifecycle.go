@@ -125,63 +125,24 @@ func stageDreamOnConfirmedCampaign(ctx context.Context, db *store.DB, root, expl
 		return
 	}
 	defer ms.Close()
-	unlock, acquired, lerr := rsi.TryAcquireDreamLock(memDir)
-	if lerr != nil {
-		recordEngineRSIFailure(ctx, db, campaignID, "rsi:dream_lock_failed", lerr)
-		return
-	}
-	if !acquired {
-		return
-	}
-	defer unlock()
-	shouldRun, wm, serr := rsi.ShouldAutoDream(ms)
-	if serr != nil {
-		recordEngineRSIFailure(ctx, db, campaignID, "rsi:dream_watermark_check_failed", serr)
-		return
-	}
-	if !shouldRun {
-		return
-	}
-	runID := "campaign-" + memory.SafeID(campaignID)
-	dreamRes, derr := rsi.Dream(ms, runID, rsi.DeterministicSynthesizer)
-	if derr != nil {
-		recordEngineRSIFailure(ctx, db, campaignID, "rsi:dream_failed", derr)
-		return
-	}
-	if dreamRes.StagingDir == "" || len(dreamRes.StagedNotes) == 0 {
-		return
-	}
-	eps, lerr := ms.ListEpisodes()
-	if lerr != nil {
-		recordEngineRSIFailure(ctx, db, campaignID, "rsi:dream_list_episodes_failed", lerr)
-		return
-	}
-	cases := rsi.BuildAutoReplayCases(memory.EffectiveEpisodes(eps))
-	if len(cases) == 0 {
-		return // the notes stay staged
-	}
-	rec, gerr := rsi.RunGate(ms, rsi.GateConfig{
-		RunID:               runID,
-		StagingDir:          dreamRes.StagingDir,
-		Cases:               cases,
-		RequireNoMemoryFail: true,
-		StrictSources:       len(eps) > 0,
+	res, err := rsi.RunDreamGateApply(ms, rsi.DreamApplyConfig{
+		RunID:                   "campaign-" + memory.SafeID(campaignID),
+		RSIDir:                  store.RSIDir(root),
+		RequireNoMemoryFail:     true,
+		OnlyIfWatermarkAdvanced: true,
+		AcquireLock:             true,
 	})
-	if gerr != nil {
-		recordEngineRSIFailure(ctx, db, campaignID, "rsi:dream_gate_error", gerr)
+	if err != nil {
+		recordEngineRSIFailure(ctx, db, campaignID, "rsi:dream_failed", err)
 		return
 	}
-	if !rec.Passed {
-		recordEngineRSIFailure(ctx, db, campaignID, "rsi:dream_gate_rejected", fmt.Errorf("reasons=%v", rec.Reasons))
-		return
+	if db != nil && len(res.Events) > 0 {
+		if aerr := db.AppendRSIEvents(context.WithoutCancel(ctx), res.Events...); aerr != nil {
+			recordEngineRSIFailure(ctx, db, campaignID, "rsi:dream_events_failed", aerr)
+		}
 	}
-	if aerr := rsi.Apply(ms, runID); aerr != nil {
-		recordEngineRSIFailure(ctx, db, campaignID, "rsi:dream_apply_failed", aerr)
-		return
-	}
-	wm.LastRunID = runID
-	if werr := rsi.WriteDreamWatermark(memDir, wm); werr != nil {
-		recordEngineRSIFailure(ctx, db, campaignID, "rsi:dream_watermark_write_failed", werr)
+	if res.Gate != nil && !res.Gate.Passed {
+		recordEngineRSIFailure(ctx, db, campaignID, "rsi:dream_gate_rejected", fmt.Errorf("reasons=%v", res.Gate.Reasons))
 	}
 }
 
@@ -299,7 +260,7 @@ func (s *CampaignService) tryPreFinishBestQuickPromote(ctx context.Context, o *o
 		Family:      bestSub.Family,
 		Hypothesis:  fmt.Sprintf("Pre-finish auto-promotion of best quick winner %s (%.3fx geomean)", bestSub.ID, bestGeo),
 		WaitSeconds: waitSec,
-	}, submitInternalOpts{quotaExempt: true, exemptReason: "pre_finish_quick"})
+	}, submitInternalOpts{quotaExempt: true, exemptReason: "pre_finish_quick", skipWorkspaceRegister: true})
 	if err != nil {
 		return false
 	}

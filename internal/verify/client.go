@@ -384,13 +384,14 @@ type PreflightPolicy struct {
 }
 
 type MemoryLintConfig struct {
-	KnownEpisodeIDs   []string `json:"known_episode_ids,omitempty"`
-	EndpointAllowlist []string `json:"endpoint_allowlist,omitempty"`
-	IsL0Index         bool     `json:"is_l0_index,omitempty"`
-	L0MaxLines        int      `json:"l0_max_lines,omitempty"`
-	L0MaxBytes        int      `json:"l0_max_bytes,omitempty"`
-	ExistingNoteFiles []string `json:"existing_note_files,omitempty"`
-	StrictSources     bool     `json:"strict_sources,omitempty"`
+	KnownEpisodeIDs    []string `json:"known_episode_ids,omitempty"`
+	EndpointAllowlist  []string `json:"endpoint_allowlist,omitempty"`
+	IsL0Index          bool     `json:"is_l0_index,omitempty"`
+	L0MaxLines         int      `json:"l0_max_lines,omitempty"`
+	L0MaxBytes         int      `json:"l0_max_bytes,omitempty"`
+	ExistingNoteFiles  []string `json:"existing_note_files,omitempty"`
+	StrictSources      bool     `json:"strict_sources,omitempty"`
+	CheckKnownEpisodes bool     `json:"check_known_episodes,omitempty"`
 }
 
 type KbLintConfig struct {
@@ -1134,11 +1135,18 @@ func PhysicsSpecFromAttentionWorkload(spec AttentionWorkloadSpec) (CasePhysicsSp
 	if spec.Tolerance != nil && !math.IsNaN(*spec.Tolerance) && !math.IsInf(*spec.Tolerance, 0) && *spec.Tolerance > 0 && *spec.Tolerance < 1.0 {
 		tol = *spec.Tolerance
 	}
+	rBytes := math.Round(readHBM)
+	totalBytes := math.Max(1.0, math.Round(readHBM+writeHBM))
+	wBytes := math.Max(0.0, totalBytes-rBytes)
+	if rBytes > totalBytes {
+		rBytes = totalBytes
+		wBytes = 0
+	}
 	return CasePhysicsSpec{
 		Flops:      flops,
-		Bytes:      readHBM + writeHBM,
-		ReadBytes:  readHBM,
-		WriteBytes: writeHBM,
+		Bytes:      totalBytes,
+		ReadBytes:  rBytes,
+		WriteBytes: wBytes,
 		Tolerance:  tol,
 	}, true
 }

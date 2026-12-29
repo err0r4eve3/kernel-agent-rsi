@@ -157,6 +157,10 @@ func RunFlywheelCycle(ctx context.Context, db *store.DB, cfg FlywheelConfig) (Fl
 	rep.CurateReport = cur
 
 	// Stage 2: Harness RSI Surface 1 (declarative verifier rules).
+	enfPath := ""
+	if strings.TrimSpace(cfg.StateDir) != "" {
+		enfPath = filepath.Join(cfg.StateDir, "enforcers.json")
+	}
 	ruleRec, err := EvolveVerifierRules(ctx, db, RuleEvolutionConfig{
 		RunID:                cfg.RunID,
 		CampaignID:           cfg.CampaignID,
@@ -166,6 +170,7 @@ func RunFlywheelCycle(ctx context.Context, db *store.DB, cfg FlywheelConfig) (Fl
 		CleanKernelDir:       cfg.CleanKernelDir,
 		AdversarialKernelDir: cfg.AdversarialKernelDir,
 		LintPolicyPath:       cfg.LintPolicyPath,
+		EnforcerPath:         enfPath,
 	})
 	if err != nil {
 		return rep, fmt.Errorf("evolve rules: %w", err)
@@ -228,11 +233,9 @@ func RunFlywheelCycle(ctx context.Context, db *store.DB, cfg FlywheelConfig) (Fl
 	rep.QualityAudit = audit
 
 	// Snapshot active context output for weak-model handoff inspection.
-	if act, err := datarsi.AssembleWeakModelContext(ctx, db, store.ActiveContextRequest{
-		CampaignID: cfg.CampaignID,
-		Scope:      cfg.CampaignID,
-		MaxBytes:   cfg.ActiveContextBytes,
-	}); err == nil {
+	if act, err := datarsi.AssembleWeakModelContext(ctx, db, datarsi.NewActiveContextRequest(
+		cfg.StateDir, cfg.CampaignID, cfg.CampaignID, cfg.ArchTag, "", "", nil, cfg.ActiveContextBytes,
+	)); err == nil {
 		rep.ActiveCtxBytes = act.BytesUsed
 		rep.ActiveCtxSample = act.Rendered
 	}

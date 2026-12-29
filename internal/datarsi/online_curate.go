@@ -6,8 +6,10 @@ import (
 	"strings"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/kb"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
 // OnlineCurateConfig controls idempotent extraction of slow->fast pairs, experience edges,
@@ -24,8 +26,7 @@ type OnlineCurateConfig struct {
 }
 
 func isValidArchForGlobal(arch string) bool {
-	a := strings.ToLower(strings.TrimSpace(arch))
-	return a != "" && a != "unknown" && a != "unknown-arch" && a != "none" && a != "generic"
+	return verify.IsConcreteArchTag(arch)
 }
 
 // OnlineCurateReport reports counts written/skipped during one online curation pass.
@@ -330,6 +331,27 @@ func CurateOnline(ctx context.Context, db *store.DB, cfg OnlineCurateConfig) (On
 	}
 	rep.BulletsPruned = pruned
 	return rep, nil
+}
+
+// NewActiveContextRequest builds the canonical active context query with ratchet-evicted IDs
+// and normalized same-task holdout wired automatically across CLI, flywheel, and search callers.
+func NewActiveContextRequest(rsiDir, campaignID, scope, arch, bottleneck, holdoutTask string, workloadTags []string, maxBytes int) store.ActiveContextRequest {
+	req := store.ActiveContextRequest{
+		CampaignID:    campaignID,
+		Scope:         scope,
+		ArchTag:       arch,
+		BottleneckTag: bottleneck,
+		WorkloadTags:  workloadTags,
+		HoldoutTask:   verify.CanonicalTaskName(holdoutTask),
+		MaxBytes:      maxBytes,
+	}
+	if strings.TrimSpace(rsiDir) != "" {
+		evicted, _ := kb.LoadRatchetFilter(rsiDir)
+		if len(evicted) > 0 {
+			req.ExcludedExperienceIDs = evicted
+		}
+	}
+	return req
 }
 
 // AssembleWeakModelContext renders a strictly byte-bounded active context block

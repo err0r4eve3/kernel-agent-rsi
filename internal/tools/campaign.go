@@ -232,6 +232,9 @@ type CampaignScope struct {
 	CampaignID        string
 	ArchSpec          *verify.ArchSpec
 	CaseSpecs         map[int]verify.CasePhysicsSpec
+	CaseWeights       map[int]float64
+	ObjectiveMode     string
+	Seed              int
 	LintPolicy        *verify.PreflightPolicy
 	EvolvedRules      []harness.VerifierRule
 	ProtectedPatterns []string

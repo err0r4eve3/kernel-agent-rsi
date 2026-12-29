@@ -58,6 +58,35 @@ type RuleEvolutionReceipt struct {
 	ActiveRules    []VerifierRule `json:"active_rules,omitempty"`
 }
 
+// ResolveVerifierRules picks the first directory containing verifier_rules.json across explicitDir,
+// <root>/rsi, and <root>/rsi/live_harness/kb, returning the directory, rules path, and parsed rules.
+func ResolveVerifierRules(root, explicitDir string) (dir, rulesPath string, rules []VerifierRule, err error) {
+	var candidates []string
+	if strings.TrimSpace(explicitDir) != "" && !store.IsDisabledPath(explicitDir) {
+		candidates = append(candidates, strings.TrimSpace(explicitDir))
+	}
+	if strings.TrimSpace(root) != "" {
+		candidates = append(candidates,
+			store.RSIDir(root),
+			filepath.Join(LiveHarnessDir(root), "kb"),
+		)
+	}
+	for _, cand := range candidates {
+		rp := VerifierRulesPath(cand)
+		if _, serr := os.Stat(rp); serr == nil {
+			if absDir, aerr := filepath.Abs(cand); aerr == nil {
+				cand = absDir
+			}
+			if absRP, aerr := filepath.Abs(rp); aerr == nil {
+				rp = absRP
+			}
+			loaded, lerr := LoadVerifierRules(cand)
+			return cand, rp, loaded, lerr
+		}
+	}
+	return explicitDir, "", nil, nil
+}
+
 // LoadVerifierRules reads <stateDir>/verifier_rules.json; missing file returns empty slice.
 func LoadVerifierRules(stateDir string) ([]VerifierRule, error) {
 	if stateDir == "" {
@@ -264,6 +293,19 @@ var minedSourcePatterns = []sourceAntiPatternSpec{
 		pattern:     `(?i)inline_asm_elementwise.*\b(?:mov\.b32|fma\.rn|ex2\.approx|ld\.global|st\.global)\b|\b(?:ex2\.approx\.f32|fma\.rn\.f32)\b`,
 		description: "Reject NVIDIA PTX inline assembly mnemonics on non-CUDA targets",
 		nonCUDAOnly: true,
+	},
+	{
+		id:          "ER-NON-CUDA-LIBDEVICE",
+		failClass:   "non_cuda_libdevice",
+		pattern:     `\btl\.extra\.cuda\.libdevice\b`,
+		description: "Reject CUDA-only tl.extra.cuda.libdevice calls on non-CUDA targets; use standard Triton math ops",
+		nonCUDAOnly: true,
+	},
+	{
+		id:          "ER-TRITON-HOST-IMPORT",
+		failClass:   "triton_host_import",
+		pattern:     `^\s*(?:import|from)\s+(?:subprocess|ctypes|urllib|socket)\b`,
+		description: "Reject banned host/network module imports inside candidate kernel source",
 	},
 }
 
@@ -604,6 +646,7 @@ func EvolveVerifierRules(ctx context.Context, db *store.DB, cfg RuleEvolutionCon
 
 	if cfg.EnforcerPath != "" {
 		if reg, err := rsi.OpenEnforcerRegistry(cfg.EnforcerPath); err == nil {
+			rsi.SyncDefaultEnforcers(reg)
 			for _, r := range proposed {
 				_ = reg.Upsert(rsi.EnforcerEntry{
 					RuleID:           strings.ToLower(r.ID),

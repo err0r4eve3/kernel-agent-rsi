@@ -1,9 +1,10 @@
 package memory
 
 import (
-	"path/filepath"
 	"strconv"
 	"strings"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
 // An episode times its candidate against the root control. These metadata keys relate it to the
@@ -58,19 +59,7 @@ const (
 
 // CanonicalTaskName normalizes a kernel source path or operator name to match kb.TaskName.
 func CanonicalTaskName(pathOrName string) string {
-	raw := strings.TrimSpace(pathOrName)
-	if raw == "" {
-		return ""
-	}
-	base := strings.ToLower(filepath.Base(raw))
-	stem := strings.TrimSuffix(base, filepath.Ext(base))
-	switch stem {
-	case "", "baseline", "reference", "kernel", "solution", "model":
-		if dir := strings.ToLower(filepath.Base(filepath.Dir(raw))); dir != "" && dir != "." && dir != "/" {
-			return dir
-		}
-	}
-	return stem
+	return verify.CanonicalTaskName(pathOrName)
 }
 
 // FamilySweep is the family of the trials of a parameter sweep. A trial is one of many tries, so its gain is

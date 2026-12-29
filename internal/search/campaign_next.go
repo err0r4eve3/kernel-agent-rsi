@@ -139,6 +139,7 @@ type CampaignNextView struct {
 	BehavioralRubrics  []rsi.BehavioralRubric    `json:"behavioral_rubrics,omitempty"`
 	ArchivePivot       *ArchivePivotSuggestion   `json:"archive_pivot,omitempty"`
 	ResidualDiagnosis  *datarsi.TeacherDiagnosis `json:"residual_diagnosis,omitempty"`
+	ActiveFrictions    []string                  `json:"active_frictions,omitempty"`
 	GroundedSpans      []codeslice.GroundedSpan  `json:"grounded_spans,omitempty"`
 	Recent             []SubmissionView          `json:"recent,omitempty"`
 	Pending            []string                  `json:"pending,omitempty"`
@@ -317,6 +318,29 @@ func (s *CampaignService) Next(ctx context.Context, a tools.CampaignNextArgs) (a
 		}
 		if spans, gerr := codeslice.GroundHotspots(out.Parent.SourcePath, out.Direction.Family+" "+out.Direction.Why, activeProf, 3); gerr == nil && len(spans) > 0 {
 			out.GroundedSpans = spans
+		}
+	}
+	if frs, ferr := o.DB.ListFrictions(ctx, o.ID); ferr == nil && len(frs) > 0 {
+		var structural, other []string
+		for _, f := range frs {
+			if f.Status != "open" || f.Hits < 2 {
+				continue
+			}
+			line := fmt.Sprintf("[%s x%d] %s", nonEmpty(f.PatternKey, f.Signature), f.Hits, compactRecentField(f.Text, 140, "..."))
+			if strings.TrimSpace(f.Workaround) != "" {
+				line += " (workaround: " + compactRecentField(f.Workaround, 80, "...") + ")"
+			}
+			if f.Kind == "tool-failure" || f.Kind == "missing-capability" || f.Kind == "rule-conflict" {
+				structural = append(structural, line)
+			} else {
+				other = append(other, line)
+			}
+		}
+		for _, line := range append(structural, other...) {
+			if len(out.ActiveFrictions) >= 2 {
+				break
+			}
+			out.ActiveFrictions = append(out.ActiveFrictions, line)
 		}
 	}
 	out.Recent = out.Recent[max(0, len(out.Recent)-recentSubmissions):]

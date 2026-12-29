@@ -50,16 +50,17 @@ type RetroActionItem struct {
 
 // RetroPacket is the machine-readable karsi-retro/v1 output checked by `karsi-verify lint retro`.
 type RetroPacket struct {
-	Schema              string                 `json:"schema"`
-	GeneratedAt         string                 `json:"generated_at"`
-	CampaignFilter      string                 `json:"campaign_filter,omitempty"`
-	EvidenceBoundary    RetroEvidenceBoundary  `json:"evidence_boundary"`
-	MetricsSummary      TrajectorySuiteSummary `json:"metrics_summary"`
-	AdverseAndCost      RetroAdverseAndCost    `json:"adverse_and_cost"`
-	LayeredActions      []RetroActionItem      `json:"layered_actions"`
-	DistilledCards      []string               `json:"distilled_cards,omitempty"`
-	EnforcerEscalations []string               `json:"enforcer_escalations,omitempty"`
-	LintReport          *verify.LintReport     `json:"lint_report,omitempty"`
+	Schema              string                  `json:"schema"`
+	GeneratedAt         string                  `json:"generated_at"`
+	CampaignFilter      string                  `json:"campaign_filter,omitempty"`
+	EvidenceBoundary    RetroEvidenceBoundary   `json:"evidence_boundary"`
+	MetricsSummary      TrajectorySuiteSummary  `json:"metrics_summary"`
+	AdverseAndCost      RetroAdverseAndCost     `json:"adverse_and_cost"`
+	LayeredActions      []RetroActionItem       `json:"layered_actions"`
+	DistilledCards      []string                `json:"distilled_cards,omitempty"`
+	EnforcerEscalations []string                `json:"enforcer_escalations,omitempty"`
+	DefectClassHealth   *rsi.DefectClassSummary `json:"defect_class_health,omitempty"`
+	LintReport          *verify.LintReport      `json:"lint_report,omitempty"`
 }
 
 // RetroPipelineConfig configures read-only trajectory stratification and self-lint verification.
@@ -183,7 +184,7 @@ func buildRetroPacketFromSuite(suite TrajectoryAuditSuite, campaignFilter, archT
 	vagIsolated := 0
 	var totalGPU, totalTokens, maxFallbackLoss float64
 	worstBoundary := "no unconfirmed fallback observed"
-	var actions []RetroActionItem
+	actions := []RetroActionItem{}
 	idx := 0
 
 	for _, c := range suite.Campaigns {
@@ -358,9 +359,13 @@ func RenderRetroMarkdown(pkt RetroPacket) string {
 	sb.WriteString("## 2. 同口径收益、不利基线与代价指标\n\n")
 	fmt.Fprintf(&sb, "- 不利基线：%s。\n", ac.AdverseBaseline)
 	fmt.Fprintf(&sb, "- 最差/失灵边界：%s（回退对数损失 `%.3f` nats）。\n", ac.WorstCaseOrFailureBoundary, ac.ConfirmFallbackLossNats)
-	fmt.Fprintf(&sb, "- 代价指标：累计 GPU 耗时 `%.1f s`，累计计费等价 Token `%.0f`。\n\n", ac.TotalGPUSeconds, ac.TotalBilledTokens)
-
-	sb.WriteString("## 3. 五层沉淀路由清单 (`guard > lint > gate > kb > prose`)\n\n")
+	fmt.Fprintf(&sb, "- 代价指标：累计 GPU 耗时 `%.1f s`，累计计费等价 Token `%.0f`。\n", ac.TotalGPUSeconds, ac.TotalBilledTokens)
+	if pkt.DefectClassHealth != nil {
+		dch := pkt.DefectClassHealth
+		fmt.Fprintf(&sb, "- 工程缺陷类健康度：%d/%d 类已自动化（`manual`=%d），最新审查 `%s` 复发占比 `%.1f%%`，检查后逃逸 `%d` 项，基线债务 `%d` 条。\n",
+			dch.AutomatedClasses, dch.TotalClasses, dch.ManualClasses, dch.LatestReviewID, dch.LatestRepeatSharePct, dch.PostCheckEscapes, dch.BaselineCount)
+	}
+	sb.WriteString("\n## 3. 五层沉淀路由清单 (`guard > lint > gate > kb > prose`)\n\n")
 	if len(pkt.LayeredActions) == 0 {
 		sb.WriteString("未检出需要升级沉淀的异常或复发摩擦。\n")
 		return sb.String()
@@ -393,9 +398,19 @@ func RunRetroPipeline(ctx context.Context, cfg RetroPipelineConfig) (RetroPacket
 		if rerr != nil {
 			return RetroPacket{}, "", rerr
 		}
+		if rsi.SyncDefaultEnforcers(reg) {
+			if serr := reg.Save(); serr != nil {
+				return RetroPacket{}, "", serr
+			}
+		}
 		escalations = reg.FindEscalationCandidates(recurringCampaigns)
 	}
 	pkt := buildRetroPacketFromSuite(suite, cfg.CampaignID, cfg.ArchTag, escalations)
+	if cwd, cerr := os.Getwd(); cerr == nil {
+		if dch, derr := rsi.LoadDefectClassSummary(cwd); derr == nil {
+			pkt.DefectClassHealth = dch
+		}
+	}
 
 	// Optional VaG-guarded deterministic KB card emission from CONFIRMED campaigns only.
 	if strings.TrimSpace(cfg.EmitKBCardsDir) != "" {

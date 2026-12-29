@@ -380,16 +380,16 @@ func getUsage(ctx context.Context, q rowQuerier, c CampaignContract) (CampaignUs
 	}
 	var hasSched int
 	if err := q.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'scheduler_jobs'`).Scan(&hasSched); err == nil && hasSched > 0 {
-		var sweepGPUMs int64
+		var meteredGPUMs int64
 		if err := q.QueryRowContext(ctx, `
 			SELECT COALESCE(SUM(duration_ms), 0)
 			FROM scheduler_jobs
-			WHERE campaign_id = ? AND kind = 'gpu' AND slot = ?`,
-			c.CampaignID, SweepGPUMeterSlot,
-		).Scan(&sweepGPUMs); err != nil {
+			WHERE campaign_id = ? AND slot IN (?, ?)`,
+			c.CampaignID, SweepGPUMeterSlot, ProfileGPUMeterSlot,
+		).Scan(&meteredGPUMs); err != nil {
 			return u, err
 		}
-		u.GPUMillis += sweepGPUMs
+		u.GPUMillis += meteredGPUMs
 		var schedLockWaitMs int64
 		if err := q.QueryRowContext(ctx, `
 			SELECT COALESCE(SUM(duration_ms), 0)

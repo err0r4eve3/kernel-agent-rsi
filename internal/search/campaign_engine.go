@@ -147,6 +147,7 @@ func openCampaignRun(ctx context.Context, cfg OptimizeConfig, measure bool) (*op
 	if err != nil {
 		return nil, err
 	}
+	r.userProfileSummary = strings.TrimSpace(cfg.ProfileSummary) != ""
 	if err := r.applyLedger(ctx); err != nil {
 		return nil, err
 	}
@@ -247,21 +248,34 @@ func (r *optimizeRun) baselineProfilePath() string {
 // loadBaselineProfile reads the profile that an earlier worker kept. Without one, measure lets this worker
 // take it. When the profiler fails, later submissions try again, but only a few times: each try costs GPU time.
 func (r *optimizeRun) loadBaselineProfile(ctx context.Context, measure bool) {
-	if r.cfg.ProfileSummary != "" {
+	if r.userProfileSummary {
 		return
 	}
 	if b, err := os.ReadFile(r.baselineProfilePath()); err == nil {
 		r.cfg.ProfileSummary = string(b)
-	} else if measure {
-		const maxTries = 3
-		failures := r.baselineProfilePath() + ".failures"
-		tried, _ := os.ReadFile(failures)
-		if len(tried) >= maxTries {
-			return
+		r.addIRDiagnosis()
+		return
+	}
+	if !measure {
+		return
+	}
+	const maxTries = 3
+	failures := r.baselineProfilePath() + ".failures"
+	tried, _ := os.ReadFile(failures)
+	if len(tried) >= maxTries {
+		return
+	}
+	priorSummary := r.cfg.ProfileSummary
+	r.cfg.ProfileSummary = ""
+	r.profileBaseline(ctx)
+	if measured := r.cfg.ProfileSummary; measured != "" {
+		_ = os.WriteFile(r.baselineProfilePath(), []byte(measured), 0o644)
+		if priorSummary != "" && !strings.Contains(measured, priorSummary) {
+			r.cfg.ProfileSummary = measured + "\n" + priorSummary
 		}
-		if r.profileBaseline(ctx); r.cfg.ProfileSummary != "" {
-			_ = os.WriteFile(r.baselineProfilePath(), []byte(r.cfg.ProfileSummary), 0o644)
-		} else if ctx.Err() == nil {
+	} else {
+		r.cfg.ProfileSummary = priorSummary
+		if ctx.Err() == nil {
 			_ = os.WriteFile(failures, append(tried, 'x'), 0o644)
 		}
 	}
@@ -280,7 +294,7 @@ func (r *optimizeRun) learn(ctx context.Context, f func(context.Context)) {
 // evalSubmission judges one submission. An error means that the environment failed. Nothing it learns
 // reaches the shared memory before the ledger has accepted the result.
 func evalSubmission(ctx context.Context, cfg OptimizeConfig, s store.Submission, path string) (campaign.Evaluation, error) {
-	r, err := openCampaignRun(ctx, cfg, s.Purpose != store.PurposeConfirm)
+	r, err := openCampaignRun(ctx, cfg, false)
 	if err != nil {
 		return campaign.Evaluation{}, err
 	}
@@ -616,6 +630,7 @@ func (r *optimizeRun) evalQuick(ctx context.Context, src string, cases []int) (s
 		so.GPUMillis = 0
 		return so, err
 	}
+	r.loadBaselineProfile(ctx, true)
 	draft, err := r.writeToolDraft(src)
 	if err != nil {
 		return store.SubmissionOutcome{}, err

@@ -1,6 +1,7 @@
 package search
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -9,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/funnel"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/kb"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/probe"
@@ -135,6 +137,37 @@ func (c OptimizeConfig) EffectiveCaseSpecs() map[int]verify.CasePhysicsSpec {
 		return nil
 	}
 	return out
+}
+
+// BuildScreenConfig builds the canonical funnel.ScreenConfig from OptimizeConfig so every
+// CLI, orchestrator, and campaign entry point inherits identical physics specs, policy, and objective settings.
+func (c OptimizeConfig) BuildScreenConfig(ctx context.Context, candPath string) funnel.ScreenConfig {
+	sc := funnel.NewScreenConfig(ctx, c.ControlPath, candPath, c.Cases)
+	sc.Adapter = c.Adapter
+	sc.T1Resident = c.T1Resident
+	sc.ResidentT2 = c.SearchResidentT2
+	sc.ObjectiveMode = c.ObjectiveMode
+	sc.Verifier = c.Verifier
+	sc.MemoryStore = c.MemoryStore
+	sc.ArchSpec = c.ArchSpec
+	sc.CaseSpecs = c.EffectiveCaseSpecs()
+	sc.Policy = c.LintPolicy
+	sc.CaseWeights = c.CaseWeights
+	sc.Seed = c.Seed
+	sc.SkipT0 = c.SkipT0
+	sc.TimingMode = c.TimingMode
+	sc.FlushBytes = c.FlushBytes
+	sc.PairedProcs = c.PairedProcs
+	sc.PairedSamples = c.PairedSamples
+	sc.Monitor = c.Monitor
+	sc.OracleConfig = c.OracleConfig
+	sc.T1PruneMaxRegressionPct = c.T1PruneMaxRegressionPct
+	sc.T1PruneAuditRate = c.T1PruneAuditRate
+	sc.AdaptiveT2 = c.AdaptiveT2
+	sc.PromotionRule = c.PromotionRule
+	sc.GuardrailPct = c.GuardrailPct
+	sc.GuardrailMaxPairs = c.GuardrailMaxPairs
+	return sc
 }
 
 // DefaultCampaignOptimizeConfig returns the typed default OptimizeConfig used when initializing a campaign.

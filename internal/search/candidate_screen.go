@@ -9,7 +9,6 @@ import (
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/funnel"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
-	"github.com/err0r4eve3/kernel-agent-rsi/internal/scheduler"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/tools"
 )
 
@@ -42,26 +41,8 @@ func (r *optimizeRun) screenCandidate(ctx context.Context, c *candidateEval) att
 	if c.stagingTTL > 0 {
 		screenCfg.T1PruneMaxRegressionPct = 0
 	}
-	// The retry covers the preflight probes too: a busy host is as temporary as a GPU fault.
-	err := retryInfra(ctx, func() error {
-		_, err := r.sched.Submit(ctx, scheduler.WorkItem{
-			ID:         c.id,
-			CampaignID: r.campaignID,
-			Kind:       scheduler.ResourceGPU,
-			Slot:       fmt.Sprintf("slot-%d", r.defaultDev),
-			Preflight:  r.preflightIDs,
-			Execute: func(sctx context.Context) error {
-				screenCfg.Ctx = sctx
-				var ferr error
-				c.rep, ferr = funnel.RunScreen(screenCfg)
-				return ferr
-			},
-		})
-		if err != nil && strings.Contains(err.Error(), "preflight probe") {
-			err = hostGuardFault(err)
-		}
-		return err
-	})
+	var err error
+	c.rep, err = r.screen(ctx, screenCfg)
 	if stopsRun(ctx, err) {
 		c.outcome.err = err
 		return attemptDone
@@ -176,26 +157,7 @@ func (r *optimizeRun) recheckDirectParentABBA(ctx context.Context, c *candidateE
 	if h2hCfg.PairedProcs > 3 {
 		h2hCfg.PairedProcs = 3
 	}
-	var directRep funnel.ScreenReport
-	err := retryInfra(ctx, func() error {
-		_, err := r.sched.Submit(ctx, scheduler.WorkItem{
-			ID:         c.id + "-h2h",
-			CampaignID: r.campaignID,
-			Kind:       scheduler.ResourceGPU,
-			Slot:       fmt.Sprintf("slot-%d", r.defaultDev),
-			Preflight:  r.preflightIDs,
-			Execute: func(sctx context.Context) error {
-				h2hCfg.Ctx = sctx
-				var ferr error
-				directRep, ferr = funnel.RunScreen(h2hCfg)
-				return ferr
-			},
-		})
-		if err != nil && strings.Contains(err.Error(), "preflight probe") {
-			err = hostGuardFault(err)
-		}
-		return err
-	})
+	directRep, err := r.screen(ctx, h2hCfg)
 	if err != nil || !directRep.Passed || !trustedTiming(directRep) {
 		return 0, false
 	}
@@ -274,53 +236,19 @@ func (r *optimizeRun) scoreCandidate(ctx context.Context, c *candidateEval) {
 	r.mu.Unlock()
 }
 
-// publishEvidence sends per-case outcomes, diagnostics, and an optional profile to the next turn.
+// publishEvidence captures per-case verdicts, optional profiling, and bottleneck-alignment telemetry.
 func (r *optimizeRun) publishEvidence(ctx context.Context, c *candidateEval) {
-	evidence := ""
 	if len(c.rep.Verdicts) > 0 {
-		evidence = r.describeVerdicts(ctx, c)
-	} else if c.rep.ErrorStage == "" && (c.rep.T0Lint == nil || c.rep.T0Lint.Passed) {
-		evidence = fmt.Sprintf("%s (%s): %s", c.id, c.verdict, c.rep.Reason)
+		_ = r.describeVerdicts(ctx, c)
 	}
-	if evidence != "" {
-		if !c.improvedParent {
-			pid := c.snap.parentID
-			if pid == "" {
-				pid = "root"
-			}
-			if c.rep.Passed && c.snap.parentID != "" && c.snap.parentID != "root" && c.parentSpeedupPct > 0 {
-				evidence = fmt.Sprintf("[NOT ACCEPTED — slower than parent %s (root %.1f%% vs parent %.1f%%, %+.1f%% vs parent); parent remains %s] %s",
-					pid, c.gainPct, c.parentSpeedupPct, c.parentDeltaPct, pid, evidence)
-			} else {
-				evidence = fmt.Sprintf("[NOT ACCEPTED — parent remains %s] %s", pid, evidence)
-			}
+	if c.rep.ResourceDiff != nil {
+		bn := c.fam + " " + r.cfg.ProfileSummary
+		if tr := CheckBottleneckAlignment(c.snap.parentSource, c.src, bn, c.rep.ResourceDiff); tr.Trivial {
+			r.mu.Lock()
+			r.sum.Telemetry.TrivialNoopRejects++
+			r.lastGuardrailLine = tr.Reason + ": " + tr.Detail
+			r.mu.Unlock()
 		}
-		// Diagnostics first: a long profile must not push them past the size cap.
-		var diags []string
-		if c.rep.ResourceDiff != nil && c.rep.ResourceDiff.Summary != "" {
-			diags = append(diags, "resources: "+trimMax(c.rep.ResourceDiff.Summary, 200))
-		}
-		if c.rep.NumericalDiag != nil && c.rep.NumericalDiag.Summary != "" {
-			diags = append(diags, "numerical: "+trimMax(c.rep.NumericalDiag.Category+": "+c.rep.NumericalDiag.Summary, 200))
-		}
-		if len(diags) > 0 {
-			head, prof, hasProf := strings.Cut(evidence, "\nprofile: ")
-			evidence = head + "; " + strings.Join(diags, "; ")
-			if hasProf {
-				evidence += "\nprofile: " + prof
-			}
-		}
-		if c.rep.ResourceDiff != nil {
-			bn := c.fam + " " + r.cfg.ProfileSummary
-			if tr := CheckBottleneckAlignment(c.snap.parentSource, c.src, bn, c.rep.ResourceDiff); tr.Trivial {
-				r.mu.Lock()
-				r.sum.Telemetry.TrivialNoopRejects++
-				r.lastGuardrailLine = tr.Reason + ": " + tr.Detail
-				r.mu.Unlock()
-				evidence += "\nbottleneck_alignment: " + tr.Detail
-			}
-		}
-		_ = evidence
 	}
 }
 

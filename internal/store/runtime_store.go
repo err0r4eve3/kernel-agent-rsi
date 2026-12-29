@@ -139,6 +139,10 @@ FROM probe_events ORDER BY id DESC LIMIT ?`, cExpr, sExpr), limit)
 // Keeping this on scheduler_jobs needs no table of its own while feeding GetCampaignUsage.
 const SweepGPUMeterSlot = "sweep-gpu-meter"
 
+// ProfileGPUMeterSlot marks scheduler_jobs rows that meter out-of-band hotspot profiling GPU time
+// (captureHotspotIfNeeded) so GetCampaignUsage includes profiling work in MaxGPUMillis budgets.
+const ProfileGPUMeterSlot = "profile-gpu-meter"
+
 // GPULockWaitMeterSlot marks scheduler_jobs rows that meter cross-process GPU lock wait outside
 // campaign_submissions (for example inspectOnce, warm-start profiling, and campaign_sweep).
 const GPULockWaitMeterSlot = "gpu-lock-wait-meter"
@@ -146,14 +150,26 @@ const GPULockWaitMeterSlot = "gpu-lock-wait-meter"
 // RecordSweepGPUMillis persists one uncached sweep GPU measurement into scheduler_jobs so
 // campaign GPU budgets account for sweep trials that never become submissions.
 func (d *DB) RecordSweepGPUMillis(ctx context.Context, campaignID, jobID string, durationMs int64) error {
+	return d.recordMeterSlotMillis(ctx, campaignID, jobID, "gpu", SweepGPUMeterSlot, durationMs)
+}
+
+// RecordProfileGPUMillis persists net GPU milliseconds spent in out-of-band hotspot profiling.
+func (d *DB) RecordProfileGPUMillis(ctx context.Context, campaignID, jobID string, durationMs int64) error {
+	if d == nil || durationMs <= 0 || strings.TrimSpace(campaignID) == "" {
+		return nil
+	}
+	return d.recordMeterSlotMillis(ctx, campaignID, jobID, "profile", ProfileGPUMeterSlot, durationMs)
+}
+
+func (d *DB) recordMeterSlotMillis(ctx context.Context, campaignID, jobID, kind, slot string, durationMs int64) error {
 	if durationMs <= 0 {
 		durationMs = 1
 	}
 	return d.UpsertSchedulerJob(ctx, SchedulerJob{
 		JobID:           jobID,
 		CampaignID:      campaignID,
-		Kind:            "gpu",
-		Slot:            SweepGPUMeterSlot,
+		Kind:            kind,
+		Slot:            slot,
 		State:           "SUCCEEDED",
 		PreflightStatus: "metered",
 		DurationMs:      durationMs,

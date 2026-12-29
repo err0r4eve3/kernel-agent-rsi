@@ -158,6 +158,33 @@ func DefaultEnforcers() []EnforcerEntry {
 	}
 }
 
+// SyncDefaultEnforcers merges built-in DefaultEnforcers into reg, adding missing entries
+// and upgrading stronger tiers/enforcers without dropping accumulated EvidenceEpisodes.
+func SyncDefaultEnforcers(reg *EnforcerRegistry) bool {
+	if reg == nil {
+		return false
+	}
+	if reg.Entries == nil {
+		reg.Entries = make(map[string]EnforcerEntry)
+	}
+	changed := false
+	for _, def := range DefaultEnforcers() {
+		prev, exists := reg.Entries[def.RuleID]
+		if !exists {
+			reg.Entries[def.RuleID] = def
+			changed = true
+			continue
+		}
+		if tierRank(def.Tier) > tierRank(prev.Tier) ||
+			(tierRank(def.Tier) == tierRank(prev.Tier) && (prev.Enforcer != def.Enforcer || prev.RegressionFixture != def.RegressionFixture || prev.Title != def.Title)) {
+			def.EvidenceEpisodes = prev.EvidenceEpisodes
+			reg.Entries[def.RuleID] = def
+			changed = true
+		}
+	}
+	return changed
+}
+
 // ValidateEnforcerCompleteness ensures every non-prose rule names both an enforcer and a regression fixture.
 func ValidateEnforcerCompleteness(entries []EnforcerEntry) []string {
 	var issues []string

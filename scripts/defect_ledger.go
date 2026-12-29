@@ -115,6 +115,13 @@ func validateLedger(root string, l *defectLedger) []string {
 			if o.Status != "open" && o.Status != "fixed" {
 				addf("class %s: %s #%s has status %q, want open or fixed", c.ID, o.Review, o.Finding, o.Status)
 			}
+			if r.Complete && o.Status != "fixed" {
+				addf("class %s: %s #%s is %q in a complete review, want fixed", c.ID, o.Review, o.Finding, o.Status)
+			}
+			if c.Layer != "manual" && defectDateRe.MatchString(c.Since) && c.Since < r.Date {
+				addf("class %s: %s #%s (%s) escaped check active since %s; strengthen the enforcer and advance since to >= %s",
+					c.ID, o.Review, o.Finding, r.Date, c.Since, r.Date)
+			}
 		}
 		if len(c.Occurrences) == 0 {
 			addf("class %s has no occurrence; a class starts from a real finding", c.ID)
@@ -130,7 +137,9 @@ func validateLedger(root string, l *defectLedger) []string {
 				}
 			}
 		case "manual":
-			if strings.TrimSpace(c.WhyManual) == "" {
+			if len(dates) >= 2 {
+				addf("class %s recurred across %d review dates and cannot stay manual; add a structure, check, or property-test enforcer", c.ID, len(dates))
+			} else if strings.TrimSpace(c.WhyManual) == "" {
 				addf("class %s was seen on %d date(s) and has no check; add one, or say in why_manual what blocks it", c.ID, len(dates))
 			}
 		default:
@@ -312,7 +321,7 @@ func runDefectClassGate(rt *repoTypes, prune bool) int {
 	}
 
 	scan := runClassScan(rt)
-	for _, d := range []string{"D1", "D2", "D3"} {
+	for _, d := range []string{"D1", "D2", "D3", "D4"} {
 		if scan.checked[d] == 0 {
 			failf("class-scan] %s checked nothing; the check no longer matches the code", d)
 		}
@@ -358,18 +367,24 @@ func runDefectClassGate(rt *repoTypes, prune bool) int {
 		}
 	}
 	if fails == 0 {
-		fmt.Printf("PASS [C20 defect-classes] (%d classes; checked D1=%d fields D2=%d calls D3=%d inputs; %d known violations)\n",
-			len(ledger.Classes), scan.checked["D1"], scan.checked["D2"], scan.checked["D3"], len(scan.hits)-fresh)
+		fmt.Printf("PASS [C20 defect-classes] (%d classes; checked D1=%d fields D2=%d calls D3=%d inputs D4=%d builders; %d known violations)\n",
+			len(ledger.Classes), scan.checked["D1"], scan.checked["D2"], scan.checked["D3"], scan.checked["D4"], len(scan.hits)-fresh)
 	}
 	return fails
 }
 
-var classNames = map[string]string{"D1": "D1 unwired-field", "D2": "D2 lost-error", "D3": "D3 entry-parity"}
+var classNames = map[string]string{
+	"D1": "D1 unwired-field",
+	"D2": "D2 lost-error",
+	"D3": "D3 entry-parity",
+	"D4": "D4 canonical-builder",
+}
 
 var classAdvice = map[string]string{
 	"D1": "Set the field on every production path, or delete it",
 	"D2": "Return or record the error; if losing it is correct, put \"" + waiverPrefix + "<reason>\" on the line above",
 	"D3": "Set the field here too; if this entry must differ, add its line to " + defectBaselinePath + " in a new block under a comment with the reason",
+	"D4": "Construct the struct through its exported New<TypeName> builder instead of a composite literal or zero-value var",
 }
 
 // runClassSelftest checks C20 on small copies of past defects and on their fixed forms.
@@ -416,6 +431,7 @@ func runClassSelftest() int {
 		"D2 lib.swallow -> InsertReview",
 		"D3 lib.ScreenConfig.EvolvedRules @ main.cmdLate",
 		"D3 lib.ScreenConfig.EvolvedRules @ main.cmdScreen",
+		"D4 lib.QueryRequest @ main.cmdBypassBuilder",
 	}
 	expect("past defects are found", slices.Equal(got, want), got)
 	got = scanOf("good", classFixture(true))
@@ -426,22 +442,27 @@ func runClassSelftest() int {
 		return &defectLedger{
 			Schema:  "karsi-defect-classes/v1",
 			Reviews: []defectReview{{ID: "r1", Date: "2026-12-27", Commit: "a", Findings: 2}, {ID: "r2", Date: "2026-12-29", Commit: "b", Findings: 2, Complete: true, OneOffs: []string{"2"}}},
-			Classes: []defectClass{{ID: "lost-error", Property: "p", Layer: "check", Since: "2026-12-28", Enforcers: []string{"internal/lib/lib.go#InsertReview"},
-				Occurrences: []defectOccurrence{{Review: "r1", Finding: "1", What: "w", MissedBy: "m", Status: "fixed"}, {Review: "r2", Finding: "1", What: "w", MissedBy: "m", Status: "open"}}}},
+			Classes: []defectClass{{ID: "lost-error", Property: "p", Layer: "check", Since: "2026-12-29", Enforcers: []string{"internal/lib/lib.go#InsertReview"},
+				Occurrences: []defectOccurrence{{Review: "r1", Finding: "1", What: "w", MissedBy: "m", Status: "fixed"}, {Review: "r2", Finding: "1", What: "w", MissedBy: "m", Status: "fixed"}}}},
 		}
 	}
 	expect("a correct ledger passes", len(validateLedger(root, good())) == 0, validateLedger(root, good()))
-	line := strings.Join(repeatLines(good()), "\n")
+	escaped := good()
+	escaped.Classes[0].Since = "2026-12-28"
+	line := strings.Join(repeatLines(escaped), "\n")
 	expect("the repeat share counts known classes", strings.Contains(line, "r2: 1 of 2 findings are of a known class, 1 of them"), line)
 	for name, breakIt := range map[string]func(*defectLedger){
-		"no missed_by":          func(l *defectLedger) { l.Classes[0].Occurrences[1].MissedBy = "" },
-		"missing enforcer":      func(l *defectLedger) { l.Classes[0].Enforcers = []string{"internal/lib/lib.go#Gone"} },
-		"repeat without layer":  func(l *defectLedger) { l.Classes[0].Layer = "" },
-		"manual without reason": func(l *defectLedger) { l.Classes[0].Layer = "manual" },
-		"unfiled finding":       func(l *defectLedger) { l.Reviews[1].OneOffs = nil },
-		"wrong finding number":  func(l *defectLedger) { l.Classes[0].Occurrences[0].Finding = "99" },
-		"renamed enforcer":      func(l *defectLedger) { l.Classes[0].Enforcers = []string{"internal/lib/lib.go#InsertRev"} },
-		"empty ledger":          func(l *defectLedger) { l.Classes = nil },
+		"no missed_by":                  func(l *defectLedger) { l.Classes[0].Occurrences[1].MissedBy = "" },
+		"missing enforcer":              func(l *defectLedger) { l.Classes[0].Enforcers = []string{"internal/lib/lib.go#Gone"} },
+		"repeat without layer":          func(l *defectLedger) { l.Classes[0].Layer = "" },
+		"manual without reason":         func(l *defectLedger) { l.Classes[0].Layer = "manual" },
+		"manual on >=2 dates":           func(l *defectLedger) { l.Classes[0].Layer = "manual"; l.Classes[0].WhyManual = "hard" },
+		"open finding in complete review": func(l *defectLedger) { l.Classes[0].Occurrences[1].Status = "open" },
+		"unescalated post-check escape": func(l *defectLedger) { l.Classes[0].Since = "2026-12-28" },
+		"unfiled finding":               func(l *defectLedger) { l.Reviews[1].OneOffs = nil },
+		"wrong finding number":          func(l *defectLedger) { l.Classes[0].Occurrences[0].Finding = "99" },
+		"renamed enforcer":              func(l *defectLedger) { l.Classes[0].Enforcers = []string{"internal/lib/lib.go#InsertRev"} },
+		"empty ledger":                  func(l *defectLedger) { l.Classes = nil },
 	} {
 		l := good()
 		breakIt(l)
@@ -475,7 +496,7 @@ func runClassSelftest() int {
 	expect("an unknown ledger key fails", decodeLedger([]byte(`{"compelte":true}`), &defectLedger{}) != nil, "passed")
 	_ = os.MkdirAll(filepath.Join(tmp, "empty", "internal", "lib"), fs.ModePerm)
 	_ = os.WriteFile(filepath.Join(tmp, "empty", "internal", "lib", "lib.go"), []byte("package lib\n\nfunc InsertReview() {}\n"), 0o644)
-	expect("a scan that checks nothing fails", gate("empty", list()) == 3, "passed")
+	expect("a scan that checks nothing fails", gate("empty", list()) == 4, "passed")
 	if bad == 0 {
 		fmt.Println("selftest OK (C20)")
 	}
@@ -561,11 +582,22 @@ func decode(b []byte) string {
 
 func Fill(c *ScreenConfig) { c.EvolvedRules = []string{decode(nil)}` + pick("", "; c.CaseSpecs = map[int]int{}") + ` }
 
+type QueryRequest struct {
+	Scope string
+}
+
+func NewQueryRequest(scope string) QueryRequest { return QueryRequest{Scope: scope} }
+
 func Screen(c ScreenConfig) int { saveState(); return len(c.CaseSpecs) + len(c.EvolvedRules) + len(c.Path) }
 `,
 		"cmd/app/main.go": `package main
 
 import "demo/internal/lib"
+
+func cmdBypassBuilder() int {
+	q := ` + pick(`lib.QueryRequest{Scope: "a"}`, `lib.NewQueryRequest("a")`) + `
+	return len(q.Scope)
+}
 
 func cmdScreen() int {
 	return lib.Screen(lib.ScreenConfig{Path: "a"` + pick("", `, EvolvedRules: rules(), CaseSpecs: specs()`) + `})
@@ -598,7 +630,7 @@ func specs() map[int]int { return nil }
 
 func main() {
 	ok, err := lib.PersistReview()
-	println(ok, err != nil, cmdScreen(), cmdRun(), cmdTune(), cmdLate(), cmdShared())
+	println(ok, err != nil, cmdBypassBuilder(), cmdScreen(), cmdRun(), cmdTune(), cmdLate(), cmdShared())
 }
 `,
 	}

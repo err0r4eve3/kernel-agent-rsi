@@ -21,6 +21,8 @@ pub struct MemoryLintConfig {
     pub existing_note_files: Vec<String>,
     #[serde(default)]
     pub strict_sources: bool,
+    #[serde(default)]
+    pub check_known_episodes: bool,
 }
 
 fn default_l0_max_lines() -> usize {
@@ -40,6 +42,7 @@ impl Default for MemoryLintConfig {
             l0_max_bytes: default_l0_max_bytes(),
             existing_note_files: Vec::new(),
             strict_sources: false,
+            check_known_episodes: false,
         }
     }
 }
@@ -175,7 +178,7 @@ pub fn lint_memory_note(content: &str, cfg: &MemoryLintConfig) -> LintReport {
                 excerpt: String::new(),
             });
         }
-        if !cfg.existing_note_files.is_empty() {
+        {
             let existing: BTreeSet<&str> =
                 cfg.existing_note_files.iter().map(String::as_str).collect();
             let re_link = Regex::new(r"\[[^\]]+\]\(([^)#]+\.md)\)").unwrap();
@@ -211,7 +214,7 @@ pub fn lint_memory_note(content: &str, cfg: &MemoryLintConfig) -> LintReport {
                 message: "missing-sources: note does not reference any L2 episode id".into(),
                 excerpt: String::new(),
             });
-        } else if !known.is_empty() {
+        } else if cfg.check_known_episodes || !known.is_empty() || cfg.strict_sources {
             for src in &fm.sources {
                 if !known.contains(src.as_str()) {
                     diags.push(LintDiagnostic {

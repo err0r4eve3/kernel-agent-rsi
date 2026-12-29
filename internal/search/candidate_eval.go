@@ -65,13 +65,18 @@ func (r *optimizeRun) judgeCandidate(ctx context.Context, c *candidateEval) atte
 			return res
 		}
 	}
-	if err := r.preflightCandidate(ctx); err != nil {
-		c.outcome.err = err
-		return attemptDone
+	if r.sched == nil {
+		if err := r.preflightCandidate(ctx); err != nil {
+			c.outcome.err = err
+			return attemptDone
+		}
 	}
 	c.evalStart = time.Now()
 	if res := r.screenCandidate(ctx, c); res != attemptProceed {
 		return res
+	}
+	if c.rep.StageReached != "T0" {
+		r.loadBaselineProfile(ctx, true)
 	}
 	r.scoreCandidate(ctx, c)
 	r.recordCandidate(ctx, c)

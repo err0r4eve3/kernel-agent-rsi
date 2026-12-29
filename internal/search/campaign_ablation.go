@@ -31,6 +31,7 @@ func (r *optimizeRun) evalAblation(ctx context.Context, src, parentPath string, 
 		so.GPUMillis = 0
 		return so, err
 	}
+	r.loadBaselineProfile(ctx, true)
 	draft, err := r.writeToolDraft(src)
 	if err != nil {
 		return store.SubmissionOutcome{}, err

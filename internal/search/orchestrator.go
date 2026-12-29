@@ -43,9 +43,10 @@ type optimizeRun struct {
 	gpuJobSeq    int64
 	evolvedRules []harness.VerifierRule
 
-	headroomUs      map[int]float64
-	headroomLines   []string
-	hardwareSummary string
+	headroomUs         map[int]float64
+	headroomLines      []string
+	hardwareSummary    string
+	userProfileSummary bool
 
 	episodesSinceDream int
 
@@ -187,45 +188,18 @@ func (r *optimizeRun) resultCacheFile() string {
 
 // screenConfig is the shared funnel setup for one candidate file.
 func (r *optimizeRun) screenConfig(id, path, family string) funnel.ScreenConfig {
-	return funnel.ScreenConfig{
-		ControlPath:             r.cfg.ControlPath,
-		CandidatePath:           path,
-		Cases:                   r.cfg.Cases,
-		Adapter:                 r.cfg.Adapter,
-		T1Resident:              r.cfg.T1Resident,
-		ResidentT2:              r.cfg.SearchResidentT2,
-		ObjectiveMode:           r.cfg.ObjectiveMode,
-		Verifier:                r.cfg.Verifier,
-		MemoryStore:             r.cfg.MemoryStore,
-		ArchSpec:                r.cfg.ArchSpec,
-		CaseSpecs:               r.cfg.EffectiveCaseSpecs(),
-		EvolvedRules:            r.evolvedRules,
-		EpisodeID:               r.episodePrefix + id,
-		SubmissionID:            id,
-		Family:                  family,
-		CacheFile:               r.cacheFile,
-		OutputDir:               filepath.Join(r.outDir, "screen-"+id),
-		SharedCacheRoot:         r.sharedCache,
-		SkipT0:                  r.cfg.SkipT0,
-		TimingMode:              r.cfg.TimingMode,
-		FlushBytes:              r.cfg.FlushBytes,
-		PairedProcs:             r.cfg.PairedProcs,
-		PairedSamples:           r.cfg.PairedSamples,
-		Monitor:                 r.cfg.Monitor,
-		DeviceIndex:             r.defaultDev,
-		CaseWeights:             r.cfg.CaseWeights,
-		Seed:                    r.cfg.Seed,
-		OracleConfig:            r.cfg.OracleConfig,
-		Policy:                  r.cfg.LintPolicy,
-		T1PruneMaxRegressionPct: r.cfg.T1PruneMaxRegressionPct,
-		T1PruneAuditRate:        r.cfg.T1PruneAuditRate,
-		AdaptiveT2:              r.cfg.AdaptiveT2,
-		RecordFile:              r.recordFile(),
-		ResultCacheFile:         r.resultCacheFile(),
-		PromotionRule:           r.cfg.PromotionRule,
-		GuardrailPct:            r.cfg.GuardrailPct,
-		GuardrailMaxPairs:       r.cfg.GuardrailMaxPairs,
-	}
+	sc := r.cfg.BuildScreenConfig(nil, path)
+	sc.EvolvedRules = r.evolvedRules
+	sc.EpisodeID = r.episodePrefix + id
+	sc.SubmissionID = id
+	sc.Family = family
+	sc.CacheFile = r.cacheFile
+	sc.OutputDir = filepath.Join(r.outDir, "screen-"+id)
+	sc.SharedCacheRoot = r.sharedCache
+	sc.DeviceIndex = r.defaultDev
+	sc.RecordFile = r.recordFile()
+	sc.ResultCacheFile = r.resultCacheFile()
+	return sc
 }
 
 // saveSearchStateLocked checkpoints the archive and bandit when a state file is configured. In a campaign the

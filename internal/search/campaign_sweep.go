@@ -106,13 +106,8 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 	if err := o.VerifySealed(ctx); err != nil {
 		return nil, err
 	}
-	if !internalPreFinish {
-		if preBudget, berr := o.budget(ctx); berr == nil {
-			if (preBudget.MaxGPUSeconds != nil && preBudget.GPUSecondsUsed >= *preBudget.MaxGPUSeconds) ||
-				(preBudget.MaxWallSeconds != nil && preBudget.WallSecondsUsed >= *preBudget.MaxWallSeconds) {
-				return nil, fmt.Errorf("%w: GPU or wall-clock budget exhausted before sweep", store.ErrBudgetExhausted)
-			}
-		}
+	if !internalPreFinish && o.isGPUOrWallExhausted(ctx, 0) {
+		return nil, fmt.Errorf("%w: GPU or wall-clock budget exhausted before sweep", store.ErrBudgetExhausted)
 	}
 
 	mode := strings.ToLower(strings.TrimSpace(a.Mode))
@@ -214,26 +209,10 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 		return sweepStart.Add(waitBudget + time.Duration(proc.CurrentLockWaitMillis(sweepCtx))*time.Millisecond)
 	}
 	gpuOrWallExhausted := func() bool {
-		if internalPreFinish || (o.contract.MaxGPUMillis == nil && o.contract.MaxWallMillis == nil) {
+		if internalPreFinish {
 			return false
 		}
-		curWaitMs := proc.CurrentLockWaitMillis(sweepCtx)
-		if b, berr := o.budget(ctx); berr == nil {
-			netWallSec := max(int64(0), b.WallSecondsUsed-curWaitMs/1000)
-			if (b.MaxGPUSeconds != nil && b.GPUSecondsUsed >= *b.MaxGPUSeconds) ||
-				(b.MaxWallSeconds != nil && netWallSec >= *b.MaxWallSeconds) {
-				return true
-			}
-			// Check exact millisecond limits directly so sub-second caps are enforced.
-			if u, uerr := o.DB.GetCampaignUsage(ctx, o.ID); uerr == nil {
-				netWallMs := max(int64(0), u.WallMillis-curWaitMs)
-				if (o.contract.MaxGPUMillis != nil && u.GPUMillis >= *o.contract.MaxGPUMillis) ||
-					(o.contract.MaxWallMillis != nil && netWallMs >= *o.contract.MaxWallMillis) {
-					return true
-				}
-			}
-		}
-		return false
+		return o.isGPUOrWallExhausted(ctx, proc.CurrentLockWaitMillis(sweepCtx))
 	}
 	budgetReached := func() bool {
 		netElapsed := time.Since(sweepStart) - time.Duration(proc.CurrentLockWaitMillis(sweepCtx))*time.Millisecond
@@ -954,7 +933,7 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 	}
 
 	shouldPromote := (reply.Synthesized && reply.ParentSpeedup > 1.01) || (!reply.Synthesized && reply.ParentSpeedup >= 1.015)
-	if a.Promote && patch.CanonicalCodeHash(bestSrc) != patch.CanonicalCodeHash(parentSrc) && shouldPromote {
+	if a.Promote && equivKey(bestSrc) != equivKey(parentSrc) && shouldPromote {
 		fam := "knob_sweep"
 		hyp := fmt.Sprintf("Zero-LLM knob sweep winner %s (%.3fx geomean, %.3fx vs parent)", bestLabel, bestGeo, reply.ParentSpeedup)
 		var cParents []store.ConstituentParent
@@ -986,7 +965,9 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 			waitPtr = &scoreWaitSec
 		}
 		internalOpts := submitInternalOpts{
-			constituentParents: cParents,
+			constituentParents:    cParents,
+			workspacePath:         strings.TrimSpace(a.Path),
+			skipWorkspaceRegister: strings.TrimSpace(a.Path) == "",
 		}
 		if internalPreFinish && reply.Synthesized {
 			internalOpts.quotaExempt = true
@@ -1026,11 +1007,11 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 		}
 		return reply, nil
 	}
-	if a.Promote && patch.CanonicalCodeHash(bestSrc) != patch.CanonicalCodeHash(parentSrc) && !shouldPromote {
+	if a.Promote && equivKey(bestSrc) != equivKey(parentSrc) && !shouldPromote {
 		reply.NextStep = partialPrefix + fmt.Sprintf("Sweep candidate %s did not beat parent %s by >1.5%% (parent_speedup=%.3fx); skipped score submission to preserve quota.", bestLabel, parentID, reply.ParentSpeedup)
 		return reply, nil
 	}
-	if !reply.Synthesized && (bestLabel == parentID || patch.CanonicalCodeHash(bestSrc) == patch.CanonicalCodeHash(parentSrc)) {
+	if !reply.Synthesized && (bestLabel == parentID || equivKey(bestSrc) == equivKey(parentSrc)) {
 		reply.NextStep = partialPrefix + fmt.Sprintf("No knob trial improved over %s; skipped score submission. Make a structural edit via campaign_submit(parent=%q, purpose=\"quick\", auto_promote=true).", parentID, parentID)
 		return reply, nil
 	}

@@ -133,10 +133,10 @@ func defineRSIFlags(fs *flag.FlagSet, sub string, o *rsiOptions) {
 
 // rsiFlags lists the flags that each rsi subcommand reads.
 var rsiFlags = map[string]string{
-	"enforcers":       "root",
+	"enforcers":       "root state-dir enforcers",
 	"dream":           "root run-id apply cases require-no-memory-fail db",
 	"ingest":          "db campaign arch oracle-version campaign-dir root summaries curate",
-	"playbook":        "db campaign arch bottleneck workloads max-bytes transfer-from",
+	"playbook":        "db campaign arch bottleneck workloads max-bytes transfer-from state-dir",
 	"audit":           "db campaign dataset rubrics workloads format out",
 	"friction-export": "db campaign mask out",
 	"distill":         "db campaign vendor arch base-url model allow-no-api-key dry-run deterministic-only out-dir",
@@ -144,7 +144,7 @@ var rsiFlags = map[string]string{
 	"evolve-rules":    "db campaign state-dir run-id clean-dir adversarial-dir lint-policy eval-only enforcers",
 	"evolve-harness":  "db campaign state-dir live-dir run-id eval-cmd shadow-config corpus-only tasks clean-dir adversarial-dir lint-policy",
 	"flywheel":        "db campaign arch oracle-version regrade-file state-dir live-dir out-dir run-id eval-cmd shadow-config clean-dir adversarial-dir lint-policy campaign-dir root summaries",
-	"retro":           "db campaign arch out-dir enforcers format strict",
+	"retro":           "db campaign arch state-dir out-dir enforcers format strict",
 	"rollback":        "kind root state-dir live-dir run-id db",
 }
 
@@ -197,15 +197,38 @@ func cmdRSI(args []string) error {
 }
 
 func cmdRSIEnforcers(o *rsiOptions) error {
-	reg, err := rsi.OpenEnforcerRegistry(filepath.Join(o.root, "enforcers.json"))
+	path := ""
+	switch {
+	case strings.TrimSpace(o.enforcerPath) != "":
+		path = o.enforcerPath
+	case strings.TrimSpace(o.stateDir) != "":
+		path = filepath.Join(filepath.Clean(o.stateDir), "enforcers.json")
+	default:
+		clean := filepath.Clean(o.root)
+		switch filepath.Base(clean) {
+		case "memory":
+			path = store.EnforcersPath(filepath.Dir(clean))
+		case "rsi":
+			path = filepath.Join(clean, "enforcers.json")
+		default:
+			cand := store.EnforcersPath(clean)
+			legacy := filepath.Join(clean, "enforcers.json")
+			if _, serr := os.Stat(cand); serr != nil {
+				if _, lerr := os.Stat(legacy); lerr == nil {
+					cand = legacy
+				}
+			}
+			path = cand
+		}
+	}
+	reg, err := rsi.OpenEnforcerRegistry(path)
 	if err != nil {
 		return err
 	}
-	if len(reg.Entries) == 0 {
-		for _, e := range rsi.DefaultEnforcers() {
-			_ = reg.Upsert(e, false)
+	if rsi.SyncDefaultEnforcers(reg) {
+		if err := reg.Save(); err != nil {
+			return err
 		}
-		_ = reg.Save()
 	}
 	entries := make([]rsi.EnforcerEntry, 0, len(reg.Entries))
 	for _, e := range reg.Entries {
@@ -228,14 +251,6 @@ func cmdRSIDream(o *rsiOptions) error {
 		return err
 	}
 	defer st.Close()
-	dreamRes, err := rsi.Dream(st, o.runID, rsi.DeterministicSynthesizer)
-	if err != nil {
-		return err
-	}
-	o.runID = dreamRes.RunID // Dream names the run when --run-id is empty
-	if !o.apply {
-		return printJSON(dreamRes)
-	}
 	var cases []rsi.ReplayCase
 	if o.casesFile != "" {
 		b, err := os.ReadFile(o.casesFile)
@@ -245,32 +260,38 @@ func cmdRSIDream(o *rsiOptions) error {
 		if err := json.Unmarshal(b, &cases); err != nil {
 			return err
 		}
-	} else {
-		eps, err := st.ListEpisodes()
+	}
+	if !o.apply {
+		res, err := rsi.Dream(st, o.runID, rsi.DeterministicSynthesizer)
 		if err != nil {
 			return err
 		}
-		cases = rsi.BuildAutoReplayCases(memory.EffectiveEpisodes(eps))
+		return printJSON(res)
 	}
-	rec, err := rsi.RunGate(st, rsi.GateConfig{
+	res, err := rsi.RunDreamGateApply(st, rsi.DreamApplyConfig{
 		RunID:               o.runID,
-		StagingDir:          dreamRes.StagingDir,
 		Cases:               cases,
 		RequireNoMemoryFail: o.requireNoMemFail,
+		AcquireLock:         true,
 	})
 	if err != nil {
 		return err
 	}
-	recordGateEvent(o.dbPath, o.root, rec.Event())
-	if !rec.Passed {
-		_ = printJSON(rec)
-		return fmt.Errorf("rsi gate %q did not pass, nothing applied: %s", o.runID, strings.Join(rec.Reasons, "; "))
+	for _, ev := range res.Events {
+		recordGateEvent(o.dbPath, o.root, ev)
 	}
-	if err := rsi.Apply(st, o.runID); err != nil {
-		return err
+	if res.Gate == nil {
+		if strings.Contains(res.SkipReason, "no usable replay") {
+			_ = printJSON(res.Dream)
+			return fmt.Errorf("rsi dream --apply: %s", res.SkipReason)
+		}
+		return printJSON(map[string]any{"dream": res.Dream, "skipped": res.Skipped, "reason": res.SkipReason})
 	}
-	recordGateEvent(o.dbPath, o.root, store.RSIEvent{Layer: store.RSILayerGate, Kind: "apply", SubjectID: o.runID, Delta: 1})
-	return printJSON(map[string]any{"dream": dreamRes, "gate": rec, "applied": o.runID})
+	if !res.Gate.Passed {
+		_ = printJSON(*res.Gate)
+		return fmt.Errorf("rsi gate %q did not pass, nothing applied: %s", res.Dream.RunID, strings.Join(res.Gate.Reasons, "; "))
+	}
+	return printJSON(map[string]any{"dream": res.Dream, "gate": *res.Gate, "applied": res.Dream.RunID})
 }
 
 func recordGateEvent(dbPath, memoryRoot string, ev store.RSIEvent) {
@@ -423,14 +444,9 @@ func cmdRSIPlaybook(ctx context.Context, o *rsiOptions) error {
 		}
 		return printJSON(rep)
 	}
-	res, err := datarsi.AssembleWeakModelContext(ctx, db, store.ActiveContextRequest{
-		CampaignID:    o.campaignID,
-		Scope:         o.campaignID,
-		BottleneckTag: o.bottleneck,
-		ArchTag:       o.arch,
-		WorkloadTags:  resolveWorkloadTags(o.workloads),
-		MaxBytes:      o.maxBytes,
-	})
+	res, err := datarsi.AssembleWeakModelContext(ctx, db, datarsi.NewActiveContextRequest(
+		o.stateDir, o.campaignID, o.campaignID, o.arch, o.bottleneck, "", resolveWorkloadTags(o.workloads), o.maxBytes,
+	))
 	if err != nil {
 		return err
 	}
@@ -732,6 +748,10 @@ func cmdRSIEvolveRules(ctx context.Context, o *rsiOptions) error {
 		return err
 	}
 	defer db.Close()
+	enfPath := o.enforcerPath
+	if strings.TrimSpace(enfPath) == "" && strings.TrimSpace(o.stateDir) != "" {
+		enfPath = filepath.Join(o.stateDir, "enforcers.json")
+	}
 	rec, err := harness.EvolveVerifierRules(ctx, db, harness.RuleEvolutionConfig{
 		RunID:                o.runID,
 		CampaignID:           o.campaignID,
@@ -740,7 +760,7 @@ func cmdRSIEvolveRules(ctx context.Context, o *rsiOptions) error {
 		CleanKernelDir:       o.cleanDir,
 		AdversarialKernelDir: o.advDir,
 		LintPolicyPath:       o.policyPath,
-		EnforcerPath:         o.enforcerPath,
+		EnforcerPath:         enfPath,
 	})
 	if err != nil {
 		return err
@@ -865,12 +885,16 @@ func cmdRSIRetro(ctx context.Context, o *rsiOptions) error {
 		return err
 	}
 	defer vc.Close()
+	enfPath := o.enforcerPath
+	if strings.TrimSpace(enfPath) == "" && strings.TrimSpace(o.stateDir) != "" {
+		enfPath = filepath.Join(o.stateDir, "enforcers.json")
+	}
 	pkt, md, err := datarsi.RunRetroPipeline(ctx, datarsi.RetroPipelineConfig{
 		DBPaths:          inputs,
 		CampaignID:       o.campaignID,
 		ArchTag:          o.arch,
 		OutDir:           o.outDir,
-		EnforcerRegistry: o.enforcerPath,
+		EnforcerRegistry: enfPath,
 		Strict:           o.strict,
 		Verifier:         vc,
 	})

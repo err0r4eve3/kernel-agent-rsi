@@ -132,13 +132,11 @@ func activeCLIVerifierRules(cctx cliCampaignCtx, ok bool) []harness.VerifierRule
 	if ok && len(cctx.scope.EvolvedRules) > 0 {
 		return cctx.scope.EvolvedRules
 	}
-	root := defaultCampaignRoot()
-	for _, dir := range []string{store.RSIDir(root), filepath.Join(harness.LiveHarnessDir(root), "kb")} {
-		if rules, err := harness.LoadVerifierRules(dir); err == nil && len(rules) > 0 {
-			return rules
-		}
+	_, _, rules, err := harness.ResolveVerifierRules(defaultCampaignRoot(), "")
+	if err != nil {
+		return nil
 	}
-	return nil
+	return rules
 }
 
 func observeCLIRead(cctx cliCampaignCtx, ok bool, tool string, args map[string]any, result any) {

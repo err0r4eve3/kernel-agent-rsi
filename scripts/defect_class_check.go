@@ -3,6 +3,7 @@
 //   - D1: a struct field that production code reads has a production writer
 //   - D2: the error of a call that changes stored state reaches a handler, a log, or the caller
 //   - D3: a struct that several production entries build gets the same optional inputs from each of them
+//   - D4: an input struct with an exported New<Type> constructor is built only through that constructor
 //
 // docs/defect-classes.json records the classes, their occurrences, and the known violations.
 package main
@@ -82,6 +83,7 @@ func runClassScan(rt *repoTypes) *classScan {
 	s.scanUnwiredFields()
 	s.scanLostErrors()
 	s.scanEntryParity()
+	s.scanCanonicalBuilders()
 	sort.SliceStable(s.hits, func(i, j int) bool {
 		a, b := s.hits[i], s.hits[j]
 		if a.Check != b.Check {
@@ -741,4 +743,86 @@ func isInputStruct(n *types.Named) bool {
 		}
 	}
 	return false
+}
+
+// scanCanonicalBuilders is D4. When a module exports New<TypeName>(...) returning an input struct T (or *T),
+// callers outside T's defining package must construct T via that canonical builder rather than a composite
+// literal or zero-value var declaration, preventing shared defaults and filters from being bypassed.
+func (s *classScan) scanCanonicalBuilders() {
+	ctors := map[*types.Named]*types.Func{}
+	s.eachFile(func(pi *pkgInfo, f *ast.File) {
+		for _, d := range f.Decls {
+			fd, ok := d.(*ast.FuncDecl)
+			if !ok || fd.Recv != nil || fd.Body == nil || !fd.Name.IsExported() || !strings.HasPrefix(fd.Name.Name, "New") {
+				continue
+			}
+			fn, ok := pi.info.Defs[fd.Name].(*types.Func)
+			if !ok {
+				continue
+			}
+			sig, ok := fn.Type().(*types.Signature)
+			if !ok || sig.Results().Len() == 0 {
+				continue
+			}
+			named, st := structOf(sig.Results().At(0).Type())
+			if st == nil || !s.inModule(named.Obj()) || !isInputStruct(named) {
+				continue
+			}
+			if fd.Name.Name == "New"+named.Obj().Name() {
+				ctors[named] = fn
+			}
+		}
+	})
+	if len(ctors) == 0 {
+		return
+	}
+	checkBuild := func(pi *pkgInfo, self *types.Func, where string, t types.Type, pos token.Pos) {
+		if _, isPtr := t.(*types.Pointer); isPtr {
+			return
+		}
+		named, st := structOf(t)
+		if st == nil {
+			return
+		}
+		ctor, ok := ctors[named]
+		if !ok {
+			return
+		}
+		s.checked["D4"]++
+		if self == ctor || pi.pkg == named.Obj().Pkg() {
+			return
+		}
+		ctorRef := ctor.Name()
+		if ctor.Pkg() != nil {
+			ctorRef = ctor.Pkg().Name() + "." + ctor.Name()
+		}
+		s.add("D4", typeLabel(named)+" @ "+where, pos,
+			fmt.Sprintf("build %s via %s so shared defaults and filters cannot be bypassed", typeLabel(named), ctorRef))
+	}
+	s.eachFile(func(pi *pkgInfo, f *ast.File) {
+		for _, d := range f.Decls {
+			fd, ok := d.(*ast.FuncDecl)
+			if !ok || fd.Body == nil {
+				continue
+			}
+			self, _ := pi.info.Defs[fd.Name].(*types.Func)
+			where := pi.pkg.Name() + "." + funcLabel(fd)
+			ast.Inspect(fd.Body, func(n ast.Node) bool {
+				switch v := n.(type) {
+				case *ast.CompositeLit:
+					checkBuild(pi, self, where, pi.info.Types[v].Type, v.Pos())
+				case *ast.ValueSpec:
+					if len(v.Values) != 0 {
+						return true
+					}
+					for _, id := range v.Names {
+						if o := pi.info.Defs[id]; o != nil {
+							checkBuild(pi, self, where, o.Type(), id.Pos())
+						}
+					}
+				}
+				return true
+			})
+		}
+	})
 }

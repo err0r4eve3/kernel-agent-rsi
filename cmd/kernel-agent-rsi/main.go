@@ -136,9 +136,9 @@ Commands:
   harness validate|experience-put|experience-search  Harness surface validation and FTS5 experience store
   gateway serve                  Start credential-injecting outbound HTTP security gateway
   probe                          Run unified L0 probes (host, gpu) and optionally persist to SQLite
-  bench amdahl|roofline|router|flashinfer-import|swe-kernel-import|calibrate-proxy|schedule-plan
+  bench amdahl|roofline|router|flashinfer-import|swe-kernel-import|calibrate-proxy|schedule-plan|suite
   queue enqueue|tick|drain|status|cancel|collect|pool-status
-  rsi enforcers|dream|ingest|playbook|audit|friction-export|distill|export|evolve-rules|evolve-harness|flywheel|retro|rollback
+  rsi enforcers|dream|ingest|playbook|audit|friction-export|distill|export|harvest|evolve-rules|evolve-harness|flywheel|retro|rollback
   mcp                            Run stdio MCP JSON-RPC 2.0 server
   adapter-synthetic              Built-in pure-Go synthetic adapter (preflight|measure)
   adapter-cmd                    Built-in pure-Go process-isolated GPU command adapter`)

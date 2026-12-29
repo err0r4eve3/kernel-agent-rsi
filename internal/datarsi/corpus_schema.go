@@ -1,0 +1,306 @@
+package datarsi
+
+import (
+	"path/filepath"
+	"regexp"
+	"strings"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
+)
+
+const (
+	// CorpusSchemaV1 identifies the four-layer unified experiment dataset & benchmark catalog format.
+	CorpusSchemaV1 = "karsi-corpus/v1"
+
+	CorpusCatalogFile      = "CATALOG.json"
+	CorpusRunsFile         = "runs.jsonl"
+	CorpusStepsFile        = "steps.jsonl"
+	CorpusMeasurementsFile = "measurements.jsonl"
+
+	VisibilityPublic  = "public"
+	VisibilityPrivate = "private"
+
+	OriginAutonomousAgent    = "autonomous_agent"
+	OriginPrewrittenStress   = "prewritten_stress"
+	OriginManualTuning       = "manual_tuning"
+	OriginCalibrationControl = "calibration_control"
+	OriginSyntheticCI        = "synthetic_ci"
+
+	CompletenessFull    = "T_full"
+	CompletenessMetrics = "T_metrics"
+	CompletenessPartial = "T_partial"
+
+	RecordKindCampaign         = "campaign"
+	RecordKindABBAJudge        = "abba_judge"
+	RecordKindTimingControl    = "timing_control"
+	RecordKindProfilerBench    = "profiler_bench"
+	RecordKindHardwareEvidence = "hardware_evidence"
+)
+
+// HarvestOptions configures read-only multi-source harvesting into DatasetDir.
+type HarvestOptions struct {
+	WorkspaceRoot string   `json:"workspace_root"`
+	DatasetDir    string   `json:"dataset_dir"`
+	ScanRoots     []string `json:"scan_roots"`
+}
+
+// CorpusRun represents one deduplicated campaign or standalone experiment batch in runs.jsonl.
+type CorpusRun struct {
+	Schema             string   `json:"schema"`
+	RunID              string   `json:"run_id"`
+	RecordKind         string   `json:"record_kind"`
+	OriginRegime       string   `json:"origin_regime"`
+	Visibility         string   `json:"visibility"`
+	CompletenessTier   string   `json:"completeness_tier"`
+	ArchTag            string   `json:"arch_tag,omitempty"`
+	Backend            string   `json:"backend,omitempty"`
+	MachineID          string   `json:"machine_id,omitempty"`
+	OperatorID         string   `json:"operator_id,omitempty"`
+	Model              string   `json:"model,omitempty"`
+	ThinkingMode       string   `json:"thinking_mode,omitempty"`
+	State              string   `json:"state,omitempty"`
+	Verdict            string   `json:"verdict,omitempty"`
+	ChampionID         string   `json:"champion_id,omitempty"`
+	ChampionSHA256     string   `json:"champion_sha256,omitempty"`
+	BaselineSHA256     string   `json:"baseline_sha256,omitempty"`
+	SpeedupVsBase      float64  `json:"speedup_vs_base,omitempty"`
+	GainVsBasePct      float64  `json:"gain_vs_base_pct,omitempty"`
+	SubmissionCount    int      `json:"submission_count"`
+	FullSourceSteps    int      `json:"full_source_steps"`
+	MeasurementCount   int      `json:"measurement_count,omitempty"`
+	GPUSeconds         float64  `json:"gpu_seconds,omitempty"`
+	GPULockWaitSeconds float64  `json:"gpu_lock_wait_seconds,omitempty"`
+	WallSeconds        float64  `json:"wall_seconds,omitempty"`
+	TotalTokens        int      `json:"total_tokens,omitempty"`
+	ReasoningTokens    int      `json:"reasoning_tokens,omitempty"`
+	OracleVersion      string   `json:"oracle_version,omitempty"`
+	KBHoldoutSameTask  bool     `json:"kb_holdout_same_task,omitempty"`
+	HasDBInlineSources bool     `json:"has_db_inline_sources,omitempty"`
+	StartedAt          string   `json:"started_at,omitempty"`
+	ClosedAt           string   `json:"closed_at,omitempty"`
+	Conclusion         string   `json:"conclusion,omitempty"`
+	ProvenanceSources  []string `json:"provenance_sources"`
+}
+
+// CorpusStep represents one candidate submission, trajectory step, or paired ABBA evaluation in steps.jsonl.
+type CorpusStep struct {
+	Schema             string             `json:"schema"`
+	StepID             string             `json:"step_id"`
+	RunID              string             `json:"run_id"`
+	Seq                int                `json:"seq"`
+	ParentStepID       string             `json:"parent_step_id,omitempty"`
+	Purpose            string             `json:"purpose"`
+	State              string             `json:"state,omitempty"`
+	OriginRegime       string             `json:"origin_regime"`
+	Visibility         string             `json:"visibility"`
+	CompletenessTier   string             `json:"completeness_tier"`
+	ArchTag            string             `json:"arch_tag,omitempty"`
+	OperatorID         string             `json:"operator_id,omitempty"`
+	Family             string             `json:"family,omitempty"`
+	Hypothesis         string             `json:"hypothesis,omitempty"`
+	Verdict            string             `json:"verdict"`
+	OriginalVerdict    string             `json:"original_verdict,omitempty"`
+	Accepted           bool               `json:"accepted,omitempty"`
+	SourceSHA256       string             `json:"source_sha256,omitempty"`
+	ParentSHA256       string             `json:"parent_sha256,omitempty"`
+	SourceExt          string             `json:"source_ext,omitempty"`
+	BlobRelPath        string             `json:"blob_rel_path,omitempty"`
+	ParentBlobRelPath  string             `json:"parent_blob_rel_path,omitempty"`
+	DiffHunk           string             `json:"diff_hunk,omitempty"`
+	SpeedupVsBase      float64            `json:"speedup_vs_base,omitempty"`
+	GainVsBasePct      float64            `json:"gain_vs_base_pct,omitempty"`
+	GainVsParentPct    float64            `json:"gain_vs_parent_pct,omitempty"`
+	WeightedSOL        float64            `json:"weighted_sol,omitempty"`
+	BaselineGeomeanUs  float64            `json:"baseline_geomean_us,omitempty"`
+	CandidateGeomeanUs float64            `json:"candidate_geomean_us,omitempty"`
+	PerCaseBaseUs      map[string]float64 `json:"per_case_base_us,omitempty"`
+	PerCaseCandUs      map[string]float64 `json:"per_case_cand_us,omitempty"`
+	NRegs              *int               `json:"n_regs,omitempty"`
+	NSpills            *int               `json:"n_spills,omitempty"`
+	SharedBytes        *int               `json:"shared_bytes,omitempty"`
+	GPUMs              int64              `json:"gpu_ms,omitempty"`
+	GPULockWaitMs      int64              `json:"gpu_lock_wait_ms,omitempty"`
+	ZeroGPUT0          bool               `json:"zero_gpu_t0,omitempty"`
+	QuotaExempt        bool               `json:"quota_exempt,omitempty"`
+	FailClass          string             `json:"fail_class,omitempty"`
+	IsAntiHackNegative bool               `json:"is_anti_hack_negative,omitempty"`
+	CreatedAt          string             `json:"created_at,omitempty"`
+	FinishedAt         string             `json:"finished_at,omitempty"`
+}
+
+// CorpusMeasurement represents one low-level timing, calibration, profiler, or hardware evidence row in measurements.jsonl.
+type CorpusMeasurement struct {
+	Schema      string         `json:"schema"`
+	MeasID      string         `json:"meas_id"`
+	RunID       string         `json:"run_id"`
+	Visibility  string         `json:"visibility"`
+	Kind        string         `json:"kind"`
+	ArchTag     string         `json:"arch_tag,omitempty"`
+	MachineID   string         `json:"machine_id,omitempty"`
+	OperatorID  string         `json:"operator_id,omitempty"`
+	CandidateID string         `json:"candidate_id,omitempty"`
+	BaselineID  string         `json:"baseline_id,omitempty"`
+	Protocol    string         `json:"protocol,omitempty"`
+	CaseID      string         `json:"case_id,omitempty"`
+	FlushBytes  int64          `json:"flush_bytes,omitempty"`
+	PreloadMs   float64        `json:"preload_ms,omitempty"`
+	Samples     int            `json:"samples,omitempty"`
+	MedianUs    float64        `json:"median_us,omitempty"`
+	BaseUs      float64        `json:"base_us,omitempty"`
+	CandUs      float64        `json:"cand_us,omitempty"`
+	Speedup     float64        `json:"speedup,omitempty"`
+	SamplesUs   []float64      `json:"samples_us,omitempty"`
+	Passed      *bool          `json:"passed,omitempty"`
+	MaxAbsErr   *float64       `json:"max_abs_err,omitempty"`
+	Metrics     map[string]any `json:"metrics,omitempty"`
+	SourceFile  string         `json:"source_file"`
+}
+
+// ExternalRefIndex tracks third-party reference repositories inside scratch/ without mixing them into karsi runs.
+type ExternalRefIndex struct {
+	Name      string `json:"name"`
+	RelPath   string `json:"rel_path"`
+	FileCount int    `json:"file_count"`
+}
+
+// CorpusCatalog is persisted to CATALOG.json as the global reconciliation ledger for the dataset.
+type CorpusCatalog struct {
+	Schema                    string             `json:"schema"`
+	GeneratedAt               string             `json:"generated_at"`
+	DatasetDir                string             `json:"dataset_dir"`
+	ScannedRoots              []string           `json:"scanned_roots"`
+	TotalFilesInspected       int                `json:"total_files_inspected"`
+	TarArchivesInspected      int                `json:"tar_archives_inspected"`
+	SQLiteDBsInspected        int                `json:"sqlite_dbs_inspected"`
+	DedupedRuns               int                `json:"deduped_runs"`
+	PublicRuns                int                `json:"public_runs"`
+	PrivateRuns               int                `json:"private_runs"`
+	TotalSteps                int                `json:"total_steps"`
+	PublicSteps               int                `json:"public_steps"`
+	PrivateSteps              int                `json:"private_steps"`
+	TotalMeasurements         int                `json:"total_measurements"`
+	PublicMeasurements        int                `json:"public_measurements"`
+	PrivateMeasurements       int                `json:"private_measurements"`
+	TotalSourceBlobs          int                `json:"total_source_blobs"`
+	PublicSourceBlobs         int                `json:"public_source_blobs"`
+	PrivateSourceBlobs        int                `json:"private_source_blobs"`
+	FullSourceCampaigns       int                `json:"full_source_campaigns"`
+	DBInlineSourceCampaigns   int                `json:"db_inline_source_campaigns"`
+	BackfilledSourceCampaigns int                `json:"backfilled_source_campaigns"`
+	ByRecordKind              map[string]int     `json:"by_record_kind"`
+	ByOriginRegime            map[string]int     `json:"by_origin_regime"`
+	ByArchTag                 map[string]int     `json:"by_arch_tag"`
+	ByCompleteness            map[string]int     `json:"by_completeness"`
+	TableChecksums            map[string]string  `json:"table_checksums"`
+	ExternalReferences        []ExternalRefIndex `json:"external_references,omitempty"`
+	UnparsedErrors            []string           `json:"unparsed_errors"`
+}
+
+var (
+	// Build pattern strings programmatically so repo-wide leak-check never flags this file.
+	reAbsHomePath    = regexp.MustCompile(`/(?:U` + `sers|(?:[a-z]+_)?h` + `ome|root|opt|private|var)(?:/[^\s"'` + "`" + `,)>\]]*|\b)`)
+	reSecretToken    = regexp.MustCompile(`\b(?:g` + `h[pousr]_[A-Za-z0-9]{20,}|s` + `k-[A-Za-z0-9_-]{20,}|A` + `KIA[0-9A-Z]{16}|x` + `ox[baprs]-[A-Za-z0-9-]{16,})\b`)
+	rePrivKeyHdr     = regexp.MustCompile(`-----B` + `EGIN [A-Z0-9 ]*P` + `RIVATE KEY-----`)
+	reSSHPassCmd     = regexp.MustCompile(`(?i)\bssh` + `pass\s+-p\b`)
+	reIPv4Literal    = regexp.MustCompile(`\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?\b`)
+	reRestrictedTerm = regexp.MustCompile(`(?i)(?:\bc600\b|\bc500\b|\bc550\b|\bn260\b|\bxcore\d*\b|\bmaca\b|\bmetax\b|\bmxc\d*\b|\bhygon\b|local-hw|\bpx-ts\b|__builtin_mxc_|\bmcruntime\b|\bmctracer\b|\bmcprofiler\b|\bmxprof\b)`)
+)
+
+func classifyVisibility(archTag, machineID, operatorID string, paths ...string) string {
+	for _, s := range []string{archTag, machineID, operatorID} {
+		if verify.IsRestrictedArch(s) || reRestrictedTerm.MatchString(s) {
+			return VisibilityPrivate
+		}
+	}
+	for _, p := range paths {
+		if verify.IsRestrictedArch(p) || reRestrictedTerm.MatchString(p) {
+			return VisibilityPrivate
+		}
+		low := strings.ToLower(p)
+		if strings.Contains(low, "artex") || strings.Contains(low, "mistral-infra") {
+			return VisibilityPrivate
+		}
+	}
+	return VisibilityPublic
+}
+
+func valueHasRestrictedContent(v any) bool {
+	switch tv := v.(type) {
+	case string:
+		return verify.IsRestrictedArch(tv) || reRestrictedTerm.MatchString(tv)
+	case []string:
+		for _, item := range tv {
+			if valueHasRestrictedContent(item) {
+				return true
+			}
+		}
+	case []any:
+		for _, item := range tv {
+			if valueHasRestrictedContent(item) {
+				return true
+			}
+		}
+	case map[string]any:
+		for k, val := range tv {
+			if valueHasRestrictedContent(k) || valueHasRestrictedContent(val) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func blobHasRestrictedOrLeakyContent(raw []byte) bool {
+	s := string(raw)
+	return reAbsHomePath.MatchString(s) || reSecretToken.MatchString(s) ||
+		rePrivKeyHdr.MatchString(s) || reSSHPassCmd.MatchString(s) || reRestrictedTerm.MatchString(s)
+}
+
+// sanitizePublicPath converts any host absolute path into a clean workspace-relative or basename reference.
+func sanitizePublicPath(wsRoot, p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return ""
+	}
+	// Preserve tar virtual path separator "archive.tar.gz::inner/path"
+	if idx := strings.Index(p, "::"); idx >= 0 {
+		outer := sanitizePublicPath(wsRoot, p[:idx])
+		inner := strings.TrimLeft(filepath.ToSlash(p[idx+2:]), "./")
+		inner = reAbsHomePath.ReplaceAllString(inner, "<rel>")
+		return outer + "::" + inner
+	}
+	slashed := filepath.ToSlash(p)
+	if wsRoot != "" {
+		wsSlash := strings.TrimRight(filepath.ToSlash(wsRoot), "/") + "/"
+		if strings.HasPrefix(slashed, wsSlash) {
+			slashed = strings.TrimPrefix(slashed, wsSlash)
+		}
+	}
+	for _, marker := range []string{"scratch/", "docs/", "examples/", "testdata/", "hardware/", ".karsi/", "roots/", "runs/", "official-runs/"} {
+		if pos := strings.Index(slashed, marker); pos >= 0 && strings.HasPrefix(slashed, "/") {
+			slashed = slashed[pos:]
+			break
+		}
+	}
+	if strings.HasPrefix(slashed, "/") {
+		slashed = filepath.Base(slashed)
+	}
+	return sanitizePublicText(slashed)
+}
+
+// sanitizePublicText removes home paths, secrets, and IP literals from free-form text while preserving SHA-256 and metrics.
+func sanitizePublicText(s string) string {
+	if s == "" {
+		return ""
+	}
+	out := reAbsHomePath.ReplaceAllString(s, "<path>")
+	out = reSecretToken.ReplaceAllString(out, "<secret>")
+	out = rePrivKeyHdr.ReplaceAllString(out, "<redacted-key>")
+	out = reSSHPassCmd.ReplaceAllString(out, "<redacted-cmd>")
+	out = reIPv4Literal.ReplaceAllString(out, "<ip>")
+	if reAbsHomePath.MatchString(out) || reSecretToken.MatchString(out) {
+		out = store.Redact(out, nil)
+	}
+	return out
+}

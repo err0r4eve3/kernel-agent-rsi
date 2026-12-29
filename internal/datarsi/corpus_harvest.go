@@ -1,0 +1,1368 @@
+package datarsi
+
+import (
+	"archive/tar"
+	"archive/zip"
+	"bytes"
+	"compress/gzip"
+	"context"
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"slices"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
+)
+
+type casBlob struct {
+	sha  string
+	ext  string
+	data []byte
+}
+
+type runBundle struct {
+	run          CorpusRun
+	steps        []CorpusStep
+	fromSQLite   bool
+	dbInlineSrcs int
+}
+
+type corpusCollector struct {
+	wsRoot      string
+	datasetAbs  string
+	blobs       map[string]casBlob
+	fileToSHA   map[string]string // normalized path suffix or basename -> sha256
+	telemetry   map[string]runTelemetry
+	runs        map[string]*runBundle
+	meas        map[string]CorpusMeasurement
+	extRefs     map[string]*ExternalRefIndex
+	unparsed    []string
+	filesSeen   int
+	tarsSeen    int
+	sqlitesSeen int
+}
+
+type runTelemetry struct {
+	model           string
+	thinkingMode    string
+	totalTokens     int
+	reasoningTokens int
+}
+
+func newCorpusCollector(wsRoot, datasetAbs string) *corpusCollector {
+	return &corpusCollector{
+		wsRoot:     wsRoot,
+		datasetAbs: datasetAbs,
+		blobs:      make(map[string]casBlob),
+		fileToSHA:  make(map[string]string),
+		telemetry:  make(map[string]runTelemetry),
+		runs:       make(map[string]*runBundle),
+		meas:       make(map[string]CorpusMeasurement),
+		extRefs:    make(map[string]*ExternalRefIndex),
+	}
+}
+
+func isKernelSourceExt(ext string) bool {
+	switch strings.ToLower(ext) {
+	case ".py", ".cu", ".hip", ".c", ".cuh", ".cpp", ".cc", ".h", ".hpp":
+		return true
+	default:
+		return false
+	}
+}
+
+func (c *corpusCollector) addSourceBytes(originPath, ext string, raw []byte) string {
+	if len(raw) == 0 || len(raw) > 8*1024*1024 {
+		return ""
+	}
+	if ext == "" {
+		ext = strings.ToLower(filepath.Ext(originPath))
+	}
+	if ext == "" {
+		ext = ".txt"
+	}
+	sha := sha256HexBytes(raw)
+	if _, exists := c.blobs[sha]; !exists {
+		cp := make([]byte, len(raw))
+		copy(cp, raw)
+		c.blobs[sha] = casBlob{sha: sha, ext: ext, data: cp}
+	}
+	slashed := filepath.ToSlash(originPath)
+	base := filepath.Base(slashed)
+	// If filename itself is a 64-hex sha256, index that too.
+	stem := strings.TrimSuffix(base, filepath.Ext(base))
+	if len(stem) == 64 && isHexString(stem) && strings.EqualFold(stem, sha) {
+		c.fileToSHA[strings.ToLower(stem)] = sha
+	}
+	c.fileToSHA[slashed] = sha
+	parentBase := filepath.Base(filepath.Dir(slashed)) + "/" + base
+	if _, ok := c.fileToSHA[parentBase]; !ok {
+		c.fileToSHA[parentBase] = sha
+	}
+	if _, ok := c.fileToSHA["base:"+base]; !ok {
+		c.fileToSHA["base:"+base] = sha
+	}
+	return sha
+}
+
+func isHexString(s string) bool {
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if !((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F')) {
+			return false
+		}
+	}
+	return len(s) > 0
+}
+
+func (c *corpusCollector) lookupBlob(sha string) (casBlob, bool) {
+	sha = strings.ToLower(strings.TrimSpace(sha))
+	if len(sha) != 64 {
+		return casBlob{}, false
+	}
+	b, ok := c.blobs[sha]
+	return b, ok
+}
+
+func (c *corpusCollector) resolveCandidateFileSHA(contextPath, fileName string) string {
+	fileName = strings.TrimSpace(fileName)
+	if fileName == "" {
+		return ""
+	}
+	slashedCtx := filepath.ToSlash(contextPath)
+	dir := filepath.ToSlash(filepath.Dir(slashedCtx))
+	candidates := []string{
+		dir + "/" + fileName,
+		filepath.ToSlash(filepath.Dir(dir)) + "/" + fileName,
+		filepath.ToSlash(filepath.Dir(filepath.Dir(dir))) + "/candidates/" + fileName,
+		filepath.Base(dir) + "/" + filepath.Base(fileName),
+		"base:" + filepath.Base(fileName),
+	}
+	for _, k := range candidates {
+		if sha, ok := c.fileToSHA[k]; ok {
+			return sha
+		}
+	}
+	return ""
+}
+
+// HarvestCorpus performs a read-only multi-pass harvest across ScanRoots (files + tar/zip archives),
+// backfills content-addressed kernel sources, deduplicates runs/steps/measurements, splits public vs private
+// partitions, and writes CATALOG.json atomically under DatasetDir.
+func HarvestCorpus(ctx context.Context, opts HarvestOptions) (CorpusCatalog, error) {
+	wsRoot := strings.TrimSpace(opts.WorkspaceRoot)
+	if wsRoot == "" {
+		cwd, err := os.Getwd()
+		if err != nil {
+			return CorpusCatalog{}, err
+		}
+		wsRoot = cwd
+	}
+	wsAbs, err := filepath.Abs(wsRoot)
+	if err != nil {
+		return CorpusCatalog{}, err
+	}
+	datasetDir := strings.TrimSpace(opts.DatasetDir)
+	if datasetDir == "" {
+		datasetDir = store.DatasetDir("")
+	}
+	datasetAbs, err := filepath.Abs(datasetDir)
+	if err != nil {
+		return CorpusCatalog{}, err
+	}
+	roots := opts.ScanRoots
+	if len(roots) == 0 {
+		for _, cand := range []string{".karsi", "scratch", "docs"} {
+			full := filepath.Join(wsAbs, cand)
+			if _, serr := os.Stat(full); serr == nil {
+				roots = append(roots, full)
+			}
+		}
+	}
+
+	if err := os.MkdirAll(datasetAbs, 0o755); err != nil {
+		return CorpusCatalog{}, err
+	}
+	unlock, err := proc.LockFile(ctx, filepath.Join(datasetAbs, ".dataset.lock"))
+	if err != nil {
+		return CorpusCatalog{}, err
+	}
+	defer unlock()
+
+	col := newCorpusCollector(wsAbs, datasetAbs)
+	var cleanRoots []string
+	for _, r := range roots {
+		absR, aerr := filepath.Abs(r)
+		if aerr != nil {
+			continue
+		}
+		if _, serr := os.Stat(absR); serr != nil {
+			continue
+		}
+		cleanRoots = append(cleanRoots, sanitizePublicPath(wsAbs, absR))
+	}
+
+	// Pass 1: Pre-index all kernel sources (.py/.cu/.hip/.c) and meter/gateway telemetry logs across disk & archives.
+	for _, r := range roots {
+		if ctx.Err() != nil {
+			return CorpusCatalog{}, ctx.Err()
+		}
+		if err := col.walkRoot(ctx, r, 1); err != nil {
+			return CorpusCatalog{}, err
+		}
+	}
+	// Pass 2: Extract all 5 families of experiment records and reconcile against CAS blobs + telemetry.
+	for _, r := range roots {
+		if ctx.Err() != nil {
+			return CorpusCatalog{}, ctx.Err()
+		}
+		if err := col.walkRoot(ctx, r, 2); err != nil {
+			return CorpusCatalog{}, err
+		}
+	}
+
+	return col.finalizeAndWrite(cleanRoots)
+}
+
+// ArchiveCampaignToDataset incrementally archives or updates a single closed campaign into datasetDir.
+// It acquires the cross-process dataset file lock so parallel workers finishing campaigns never race.
+func ArchiveCampaignToDataset(ctx context.Context, db *store.DB, campaignID, campaignDir, datasetDir, archHint string) error {
+	if db == nil || strings.TrimSpace(campaignID) == "" {
+		return fmt.Errorf("ArchiveCampaignToDataset: db and campaignID are required")
+	}
+	if strings.TrimSpace(datasetDir) == "" {
+		datasetDir = store.DatasetDir("")
+	}
+	datasetAbs, err := filepath.Abs(datasetDir)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(datasetAbs, 0o755); err != nil {
+		return err
+	}
+	unlock, err := proc.LockFile(ctx, filepath.Join(datasetAbs, ".dataset.lock"))
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
+	wsAbs, _ := os.Getwd()
+	col := newCorpusCollector(wsAbs, datasetAbs)
+
+	prevRoots := []string{sanitizePublicPath(wsAbs, datasetAbs)}
+	if _, serr := os.Stat(filepath.Join(datasetAbs, CorpusCatalogFile)); serr == nil {
+		prevCat, lerr := LoadCorpusCatalog(datasetAbs)
+		if lerr != nil {
+			return fmt.Errorf("load existing dataset catalog: %w", lerr)
+		}
+		if len(prevCat.ScannedRoots) > 0 {
+			prevRoots = prevCat.ScannedRoots
+		}
+		col.filesSeen = prevCat.TotalFilesInspected
+		col.tarsSeen = prevCat.TarArchivesInspected
+		col.sqlitesSeen = prevCat.SQLiteDBsInspected
+		for _, ref := range prevCat.ExternalReferences {
+			rc := ref
+			col.extRefs[rc.Name] = &rc
+		}
+		existingRuns, rerr := ReadCorpusRuns(datasetAbs, "all")
+		if rerr != nil {
+			return fmt.Errorf("read existing dataset runs: %w", rerr)
+		}
+		existingSteps, sterr := ReadCorpusSteps(datasetAbs, "all")
+		if sterr != nil {
+			return fmt.Errorf("read existing dataset steps: %w", sterr)
+		}
+		existingMeas, merr := ReadCorpusMeasurements(datasetAbs, "all")
+		if merr != nil {
+			return fmt.Errorf("read existing dataset measurements: %w", merr)
+		}
+		stepsByRun := make(map[string][]CorpusStep)
+		for _, st := range existingSteps {
+			stepsByRun[st.RunID] = append(stepsByRun[st.RunID], st)
+			if st.BlobRelPath != "" {
+				if raw, berr := ReadCorpusBlob(datasetAbs, st.Visibility, st.BlobRelPath, st.SourceSHA256); berr == nil {
+					col.addSourceBytes(st.BlobRelPath, st.SourceExt, raw)
+				}
+			}
+			if st.ParentBlobRelPath != "" {
+				if raw, berr := ReadCorpusBlob(datasetAbs, st.Visibility, st.ParentBlobRelPath, st.ParentSHA256); berr == nil {
+					col.addSourceBytes(st.ParentBlobRelPath, st.SourceExt, raw)
+				}
+			}
+		}
+		for _, r := range existingRuns {
+			if r.RunID == campaignID {
+				continue // will be replaced with fresh closed snapshot
+			}
+			inlineCnt := 0
+			if r.HasDBInlineSources {
+				inlineCnt = 1
+			}
+			col.runs[r.RunID] = &runBundle{
+				run:          r,
+				steps:        stepsByRun[r.RunID],
+				fromSQLite:   r.RecordKind == RecordKindCampaign,
+				dbInlineSrcs: inlineCnt,
+			}
+		}
+		for _, m := range existingMeas {
+			col.meas[m.MeasID] = m
+		}
+	} else if !os.IsNotExist(serr) {
+		return serr
+	}
+
+	// Index local campaignDir sources and gateway logs before extracting the campaign row.
+	if strings.TrimSpace(campaignDir) != "" {
+		_ = filepath.WalkDir(campaignDir, func(p string, d fs.DirEntry, werr error) error {
+			if werr != nil || d.IsDir() {
+				return nil
+			}
+			ext := strings.ToLower(filepath.Ext(d.Name()))
+			if isKernelSourceExt(ext) || filepath.Base(filepath.Dir(p)) == "sources" {
+				if raw, rerr := os.ReadFile(p); rerr == nil {
+					col.addSourceBytes(p, ext, raw)
+				}
+			} else if strings.HasSuffix(d.Name(), ".jsonl") && strings.Contains(d.Name(), "gateway_audit") {
+				if raw, rerr := os.ReadFile(p); rerr == nil {
+					col.ingestTelemetryJSONL(p, raw)
+				}
+			}
+			return nil
+		})
+	}
+
+	origin := filepath.Join(campaignDir, "campaigns.db")
+	if strings.TrimSpace(campaignDir) == "" {
+		origin = "campaigns.db"
+	}
+	if err := col.extractCampaignFromOpenDB(ctx, db, campaignID, campaignDir, origin, archHint); err != nil {
+		return err
+	}
+
+	_, err = col.finalizeAndWrite(prevRoots)
+	return err
+}
+
+func (c *corpusCollector) classifyExternalRef(slashed string) string {
+	for _, marker := range []struct {
+		sub  string
+		name string
+	}{
+		{"/raw/MAGOS/", "MAGOS"},
+		{"/raw/nemo-gym/", "nemo-gym"},
+		{"/raw/RSI-Efficiency/", "RSI-Efficiency"},
+		{"/colab-mcp-repo/", "colab-mcp-repo"},
+	} {
+		if idx := strings.Index(slashed, marker.sub); idx >= 0 {
+			if ref, ok := c.extRefs[marker.name]; ok {
+				ref.FileCount++
+			} else {
+				rel := sanitizePublicPath(c.wsRoot, slashed[:idx+len(marker.sub)-1])
+				c.extRefs[marker.name] = &ExternalRefIndex{Name: marker.name, RelPath: rel, FileCount: 1}
+			}
+			return marker.name
+		}
+	}
+	return ""
+}
+
+func shouldSkipWalkDir(slashed, base, datasetAbs string) bool {
+	if filepath.Clean(slashed) == filepath.Clean(datasetAbs) {
+		return true
+	}
+	switch base {
+	case ".git", "node_modules", ".venv", "__pycache__", "target", "bin", "dist", "cache", "staging":
+		return true
+	}
+	// Skip embedded full repo worktree clones and codex agent $HOME state sandboxes inside scratch/.
+	for _, sub := range []string{"/home/", "/tree/", "/src_pre5l/", "/ab-tree/"} {
+		if strings.Contains(slashed+"/", sub) {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *corpusCollector) walkRoot(ctx context.Context, root string, pass int) error {
+	absRoot, err := filepath.Abs(root)
+	if err != nil {
+		return err
+	}
+	info, err := os.Stat(absRoot)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	if !info.IsDir() {
+		return c.handleFile(ctx, absRoot, pass)
+	}
+	return filepath.WalkDir(absRoot, func(p string, d fs.DirEntry, werr error) error {
+		if werr != nil {
+			return nil
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		slashed := filepath.ToSlash(p)
+		if d.IsDir() {
+			if shouldSkipWalkDir(slashed, d.Name(), c.datasetAbs) {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if strings.HasPrefix(d.Name(), "._") || d.Name() == ".DS_Store" {
+			return nil
+		}
+		if pass == 1 {
+			if c.classifyExternalRef(slashed) != "" {
+				return nil
+			}
+			c.filesSeen++
+		} else {
+			for _, sub := range []string{"/raw/MAGOS/", "/raw/nemo-gym/", "/raw/RSI-Efficiency/", "/colab-mcp-repo/"} {
+				if strings.Contains(slashed, sub) {
+					return nil
+				}
+			}
+		}
+		return c.handleFile(ctx, p, pass)
+	})
+}
+
+func (c *corpusCollector) handleFile(ctx context.Context, path string, pass int) error {
+	base := filepath.Base(path)
+	lowBase := strings.ToLower(base)
+	ext := strings.ToLower(filepath.Ext(base))
+	slashed := filepath.ToSlash(path)
+
+	if strings.HasSuffix(lowBase, ".tar.gz") || strings.HasSuffix(lowBase, ".tgz") || ext == ".tar" {
+		// Skip compiled release binary tarballs.
+		if strings.HasPrefix(lowBase, "kernel-agent-rsi-") || strings.Contains(lowBase, "bin_update") || strings.Contains(lowBase, "go_bins") || strings.Contains(lowBase, "vram_fix") || strings.Contains(lowBase, "wave3_engine") {
+			return nil
+		}
+		return c.scanTarArchive(ctx, path, pass)
+	}
+	if ext == ".zip" {
+		if strings.Contains(lowBase, "kernels") {
+			return c.scanZipArchive(path, pass)
+		}
+		return nil
+	}
+
+	if pass == 1 {
+		if isKernelSourceExt(ext) || filepath.Base(filepath.Dir(slashed)) == "sources" {
+			if fi, err := os.Stat(path); err == nil && fi.Size() <= 8*1024*1024 {
+				if raw, rerr := os.ReadFile(path); rerr == nil {
+					c.addSourceBytes(path, ext, raw)
+				}
+			}
+			return nil
+		}
+		if ext == ".jsonl" && (strings.Contains(lowBase, "meter") || strings.Contains(lowBase, "gateway_audit")) {
+			if raw, rerr := os.ReadFile(path); rerr == nil {
+				c.ingestTelemetryJSONL(path, raw)
+			}
+		}
+		return nil
+	}
+
+	// Pass 2: Extract structured experiment records.
+	if ext == ".db" || ext == ".sqlite" || ext == ".sqlite3" {
+		c.sqlitesSeen++
+		c.harvestSQLiteFile(ctx, path, path)
+		return nil
+	}
+	if ext == ".jsonl" || ext == ".json" {
+		fi, err := os.Stat(path)
+		if err != nil || fi.Size() == 0 || fi.Size() > 64*1024*1024 {
+			return nil
+		}
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			c.unparsed = append(c.unparsed, fmt.Sprintf("%s: read: %v", sanitizePublicPath(c.wsRoot, path), err))
+			return nil
+		}
+		if ext == ".jsonl" {
+			c.harvestJSONLBytes(path, raw)
+		} else {
+			c.harvestJSONBytes(path, raw)
+		}
+	}
+	return nil
+}
+
+func (c *corpusCollector) scanTarArchive(ctx context.Context, archivePath string, pass int) error {
+	f, err := os.Open(archivePath)
+	if err != nil {
+		if pass == 2 {
+			c.unparsed = append(c.unparsed, fmt.Sprintf("%s: open archive: %v", sanitizePublicPath(c.wsRoot, archivePath), err))
+		}
+		return nil
+	}
+	defer f.Close()
+
+	if pass == 1 {
+		c.tarsSeen++
+	}
+	var r io.Reader = f
+	low := strings.ToLower(archivePath)
+	if strings.HasSuffix(low, ".gz") || strings.HasSuffix(low, ".tgz") {
+		gz, gerr := gzip.NewReader(f)
+		if gerr != nil {
+			if pass == 2 {
+				c.unparsed = append(c.unparsed, fmt.Sprintf("%s: gunzip: %v", sanitizePublicPath(c.wsRoot, archivePath), gerr))
+			}
+			return nil
+		}
+		defer gz.Close()
+		r = gz
+	}
+	tr := tar.NewReader(r)
+	for {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		hdr, terr := tr.Next()
+		if terr == io.EOF {
+			break
+		}
+		if terr != nil {
+			if pass == 2 {
+				c.unparsed = append(c.unparsed, fmt.Sprintf("%s: tar stream: %v", sanitizePublicPath(c.wsRoot, archivePath), terr))
+			}
+			break
+		}
+		if hdr.Typeflag != tar.TypeReg || hdr.Size <= 0 || hdr.Size > 32*1024*1024 {
+			continue
+		}
+		inner := strings.TrimLeft(filepath.ToSlash(hdr.Name), "./")
+		innerBase := filepath.Base(inner)
+		if strings.HasPrefix(innerBase, "._") || innerBase == ".DS_Store" {
+			continue
+		}
+		if strings.Contains("/"+inner, "/.venv/") || strings.Contains("/"+inner, "/node_modules/") || strings.Contains("/"+inner, "/home/") {
+			continue
+		}
+		ext := strings.ToLower(filepath.Ext(innerBase))
+		vpath := archivePath + "::" + inner
+
+		if pass == 1 {
+			if isKernelSourceExt(ext) || filepath.Base(filepath.Dir(inner)) == "sources" {
+				if raw, rerr := io.ReadAll(io.LimitReader(tr, 8*1024*1024)); rerr == nil {
+					c.addSourceBytes(vpath, ext, raw)
+				}
+			} else if ext == ".jsonl" && (strings.Contains(strings.ToLower(innerBase), "meter") || strings.Contains(strings.ToLower(innerBase), "gateway_audit")) {
+				if raw, rerr := io.ReadAll(io.LimitReader(tr, 16*1024*1024)); rerr == nil {
+					c.ingestTelemetryJSONL(vpath, raw)
+				}
+			}
+			continue
+		}
+
+		// Pass 2 inside tar archives.
+		if ext == ".db" || ext == ".sqlite" || ext == ".sqlite3" {
+			tmp, cerr := os.CreateTemp("", "karsi-tar-db-*"+ext)
+			if cerr != nil {
+				continue
+			}
+			tmpName := tmp.Name()
+			_, copyErr := io.Copy(tmp, io.LimitReader(tr, 32*1024*1024))
+			_ = tmp.Close()
+			if copyErr == nil {
+				c.sqlitesSeen++
+				c.harvestSQLiteFile(ctx, tmpName, vpath)
+			}
+			_ = os.Remove(tmpName)
+			continue
+		}
+		if ext == ".jsonl" || ext == ".json" {
+			raw, rerr := io.ReadAll(io.LimitReader(tr, 32*1024*1024))
+			if rerr != nil {
+				continue
+			}
+			if ext == ".jsonl" {
+				c.harvestJSONLBytes(vpath, raw)
+			} else {
+				c.harvestJSONBytes(vpath, raw)
+			}
+		}
+	}
+	return nil
+}
+
+func (c *corpusCollector) scanZipArchive(archivePath string, pass int) error {
+	if pass != 1 {
+		return nil
+	}
+	zr, err := zip.OpenReader(archivePath)
+	if err != nil {
+		c.unparsed = append(c.unparsed, fmt.Sprintf("%s: open zip: %v", sanitizePublicPath(c.wsRoot, archivePath), err))
+		return nil
+	}
+	defer zr.Close()
+	c.tarsSeen++
+	for _, zf := range zr.File {
+		if zf.FileInfo().IsDir() || zf.UncompressedSize64 == 0 || zf.UncompressedSize64 > 8*1024*1024 {
+			continue
+		}
+		base := filepath.Base(zf.Name)
+		if strings.HasPrefix(base, "._") {
+			continue
+		}
+		ext := strings.ToLower(filepath.Ext(base))
+		if !isKernelSourceExt(ext) {
+			continue
+		}
+		rc, oerr := zf.Open()
+		if oerr != nil {
+			continue
+		}
+		raw, rerr := io.ReadAll(io.LimitReader(rc, 8*1024*1024))
+		_ = rc.Close()
+		if rerr == nil {
+			c.addSourceBytes(archivePath+"::"+zf.Name, ext, raw)
+		}
+	}
+	return nil
+}
+
+func sqliteTableSet(ctx context.Context, raw *sql.DB) (map[string]bool, error) {
+	rows, err := raw.QueryContext(ctx, `SELECT name FROM sqlite_master WHERE type='table'`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[string]bool)
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err == nil {
+			out[name] = true
+		}
+	}
+	return out, rows.Err()
+}
+
+func sqliteColumnSet(ctx context.Context, raw *sql.DB, table string) map[string]bool {
+	rows, err := raw.QueryContext(ctx, fmt.Sprintf(`SELECT name FROM pragma_table_info('%s')`, strings.ReplaceAll(table, "'", "''")))
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	cols := make(map[string]bool)
+	for rows.Next() {
+		var col string
+		if err := rows.Scan(&col); err == nil {
+			cols[col] = true
+		}
+	}
+	return cols
+}
+
+func (c *corpusCollector) harvestSQLiteFile(ctx context.Context, dbDiskPath, originPath string) {
+	ro, err := store.OpenReadOnly(dbDiskPath)
+	if err != nil {
+		c.unparsed = append(c.unparsed, fmt.Sprintf("%s: open sqlite: %v", sanitizePublicPath(c.wsRoot, originPath), err))
+		return
+	}
+	defer ro.Close()
+
+	tabs, err := sqliteTableSet(ctx, ro.Raw())
+	if err != nil {
+		c.unparsed = append(c.unparsed, fmt.Sprintf("%s: list tables: %v", sanitizePublicPath(c.wsRoot, originPath), err))
+		return
+	}
+
+	hasCampaigns := false
+	if tabs["campaign_contracts"] {
+		rows, qerr := ro.Raw().QueryContext(ctx, `SELECT campaign_id FROM campaign_contracts ORDER BY started_at ASC, campaign_id ASC`)
+		if qerr == nil {
+			var cids []string
+			for rows.Next() {
+				var cid string
+				if rows.Scan(&cid) == nil && strings.TrimSpace(cid) != "" {
+					cids = append(cids, cid)
+				}
+			}
+			_ = rows.Close()
+			for _, cid := range cids {
+				hasCampaigns = true
+				campDir := ""
+				if !strings.Contains(originPath, "::") {
+					candDir := filepath.Join(filepath.Dir(dbDiskPath), cid)
+					if st, serr := os.Stat(candDir); serr == nil && st.IsDir() {
+						campDir = candDir
+					} else {
+						campDir = filepath.Dir(dbDiskPath)
+					}
+				}
+				if err := c.extractCampaignFromOpenDB(ctx, ro, cid, campDir, originPath, ""); err != nil {
+					c.unparsed = append(c.unparsed, fmt.Sprintf("%s[%s]: %v", sanitizePublicPath(c.wsRoot, originPath), cid, err))
+				}
+			}
+		}
+	}
+
+	// Standalone trajectory DB without campaign_contracts (e.g. legacy rsi.sqlite).
+	if !hasCampaigns && tabs["datarsi_trajectories"] {
+		trajs, terr := ListTrajectories(ctx, ro, "")
+		if terr == nil && len(trajs) > 0 {
+			c.ingestStandaloneTrajectories(trajs, originPath)
+		}
+	}
+
+	// Standalone probe_events DB (e.g. probe_events.sqlite).
+	if !hasCampaigns && tabs["probe_events"] {
+		c.ingestProbeEventsTable(ctx, ro.Raw(), originPath)
+	}
+}
+
+func (c *corpusCollector) extractCampaignFromOpenDB(ctx context.Context, db *store.DB, cid, campDir, originPath, archHint string) error {
+	tabs, err := sqliteTableSet(ctx, db.Raw())
+	if err != nil {
+		return err
+	}
+
+	// 1. Load inline campaign_sources if present.
+	inlineSrcCount := 0
+	if tabs["campaign_sources"] {
+		srows, serr := db.Raw().QueryContext(ctx, `SELECT sha256, ext, content FROM campaign_sources WHERE campaign_id = ?`, cid)
+		if serr == nil {
+			for srows.Next() {
+				var sha, ext, content string
+				if srows.Scan(&sha, &ext, &content) == nil && content != "" {
+					c.addSourceBytes(originPath+"::campaign_sources/"+sha+ext, ext, []byte(content))
+					inlineSrcCount++
+				}
+			}
+			_ = srows.Close()
+		}
+	}
+
+	// 2. Read contract metadata flexibly across schema versions.
+	var cfgJSON, baseSHA, startedAt string
+	if tabs["campaign_contracts"] {
+		_ = db.Raw().QueryRowContext(ctx,
+			`SELECT config_json, baseline_sha256, started_at FROM campaign_contracts WHERE campaign_id = ?`, cid,
+		).Scan(&cfgJSON, &baseSHA, &startedAt)
+	}
+
+	// 3. Read campaign state flexibly across Schema V5..V16.
+	state, closedAt, champNode, opName, hwID := "unknown", "", "", "", ""
+	if tabs["campaigns"] {
+		cols := sqliteColumnSet(ctx, db.Raw(), "campaigns")
+		champCol := "''"
+		if cols["champion_node_id"] {
+			champCol = "COALESCE(champion_node_id, '')"
+		} else if cols["champion_id"] {
+			champCol = "COALESCE(champion_id, '')"
+		}
+		closedCol := "''"
+		if cols["closed_at"] {
+			closedCol = "COALESCE(closed_at, '')"
+		} else if cols["updated_at"] {
+			closedCol = "COALESCE(updated_at, '')"
+		}
+		opCol := "''"
+		if cols["operator_name"] {
+			opCol = "COALESCE(operator_name, '')"
+		}
+		hwCol := "''"
+		if cols["hardware_id"] {
+			hwCol = "COALESCE(hardware_id, '')"
+		}
+		q := fmt.Sprintf(`SELECT COALESCE(state, ''), %s, %s, %s, %s FROM campaigns WHERE id = ?`,
+			closedCol, champCol, opCol, hwCol)
+		_ = db.Raw().QueryRowContext(ctx, q, cid).Scan(&state, &closedAt, &champNode, &opName, &hwID)
+	}
+
+	archTag, opFromCfg, modelFromCfg, kbHoldout := parseCampaignConfigHints(cfgJSON)
+	if archTag == "" {
+		archTag = firstNonEmpty(archHint, hwID, inferArchFromPath(originPath, cid))
+	}
+	archTag = verify.CanonicalArchTag(archTag)
+	backend := verify.InferBackendFromArch(archTag)
+	operatorID := inferOperatorName(opName, opFromCfg, cid, originPath)
+	machineID := inferMachineFromPath(originPath, archTag)
+
+	subs, err := db.ListSubmissions(ctx, cid, "")
+	if err != nil {
+		return err
+	}
+
+	var steps []CorpusStep
+	var totalGPUMs, totalWaitMs int64
+	fullSrcSteps := 0
+	bestGainPct := 0.0
+	bestSpeedup := 0.0
+	runVerdict := ""
+	champSHA := ""
+	conclusion := ""
+
+	// Check adjacent report.json if available on disk.
+	if campDir != "" {
+		if rb, rerr := os.ReadFile(filepath.Join(campDir, "report.json")); rerr == nil {
+			var repDoc struct {
+				Conclusion string `json:"conclusion"`
+				Champion   *struct {
+					Verdict   string  `json:"verdict"`
+					Champion  string  `json:"champion"`
+					SourceSHA string  `json:"source_sha256"`
+					GainPct   float64 `json:"gain_vs_baseline_pct"`
+				} `json:"champion"`
+			}
+			if json.Unmarshal(rb, &repDoc) == nil {
+				conclusion = repDoc.Conclusion
+				if repDoc.Champion != nil {
+					if repDoc.Champion.Verdict != "" {
+						runVerdict = repDoc.Champion.Verdict
+					}
+					if repDoc.Champion.Champion != "" {
+						champNode = repDoc.Champion.Champion
+					}
+					if repDoc.Champion.SourceSHA != "" {
+						champSHA = repDoc.Champion.SourceSHA
+					}
+					if repDoc.Champion.GainPct > 0 {
+						bestGainPct = repDoc.Champion.GainPct
+						bestSpeedup = speedupOrZero(bestGainPct)
+					}
+				}
+			}
+		}
+	}
+
+	originRegime := classifyOriginRegime(cid, operatorID, originPath, len(subs))
+	vis := classifyVisibility(archTag, machineID, operatorID, originPath)
+
+	for _, s := range subs {
+		totalGPUMs += s.GPUMillis
+		totalWaitMs += s.GPULockWaitMillis
+
+		if s.Purpose == store.PurposeConfirm {
+			var conf ledgerConfirmResult
+			if json.Unmarshal([]byte(s.ResultJSON), &conf) == nil && conf.Verdict != "" {
+				runVerdict = conf.Verdict
+				if conf.Champion != "" {
+					champNode = conf.Champion
+				}
+				if conf.SourceSHA != "" {
+					champSHA = conf.SourceSHA
+				}
+				if conf.GainPct > 0 {
+					bestGainPct = conf.GainPct
+					bestSpeedup = speedupOrZero(conf.GainPct)
+				}
+			}
+		}
+
+		var res struct {
+			Verdict        string   `json:"verdict"`
+			Accepted       bool     `json:"accepted"`
+			GainPct        float64  `json:"gain_vs_baseline_pct"`
+			ParentGainPct  float64  `json:"gain_vs_parent_pct"`
+			GeomeanSpeedup float64  `json:"geomean_speedup"`
+			WeightedSOL    float64  `json:"weighted_sol"`
+			Stage          string   `json:"stage"`
+			Reason         string   `json:"reason"`
+			NRegs          *int     `json:"n_regs"`
+			NSpills        *int     `json:"n_spills"`
+			SharedBytes    *int     `json:"shared_bytes"`
+			Errors         []string `json:"errors"`
+		}
+		_ = json.Unmarshal([]byte(s.ResultJSON), &res)
+		verdict := strings.TrimSpace(res.Verdict)
+		if verdict == "" {
+			verdict = strings.ToUpper(s.State)
+		}
+		speedup := res.GeomeanSpeedup
+		if speedup <= 0 && res.GainPct != 0 {
+			speedup = speedupOrZero(res.GainPct)
+		}
+		if s.Purpose == "score" && res.Accepted && speedup > bestSpeedup {
+			bestSpeedup = speedup
+			bestGainPct = res.GainPct
+			if champNode == "" {
+				champNode = s.ID
+				champSHA = s.SourceSHA256
+			}
+		}
+
+		ext := s.SourceExt
+		if ext == "" {
+			ext = ".py"
+		}
+		var blobRel, parentBlobRel, diffHunk string
+		tier := CompletenessMetrics
+		if b, ok := c.lookupBlob(s.SourceSHA256); ok {
+			blobRel = blobRelPathForSHA(b.sha, b.ext)
+			ext = b.ext
+			tier = CompletenessFull
+			fullSrcSteps++
+			if blobHasRestrictedOrLeakyContent(b.data) {
+				vis = VisibilityPrivate
+			}
+			if pb, pok := c.lookupBlob(firstNonEmpty(s.ParentSHA256, baseSHA)); pok {
+				parentBlobRel = blobRelPathForSHA(pb.sha, pb.ext)
+				if blobHasRestrictedOrLeakyContent(pb.data) {
+					vis = VisibilityPrivate
+				}
+				diffHunk = compactLineDiff(string(pb.data), string(b.data), 48)
+			}
+		} else if s.State != store.SubmissionDone {
+			tier = CompletenessPartial
+		}
+
+		failClass := classifyStepFailure(verdict, res.Stage, res.Reason, s.Reason)
+		antiHack := isAntiHackVerdict(verdict, res.Reason, s.Reason)
+		steps = append(steps, CorpusStep{
+			Schema:             CorpusSchemaV1,
+			StepID:             s.ID,
+			RunID:              cid,
+			Seq:                int(s.Seq),
+			ParentStepID:       s.ParentID,
+			Purpose:            s.Purpose,
+			State:              s.State,
+			OriginRegime:       originRegime,
+			Visibility:         vis,
+			CompletenessTier:   tier,
+			ArchTag:            archTag,
+			OperatorID:         operatorID,
+			Family:             s.Family,
+			Hypothesis:         s.Hypothesis,
+			Verdict:            verdict,
+			OriginalVerdict:    verdict,
+			Accepted:           res.Accepted,
+			SourceSHA256:       s.SourceSHA256,
+			ParentSHA256:       firstNonEmpty(s.ParentSHA256, baseSHA),
+			SourceExt:          ext,
+			BlobRelPath:        blobRel,
+			ParentBlobRelPath:  parentBlobRel,
+			DiffHunk:           diffHunk,
+			SpeedupVsBase:      speedup,
+			GainVsBasePct:      res.GainPct,
+			GainVsParentPct:    res.ParentGainPct,
+			WeightedSOL:        res.WeightedSOL,
+			NRegs:              res.NRegs,
+			NSpills:            res.NSpills,
+			SharedBytes:        res.SharedBytes,
+			GPUMs:              s.GPUMillis,
+			GPULockWaitMs:      s.GPULockWaitMillis,
+			ZeroGPUT0:          s.ZeroGPUT0,
+			QuotaExempt:        s.QuotaExempt,
+			FailClass:          failClass,
+			IsAntiHackNegative: antiHack,
+			CreatedAt:          s.CreatedAt,
+			FinishedAt:         s.FinishedAt,
+		})
+	}
+
+	if baseBlob, ok := c.lookupBlob(baseSHA); ok && blobHasRestrictedOrLeakyContent(baseBlob.data) {
+		vis = VisibilityPrivate
+	}
+
+	runTier := CompletenessMetrics
+	if len(subs) == 0 {
+		runTier = CompletenessPartial
+	} else if fullSrcSteps > 0 && fullSrcSteps == len(subs) {
+		runTier = CompletenessFull
+	} else if fullSrcSteps > 0 {
+		runTier = CompletenessFull
+	}
+	if runVerdict == "" {
+		if bestSpeedup > 1.0 {
+			runVerdict = "UNCONFIRMED_GAIN"
+		} else if len(subs) == 0 {
+			runVerdict = "EMPTY"
+		} else {
+			runVerdict = strings.ToUpper(state)
+		}
+	}
+
+	tel := c.lookupTelemetry(cid, operatorID)
+	model := firstNonEmpty(tel.model, modelFromCfg)
+	var wallSec float64
+	if st, err1 := time.Parse(time.RFC3339Nano, startedAt); err1 == nil {
+		if et, err2 := time.Parse(time.RFC3339Nano, closedAt); err2 == nil && et.After(st) {
+			wallSec = et.Sub(st).Seconds()
+		}
+	}
+
+	run := CorpusRun{
+		Schema:             CorpusSchemaV1,
+		RunID:              cid,
+		RecordKind:         RecordKindCampaign,
+		OriginRegime:       originRegime,
+		Visibility:         vis,
+		CompletenessTier:   runTier,
+		ArchTag:            archTag,
+		Backend:            backend,
+		MachineID:          machineID,
+		OperatorID:         operatorID,
+		Model:              model,
+		ThinkingMode:       tel.thinkingMode,
+		State:              state,
+		Verdict:            runVerdict,
+		ChampionID:         champNode,
+		ChampionSHA256:     champSHA,
+		BaselineSHA256:     baseSHA,
+		SpeedupVsBase:      bestSpeedup,
+		GainVsBasePct:      bestGainPct,
+		SubmissionCount:    len(steps),
+		FullSourceSteps:    fullSrcSteps,
+		GPUSeconds:         float64(totalGPUMs) / 1000.0,
+		GPULockWaitSeconds: float64(totalWaitMs) / 1000.0,
+		WallSeconds:        wallSec,
+		TotalTokens:        tel.totalTokens,
+		ReasoningTokens:    tel.reasoningTokens,
+		OracleVersion:      memory.CurrentOracleVersion,
+		KBHoldoutSameTask:  kbHoldout,
+		HasDBInlineSources: inlineSrcCount > 0,
+		StartedAt:          startedAt,
+		ClosedAt:           closedAt,
+		Conclusion:         conclusion,
+		ProvenanceSources:  []string{originPath},
+	}
+
+	c.upsertRunBundle(&runBundle{
+		run:          run,
+		steps:        steps,
+		fromSQLite:   true,
+		dbInlineSrcs: inlineSrcCount,
+	})
+	return nil
+}
+
+func bundleRichness(b *runBundle) int {
+	score := len(b.steps)*10 + b.run.FullSourceSteps*100 + b.run.MeasurementCount
+	if b.fromSQLite {
+		score += 10000
+	}
+	if b.run.State == "closed" || b.run.Verdict == "CONFIRMED" {
+		score += 25
+	}
+	return score
+}
+
+func (c *corpusCollector) upsertRunBundle(incoming *runBundle) {
+	id := strings.TrimSpace(incoming.run.RunID)
+	if id == "" {
+		return
+	}
+	existing, ok := c.runs[id]
+	if !ok {
+		c.runs[id] = incoming
+		return
+	}
+	// Union provenance sources and escalate visibility to private if either copy is private.
+	provs := append([]string(nil), existing.run.ProvenanceSources...)
+	for _, p := range incoming.run.ProvenanceSources {
+		if !slices.Contains(provs, p) {
+			provs = append(provs, p)
+		}
+	}
+	vis := VisibilityPublic
+	if existing.run.Visibility == VisibilityPrivate || incoming.run.Visibility == VisibilityPrivate {
+		vis = VisibilityPrivate
+	}
+	inlineMax := max(existing.dbInlineSrcs, incoming.dbInlineSrcs)
+
+	primary, secondary := existing, incoming
+	if bundleRichness(incoming) > bundleRichness(existing) {
+		primary, secondary = incoming, existing
+	}
+	primary.run.ProvenanceSources = provs
+	primary.run.Visibility = vis
+	primary.dbInlineSrcs = inlineMax
+	primary.run.HasDBInlineSources = inlineMax > 0
+	if primary.run.ArchTag == "" {
+		primary.run.ArchTag = secondary.run.ArchTag
+		primary.run.Backend = secondary.run.Backend
+	}
+	if primary.run.OperatorID == "" || primary.run.OperatorID == "unknown" {
+		primary.run.OperatorID = secondary.run.OperatorID
+	}
+	if primary.run.Model == "" {
+		primary.run.Model = secondary.run.Model
+	}
+	if primary.run.Conclusion == "" {
+		primary.run.Conclusion = secondary.run.Conclusion
+	}
+	if primary.run.Verdict != "CONFIRMED" && secondary.run.Verdict == "CONFIRMED" {
+		primary.run.Verdict = "CONFIRMED"
+		if primary.run.ChampionID == "" {
+			primary.run.ChampionID = secondary.run.ChampionID
+		}
+		if primary.run.ChampionSHA256 == "" {
+			primary.run.ChampionSHA256 = secondary.run.ChampionSHA256
+		}
+	}
+	if primary.run.SpeedupVsBase <= 0 && secondary.run.SpeedupVsBase > 0 {
+		primary.run.SpeedupVsBase = secondary.run.SpeedupVsBase
+		primary.run.GainVsBasePct = secondary.run.GainVsBasePct
+	}
+	c.runs[id] = primary
+}
+
+func (c *corpusCollector) finalizeAndWrite(scannedRoots []string) (CorpusCatalog, error) {
+	cat := CorpusCatalog{
+		Schema:               CorpusSchemaV1,
+		GeneratedAt:          time.Now().UTC().Format(time.RFC3339),
+		DatasetDir:           sanitizePublicPath(c.wsRoot, c.datasetAbs),
+		ScannedRoots:         scannedRoots,
+		TotalFilesInspected:  c.filesSeen,
+		TarArchivesInspected: c.tarsSeen,
+		SQLiteDBsInspected:   c.sqlitesSeen,
+		ByRecordKind:         make(map[string]int),
+		ByOriginRegime:       make(map[string]int),
+		ByArchTag:            make(map[string]int),
+		ByCompleteness:       make(map[string]int),
+		TableChecksums:       make(map[string]string),
+		UnparsedErrors:       []string{},
+	}
+	if len(c.unparsed) > 0 {
+		cat.UnparsedErrors = append(cat.UnparsedErrors, c.unparsed...)
+		sort.Strings(cat.UnparsedErrors)
+	}
+	for _, ref := range c.extRefs {
+		cat.ExternalReferences = append(cat.ExternalReferences, *ref)
+	}
+	sort.Slice(cat.ExternalReferences, func(i, j int) bool {
+		return cat.ExternalReferences[i].Name < cat.ExternalReferences[j].Name
+	})
+
+	// Count measurements per run & propagate private visibility between runs and measurements.
+	runMeasCount := make(map[string]int)
+	for _, m := range c.meas {
+		runMeasCount[m.RunID]++
+		if b, ok := c.runs[m.RunID]; ok && m.Visibility == VisibilityPrivate {
+			b.run.Visibility = VisibilityPrivate
+		}
+	}
+
+	runIDs := make([]string, 0, len(c.runs))
+	for id := range c.runs {
+		runIDs = append(runIDs, id)
+	}
+	sort.Strings(runIDs)
+
+	var pubRuns, privRuns []CorpusRun
+	var pubSteps, privSteps []CorpusStep
+	pubBlobs := make(map[string]casBlob)
+	privBlobs := make(map[string]casBlob)
+
+	for _, id := range runIDs {
+		b := c.runs[id]
+		r := b.run
+		r.Schema = CorpusSchemaV1
+		if mc := runMeasCount[id]; mc > 0 && r.MeasurementCount == 0 {
+			r.MeasurementCount = mc
+		}
+		// Final visibility check over all steps and referenced blobs.
+		vis := classifyVisibility(r.ArchTag, r.MachineID, r.OperatorID, r.ProvenanceSources...)
+		if r.Visibility == VisibilityPrivate {
+			vis = VisibilityPrivate
+		}
+		for _, st := range b.steps {
+			if st.Visibility == VisibilityPrivate || classifyVisibility(st.ArchTag, "", st.OperatorID) == VisibilityPrivate {
+				vis = VisibilityPrivate
+			}
+			for _, sha := range []string{st.SourceSHA256, st.ParentSHA256} {
+				if bl, ok := c.lookupBlob(sha); ok && blobHasRestrictedOrLeakyContent(bl.data) {
+					vis = VisibilityPrivate
+				}
+			}
+		}
+		r.Visibility = vis
+
+		// Materialize referenced blobs into the matching partition.
+		fullSteps := 0
+		for i := range b.steps {
+			st := &b.steps[i]
+			st.Schema = CorpusSchemaV1
+			st.Visibility = vis
+			st.OriginRegime = r.OriginRegime
+			if bl, ok := c.lookupBlob(st.SourceSHA256); ok {
+				st.BlobRelPath = blobRelPathForSHA(bl.sha, bl.ext)
+				st.SourceExt = bl.ext
+				st.CompletenessTier = CompletenessFull
+				fullSteps++
+				if vis == VisibilityPublic {
+					pubBlobs[bl.sha] = bl
+				} else {
+					privBlobs[bl.sha] = bl
+				}
+			}
+			if pbl, ok := c.lookupBlob(st.ParentSHA256); ok {
+				st.ParentBlobRelPath = blobRelPathForSHA(pbl.sha, pbl.ext)
+				if vis == VisibilityPublic {
+					pubBlobs[pbl.sha] = pbl
+				} else {
+					privBlobs[pbl.sha] = pbl
+				}
+			}
+			if vis == VisibilityPublic {
+				st.Hypothesis = sanitizePublicText(st.Hypothesis)
+				st.DiffHunk = sanitizePublicText(st.DiffHunk)
+				pubSteps = append(pubSteps, *st)
+			} else {
+				privSteps = append(privSteps, *st)
+			}
+		}
+		r.FullSourceSteps = fullSteps
+		r.HasDBInlineSources = b.dbInlineSrcs > 0 || r.HasDBInlineSources
+		if r.RecordKind == RecordKindCampaign {
+			if r.HasDBInlineSources {
+				cat.DBInlineSourceCampaigns++
+			}
+			if fullSteps > 0 {
+				cat.FullSourceCampaigns++
+				if !r.HasDBInlineSources {
+					cat.BackfilledSourceCampaigns++
+				}
+			}
+			if fullSteps > 0 {
+				r.CompletenessTier = CompletenessFull
+			}
+		}
+
+		sort.Strings(r.ProvenanceSources)
+		if vis == VisibilityPublic {
+			cleanProvs := make([]string, 0, len(r.ProvenanceSources))
+			for _, p := range r.ProvenanceSources {
+				sp := sanitizePublicPath(c.wsRoot, p)
+				if sp != "" && !slices.Contains(cleanProvs, sp) {
+					cleanProvs = append(cleanProvs, sp)
+				}
+			}
+			r.ProvenanceSources = cleanProvs
+			r.Conclusion = sanitizePublicText(r.Conclusion)
+			r.MachineID = sanitizePublicText(r.MachineID)
+			pubRuns = append(pubRuns, r)
+		} else {
+			privRuns = append(privRuns, r)
+		}
+
+		cat.ByRecordKind[r.RecordKind]++
+		cat.ByOriginRegime[r.OriginRegime]++
+		archKey := r.ArchTag
+		if archKey == "" {
+			archKey = "unspecified"
+		}
+		cat.ByArchTag[archKey]++
+		cat.ByCompleteness[r.CompletenessTier]++
+	}
+
+	measIDs := make([]string, 0, len(c.meas))
+	for id := range c.meas {
+		measIDs = append(measIDs, id)
+	}
+	sort.Strings(measIDs)
+	var pubMeas, privMeas []CorpusMeasurement
+	for _, id := range measIDs {
+		m := c.meas[id]
+		m.Schema = CorpusSchemaV1
+		vis := m.Visibility
+		if b, ok := c.runs[m.RunID]; ok && b.run.Visibility == VisibilityPrivate {
+			vis = VisibilityPrivate
+		}
+		if classifyVisibility(m.ArchTag, m.MachineID, m.OperatorID, m.SourceFile) == VisibilityPrivate || valueHasRestrictedContent(m.Metrics) {
+			vis = VisibilityPrivate
+		}
+		m.Visibility = vis
+		if vis == VisibilityPublic {
+			m.SourceFile = sanitizePublicPath(c.wsRoot, m.SourceFile)
+			m.MachineID = sanitizePublicText(m.MachineID)
+			m.Metrics = sanitizePublicMap(c.wsRoot, m.Metrics)
+			pubMeas = append(pubMeas, m)
+		} else {
+			privMeas = append(privMeas, m)
+		}
+	}
+
+	// Write CAS blobs into public/ and private/ partitions.
+	if err := writeBlobMap(filepath.Join(c.datasetAbs, VisibilityPublic), pubBlobs); err != nil {
+		return cat, err
+	}
+	if err := writeBlobMap(filepath.Join(c.datasetAbs, VisibilityPrivate), privBlobs); err != nil {
+		return cat, err
+	}
+
+	// Write JSONL tables atomically and record SHA-256 checksums.
+	tables := []struct {
+		rel   string
+		write func(string) (string, error)
+	}{
+		{VisibilityPublic + "/" + CorpusRunsFile, func(p string) (string, error) { return writeJSONLAtomic(p, pubRuns) }},
+		{VisibilityPublic + "/" + CorpusStepsFile, func(p string) (string, error) { return writeJSONLAtomic(p, pubSteps) }},
+		{VisibilityPublic + "/" + CorpusMeasurementsFile, func(p string) (string, error) { return writeJSONLAtomic(p, pubMeas) }},
+		{VisibilityPrivate + "/" + CorpusRunsFile, func(p string) (string, error) { return writeJSONLAtomic(p, privRuns) }},
+		{VisibilityPrivate + "/" + CorpusStepsFile, func(p string) (string, error) { return writeJSONLAtomic(p, privSteps) }},
+		{VisibilityPrivate + "/" + CorpusMeasurementsFile, func(p string) (string, error) { return writeJSONLAtomic(p, privMeas) }},
+	}
+	for _, tbl := range tables {
+		sum, werr := tbl.write(filepath.Join(c.datasetAbs, filepath.FromSlash(tbl.rel)))
+		if werr != nil {
+			return cat, werr
+		}
+		cat.TableChecksums[tbl.rel] = sum
+	}
+
+	cat.DedupedRuns = len(pubRuns) + len(privRuns)
+	cat.PublicRuns = len(pubRuns)
+	cat.PrivateRuns = len(privRuns)
+	cat.TotalSteps = len(pubSteps) + len(privSteps)
+	cat.PublicSteps = len(pubSteps)
+	cat.PrivateSteps = len(privSteps)
+	cat.TotalMeasurements = len(pubMeas) + len(privMeas)
+	cat.PublicMeasurements = len(pubMeas)
+	cat.PrivateMeasurements = len(privMeas)
+	cat.PublicSourceBlobs = len(pubBlobs)
+	cat.PrivateSourceBlobs = len(privBlobs)
+	cat.TotalSourceBlobs = len(pubBlobs) + len(privBlobs)
+
+	var catBuf bytes.Buffer
+	enc := json.NewEncoder(&catBuf)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(cat); err != nil {
+		return cat, err
+	}
+	if err := proc.WriteFileAtomic(filepath.Join(c.datasetAbs, CorpusCatalogFile), catBuf.Bytes(), 0o644); err != nil {
+		return cat, err
+	}
+	return cat, nil
+}
+
+func writeBlobMap(partDir string, blobs map[string]casBlob) error {
+	keys := make([]string, 0, len(blobs))
+	for k := range blobs {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		bl := blobs[k]
+		rel := blobRelPathForSHA(bl.sha, bl.ext)
+		dst := filepath.Join(partDir, filepath.FromSlash(rel))
+		if st, err := os.Stat(dst); err == nil && st.Size() == int64(len(bl.data)) {
+			continue
+		}
+		if err := proc.WriteFileAtomic(dst, bl.data, 0o644); err != nil {
+			return err
+		}
+	}
+	return nil
+}

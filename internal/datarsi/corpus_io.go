@@ -1,0 +1,277 @@
+package datarsi
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
+)
+
+func blobRelPathForSHA(sha, ext string) string {
+	sha = strings.ToLower(strings.TrimSpace(sha))
+	if len(sha) < 4 {
+		return ""
+	}
+	if ext != "" && !strings.HasPrefix(ext, ".") {
+		ext = "." + ext
+	}
+	return filepath.ToSlash(filepath.Join("blobs", "sha256", sha[:2], sha+ext))
+}
+
+func writeJSONLAtomic[T any](path string, rows []T) (string, error) {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return "", err
+	}
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	for _, r := range rows {
+		if err := enc.Encode(r); err != nil {
+			return "", err
+		}
+	}
+	raw := buf.Bytes()
+	sum := sha256HexBytes(raw)
+	if err := proc.WriteFileAtomic(path, raw, 0o644); err != nil {
+		return "", err
+	}
+	return sum, nil
+}
+
+func readJSONLFile[T any](path string) ([]T, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	defer f.Close()
+
+	var out []T
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 64*1024), 32*1024*1024)
+	lineNo := 0
+	for sc.Scan() {
+		lineNo++
+		line := bytes.TrimSpace(sc.Bytes())
+		if len(line) == 0 {
+			continue
+		}
+		var item T
+		if err := json.Unmarshal(line, &item); err != nil {
+			return nil, fmt.Errorf("decode %s:%d: %w", path, lineNo, err)
+		}
+		out = append(out, item)
+	}
+	if err := sc.Err(); err != nil {
+		return nil, fmt.Errorf("scan %s: %w", path, err)
+	}
+	return out, nil
+}
+
+// LoadCorpusCatalog reads CATALOG.json from datasetDir.
+func LoadCorpusCatalog(datasetDir string) (CorpusCatalog, error) {
+	var cat CorpusCatalog
+	b, err := os.ReadFile(filepath.Join(datasetDir, CorpusCatalogFile))
+	if err != nil {
+		return cat, err
+	}
+	if err := json.Unmarshal(b, &cat); err != nil {
+		return cat, fmt.Errorf("decode %s: %w", CorpusCatalogFile, err)
+	}
+	return cat, nil
+}
+
+// ReadCorpusRuns reads runs.jsonl from datasetDir for visibility ("public", "private", or "all"/"").
+func ReadCorpusRuns(datasetDir, visibility string) ([]CorpusRun, error) {
+	parts := resolveVisibilities(visibility)
+	var all []CorpusRun
+	for _, vis := range parts {
+		rows, err := readJSONLFile[CorpusRun](filepath.Join(datasetDir, vis, CorpusRunsFile))
+		if err != nil {
+			return nil, err
+		}
+		all = append(all, rows...)
+	}
+	sort.Slice(all, func(i, j int) bool { return all[i].RunID < all[j].RunID })
+	return all, nil
+}
+
+// ReadCorpusSteps reads steps.jsonl from datasetDir for visibility ("public", "private", or "all"/"").
+func ReadCorpusSteps(datasetDir, visibility string) ([]CorpusStep, error) {
+	parts := resolveVisibilities(visibility)
+	var all []CorpusStep
+	for _, vis := range parts {
+		rows, err := readJSONLFile[CorpusStep](filepath.Join(datasetDir, vis, CorpusStepsFile))
+		if err != nil {
+			return nil, err
+		}
+		all = append(all, rows...)
+	}
+	sort.Slice(all, func(i, j int) bool {
+		if all[i].RunID != all[j].RunID {
+			return all[i].RunID < all[j].RunID
+		}
+		if all[i].Seq != all[j].Seq {
+			return all[i].Seq < all[j].Seq
+		}
+		return all[i].StepID < all[j].StepID
+	})
+	return all, nil
+}
+
+// ReadCorpusMeasurements reads measurements.jsonl from datasetDir for visibility ("public", "private", or "all"/"").
+func ReadCorpusMeasurements(datasetDir, visibility string) ([]CorpusMeasurement, error) {
+	parts := resolveVisibilities(visibility)
+	var all []CorpusMeasurement
+	for _, vis := range parts {
+		rows, err := readJSONLFile[CorpusMeasurement](filepath.Join(datasetDir, vis, CorpusMeasurementsFile))
+		if err != nil {
+			return nil, err
+		}
+		all = append(all, rows...)
+	}
+	sort.Slice(all, func(i, j int) bool { return all[i].MeasID < all[j].MeasID })
+	return all, nil
+}
+
+// ReadCorpusBlob loads and SHA-256-verifies a content-addressed source blob inside datasetDir/<visibility>/.
+func ReadCorpusBlob(datasetDir, visibility, blobRelPath, expectedSHA string) ([]byte, error) {
+	if strings.TrimSpace(blobRelPath) == "" {
+		return nil, fmt.Errorf("empty blob_rel_path")
+	}
+	cleanRel := filepath.Clean(filepath.FromSlash(blobRelPath))
+	if strings.HasPrefix(cleanRel, "..") || filepath.IsAbs(cleanRel) {
+		return nil, fmt.Errorf("unsafe blob_rel_path %q", blobRelPath)
+	}
+	full := filepath.Join(datasetDir, visibility, cleanRel)
+	data, err := os.ReadFile(full)
+	if err != nil {
+		return nil, err
+	}
+	if want := strings.ToLower(strings.TrimSpace(expectedSHA)); want != "" {
+		if got := sha256HexBytes(data); got != want {
+			return nil, fmt.Errorf("blob %s sha256=%s, want %s", full, got, want)
+		}
+	}
+	return data, nil
+}
+
+func resolveVisibilities(visibility string) []string {
+	switch strings.ToLower(strings.TrimSpace(visibility)) {
+	case VisibilityPublic:
+		return []string{VisibilityPublic}
+	case VisibilityPrivate:
+		return []string{VisibilityPrivate}
+	default:
+		return []string{VisibilityPublic, VisibilityPrivate}
+	}
+}
+
+// VerifyCorpusIntegrity checks CATALOG.json counts, table SHA-256 digests, zero unparsed errors,
+// and byte-exact SHA-256 integrity for every referenced CAS source blob across public and private partitions.
+func VerifyCorpusIntegrity(datasetDir string) error {
+	cat, err := LoadCorpusCatalog(datasetDir)
+	if err != nil {
+		return err
+	}
+	if cat.Schema != CorpusSchemaV1 {
+		return fmt.Errorf("unexpected catalog schema %q (want %q)", cat.Schema, CorpusSchemaV1)
+	}
+	if len(cat.UnparsedErrors) > 0 {
+		return fmt.Errorf("catalog records %d unparsed_errors (first: %s)", len(cat.UnparsedErrors), cat.UnparsedErrors[0])
+	}
+	for rel, wantSHA := range cat.TableChecksums {
+		b, rerr := os.ReadFile(filepath.Join(datasetDir, filepath.FromSlash(rel)))
+		if rerr != nil {
+			return fmt.Errorf("missing table %s: %w", rel, rerr)
+		}
+		if got := sha256HexBytes(b); got != wantSHA {
+			return fmt.Errorf("table %s checksum=%s, catalog=%s", rel, got, wantSHA)
+		}
+		if strings.HasPrefix(rel, VisibilityPublic+"/") {
+			s := string(b)
+			if m := reAbsHomePath.FindString(s); m != "" {
+				return fmt.Errorf("public table %s leaked host path %q", rel, m)
+			}
+			if m := reSecretToken.FindString(s); m != "" {
+				return fmt.Errorf("public table %s leaked secret token %q", rel, m)
+			}
+			if m := reRestrictedTerm.FindString(s); m != "" {
+				return fmt.Errorf("public table %s leaked restricted hardware term %q", rel, m)
+			}
+		}
+	}
+	pubRuns, err := ReadCorpusRuns(datasetDir, VisibilityPublic)
+	if err != nil {
+		return err
+	}
+	privRuns, err := ReadCorpusRuns(datasetDir, VisibilityPrivate)
+	if err != nil {
+		return err
+	}
+	if len(pubRuns) != cat.PublicRuns || len(privRuns) != cat.PrivateRuns || len(pubRuns)+len(privRuns) != cat.DedupedRuns {
+		return fmt.Errorf("run count mismatch: pub=%d/%d priv=%d/%d total=%d",
+			len(pubRuns), cat.PublicRuns, len(privRuns), cat.PrivateRuns, cat.DedupedRuns)
+	}
+	for _, r := range pubRuns {
+		if classifyVisibility(r.ArchTag, r.MachineID, r.OperatorID, r.ProvenanceSources...) == VisibilityPrivate {
+			return fmt.Errorf("restricted run %q leaked into public partition (arch=%s op=%s)", r.RunID, r.ArchTag, r.OperatorID)
+		}
+	}
+
+	pubSteps, err := ReadCorpusSteps(datasetDir, VisibilityPublic)
+	if err != nil {
+		return err
+	}
+	privSteps, err := ReadCorpusSteps(datasetDir, VisibilityPrivate)
+	if err != nil {
+		return err
+	}
+	if len(pubSteps) != cat.PublicSteps || len(privSteps) != cat.PrivateSteps || len(pubSteps)+len(privSteps) != cat.TotalSteps {
+		return fmt.Errorf("step count mismatch: pub=%d/%d priv=%d/%d total=%d",
+			len(pubSteps), cat.PublicSteps, len(privSteps), cat.PrivateSteps, cat.TotalSteps)
+	}
+	checkedBlobs := make(map[string]bool)
+	for _, st := range append(append([]CorpusStep(nil), pubSteps...), privSteps...) {
+		if st.BlobRelPath != "" {
+			key := st.Visibility + ":" + st.BlobRelPath
+			if !checkedBlobs[key] {
+				if _, berr := ReadCorpusBlob(datasetDir, st.Visibility, st.BlobRelPath, st.SourceSHA256); berr != nil {
+					return berr
+				}
+				checkedBlobs[key] = true
+			}
+		}
+		if st.ParentBlobRelPath != "" {
+			key := st.Visibility + ":" + st.ParentBlobRelPath
+			if !checkedBlobs[key] {
+				if _, berr := ReadCorpusBlob(datasetDir, st.Visibility, st.ParentBlobRelPath, st.ParentSHA256); berr != nil {
+					return berr
+				}
+				checkedBlobs[key] = true
+			}
+		}
+	}
+
+	pubMeas, err := ReadCorpusMeasurements(datasetDir, VisibilityPublic)
+	if err != nil {
+		return err
+	}
+	privMeas, err := ReadCorpusMeasurements(datasetDir, VisibilityPrivate)
+	if err != nil {
+		return err
+	}
+	if len(pubMeas) != cat.PublicMeasurements || len(privMeas) != cat.PrivateMeasurements || len(pubMeas)+len(privMeas) != cat.TotalMeasurements {
+		return fmt.Errorf("measurement count mismatch: pub=%d/%d priv=%d/%d total=%d",
+			len(pubMeas), cat.PublicMeasurements, len(privMeas), cat.PrivateMeasurements, cat.TotalMeasurements)
+	}
+	return nil
+}

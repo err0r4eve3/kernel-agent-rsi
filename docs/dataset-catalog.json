@@ -1,0 +1,71 @@
+{
+  "schema": "karsi-bench-suite/v1",
+  "corpus_schema": "karsi-corpus/v1",
+  "total_files_inspected": 10222,
+  "tar_archives_inspected": 71,
+  "sqlite_dbs_inspected": 223,
+  "total_deduped_runs": 1153,
+  "public_runs": 1027,
+  "private_runs_isolated": 126,
+  "total_steps": 1614,
+  "public_steps": 1546,
+  "total_measurements": 27339,
+  "public_measurements": 27203,
+  "total_source_blobs": 888,
+  "public_source_blobs": 829,
+  "db_inline_source_campaigns": 124,
+  "backfilled_source_campaigns": 72,
+  "full_source_campaigns": 186,
+  "public_by_record_kind": {
+    "abba_judge": 331,
+    "campaign": 207,
+    "hardware_evidence": 373,
+    "profiler_bench": 3,
+    "timing_control": 113
+  },
+  "public_by_origin_regime": {
+    "autonomous_agent": 380,
+    "calibration_control": 391,
+    "manual_tuning": 204,
+    "prewritten_stress": 34,
+    "synthetic_ci": 18
+  },
+  "public_by_arch_tag": {
+    "cpu": 2,
+    "cpu-arm64": 4,
+    "gfx1100": 899,
+    "sm_80": 34,
+    "sm_89": 83,
+    "synthetic": 1,
+    "unspecified": 4
+  },
+  "benchmark_suite": {
+    "schema": "karsi-bench-suite/v1",
+    "generated_at": "2026-12-29T07:25:41Z",
+    "calib_case_count": 163,
+    "calib_reversal_pairs": 46,
+    "campaign_task_count": 20,
+    "campaign_core8_count": 8,
+    "evol_sample_count": 813,
+    "evol_by_split": {
+      "failure_recovery": 95,
+      "kb_holdout_eval": 105,
+      "rlvr_confirmed": 613
+    },
+    "track_checksums": {
+      "calib-bench/calib_cases.jsonl": "d74aff23ca63dc306cc85d7df54e8c170ddbcdd2e304b517e3e15cf510b706f2",
+      "campaign-bench/tasks.jsonl": "49b471aabfd77870ec1b6c4c65131dafdac7e3557add3d67a27ce067eb9d7425",
+      "evol-corpus/evol_trajectories.jsonl": "bdbad17464e686ee0ddce541c6b2d9cce81515117a7fd0c56a49ed26d3173145"
+    }
+  },
+  "core8_task_ids": [
+    "karsi-bench-chunk_delta_rule_output",
+    "karsi-bench-chunk_gated_delta_rule_state",
+    "karsi-bench-ds_fp8_block_scale_moe_h7168",
+    "karsi-bench-dsa_sparse_attention",
+    "karsi-bench-fused_add_rms_norm",
+    "karsi-bench-fused_qkv_rope",
+    "karsi-bench-mla_paged_decode",
+    "karsi-bench-moe_topk_gating_softmax"
+  ]
+}

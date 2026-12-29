@@ -933,5 +933,10 @@ func (s *CampaignService) runCloseEpochRSI(ctx context.Context, o *openCampaign)
 			failed("rsi:retro_state_write_failed", werr)
 		}
 	}
+	if strings.TrimSpace(s.Root) != "" && !store.IsDisabledPath(s.Root) {
+		if aerr := datarsi.ArchiveCampaignToDataset(settleCtx, o.DB, o.ID, o.Dir, store.DatasetDir(s.Root), arch); aerr != nil {
+			failed("rsi:dataset_archive_failed", aerr)
+		}
+	}
 	return ok
 }

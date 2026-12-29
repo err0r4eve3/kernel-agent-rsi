@@ -12,6 +12,7 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/campaign"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/profiler"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/search"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
@@ -61,11 +62,12 @@ var benchFlags = map[string]string{
 	"swe-kernel-import": "file out-dir arch query",
 	"calibrate-proxy":   "file",
 	"schedule-plan":     "file bandwidth-gbps",
+	"suite":             "file out-dir arch query",
 }
 
 func cmdBench(args []string) error {
 	if len(args) < 1 {
-		return fmt.Errorf("usage: bench <amdahl|roofline|router|flashinfer-import|swe-kernel-import|calibrate-proxy|schedule-plan> [flags]")
+		return fmt.Errorf("usage: bench <amdahl|roofline|router|flashinfer-import|swe-kernel-import|calibrate-proxy|schedule-plan|suite> [flags]")
 	}
 	sub := args[0]
 	all := flag.NewFlagSet("bench "+sub, flag.ExitOnError)
@@ -129,6 +131,8 @@ func cmdBench(args []string) error {
 		return benchCalibrateProxy(o)
 	case "schedule-plan":
 		return benchSchedulePlan(c, o)
+	case "suite":
+		return benchSuite(c, o)
 	default:
 		return fmt.Errorf("unknown bench subcommand %q", sub)
 	}
@@ -354,4 +358,42 @@ func benchCalibrateProxy(o *benchOptions) error {
 		os.Exit(1)
 	}
 	return nil
+}
+
+func benchSuite(c *verify.Client, o *benchOptions) error {
+	datasetDir := strings.TrimSpace(o.file)
+	if datasetDir == "" {
+		datasetDir = store.DatasetDir("")
+	}
+	outDir := strings.TrimSpace(o.outDir)
+	if outDir == "" {
+		outDir = datasetDir + "/benchmarks"
+	}
+	manifest, err := bench.BuildBenchmarkSuite(bench.BenchmarkSuiteConfig{
+		DatasetDir: datasetDir,
+		OutDir:     outDir,
+		ArchFilter: o.archFilter,
+		Query:      o.query,
+	})
+	if err != nil {
+		return err
+	}
+	verified, err := bench.VerifyBenchmarkSuite(outDir)
+	if err != nil {
+		return fmt.Errorf("verify benchmark suite: %w", err)
+	}
+	if c != nil {
+		rep, lerr := c.LeakCheck(outDir, "", false)
+		if lerr != nil {
+			return fmt.Errorf("leak-check benchmark suite: %w", lerr)
+		}
+		if !rep.Passed {
+			return fmt.Errorf("leak-check failed on benchmark suite %s (%d hits)", outDir, rep.HitCount)
+		}
+	}
+	return printJSON(map[string]any{
+		"out_dir":  outDir,
+		"manifest": manifest,
+		"verified": verified.Schema == bench.BenchSuiteSchemaV1,
+	})
 }

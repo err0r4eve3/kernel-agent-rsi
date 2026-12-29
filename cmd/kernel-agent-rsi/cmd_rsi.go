@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/bench"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/datarsi"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/gateway"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/harness"
@@ -74,16 +75,16 @@ func defineRSIFlags(fs *flag.FlagSet, sub string, o *rsiOptions) {
 	switch sub {
 	case "audit", "friction-export", "retro":
 		defaultDB = store.DefaultRoot()
-	case "dream", "rollback":
+	case "dream", "rollback", "harvest":
 		defaultDB = "" // memory: the ledger next to the memory root, when there is one; harness: the default ledger
 	}
 	defaultCamp := "default"
 	switch sub {
-	case "audit", "friction-export", "export", "retro":
+	case "audit", "friction-export", "export", "retro", "harvest":
 		defaultCamp = ""
 	}
 	defaultRoot := store.MemoryDir("")
-	if sub == "ingest" || sub == "flywheel" {
+	if sub == "ingest" || sub == "flywheel" || sub == "harvest" {
 		defaultRoot = ""
 	}
 	fs.StringVar(&o.dbPath, "db", defaultDB, "SQLite database path or directory")
@@ -141,6 +142,7 @@ var rsiFlags = map[string]string{
 	"friction-export": "db campaign mask out",
 	"distill":         "db campaign vendor arch base-url model allow-no-api-key dry-run deterministic-only out-dir",
 	"export":          "db campaign arm out out-dir oracle-version regrade-file",
+	"harvest":         "root db out-dir out strict",
 	"evolve-rules":    "db campaign state-dir run-id clean-dir adversarial-dir lint-policy eval-only enforcers",
 	"evolve-harness":  "db campaign state-dir live-dir run-id eval-cmd shadow-config corpus-only tasks clean-dir adversarial-dir lint-policy",
 	"flywheel":        "db campaign arch oracle-version regrade-file state-dir live-dir out-dir run-id eval-cmd shadow-config clean-dir adversarial-dir lint-policy campaign-dir root summaries",
@@ -150,7 +152,7 @@ var rsiFlags = map[string]string{
 
 func cmdRSI(args []string) error {
 	if len(args) < 1 {
-		return fmt.Errorf("usage: rsi <enforcers|dream|ingest|playbook|audit|friction-export|distill|export|evolve-rules|evolve-harness|flywheel|retro|rollback> [flags]")
+		return fmt.Errorf("usage: rsi <enforcers|dream|ingest|playbook|audit|friction-export|distill|export|harvest|evolve-rules|evolve-harness|flywheel|retro|rollback> [flags]")
 	}
 	ctx := context.Background()
 	sub := args[0]
@@ -181,6 +183,8 @@ func cmdRSI(args []string) error {
 		return cmdRSIDistill(ctx, o)
 	case "export":
 		return cmdRSIExport(ctx, o)
+	case "harvest":
+		return cmdRSIHarvest(ctx, o)
 	case "evolve-rules":
 		return cmdRSIEvolveRules(ctx, o)
 	case "evolve-harness":
@@ -908,4 +912,58 @@ func cmdRSIRetro(ctx context.Context, o *rsiOptions) error {
 	default:
 		return printJSON(pkt)
 	}
+}
+
+func cmdRSIHarvest(ctx context.Context, o *rsiOptions) error {
+	outDir := strings.TrimSpace(o.outDir)
+	if outDir == "" {
+		outDir = store.DatasetDir(o.root)
+	}
+	scanRoots := splitCSV(o.dbPath)
+	cat, err := datarsi.HarvestCorpus(ctx, datarsi.HarvestOptions{
+		DatasetDir: outDir,
+		ScanRoots:  scanRoots,
+	})
+	if err != nil {
+		return err
+	}
+	if err := datarsi.VerifyCorpusIntegrity(outDir); err != nil {
+		return fmt.Errorf("corpus integrity failed: %w", err)
+	}
+	suiteDir := filepath.Join(outDir, "benchmarks")
+	suiteManifest, err := bench.BuildBenchmarkSuite(bench.BenchmarkSuiteConfig{
+		DatasetDir: outDir,
+		OutDir:     suiteDir,
+	})
+	if err != nil {
+		return fmt.Errorf("build benchmark suite: %w", err)
+	}
+	if strings.TrimSpace(o.outPath) != "" {
+		if _, err := bench.ExportPublicCatalogDoc(outDir, suiteDir, o.outPath); err != nil {
+			return fmt.Errorf("export public catalog doc: %w", err)
+		}
+	}
+	if o.strict {
+		vc, verr := verify.NewClient("")
+		if verr != nil {
+			return verr
+		}
+		defer vc.Close()
+		for _, target := range []string{filepath.Join(outDir, datarsi.VisibilityPublic), suiteDir, strings.TrimSpace(o.outPath)} {
+			if target == "" {
+				continue
+			}
+			rep, lerr := vc.LeakCheck(target, "", false)
+			if lerr != nil {
+				return fmt.Errorf("leak-check %s: %w", target, lerr)
+			}
+			if !rep.Passed {
+				return fmt.Errorf("leak-check failed on %s (%d hits)", target, rep.HitCount)
+			}
+		}
+	}
+	return printJSON(map[string]any{
+		"catalog":         cat,
+		"benchmark_suite": suiteManifest,
+	})
 }

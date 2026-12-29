@@ -75,6 +75,11 @@ func EnforcersPath(root string) string {
 	return filepath.Join(RSIDir(root), "enforcers.json")
 }
 
+// DatasetDir returns the canonical unified dataset & benchmark directory under root.
+func DatasetDir(root string) string {
+	return filepath.Join(ResolveRoot(root), "dataset")
+}
+
 // IsDisabledPath reports whether a configured directory is one of the words that switch it off.
 // An empty value is not disabled: it means the default directory.
 func IsDisabledPath(p string) bool {

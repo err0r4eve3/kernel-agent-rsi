@@ -827,14 +827,8 @@ func (s *CampaignService) submitWithOpts(ctx context.Context, a tools.CampaignSu
 			}
 		}
 	}
-	if a.Purpose == campaign.PurposeScore {
-		reserve, err := o.scoreReserve(ctx)
-		if err != nil {
-			return nil, err
-		}
-		if reserve.tooLate() && !o.hasScoreForRequest(ctx, candSHA, parentSHA, a.Cases, gateSig) {
-			return nil, fmt.Errorf("%w: %s", store.ErrBudgetExhausted, o.tooLateStep(reserve))
-		}
+	if err := o.checkScoreReserveGate(ctx, a.Purpose, candSHA, parentSHA, a.Cases, gateSig, iopts); err != nil {
+		return nil, err
 	}
 	const maxQueuedExplorePerWorker = 2
 	if s.WorkerID != "" && !internalQuotaExempt && (a.Purpose == campaign.PurposeQuick || a.Purpose == campaign.PurposeAblate) {
@@ -916,6 +910,7 @@ func (s *CampaignService) submitWithOpts(ctx context.Context, a tools.CampaignSu
 			scoreArgs.WaitSeconds = &maxSec
 		}
 		promoted, perr := s.submitWithOpts(ctx, scoreArgs, submitInternalOpts{
+			exemptReason:          store.ExemptAutoPromoteQuick,
 			workspacePath:         wsPath,
 			skipWorkspaceRegister: iopts.skipWorkspaceRegister,
 			expectedSourceSHA:     sub.SourceSHA256,
@@ -1210,7 +1205,7 @@ func (s *CampaignService) finalizeSubmissionReply(ctx context.Context, o *openCa
 	s.settleSubmissionAttribution(ctx, o, sub)
 	s.injectBottleneckMicroCard(ctx, o, sub, out)
 	pol := s.activeHintPolicy()
-	if sub.ExemptReason != "auto_bucket_synth" {
+	if sub.ExemptReason != store.ExemptAutoBucketSynth {
 		s.tryAutoSynthesizeShardedTeam(ctx, o, sub, out)
 	}
 	recordAndCollectTeamDelta(o.Dir, s.WorkerID, candPath, sub, pol, out)

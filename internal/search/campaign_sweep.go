@@ -987,10 +987,10 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 		}
 		if internalPreFinish && reply.Synthesized {
 			internalOpts.quotaExempt = true
-			internalOpts.exemptReason = "pre_finish_synth"
+			internalOpts.exemptReason = store.ExemptPreFinishSynth
 		} else if internalAutoBucket && reply.Synthesized {
 			internalOpts.quotaExempt = true
-			internalOpts.exemptReason = "auto_bucket_synth"
+			internalOpts.exemptReason = store.ExemptAutoBucketSynth
 		}
 		subRaw, serr := s.submitWithOpts(ctx, tools.CampaignSubmitArgs{
 			Campaign:     o.ID,

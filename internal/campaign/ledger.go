@@ -672,7 +672,7 @@ func (l *Ledger) evalOne(ctx context.Context, c store.CampaignContract, s store.
 	if err := l.VerifySealed(ctx, s); err != nil {
 		return refuse(store.SubmissionVoid, err.Error(), 0)
 	}
-	limit, bounded, err := l.TimeLeft(ctx, c, s.Purpose)
+	limit, bounded, err := l.submissionTimeLeft(ctx, c, s)
 	if err != nil {
 		return Evaluation{}, err
 	}

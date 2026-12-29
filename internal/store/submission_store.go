@@ -410,12 +410,12 @@ func (d *DB) ReserveSubmission(ctx context.Context, s Submission) (out Submissio
 			if err != nil {
 				return err
 			}
-			freeSameHashScore := s.Purpose == "score" && (s.QuotaExempt || hasQuickForHash(ctx, conn, s.CampaignID, s.SourceSHA256))
+			freeSameHashScore, budgetErr := checkReservationBudgets(ctx, conn, c, u, s)
 			if !freeSameHashScore && c.MaxSubmissions != nil && u.Submissions >= *c.MaxSubmissions {
 				return fmt.Errorf("%w: %d of %d submissions used", ErrBudgetExhausted, u.Submissions, *c.MaxSubmissions)
 			}
-			if err := checkTimeBudgets(c, u); err != nil {
-				return err
+			if budgetErr != nil {
+				return budgetErr
 			}
 		}
 		if err := conn.QueryRowContext(ctx, `SELECT COALESCE(MAX(seq), 0) + 1 FROM campaign_submissions WHERE campaign_id = ?`, s.CampaignID).Scan(&s.Seq); err != nil {
@@ -500,7 +500,7 @@ func (d *DB) ClaimNextSubmission(ctx context.Context, campaignID, workerJob stri
 				if err != nil {
 					return err
 				}
-				if budgetErr := checkTimeBudgets(c, u); budgetErr != nil {
+				if budgetErr := checkClaimBudgets(c, u, s); budgetErr != nil {
 					if _, err := conn.ExecContext(ctx, `UPDATE campaign_submissions SET state = 'void', reason = ?, finished_at = ? WHERE id = ?`,
 						budgetErr.Error(), now, s.ID); err != nil {
 						return err

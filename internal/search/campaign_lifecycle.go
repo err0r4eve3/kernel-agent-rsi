@@ -262,7 +262,7 @@ func (s *CampaignService) tryPreFinishBestQuickPromote(ctx context.Context, o *o
 		Family:      bestSub.Family,
 		Hypothesis:  fmt.Sprintf("Pre-finish auto-promotion of best quick winner %s (%.3fx geomean)", bestSub.ID, bestGeo),
 		WaitSeconds: waitSec,
-	}, submitInternalOpts{quotaExempt: true, exemptReason: "pre_finish_quick", skipWorkspaceRegister: true})
+	}, submitInternalOpts{quotaExempt: true, exemptReason: store.ExemptPreFinishQuick, skipWorkspaceRegister: true})
 	if err != nil {
 		return false
 	}
@@ -284,10 +284,10 @@ func (s *CampaignService) tryPreFinishAutoSynthesize(ctx context.Context, o *ope
 	lastAutoSynthIdx := -1
 	lastNonSynthScoreIdx := -1
 	for i, sub := range subs {
-		if sub.Purpose == store.PurposeConfirm || (sub.QuotaExempt && sub.ExemptReason == "pre_finish_synth") {
+		if sub.Purpose == store.PurposeConfirm || (sub.QuotaExempt && sub.ExemptReason == store.ExemptPreFinishSynth) {
 			return false
 		}
-		if sub.QuotaExempt && sub.ExemptReason == "auto_bucket_synth" {
+		if sub.QuotaExempt && sub.ExemptReason == store.ExemptAutoBucketSynth {
 			lastAutoSynthIdx = i
 			continue
 		}

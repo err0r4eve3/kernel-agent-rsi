@@ -72,6 +72,9 @@ func fillNonZero(v reflect.Value) bool {
 		v.Set(reflect.MakeMap(v.Type()))
 		v.SetMapIndex(k, e)
 	case reflect.Interface:
+		if v.NumMethod() > 0 {
+			return false // a handle, such as a context
+		}
 		v.Set(reflect.ValueOf("x"))
 	case reflect.Struct:
 		for i := range v.NumField() {

@@ -1,31 +1,31 @@
 {
   "schema": "karsi-bench-suite/v1",
   "corpus_schema": "karsi-corpus/v1",
-  "total_files_inspected": 129522,
+  "total_files_inspected": 131224,
   "tar_archives_inspected": 146,
-  "sqlite_dbs_inspected": 512,
-  "total_deduped_runs": 1374,
-  "public_runs": 1374,
+  "sqlite_dbs_inspected": 514,
+  "total_deduped_runs": 1422,
+  "public_runs": 1422,
   "private_runs_isolated": 0,
-  "total_steps": 1862,
-  "public_steps": 1862,
-  "total_measurements": 28076,
-  "public_measurements": 28076,
-  "total_source_blobs": 1052,
-  "public_source_blobs": 1052,
-  "db_inline_source_campaigns": 160,
+  "total_steps": 1918,
+  "public_steps": 1918,
+  "total_measurements": 28250,
+  "public_measurements": 28250,
+  "total_source_blobs": 1086,
+  "public_source_blobs": 1086,
+  "db_inline_source_campaigns": 165,
   "backfilled_source_campaigns": 72,
-  "full_source_campaigns": 221,
+  "full_source_campaigns": 226,
   "public_by_record_kind": {
-    "abba_judge": 331,
-    "campaign": 261,
-    "hardware_evidence": 561,
+    "abba_judge": 339,
+    "campaign": 266,
+    "hardware_evidence": 581,
     "profiler_bench": 7,
-    "timing_control": 214
+    "timing_control": 229
   },
   "public_by_origin_regime": {
-    "autonomous_agent": 528,
-    "calibration_control": 587,
+    "autonomous_agent": 556,
+    "calibration_control": 607,
     "manual_tuning": 204,
     "prewritten_stress": 34,
     "synthetic_ci": 21
@@ -33,32 +33,32 @@
   "public_by_arch_tag": {
     "cpu": 2,
     "cpu-arm64": 4,
-    "gfx1100": 902,
+    "gfx1100": 901,
     "sm_80": 34,
     "sm_89": 83,
     "synthetic": 1,
     "unspecified": 9,
     "xcore1000": 1,
-    "xcore1020": 325,
+    "xcore1020": 374,
     "xcore1500": 13
   },
   "benchmark_suite": {
     "schema": "karsi-bench-suite/v1",
-    "generated_at": "2026-12-29T16:17:43Z",
-    "calib_case_count": 217,
+    "generated_at": "2026-12-29T20:31:18Z",
+    "calib_case_count": 224,
     "calib_reversal_pairs": 46,
     "campaign_task_count": 20,
     "campaign_core8_count": 8,
-    "evol_sample_count": 1068,
+    "evol_sample_count": 1105,
     "evol_by_split": {
-      "failure_recovery": 124,
-      "kb_holdout_eval": 212,
-      "rlvr_confirmed": 732
+      "failure_recovery": 131,
+      "kb_holdout_eval": 228,
+      "rlvr_confirmed": 746
     },
     "track_checksums": {
-      "calib-bench/calib_cases.jsonl": "35308998c2b70df0c09d30ae1bf4684dd17653cf0719839d3f84b6919d06e9be",
-      "campaign-bench/tasks.jsonl": "394fcb8e730296207e80dc28e2781a4e1b33324db7b2f2fe8af7b25188a1d4fd",
-      "evol-corpus/evol_trajectories.jsonl": "7fda51f5e9c8cdac303b29f31e1c85ef3a2b2522fdd4345d08271410f88719c9"
+      "calib-bench/calib_cases.jsonl": "f7e5c2133d490737c8ec7ac5e704ceef228e9da331a925111dd624e18f77be00",
+      "campaign-bench/tasks.jsonl": "df28ad45d394865a2720c892a3299f0a6527f2fcc30fe6e70d3e2129a8f9ef5c",
+      "evol-corpus/evol_trajectories.jsonl": "11e1fb1e4e169c28f496f13d634c9b2affe0ccdce7c4183009026cfe761c04ad"
     }
   },
   "core8_task_ids": [

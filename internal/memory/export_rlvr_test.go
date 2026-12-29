@@ -168,6 +168,9 @@ func TestExportRLVRBestStepAntiLeakageAndProfilerDiag(t *testing.T) {
 			if strings.Contains(r.ProfilerDiag, fakeKey) {
 				t.Fatalf("secret leaked into profiler_diag: %s", r.ProfilerDiag)
 			}
+			if !strings.Contains(r.ProfilerDiag, "smem -32768B") {
+				t.Fatalf("expected non-secret profiler_diag context preserved, got %q", r.ProfilerDiag)
+			}
 		}
 		if r.EpisodeID == "ep-p1-best" {
 			sawBestP1 = true

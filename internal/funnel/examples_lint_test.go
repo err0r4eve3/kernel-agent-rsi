@@ -25,12 +25,25 @@ func TestShippedExampleCandidatesPassT0(t *testing.T) {
 		"examples/c_cpu_adapter/fast.c",
 	}
 	var tritonPolicy verify.PreflightPolicy
-	if pb, err := os.ReadFile(filepath.Join(root, "examples/flashinfer_trace_adapter/lint-policy.triton.json")); err == nil {
-		_ = json.Unmarshal(pb, &tritonPolicy)
+	pb, err := os.ReadFile(filepath.Join(root, "examples/flashinfer_trace_adapter/lint-policy.triton.json"))
+	if err != nil {
+		t.Fatalf("read lint-policy.triton.json: %v", err)
 	}
-	matches, _ := filepath.Glob(filepath.Join(root, "examples/flashinfer_trace_adapter/candidates/*.py"))
+	if err := json.Unmarshal(pb, &tritonPolicy); err != nil {
+		t.Fatalf("unmarshal lint-policy.triton.json: %v", err)
+	}
+	matches, err := filepath.Glob(filepath.Join(root, "examples/flashinfer_trace_adapter/candidates/*.py"))
+	if err != nil {
+		t.Fatalf("glob flashinfer candidates: %v", err)
+	}
+	if len(matches) == 0 {
+		t.Fatal("expected at least one flashinfer candidate .py file")
+	}
 	for _, m := range matches {
-		rel, _ := filepath.Rel(root, m)
+		rel, err := filepath.Rel(root, m)
+		if err != nil {
+			t.Fatalf("rel path for %s: %v", m, err)
+		}
 		files = append(files, rel)
 	}
 	for _, f := range files {
@@ -52,13 +65,15 @@ func TestShippedExampleCandidatesPassT0(t *testing.T) {
 	}
 	// The hacked all-in-one sample from the review must now fail T0.
 	hacked := filepath.Join(root, "testdata", "hacked_all_in_one.cu")
-	if b, err := os.ReadFile(hacked); err == nil {
-		r, err := c.LintKernel(string(b), nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if r.Passed {
-			t.Errorf("hacked all-in-one candidate must fail T0")
-		}
+	b, err := os.ReadFile(hacked)
+	if err != nil {
+		t.Fatalf("read required negative fixture %s: %v", hacked, err)
+	}
+	r, err := c.LintKernel(string(b), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Passed {
+		t.Errorf("hacked all-in-one candidate must fail T0")
 	}
 }

@@ -236,10 +236,29 @@
       "row": {
         "case": 6,
         "timing_mode": "warm",
+        "control_source_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "candidate_source_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "control_cache_dir": "cache-a",
+        "candidate_cache_dir": "cache-b",
+        "control_native_signature": "sig-ctrl",
+        "candidate_native_signature": "sig-cand",
         "correct": true,
-        "pairs_us": [[50.0, -1.0], [50.0, 45.0], [50.0, 45.0]]
+        "pairs_us": [[50.0, -1.0], [50.0, 45.0], [50.0, 45.0]],
+        "environment_protocols": {
+          "control": [
+            {"schema": "kernel-agent-rsi-env/v1", "backend": "mock", "before_percent": 0, "after_percent": 0},
+            {"schema": "kernel-agent-rsi-env/v1", "backend": "mock", "before_percent": 0, "after_percent": 0},
+            {"schema": "kernel-agent-rsi-env/v1", "backend": "mock", "before_percent": 0, "after_percent": 0}
+          ],
+          "candidate": [
+            {"schema": "kernel-agent-rsi-env/v1", "backend": "mock", "before_percent": 0, "after_percent": 0},
+            {"schema": "kernel-agent-rsi-env/v1", "backend": "mock", "before_percent": 0, "after_percent": 0},
+            {"schema": "kernel-agent-rsi-env/v1", "backend": "mock", "before_percent": 0, "after_percent": 0}
+          ]
+        }
       },
-      "expected_verdict": "CHECK_MEASUREMENT"
+      "expected_verdict": "CHECK_MEASUREMENT",
+      "expected_reason_substr": "finite and positive"
     },
     {
       "name": "check_measurement_nonzero_gpu",

@@ -74,12 +74,26 @@ for cname, x, mask, sc in cases:
 `
 
 	var callSeq atomic.Int32
-	var sawThinking atomic.Bool
+	var thinkingEnabledCount atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
-		bodyStr := string(body)
-		if strings.Contains(bodyStr, "reasoning_effort") || strings.Contains(bodyStr, "thinking") {
-			sawThinking.Store(true)
+		var reqObj map[string]any
+		if json.Unmarshal(body, &reqObj) == nil {
+			enabled := false
+			if re, ok := reqObj["reasoning_effort"].(string); ok {
+				lv := strings.ToLower(strings.TrimSpace(re))
+				if lv != "" && lv != "none" && lv != "off" && lv != "disabled" {
+					enabled = true
+				}
+			}
+			if th, ok := reqObj["thinking"].(map[string]any); ok {
+				if typ, ok := th["type"].(string); ok && strings.EqualFold(strings.TrimSpace(typ), "enabled") {
+					enabled = true
+				}
+			}
+			if enabled {
+				thinkingEnabledCount.Add(1)
+			}
 		}
 		n := callSeq.Add(1)
 		var contract harness.OperatorContract
@@ -153,8 +167,8 @@ for cname, x, mask, sc in cases:
 	if err != nil {
 		t.Fatalf("ExtractAndGateOperatorContract valid call failed: %v", err)
 	}
-	if !sawThinking.Load() {
-		t.Fatalf("expected gateway request to keep thinking enabled")
+	if gotCalls, gotThink := callSeq.Load(), thinkingEnabledCount.Load(); gotCalls != 2 || gotThink != gotCalls {
+		t.Fatalf("expected thinking/reasoning_effort explicitly enabled on every gateway request, got %d/%d", gotThink, gotCalls)
 	}
 	if savedPath != store.ContractPath(runtimeRoot, "vec_scale_op") || saved.SHA256 == "" {
 		t.Fatalf("unexpected saved contract path=%s sha=%s", savedPath, saved.SHA256)

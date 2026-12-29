@@ -127,8 +127,18 @@ func TestDeterministicSynthesizerParentInheritanceAndConditionalRules(t *testing
 		t.Fatal(err)
 	}
 	totalBytes := 0
+	sawFreshMatmul := false
 	for _, n := range capped {
 		totalBytes += len(n.Content)
+		if n.Slug == "family-gfx1100-quant_matmul_tile" && strings.Contains(n.Content, "ep-matmul-v3") {
+			sawFreshMatmul = true
+		}
+	}
+	if len(capped) == 0 || totalBytes == 0 {
+		t.Fatalf("expected non-empty budgeted policy output, got notes=%d bytes=%d", len(capped), totalBytes)
+	}
+	if !sawFreshMatmul {
+		t.Fatalf("expected fresh batch family quant_matmul_tile preserved under 24KB budget, got %d notes", len(capped))
 	}
 	if totalBytes > maxDreamTotalBytes {
 		t.Fatalf("expected total policy bytes <= %d, got %d", maxDreamTotalBytes, totalBytes)

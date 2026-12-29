@@ -60,20 +60,30 @@ func TestAutoRepairEditsFenceAndIndent(t *testing.T) {
 	src := "void k() {\n    int tile = 32;\n    float x = 1.0f;\n}\n"
 	edits := []EditOp{
 		{
-			Search:  "```cuda\nint tile = 32;\n```",
-			Replace: "```cuda\nint tile = 64;\n```",
+			Search:  "```cuda\nint tile = 32;\nfloat x = 1.0f;\n```",
+			Replace: "```cuda\nint tile = 64;\nfloat x = 2.0f;\n```",
 		},
 	}
 	repaired, notes := AutoRepairEdits(src, edits)
-	if len(notes) < 2 {
-		t.Fatalf("expected repair notes for fence and indent, got %v", notes)
+	var sawFence, sawIndent bool
+	for _, note := range notes {
+		low := strings.ToLower(note)
+		if strings.Contains(low, "fence") {
+			sawFence = true
+		}
+		if strings.Contains(low, "indent") {
+			sawIndent = true
+		}
+	}
+	if !sawFence || !sawIndent {
+		t.Fatalf("expected repair notes for both fence and indent, got %v", notes)
 	}
 	out, err := ApplyEdits(src, repaired)
 	if err != nil {
 		t.Fatalf("ApplyEdits after AutoRepairEdits failed: %v", err)
 	}
-	if !strings.Contains(out, "    int tile = 64;") {
-		t.Fatalf("expected preserved indentation, got:\n%s", out)
+	if !strings.Contains(out, "    int tile = 64;\n    float x = 2.0f;") {
+		t.Fatalf("expected preserved indentation on both lines, got:\n%s", out)
 	}
 }
 
@@ -103,9 +113,13 @@ class Model:
 			t.Fatalf("unexpected non-knob %q discovered: %+v", forbidden, knobs)
 		}
 	}
-	for _, w := range got["num_warps"] {
+	warps, ok := got["num_warps"]
+	if !ok || len(warps) == 0 {
+		t.Fatalf("expected num_warps knob discovered, got %+v", knobs)
+	}
+	for _, w := range warps {
 		if w == "1" || w == "2" {
-			t.Fatalf("tl.dot kernel with num_warps=8 must not sweep %q: %v", w, got["num_warps"])
+			t.Fatalf("tl.dot kernel with num_warps=8 must not sweep %q: %v", w, warps)
 		}
 	}
 	if !reflect.DeepEqual(got["num_stages"], []string{"1", "2"}) {

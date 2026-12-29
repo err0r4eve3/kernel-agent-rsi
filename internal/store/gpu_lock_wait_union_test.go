@@ -83,13 +83,23 @@ func TestConcurrentGPULockWaitIntervalUnionNeverOverSubtractsWallClock(t *testin
 			time.Sleep(20 * time.Millisecond)
 			unlock()
 			spans := proc.CompletedLockWaitSpans(tctx)
-			_ = db.RecordGPULockWaitSpans(ctx, "union-camp", "sub-lock-"+subs[idx].ID, subs[idx].ID, spans)
-			_, _ = db.FinishSubmission(ctx, subs[idx].ID, SubmissionOutcome{
+			if len(spans) == 0 {
+				t.Errorf("sub %d expected non-empty lock wait spans", idx)
+				return
+			}
+			if rerr := db.RecordGPULockWaitSpans(ctx, "union-camp", "sub-lock-"+subs[idx].ID, subs[idx].ID, spans); rerr != nil {
+				t.Errorf("sub %d RecordGPULockWaitSpans: %v", idx, rerr)
+				return
+			}
+			if _, ferr := db.FinishSubmission(ctx, subs[idx].ID, SubmissionOutcome{
 				State:             SubmissionDone,
 				GPUMillis:         20,
 				GPULockWaitMillis: waited.Load(),
 				ResultJSON:        "{}",
-			})
+			}); ferr != nil {
+				t.Errorf("sub %d FinishSubmission: %v", idx, ferr)
+				return
+			}
 		}()
 	}
 
@@ -105,8 +115,18 @@ func TestConcurrentGPULockWaitIntervalUnionNeverOverSubtractsWallClock(t *testin
 		time.Sleep(20 * time.Millisecond)
 		unlock()
 		spans := proc.CompletedLockWaitSpans(tctx)
-		_ = db.RecordGPULockWaitSpans(ctx, "union-camp", "sweep-lock", "", spans)
-		_ = db.RecordProfileGPUMillis(ctx, "union-camp", "prof-1", 35)
+		if len(spans) == 0 {
+			t.Errorf("sweep expected non-empty lock wait spans")
+			return
+		}
+		if rerr := db.RecordGPULockWaitSpans(ctx, "union-camp", "sweep-lock", "", spans); rerr != nil {
+			t.Errorf("sweep RecordGPULockWaitSpans: %v", rerr)
+			return
+		}
+		if perr := db.RecordProfileGPUMillis(ctx, "union-camp", "prof-1", 35); perr != nil {
+			t.Errorf("sweep RecordProfileGPUMillis: %v", perr)
+			return
+		}
 	}()
 
 	wg.Wait()
@@ -139,6 +159,19 @@ func TestConcurrentGPULockWaitIntervalUnionNeverOverSubtractsWallClock(t *testin
 		t.Fatal(err)
 	}
 	defer reopened.Close()
+
+	// Verify all 3 lock-wait sources (sub0, sub1, sweep) persisted spans into scheduler_jobs.
+	for _, prefix := range []string{"sub-lock-" + subs[0].ID + "-%", "sub-lock-" + subs[1].ID + "-%", "sweep-lock-%"} {
+		var cnt int
+		if err := reopened.Raw().QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM scheduler_jobs WHERE campaign_id = 'union-camp' AND preflight_status = ? AND job_id LIKE ?`,
+			LockWaitSpanPreflight, prefix).Scan(&cnt); err != nil {
+			t.Fatalf("query persisted lock wait spans for %q: %v", prefix, err)
+		}
+		if cnt == 0 {
+			t.Fatalf("expected persisted lock wait span for %q, got 0", prefix)
+		}
+	}
 
 	u, err := reopened.GetCampaignUsage(ctx, "union-camp")
 	if err != nil {

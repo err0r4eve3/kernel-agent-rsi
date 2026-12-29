@@ -165,7 +165,9 @@ func TestFailedMultiReferenceIsNotReused(t *testing.T) {
 		"reference_cmd": []string{"/bin/sh", "-c", "if [ ! -f " + flagFile + " ]; then touch " + flagFile + "; printf PART > {ref_out}; exit 1; fi; printf FULL > {ref_out}"},
 		"check_cmd":     []string{"/bin/sh", "-c", `test "$(cat {ref_out})" = FULL`},
 	})
-	_, _ = f.cli("preflight-multi", "--cases", "1")
+	if _, err := f.cli("preflight-multi", "--cases", "1"); !errors.Is(err, ErrInfra) {
+		t.Fatalf("first multi reference failure must be ErrInfra, got %v", err)
+	}
 	raw, err := f.cli("preflight-multi", "--cases", "1")
 	if err != nil || !strings.Contains(string(raw), `"correct":true`) {
 		t.Fatalf("partial reference reused: %s err=%v", raw, err)
@@ -353,7 +355,9 @@ func TestMissingOracleOutputDoesNotPass(t *testing.T) {
 }
 
 func TestMultiCasePublishesOraclePath(t *testing.T) {
-	f := newFixture(t, map[string]any{"check_cmd": []string{"/bin/sh", "-c", "echo {case} > {oracle_out}"}})
+	checkLog := filepath.Join(t.TempDir(), "checks.log")
+	f := newFixture(t, map[string]any{"check_cmd": []string{"/bin/sh", "-c", "echo x >> " + checkLog + "; echo {case} > {oracle_out}"}})
+	var firstA, firstB string
 	for i := 0; i < 2; i++ { // second pass hits the check stamp
 		raw, err := f.cli("preflight-multi", "--cases", "1,2")
 		if err != nil {
@@ -362,10 +366,25 @@ func TestMultiCasePublishesOraclePath(t *testing.T) {
 		var env struct {
 			Results map[string]MeasureResult `json:"results"`
 		}
-		_ = json.Unmarshal(raw, &env)
+		if err := json.Unmarshal(raw, &env); err != nil {
+			t.Fatalf("pass %d: unmarshal: %v", i, err)
+		}
 		a, b := env.Results["1"].OracleOutPath, env.Results["2"].OracleOutPath
 		if a == "" || b == "" || a == b {
 			t.Fatalf("pass %d: oracle paths %q %q", i, a, b)
+		}
+		if i == 0 {
+			firstA, firstB = a, b
+			if got := lines(checkLog); got != 2 {
+				t.Fatalf("pass 0: expected 2 check invocations, got %d", got)
+			}
+		} else {
+			if got := lines(checkLog); got != 2 {
+				t.Fatalf("pass 1: expected check cache hit (still 2 invocations), got %d", got)
+			}
+			if a != firstA || b != firstB {
+				t.Fatalf("pass 1: expected cached oracle paths (%q, %q), got (%q, %q)", firstA, firstB, a, b)
+			}
 		}
 	}
 }

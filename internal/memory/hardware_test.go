@@ -168,26 +168,57 @@ func TestParseProbeOutputMergeArchSpecAndCompactSummary(t *testing.T) {
 	if len(metrics) != 7 {
 		t.Fatalf("expected 7 metrics, got %d: %+v", len(metrics), metrics)
 	}
-	if len(findings) != 1 {
-		t.Fatalf("expected 1 finding, got %d: %+v", len(findings), findings)
+	if len(findings) != 1 || !strings.Contains(findings[0].Summary, "LDS > 32 KiB") {
+		t.Fatalf("expected 1 LDS finding, got %d: %+v", len(findings), findings)
+	}
+	parsedByKey := make(map[string]HardwareMetric, len(metrics))
+	for _, m := range metrics {
+		parsedByKey[m.Key] = m
+	}
+	wantMetrics := map[string]float64{
+		"topology.num_cus":                     96,
+		"topology.warp_size":                   32,
+		"topology.max_shared_mem_per_cu_bytes": 65536,
+		"latency.vl1_cycles":                   28,
+		"latency.l2_cycles":                    195,
+		"latency.hbm_cycles":                   420,
+		"ceiling.copy_bandwidth_gbps":          850.5,
+	}
+	for k, wantVal := range wantMetrics {
+		got, ok := parsedByKey[k]
+		if !ok {
+			t.Fatalf("ParseProbeOutput missing expected key %q in %+v", k, parsedByKey)
+		}
+		if got.Value != wantVal {
+			t.Fatalf("ParseProbeOutput[%q]=%v want %v", k, got.Value, wantVal)
+		}
 	}
 
+	// Build profile directly from parsed metrics so MergeArchSpec validates ParseProbeOutput key mapping.
+	if l2, ok := parsedByKey["latency.l2_cycles"]; ok {
+		l2.Status = HardwareStatusStale
+		parsedByKey["latency.l2_cycles"] = l2
+	}
+	parsedByKey["ceiling.peak_gflops"] = HardwareMetric{
+		Key: "ceiling.peak_gflops", Value: 999999, Unit: "GFLOPS", Status: HardwareStatusRefuted, Method: "manual",
+	}
 	p := HardwareProfile{
 		ID: "test-prof",
 		Fingerprint: EnvFingerprint{
 			Hardware: HardwareFingerprint{Backend: "rocm", DeviceName: "RX 7900 XTX", Arch: "gfx1100"},
 		},
-		Metrics: map[string]HardwareMetric{
-			"topology.num_cus":            {Key: "topology.num_cus", Value: 96, Unit: "count", Status: HardwareStatusVerified, Method: "microbench"},
-			"ceiling.copy_bandwidth_gbps": {Key: "ceiling.copy_bandwidth_gbps", Value: 850.5, Unit: "GB/s", Status: HardwareStatusVerified, Method: "microbench"},
-			"latency.l2_cycles":           {Key: "latency.l2_cycles", Value: 195, Unit: "cycles", Status: HardwareStatusStale, Method: "microbench"},
-			"ceiling.peak_gflops":         {Key: "ceiling.peak_gflops", Value: 999999, Unit: "GFLOPS", Status: HardwareStatusRefuted, Method: "manual"},
-		},
+		Metrics:  parsedByKey,
 		Findings: findings,
 	}
 	merged := p.MergeArchSpec(&verify.ArchSpec{Name: "custom", LaunchFloorUs: float64Ptr(12.0)})
 	if merged.NumCUs == nil || *merged.NumCUs != 96 {
 		t.Fatalf("expected merged NumCUs=96, got %+v", merged)
+	}
+	if merged.WarpSize == nil || *merged.WarpSize != 32 {
+		t.Fatalf("expected merged WarpSize=32, got %+v", merged)
+	}
+	if merged.MaxSharedMemPerCUBytes == nil || *merged.MaxSharedMemPerCUBytes != 65536 {
+		t.Fatalf("expected merged MaxSharedMemPerCUBytes=65536, got %+v", merged)
 	}
 	if merged.CopyBandwidthGBPS == nil || *merged.CopyBandwidthGBPS != 850.5 {
 		t.Fatalf("expected merged CopyBandwidthGBPS=850.5, got %+v", merged)
@@ -200,8 +231,14 @@ func TestParseProbeOutputMergeArchSpecAndCompactSummary(t *testing.T) {
 	}
 
 	sum := p.CompactSummary(240)
+	if strings.TrimSpace(sum) == "" {
+		t.Fatal("CompactSummary must not be empty")
+	}
 	if len(sum) > 240 {
 		t.Fatalf("CompactSummary exceeded cap: %d > 240", len(sum))
+	}
+	if !strings.Contains(sum, "RX 7900 XTX") || !strings.Contains(sum, "gfx1100") {
+		t.Fatalf("CompactSummary missing hardware identity: %s", sum)
 	}
 	if strings.Contains(sum, "999999") {
 		t.Fatalf("refuted metric leaked into CompactSummary: %s", sum)

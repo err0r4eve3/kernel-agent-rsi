@@ -115,10 +115,26 @@ func TestTraceparentAndBuildCampaignTraceOTLPChrome(t *testing.T) {
 	for _, s := range bundle.Spans {
 		spanIDs[s.SpanID] = true
 	}
+	sawProfBaseline := false
 	for _, s := range bundle.Spans {
 		if s.ParentSpanID != "" && !spanIDs[s.ParentSpanID] {
 			t.Fatalf("dangling parentSpanId %q on span %q", s.ParentSpanID, s.Name)
 		}
+		if s.Name == "probe.profiler.prof-baseline" {
+			sawProfBaseline = true
+			if s.ParentSpanID != jobSpan.SpanID {
+				t.Fatalf("probe.profiler.prof-baseline parent=%q, want jobSpan=%q", s.ParentSpanID, jobSpan.SpanID)
+			}
+			if s.TraceID != jobSpan.TraceID {
+				t.Fatalf("probe.profiler.prof-baseline trace=%q, want jobSpan trace=%q", s.TraceID, jobSpan.TraceID)
+			}
+		}
+	}
+	if !sawProfBaseline {
+		t.Fatalf("expected probe.profiler.prof-baseline span in bundle, got %d spans", len(bundle.Spans))
+	}
+	if !spanIDs[jobSpan.SpanID] {
+		t.Fatalf("expected job parent span %q present in bundle", jobSpan.SpanID)
 	}
 
 	otlp, err := bundle.MarshalOTLPJSON()

@@ -151,6 +151,22 @@ Use 1D single-row tiles on gfx1100.
 		db.Close()
 		t.Fatalf("VerifySealedManifests: bad=%v err=%v", badSealed, serr)
 	}
+	sealedRows, lerr := db.ListSealedManifests(ctx, "camp-1")
+	if lerr != nil || len(sealedRows) == 0 {
+		db.Close()
+		t.Fatalf("expected non-empty sealed_manifests for camp-1, got %+v err=%v", sealedRows, lerr)
+	}
+	foundRulesSealed := false
+	for _, row := range sealedRows {
+		if strings.HasSuffix(row.RelPath, "verifier_rules.json") {
+			foundRulesSealed = true
+			break
+		}
+	}
+	if !foundRulesSealed {
+		db.Close()
+		t.Fatalf("expected verifier_rules.json in sealed_manifests, got %+v", sealedRows)
+	}
 	// Seed a bullet in global scope for gfx1100 so Next recalls it into session attribution without explicit EvidenceRefs.
 	_ = db.ApplyPlaybookDeltas(ctx, []store.PlaybookDelta{
 		{Action: "add", Scope: "global", Section: "tiling", Content: "On [gfx1100] tiling, vectorize row load."},
@@ -216,6 +232,7 @@ Use 1D single-row tiles on gfx1100.
 	}
 
 	// Now create A -> B -> A -> B oscillation (we already have A; submit B, then A, then B).
+	var usedBeforeOsc int64
 	for i, p := range []string{slowB, slowA} {
 		subStep, serr := svc.Submit(ctx, tools.CampaignSubmitArgs{
 			Campaign: "camp-1", Path: p, Parent: "root", Purpose: "quick", Family: "tiling", WaitSeconds: &zero,
@@ -226,7 +243,11 @@ Use 1D single-row tiles on gfx1100.
 		if werr := svc.Worker(ctx, "camp-1", fmt.Sprintf("w-osc-%d", i)); werr != nil {
 			t.Fatal(werr)
 		}
-		_, _ = svc.Result(ctx, tools.CampaignResultArgs{Campaign: "camp-1", Submission: subStep.(SubmissionReply).ID, WaitSeconds: &zero})
+		stepRes, rerr := svc.Result(ctx, tools.CampaignResultArgs{Campaign: "camp-1", Submission: subStep.(SubmissionReply).ID, WaitSeconds: &zero})
+		if rerr != nil {
+			t.Fatal(rerr)
+		}
+		usedBeforeOsc = stepRes.(SubmissionReply).Budget.SubmissionsUsed
 	}
 	oscB, err := svc.Submit(ctx, tools.CampaignSubmitArgs{
 		Campaign: "camp-1", Path: slowB, Parent: "root", Purpose: "quick", Family: "tiling", WaitSeconds: &zero,
@@ -235,8 +256,8 @@ Use 1D single-row tiles on gfx1100.
 		t.Fatal(err)
 	}
 	oscRep := oscB.(SubmissionReply)
-	if !oscRep.StuckBroken || !strings.Contains(oscRep.NextStep, "stuck-loop:abab-oscillation") {
-		t.Fatalf("expected StuckBreaker ABAB oscillation intercept, got %+v", oscRep)
+	if !oscRep.StuckBroken || oscRep.Created == nil || *oscRep.Created || !strings.Contains(oscRep.NextStep, "stuck-loop:abab-oscillation") || oscRep.Budget.SubmissionsUsed != usedBeforeOsc {
+		t.Fatalf("expected StuckBreaker zero-quota ABAB oscillation intercept (used=%d want=%d), got %+v", oscRep.Budget.SubmissionsUsed, usedBeforeOsc, oscRep)
 	}
 
 	// Verify AC1: Call Next + ObserveContextRead(kb_get), then submit winning score WITHOUT explicit EvidenceRefs!
@@ -256,11 +277,13 @@ Use 1D single-row tiles on gfx1100.
 	if err := svc.Worker(ctx, "camp-1", "w-win"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := svc.Result(ctx, tools.CampaignResultArgs{
+	winResRaw, err := svc.Result(ctx, tools.CampaignResultArgs{
 		Campaign: "camp-1", Submission: winSub.(SubmissionReply).ID, WaitSeconds: &zero,
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatal(err)
 	}
+	usedBeforeDupScore := winResRaw.(SubmissionReply).Budget.SubmissionsUsed
 
 	// Verify AC3 on non-retryable score duplicate: must ALSO trigger StuckBroken=true + EscapeParentID at 0 extra quota!
 	dupScoreRaw, err := svc.Submit(ctx, tools.CampaignSubmitArgs{
@@ -271,8 +294,8 @@ Use 1D single-row tiles on gfx1100.
 		t.Fatalf("Submit(dupScore): %v", err)
 	}
 	dupScore := dupScoreRaw.(SubmissionReply)
-	if !dupScore.StuckBroken || dupScore.Created == nil || *dupScore.Created || dupScore.EscapeParentID == "" {
-		t.Fatalf("expected StuckBreaker on non-retryable score duplicate, got %+v", dupScore)
+	if !dupScore.StuckBroken || dupScore.Created == nil || *dupScore.Created || dupScore.EscapeParentID == "" || dupScore.Budget.SubmissionsUsed != usedBeforeDupScore {
+		t.Fatalf("expected StuckBreaker zero-quota score duplicate intercept (used=%d want=%d), got %+v", dupScore.Budget.SubmissionsUsed, usedBeforeDupScore, dupScore)
 	}
 
 	// Check implicit attribution updated seededBulletID helpful_count and ratchet_pool.json!
@@ -337,7 +360,7 @@ Use 1D single-row tiles on gfx1100.
 		t.Fatalf("Start(camp-3-sm89): %v", err)
 	}
 	next3 := next3Raw.(CampaignNextView)
-	if strings.Contains(next3.PriorExperience, "gfx1100") {
-		t.Fatalf("cross-arch leak: camp-3 on sm_89 received gfx1100 experience:\n%s", next3.PriorExperience)
+	if strings.Contains(next3.PriorExperience, "gfx1100") || strings.Contains(next3.PriorExperience, "single_row_1d") {
+		t.Fatalf("cross-arch leak: camp-3 on sm_89 received gfx1100/single_row_1d experience:\n%s", next3.PriorExperience)
 	}
 }

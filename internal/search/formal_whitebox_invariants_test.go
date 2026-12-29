@@ -86,7 +86,93 @@ func TestWhiteboxFormalInvariantsAndScoreReserve(t *testing.T) {
 		t.Fatalf("unexpected c600 directional ceilings: read=%v write=%v", *merged.PureReadBandwidthGBPS, *merged.PureWriteBandwidthGBPS)
 	}
 
-	// 2. Randomized 2,000-point equivalence proof between ClassifySubmissionBottleneck and the formal 7-rule lattice.
+	// 2a. Independent hand-calculated boundary and precedence table for ClassifySubmissionBottleneck.
+	// Unlike the randomized cross-check below, every expectation here is specified directly from the contract.
+	boundaryCases := []struct {
+		name      string
+		payload   map[string]any
+		wantBound string
+		wantRoof  float64
+	}{
+		{
+			name:      "spill_overrides_launch_and_roofline",
+			payload:   map[string]any{"n_spills": 1, "launch_bound": true, "gpu_event_us": 5.0, "physical_roofline_pct": 95.0},
+			wantBound: "REGISTER_OR_SRAM_SPILL",
+			wantRoof:  95.0,
+		},
+		{
+			name:      "launch_bound_strictly_below_15us",
+			payload:   map[string]any{"gpu_event_us": 14.999, "physical_roofline_pct": 85.0},
+			wantBound: "LAUNCH_OVERHEAD_BOUND",
+			wantRoof:  85.0,
+		},
+		{
+			name:      "exact_15us_not_launch_bound_hits_roofline_saturated",
+			payload:   map[string]any{"gpu_event_us": 15.0, "physical_roofline_pct": 75.0},
+			wantBound: "ROOFLINE_SATURATED",
+			wantRoof:  75.0,
+		},
+		{
+			name:      "below_75_high_regs_168_is_low_occupancy",
+			payload:   map[string]any{"n_regs": 168, "physical_roofline_pct": 54.999},
+			wantBound: "LOW_OCCUPANCY_UNDERUTILIZED",
+			wantRoof:  54.999,
+		},
+		{
+			name:      "regs_167_at_54_999_is_mem_bandwidth_not_low_occupancy",
+			payload:   map[string]any{"n_regs": 167, "physical_roofline_pct": 54.999},
+			wantBound: "MEM_BANDWIDTH_BOUND",
+			wantRoof:  54.999,
+		},
+		{
+			name: "varlen_tail_imbalance_requires_ratio_2_2_and_roof_ge_20",
+			payload: map[string]any{
+				"physical_roofline_pct": 20.0,
+				"buckets": []map[string]any{
+					{"bucket": "B0", "speedup_vs_root": 1.0, "physical_roofline_pct": 20.0},
+					{"bucket": "B1", "speedup_vs_root": 2.2, "physical_roofline_pct": 20.0},
+				},
+			},
+			wantBound: "VARLEN_TAIL_IMBALANCE",
+			wantRoof:  20.0,
+		},
+		{
+			name: "bucket_mean_fallback_when_top_roof_zero",
+			payload: map[string]any{
+				"physical_roofline_pct": 0.0,
+				"buckets": []map[string]any{
+					{"bucket": "B0", "speedup_vs_root": 1.0, "physical_roofline_pct": 40.0},
+					{"bucket": "B1", "speedup_vs_root": 1.0, "physical_roofline_pct": 50.0},
+				},
+			},
+			wantBound: "MEM_BANDWIDTH_BOUND",
+			wantRoof:  45.0,
+		},
+		{
+			name:      "sub_20_roof_with_gpu_event_is_low_occupancy",
+			payload:   map[string]any{"gpu_event_us": 50.0, "physical_roofline_pct": 19.999},
+			wantBound: "LOW_OCCUPANCY_UNDERUTILIZED",
+			wantRoof:  19.999,
+		},
+		{
+			name:      "empty_metrics_classify_as_unknown",
+			payload:   map[string]any{},
+			wantBound: "",
+			wantRoof:  0.0,
+		},
+	}
+	for _, bc := range boundaryCases {
+		raw, err := json.Marshal(bc.payload)
+		if err != nil {
+			t.Fatalf("%s: marshal: %v", bc.name, err)
+		}
+		gotBound, gotRoof, _ := ClassifySubmissionBottleneck(string(raw))
+		if gotBound != bc.wantBound || math.Abs(gotRoof-bc.wantRoof) > 1e-9 {
+			t.Fatalf("boundary %s: got (%q, %.3f), want (%q, %.3f)", bc.name, gotBound, gotRoof, bc.wantBound, bc.wantRoof)
+		}
+	}
+
+	// 2b. Randomized 2,000-point cross-check between ClassifySubmissionBottleneck and the 7-rule reference lattice.
 	rng := rand.New(rand.NewSource(20261229))
 	cliffs := []string{"", "ok: 2 CTA/CU", "LOW OCCUPANCY CLIFF: 33 KiB -> 1 CTA/CU", "1 cta/cu limit"}
 	profiles := []string{"", "bound=MEM_BANDWIDTH_BOUND", "bound=REGISTER_OR_SRAM_SPILL"}

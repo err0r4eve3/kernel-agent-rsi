@@ -168,15 +168,26 @@ int main(void) {
 		}
 	}
 
-	// Optional C++17 compilation sanity check.
-	if cxxPath, err := exec.LookPath("c++"); err == nil {
-		cppSrc := filepath.Join(tmp, "parity.cpp")
-		cppCode := fmt.Sprintf("#include %q\nint main(){ double p[3]={1,1,1024}; return karsi_select_variant(p,0) < 0; }\n", hdrPath)
-		if err := os.WriteFile(cppSrc, []byte(cppCode), 0o644); err == nil {
-			cppBin := filepath.Join(tmp, "parity_cpp17")
-			if out, err := exec.Command(cxxPath, "-Wall", "-Wextra", "-Werror", "-std=c++17", cppSrc, "-lm", "-o", cppBin).CombinedOutput(); err != nil {
-				t.Fatalf("C++17 compile failed: %v\n%s", err, string(out))
-			}
+	// C++17 compilation AND runtime parity check against C11/Rust output.
+	t.Run("cpp17_runtime_parity", func(t *testing.T) {
+		cxxPath, err := exec.LookPath("c++")
+		if err != nil {
+			t.Fatalf("C++ compiler (c++) not available: %v", err)
 		}
-	}
+		cppSrc := filepath.Join(tmp, "parity.cpp")
+		if err := os.WriteFile(cppSrc, []byte(cHarness), 0o644); err != nil {
+			t.Fatalf("write parity.cpp: %v", err)
+		}
+		cppBin := filepath.Join(tmp, "parity_cpp17")
+		if out, err := exec.Command(cxxPath, "-Wall", "-Wextra", "-Werror", "-std=c++17", cppSrc, "-lm", "-o", cppBin).CombinedOutput(); err != nil {
+			t.Fatalf("C++17 compile failed: %v\n%s", err, string(out))
+		}
+		cppOut, err := exec.Command(cppBin).Output()
+		if err != nil {
+			t.Fatalf("C++17 parity exec failed: %v", err)
+		}
+		if string(cppOut) != string(gotOut) {
+			t.Fatalf("C++17 runtime output diverged from C11/Rust:\n--- C++17 ---\n%s\n--- C11 ---\n%s", string(cppOut), string(gotOut))
+		}
+	})
 }

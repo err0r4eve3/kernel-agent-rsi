@@ -97,21 +97,39 @@ func TestFrontierStorePairsEdgesPlaybookAndContextBudget(t *testing.T) {
 	}
 
 	// Concurrent write safety check (-race).
+	const concurrentWrites = 8
+	writeErrs := make(chan error, concurrentWrites)
 	var wg sync.WaitGroup
-	for i := 0; i < 8; i++ {
+	for i := 0; i < concurrentWrites; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			_, _ = db.AddExperienceEdge(ctx, ExperienceEdge{
+			id, err := db.AddExperienceEdge(ctx, ExperienceEdge{
 				CampaignID:    "c1",
 				BottleneckTag: "concurrent",
 				Strategy:      "vec4",
 				Outcome:       "loss",
 				SOLDelta:      -0.02,
 			})
+			if err != nil {
+				writeErrs <- err
+			} else if id <= 0 {
+				writeErrs <- fmt.Errorf("expected positive edge id, got %d", id)
+			}
 		}()
 	}
 	wg.Wait()
+	close(writeErrs)
+	for werr := range writeErrs {
+		t.Fatalf("concurrent AddExperienceEdge failed: %v", werr)
+	}
+	edges, err := db.QueryExperienceEdges(ctx, "c1", "concurrent", "loss", 20)
+	if err != nil {
+		t.Fatalf("QueryExperienceEdges after concurrent writes: %v", err)
+	}
+	if len(edges) != concurrentWrites {
+		t.Fatalf("expected %d concurrent experience edges persisted, got %d", concurrentWrites, len(edges))
+	}
 }
 
 func TestStoreV4MigrationAntiPoisoningAndDualQ(t *testing.T) {
@@ -147,14 +165,26 @@ func TestStoreV4MigrationAntiPoisoningAndDualQ(t *testing.T) {
 	_ = rawDB.Close()
 
 	// 2. Re-open twice to verify idempotent v3 -> v4 migration without losing history.
+	db1, err := Open(tmpPath)
+	if err != nil {
+		t.Fatalf("reopen migrated v4 (1st): %v", err)
+	}
+	var ver int
+	if err := db1.Raw().QueryRow("PRAGMA user_version;").Scan(&ver); err != nil || ver != SchemaVersion {
+		_ = db1.Close()
+		t.Fatalf("expected user_version=%d on 1st reopen, got %d (err=%v)", SchemaVersion, ver, err)
+	}
+	if err := db1.Close(); err != nil {
+		t.Fatalf("close after 1st reopen: %v", err)
+	}
+
 	db, err := Open(tmpPath)
 	if err != nil {
-		t.Fatalf("reopen migrated v4: %v", err)
+		t.Fatalf("reopen migrated v4 (2nd idempotent check): %v", err)
 	}
 	defer db.Close()
-	var ver int
 	if err := db.Raw().QueryRow("PRAGMA user_version;").Scan(&ver); err != nil || ver != SchemaVersion {
-		t.Fatalf("expected user_version=%d, got %d (err=%v)", SchemaVersion, ver, err)
+		t.Fatalf("expected user_version=%d on 2nd reopen, got %d (err=%v)", SchemaVersion, ver, err)
 	}
 	leg, err := db.QuerySlowFastPairs(ctx, "legacy", "vec", "cuda", 5)
 	if err != nil || len(leg) != 1 || leg[0].Q1Feasibility != 0.5 || leg[0].Q2LatencyGain != 0.5 {

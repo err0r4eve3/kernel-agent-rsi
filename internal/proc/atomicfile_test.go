@@ -1,19 +1,60 @@
 package proc
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 )
 
 func TestWriteFileAtomicKeepsWholeFilesUnderParallelWriters(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "sub", "state.json")
+	validPayloads := make(map[int][]byte, 16)
+	for i := range 16 {
+		validPayloads[i] = []byte(fmt.Sprintf("%0*d", 1000+i, i))
+	}
+	done := make(chan struct{})
+	var reads atomic.Int64
+	var readerWG sync.WaitGroup
+	for range 4 {
+		readerWG.Go(func() {
+			for {
+				select {
+				case <-done:
+					return
+				default:
+				}
+				b, err := os.ReadFile(path)
+				if errors.Is(err, os.ErrNotExist) {
+					continue
+				}
+				if err != nil {
+					t.Errorf("concurrent read failed: %v", err)
+					return
+				}
+				var id int
+				if _, err := fmt.Sscanf(string(b), "%d", &id); err != nil {
+					t.Errorf("concurrent reader observed torn content (%d bytes): %v", len(b), err)
+					return
+				}
+				want, ok := validPayloads[id]
+				if !ok || !bytes.Equal(b, want) {
+					t.Errorf("concurrent reader observed partial/mixed write for writer %d: got %d bytes", id, len(b))
+					return
+				}
+				reads.Add(1)
+			}
+		})
+	}
+
 	var wg sync.WaitGroup
 	for i := range 16 {
 		wg.Go(func() {
-			data := []byte(fmt.Sprintf("%0*d", 1000+i, i))
+			data := validPayloads[i]
 			for range 20 {
 				if err := WriteFileAtomic(path, data, 0o644); err != nil {
 					t.Error(err)
@@ -22,6 +63,12 @@ func TestWriteFileAtomicKeepsWholeFilesUnderParallelWriters(t *testing.T) {
 		})
 	}
 	wg.Wait()
+	close(done)
+	readerWG.Wait()
+	if reads.Load() == 0 {
+		t.Fatal("expected concurrent readers to observe at least one write")
+	}
+
 	b, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)

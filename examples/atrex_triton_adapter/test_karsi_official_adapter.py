@@ -532,6 +532,12 @@ class TestOfficialAdapterM2(unittest.TestCase):
         self.assertGreater(stats["imbalance_ratio"], 2.5)
 
     def test_resident_replay_never_uses_sampled_checksum_shortcut(self):
+        import contextlib
+        import io
+        import json
+        import sys
+        from unittest import mock
+
         rc = adapter.ResidentCaseCache()
         self.assertFalse(hasattr(rc, "verified_replays"))
         src_path = os.path.join(os.path.dirname(__file__), "karsi_official_adapter.py")
@@ -540,6 +546,156 @@ class TestOfficialAdapterM2(unittest.TestCase):
         self.assertNotIn("replay_fast_sig", src)
         self.assertNotIn("record_replay_sig", src)
         self.assertNotIn("verified_replays", src)
+
+        # Behavioral check (N68): a second resident request for the same (source, case, seed)
+        # hits the cached preflight fast path, yet MUST still run real post-bench replay and
+        # reject a candidate whose replay output diverges on the repeated call.
+        class _FakeTensor:
+            def __init__(self, vals):
+                self.vals = list(vals)
+                self.shape = (len(self.vals),)
+                self.dtype = "torch.float32"
+
+            def numel(self):
+                return len(self.vals)
+
+            def element_size(self):
+                return 4
+
+            def stride(self):
+                return (1,)
+
+            def is_contiguous(self):
+                return True
+
+            def is_floating_point(self):
+                return True
+
+            def flatten(self):
+                return self
+
+            def float(self):
+                return self
+
+            def sum(self):
+                return sum(self.vals)
+
+            def detach(self):
+                return self
+
+            def cpu(self):
+                return self
+
+            def clone(self):
+                return _FakeTensor(self.vals)
+
+            def to(self, *a, **kw):
+                return self
+
+            def untyped_storage(self):
+                return SimpleNamespace(data_ptr=lambda: id(self), nbytes=lambda: self.numel() * 4)
+
+            def __getitem__(self, item):
+                return _FakeTensor(self.vals[item]) if isinstance(item, slice) else self.vals[item]
+
+        fake_torch = mock.MagicMock()
+        fake_torch.cuda.is_available.return_value = True
+        fake_torch.cuda.Event.elapsed_time.return_value = 0.001
+        fake_torch.is_tensor.side_effect = lambda o: isinstance(o, _FakeTensor)
+        fake_torch.float32 = "torch.float32"
+
+        class _FakeRefModel:
+            def __init__(self, **_kw):
+                pass
+
+            def eval(self):
+                return self
+
+            def __call__(self, x):
+                return _FakeTensor([v * 2.0 for v in x.vals])
+
+        replay_calls = {"n": 0}
+
+        class _DivergeOnSecondReplayCand:
+            def __init__(self, **_kw):
+                pass
+
+            def eval(self):
+                return self
+
+            def __call__(self, x):
+                # Distinguish replay input (vals[0] == 7.0) from normal input (vals[0] == 1.0).
+                if x.vals and x.vals[0] == 7.0:
+                    replay_calls["n"] += 1
+                    if replay_calls["n"] >= 2:
+                        return _FakeTensor([v * 2.0 + 5.0 for v in x.vals])
+                return _FakeTensor([v * 2.0 for v in x.vals])
+
+        seed_calls = {"n": 0}
+
+        def _fake_make_inputs(**_kw):
+            seed_calls["n"] += 1
+            # First two draws are A/B for preflight; subsequent draw is warm/replay.
+            return {"x": _FakeTensor([7.0, 8.0, 9.0, 10.0]) if seed_calls["n"] >= 4 else _FakeTensor([1.0, 2.0, 3.0, 4.0])}
+
+        compared_labels = []
+
+        def _real_compare(label, got_list, want_list, atol, rtol):
+            compared_labels.append(label)
+            errs = []
+            for idx, (g, w) in enumerate(zip(got_list, want_list)):
+                diff = max(abs(a - b) for a, b in zip(g.vals, w.vals))
+                if diff > atol:
+                    errs.append(f"{label}[{idx}]: max_diff={diff}")
+            return errs
+
+        with tempfile.TemporaryDirectory() as td:
+            pdir = os.path.join(td, "op_replay_probe")
+            os.makedirs(pdir, exist_ok=True)
+            with open(os.path.join(pdir, "shapes.json"), "w") as f:
+                json.dump({"1": {"init_kwargs": {}, "input_kwargs": {}}}, f)
+            with open(os.path.join(pdir, "metadata.json"), "w") as f:
+                json.dump({"dtype": "float32"}, f)
+            cand_src = os.path.join(td, "cand.py")
+            with open(cand_src, "w") as f:
+                f.write("def run(): return 1\n")
+
+            problem = SimpleNamespace(Model=_FakeRefModel, _make_inputs=_fake_make_inputs)
+            reqs = [
+                {"id": 1, "case": 1, "seed": 100, "samples": 2, "source_path": cand_src, "workload_profile": "standard"},
+                {"id": 2, "case": 1, "seed": 100, "samples": 2, "source_path": cand_src, "workload_profile": "standard"},
+            ]
+            stdin = io.StringIO("".join(json.dumps(r) + "\n" for r in reqs))
+            stdout = io.StringIO()
+
+            def _fake_load_py(path, mod_name):
+                if mod_name in ("karsi_off_ref", "karsi_off_inp"):
+                    return problem
+                return SimpleNamespace(Model=_DivergeOnSecondReplayCand)
+
+            with mock.patch.dict(sys.modules, {"torch": fake_torch, "triton": None}), \
+                    mock.patch.dict(os.environ, {"KARSI_OFF_REF_CACHE_DIR": os.path.join(td, "refs")}), \
+                    mock.patch.object(adapter, "_load_py", side_effect=_fake_load_py), \
+                    mock.patch.object(adapter, "run_corner_checks", return_value=(True, "")), \
+                    mock.patch.object(adapter, "compare_output_list", side_effect=_real_compare), \
+                    mock.patch.object(adapter, "sample_oracle_outputs", return_value=([1.0], [1.0], 0)), \
+                    mock.patch.object(adapter, "check_raw_outputs_integrity", return_value=None), \
+                    mock.patch.object(adapter, "detect_overlapping_output_indices", return_value=set()), \
+                    mock.patch.object(adapter, "extract_triton_compile_metadata", return_value={}), \
+                    mock.patch.object(adapter, "preload_gpu_steady"), \
+                    mock.patch.object(adapter, "load_or_cache_replay_outputs", return_value=([_FakeTensor([14.0, 16.0, 18.0, 20.0])], True)), \
+                    mock.patch.object(fake_torch, "save", side_effect=lambda obj, p: __import__("pathlib").Path(p).write_text("{}")), \
+                    mock.patch.object(sys, "stdin", stdin), \
+                    contextlib.redirect_stdout(stdout):
+                adapter.main(["resident", "--problem-dir", pdir])
+
+            replies = [json.loads(line) for line in stdout.getvalue().splitlines() if line.startswith("{")]
+            self.assertEqual(len(replies), 2)
+            self.assertTrue(replies[0]["result"]["correct"], replies[0])
+            self.assertEqual(compared_labels.count("case1[replay]"), 2, f"replay must execute on both requests, got {compared_labels}")
+            self.assertFalse(replies[1]["result"]["correct"], f"second request must reject divergent replay: {replies[1]}")
+            self.assertEqual(replies[1]["result"].get("error_stage"), "post_bench_replay", replies[1])
+            self.assertIn("case1[replay]", replies[1]["result"].get("check_stderr", ""))
 
     def test_n62_evict_on_mutation_handles_skew_tuple_and_data_bytes(self):
         rc = adapter.ResidentCaseCache()

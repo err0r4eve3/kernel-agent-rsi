@@ -41,6 +41,8 @@ func TestSchema12MigrationEmptySealRejectAndAuditTables(t *testing.T) {
 		INSERT INTO campaign_contracts (campaign_id, baseline_sha256, started_at) VALUES ('c11', 'bsha', '2026-12-25T01:00:00Z');
 		INSERT INTO campaign_submissions (id, campaign_id, seq, dedup_key, attempt, purpose, source_sha256, state, gpu_ms, reason, created_at)
 		VALUES ('c11-s0001', 'c11', 1, 'dk1', 1, 'quick', 'ssha', 'infra', 99999, 'lock busy', '2026-12-25T01:00:01Z');
+		INSERT INTO campaign_submissions (id, campaign_id, seq, dedup_key, attempt, purpose, source_sha256, state, gpu_ms, reason, created_at)
+		VALUES ('c11-s0002', 'c11', 2, 'dk2', 1, 'quick', 'ssha2', 'void', 250, 'voided after gpu run', '2026-12-25T01:00:02Z');
 	`)
 	_ = raw.Close()
 	if err != nil {
@@ -53,13 +55,13 @@ func TestSchema12MigrationEmptySealRejectAndAuditTables(t *testing.T) {
 	}
 	defer db.Close()
 
-	// 1. Infra/void gpu_ms must NOT erode candidate GPU budget.
+	// 1. Infra gpu_ms must NOT erode candidate GPU budget, whereas void submissions remain billed per campaign_usage contract.
 	u, err := db.GetCampaignUsage(ctx, "c11")
 	if err != nil {
 		t.Fatalf("GetCampaignUsage: %v", err)
 	}
-	if u.GPUMillis != 0 {
-		t.Fatalf("expected infra submission gpu_ms=0 charged to budget, got %d", u.GPUMillis)
+	if u.GPUMillis != 250 {
+		t.Fatalf("expected infra excluded and void gpu_ms=250 charged to budget, got %d", u.GPUMillis)
 	}
 
 	// 2. Empty sealed_manifests must fail closed instead of silently passing.

@@ -67,7 +67,11 @@ exit 1
 		t.Fatal(err)
 	}
 
-	readiness := probe.DetectProfilerReadiness("", []string{binDir})
+	readiness := probe.ProfilerReadiness{
+		Tier:            "hardware_pmu",
+		HardwarePMU:     []string{fakeNCU},
+		TimelineTracers: []string{fakeNSys},
+	}
 	res := RunCascade(CascadeConfig{
 		Base: RunConfig{
 			Command:  []string{"/bin/true"},

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math/rand/v2"
+	"strings"
 	"testing"
 )
 
@@ -114,8 +115,13 @@ func assertNoCampaignPositives(t *testing.T, ctx context.Context, db *DB, campai
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(ctxRes.ExperienceIDs) != 0 {
-		t.Fatalf("campaign %s leaked %v in AssembleActiveContext", campaignID, ctxRes.ExperienceIDs)
+	if len(ctxRes.ExperienceIDs) != 0 || ctxRes.PairsIncluded != 0 || len(ctxRes.PairIDs) != 0 || ctxRes.EdgesIncluded != 0 {
+		t.Fatalf("campaign %s leaked items in AssembleActiveContext: %+v", campaignID, ctxRes)
+	}
+	for _, leak := range []string{"before-" + campaignID, "exclusive-" + campaignID, "wins-only-" + campaignID} {
+		if strings.Contains(ctxRes.Rendered, leak) {
+			t.Fatalf("campaign %s leaked %q in AssembleActiveContext.Rendered:\n%s", campaignID, leak, ctxRes.Rendered)
+		}
 	}
 	edges, err := db.QueryExperienceEdges(ctx, campaignID, "", "gain", 100)
 	if err != nil {
@@ -173,7 +179,9 @@ func TestPropertyLifecycleWithdrawalClosure(t *testing.T) {
 		}
 
 		// Randomly choose which campaigns eventually get revoked vs survive.
+		// Track expected live shared-item backers in an independent in-memory model rather than reading DB provenance.
 		state := make([]string, nCamps) // active, closed_unreviewed, confirmed, rejected
+		ev1Revoked := make([]bool, nCamps)
 		for i, cid := range campIDs {
 			anomaly := rng.IntN(2) == 0
 			sharedPair := SlowFastPair{
@@ -201,10 +209,12 @@ func TestPropertyLifecycleWithdrawalClosure(t *testing.T) {
 			}
 			if rng.IntN(4) == 0 {
 				g2.PairOnly = true
+				g2.SkipPair = false
 				g2.Bullets = nil
 			}
 			if rng.IntN(5) == 0 {
 				g2.WinsOnly = true
+				g2.PairOnly = false
 				g2.SkipPair = false
 				g2.Pair = SlowFastPair{}
 				g2.Bullets = []PlaybookDelta{{Scope: cid, Section: "win", Content: fmt.Sprintf("wins-only-%s", cid)}}
@@ -244,19 +254,23 @@ func TestPropertyLifecycleWithdrawalClosure(t *testing.T) {
 			if res, err := db.PromoteGain(ctx, g1); err != nil || !res.Promoted {
 				t.Fatalf("trial %d %s confirmed g1 failed: %+v err=%v", trial, cid, res, err)
 			}
+			ev2BackedPair := false
 			if rng.IntN(3) != 0 {
-				if _, err := db.PromoteGain(ctx, g2); err != nil {
+				if res2, err := db.PromoteGain(ctx, g2); err != nil {
 					t.Fatal(err)
+				} else if res2.Promoted && !g2.WinsOnly {
+					ev2BackedPair = true
 				}
 			}
 
-			// Randomly revoke ev1 only first: shared pair/bullet must survive if ev2 backed them.
+			// Randomly revoke ev1 only first: shared pair must survive iff independent model says ev2 backed it.
 			if rng.IntN(2) == 0 {
 				if err := db.RevokeGains(ctx, cid, []StaleGain{{
 					EvidenceID: ev1, BeforeSlice: sharedPair.BeforeSlice, AfterSlice: sharedPair.AfterSlice, DiffHunk: sharedPair.DiffHunk,
 				}}); err != nil {
 					t.Fatal(err)
 				}
+				ev1Revoked[i] = true
 				// Verify no dangling provenance for ev1.
 				var ev1Live int
 				if err := db.Raw().QueryRowContext(ctx,
@@ -267,12 +281,14 @@ func TestPropertyLifecycleWithdrawalClosure(t *testing.T) {
 				if ev1Live != 0 {
 					t.Fatalf("trial %d %s ev1 retained %d live provenance rows after revoke", trial, cid, ev1Live)
 				}
-				// Confirm whether ev2 actually backs the shared pair.
 				var ev2Pair int
 				if err := db.Raw().QueryRowContext(ctx,
 					`SELECT COUNT(*) FROM experience_provenance WHERE campaign_id = ? AND evidence_id = ? AND kind = 'pair' AND revoked_at = ''`,
 					cid, ev2).Scan(&ev2Pair); err != nil {
 					t.Fatal(err)
+				}
+				if (ev2Pair > 0) != ev2BackedPair {
+					t.Fatalf("trial %d %s ev2 provenance mismatch: db=%d model=%v", trial, cid, ev2Pair, ev2BackedPair)
 				}
 				pairs, err := db.QuerySlowFastPairsRanked(ctx, SlowFastQuery{
 					CampaignID: cid, ArchTag: "gfx1100", WaveWidth: 64, StrictHardwareVeto: true, Mode: "q2", Limit: 10,
@@ -280,8 +296,8 @@ func TestPropertyLifecycleWithdrawalClosure(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if (len(pairs) > 0) != (ev2Pair > 0) {
-					t.Fatalf("trial %d %s shared pair mismatch: pairs=%d ev2Pair=%d", trial, cid, len(pairs), ev2Pair)
+				if (len(pairs) > 0) != ev2BackedPair {
+					t.Fatalf("trial %d %s shared pair mismatch: pairs=%d modelEv2Backed=%v", trial, cid, len(pairs), ev2BackedPair)
 				}
 			}
 
@@ -300,8 +316,8 @@ func TestPropertyLifecycleWithdrawalClosure(t *testing.T) {
 			}
 		}
 
-		// Final cross-surface closure check across all campaigns.
-		confirmedWithSharedBullet := 0
+		// Final cross-surface closure check across all campaigns using independent in-memory model.
+		expectedSharedBulletBackers := 0
 		for i, cid := range campIDs {
 			ok, _, err := db.GainGate(ctx, cid)
 			if err != nil {
@@ -312,15 +328,8 @@ func TestPropertyLifecycleWithdrawalClosure(t *testing.T) {
 				if !ok {
 					t.Fatalf("trial %d %s confirmed but GainGate=false", trial, cid)
 				}
-				var n int
-				if err := db.Raw().QueryRowContext(ctx,
-					`SELECT COUNT(*) FROM experience_provenance p JOIN playbook_bullets b ON b.id = p.item_id
-					 WHERE p.campaign_id = ? AND p.kind = 'bullet' AND p.revoked_at = '' AND b.scope = 'global' AND b.content = ?`,
-					cid, sharedBullet).Scan(&n); err != nil {
-					t.Fatal(err)
-				}
-				if n > 0 {
-					confirmedWithSharedBullet++
+				if !ev1Revoked[i] {
+					expectedSharedBulletBackers++
 				}
 			default:
 				if ok {
@@ -330,7 +339,7 @@ func TestPropertyLifecycleWithdrawalClosure(t *testing.T) {
 			}
 		}
 
-		// Shared global bullet stays active iff at least one confirmed campaign still backs it.
+		// Shared global bullet stays active iff at least one confirmed campaign with unrevoked ev1 still backs it.
 		globals, err := db.ListActivePlaybookBullets(ctx, "global", 100)
 		if err != nil {
 			t.Fatal(err)
@@ -341,8 +350,8 @@ func TestPropertyLifecycleWithdrawalClosure(t *testing.T) {
 				hasShared = true
 			}
 		}
-		if hasShared != (confirmedWithSharedBullet > 0) {
-			t.Fatalf("trial %d shared global bullet active=%v, want %v (live backers=%d)", trial, hasShared, confirmedWithSharedBullet > 0, confirmedWithSharedBullet)
+		if hasShared != (expectedSharedBulletBackers > 0) {
+			t.Fatalf("trial %d shared global bullet active=%v, want %v (model live backers=%d)", trial, hasShared, expectedSharedBulletBackers > 0, expectedSharedBulletBackers)
 		}
 		_ = db.Close()
 	}

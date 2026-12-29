@@ -2,7 +2,10 @@ package proc
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -15,7 +18,16 @@ func TestHelperEscape(t *testing.T) {
 	if os.Getenv("KARSI_TEST_ESCAPE") != "1" {
 		t.Skip("helper process")
 	}
-	_, _ = syscall.Setsid()
+	if _, err := syscall.Setsid(); err != nil {
+		_, _ = fmt.Fprintf(os.Stderr, "setsid failed: %v\n", err)
+		os.Exit(99)
+	}
+	if marker := os.Getenv("KARSI_TEST_ESCAPE_READY"); marker != "" {
+		if err := os.WriteFile(marker, []byte("ok"), 0o644); err != nil {
+			os.Exit(98)
+		}
+	}
+	_, _ = os.Stdout.WriteString("escaped_ready\n")
 	time.Sleep(8 * time.Second)
 	os.Exit(0)
 }
@@ -60,17 +72,24 @@ func TestSecretsStrippedFromChildren(t *testing.T) {
 }
 
 func TestEscapedChildDoesNotBlockReturn(t *testing.T) {
+	readyMarker := filepath.Join(t.TempDir(), "escape_ready")
 	start := time.Now()
-	res, _ := RunIsolated(context.Background(), RunOptions{
-		Command: []string{"/bin/sh", "-c", `"$0" -test.run=TestHelperEscape & echo started; sleep 6`, os.Args[0]},
-		Env:     []string{"KARSI_TEST_ESCAPE=1"},
+	res, err := RunIsolated(context.Background(), RunOptions{
+		Command: []string{"/bin/sh", "-c", `"$0" -test.run=TestHelperEscape & while [ ! -f "$KARSI_TEST_ESCAPE_READY" ]; do sleep 0.02; done; echo started; sleep 6`, os.Args[0]},
+		Env:     []string{"KARSI_TEST_ESCAPE=1", "KARSI_TEST_ESCAPE_READY=" + readyMarker},
 		Timeout: time.Second,
 	})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected DeadlineExceeded, got err=%v", err)
+	}
 	if d := time.Since(start); d > 5*time.Second {
 		t.Fatalf("returned after %v", d)
 	}
-	if !strings.Contains(string(res.Stdout), "started") {
-		t.Fatalf("lost output: %q", res.Stdout)
+	if _, statErr := os.Stat(readyMarker); statErr != nil {
+		t.Fatalf("helper did not complete Setsid before timeout: %v (stdout=%q stderr=%q)", statErr, res.Stdout, res.Stderr)
+	}
+	if !strings.Contains(string(res.Stdout), "escaped_ready") || !strings.Contains(string(res.Stdout), "started") {
+		t.Fatalf("lost helper/parent output: %q", res.Stdout)
 	}
 }
 

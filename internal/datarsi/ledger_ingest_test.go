@@ -118,14 +118,18 @@ func TestIngestCampaignLedgerVaGConfirmedVsUnconfirmedAndFrictionTraceGate(t *te
 			t.Fatalf("unconfirmed positive leaked as technique-card: %s", string(rawCard))
 		}
 	}
-	// Unverified friction must not appear in failure clusters.
+	// Unverified friction must not appear in failure clusters (check both raw signature and derived pattern key).
 	clustersU, err := ListFailureClusters(ctx, db, "camp-unconf", 1, false)
 	if err != nil {
 		t.Fatal(err)
 	}
+	unverifiedPattern := store.DerivePatternKey("tool-failure", "", "fake-trace-claim", "bogus submission trace", "")
 	for _, cl := range clustersU {
-		if strings.Contains(cl.ClusterID, "fake-trace-claim") {
-			t.Fatalf("unverified agent trace friction leaked into failure clusters: %+v", cl)
+		if strings.Contains(cl.ClusterID, "fake-trace-claim") ||
+			(unverifiedPattern != "" && strings.Contains(cl.ClusterID, unverifiedPattern)) ||
+			strings.Contains(cl.Signature, "fake-trace-claim") ||
+			strings.Contains(strings.Join(cl.SampleTraces, "\n"), "bogus submission trace") {
+			t.Fatalf("unverified agent trace friction leaked into failure clusters (pattern=%q): %+v", unverifiedPattern, cl)
 		}
 	}
 

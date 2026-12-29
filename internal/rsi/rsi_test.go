@@ -354,8 +354,11 @@ func TestEvaluateCandidateCardFourTracksAndAntiFabrication(t *testing.T) {
 	// 6. generic arch forbidden for non-doc cards.
 	badArch := tech
 	badArch.Arch = []string{"generic"}
-	if got := EvaluateCandidateCard(badArch, ExtractedEvidence{CorrectnessPass: true, EngagementVerified: true, SpeedupMedian: 1.5}, limits); got.Verdict != VerdictReject {
-		t.Fatalf("expected generic arch rejected for non-doc card, got %+v", got)
+	if got := EvaluateCandidateCard(badArch, ExtractedEvidence{
+		CorrectnessPass: true, EngagementVerified: true, SpeedupMedian: 1.5,
+		MeasuredEvidence: map[string]float64{"speedup_median": 1.32},
+	}, limits); got.Verdict != VerdictReject || !strings.Contains(strings.Join(got.Reasons, "; "), "generic arch is forbidden") {
+		t.Fatalf("expected generic arch rejection reason for non-doc card, got %+v", got)
 	}
 
 	// 7. Boundary counter-condition enforcement under RequireBoundary / v2 and anti-copy check.
@@ -607,7 +610,7 @@ func TestEvaluateCandidateCardPAIRVRealizationAndFalseDepGates(t *testing.T) {
 		Status:     "validated",
 		Arch:       []string{"gfx1100"},
 		WhenNarrow: "interleaved independent chains on vector unit",
-		Mechanism:  "Interleaving the two independent instruction chains increased total cycles because the scheduler could not overlap them.",
+		Mechanism:  "Interleaving the two independent instruction chains increased dispatch latency because the issue pipeline stalled instead of overlapping them.",
 		Boundary:   "Only skip on workloads where both chains contend on the same issue port.",
 	}
 	evBlocked := ExtractedEvidence{
@@ -618,8 +621,8 @@ func TestEvaluateCandidateCardPAIRVRealizationAndFalseDepGates(t *testing.T) {
 		IRRealizationChecked:     true,
 		PostRAFalseDepBlocked:    true,
 	}
-	if res := EvaluateCandidateCard(antiUnattributed, evBlocked, limits); res.Verdict != VerdictReject {
-		t.Fatalf("expected unattributed post-RA false-dep anti-strategy rejected, got %+v", res)
+	if res := EvaluateCandidateCard(antiUnattributed, evBlocked, limits); res.Verdict != VerdictReject || !strings.Contains(strings.Join(res.Reasons, "; "), "post-RA WAR/WAW false dependence") {
+		t.Fatalf("expected unattributed post-RA false-dep anti-strategy rejected with false-dependence reason, got %+v", res)
 	}
 
 	antiAttributed := antiUnattributed

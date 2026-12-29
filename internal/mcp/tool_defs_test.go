@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
@@ -123,6 +124,17 @@ func TestToolSetsListWhatTheyServe(t *testing.T) {
 		for name := range everything {
 			if refused := !c.s.offers(name); refused == listed[name] {
 				t.Errorf("tool %s: listed=%v refused=%v", name, listed[name], refused)
+			}
+			if !listed[name] {
+				res := c.s.callTool(name, json.RawMessage(`{}`))
+				if res["isError"] != true {
+					t.Errorf("unlisted tool %s was not refused by callTool: %v", name, res)
+					continue
+				}
+				raw, _ := json.Marshal(res)
+				if !strings.Contains(string(raw), "is off in this server") && !strings.Contains(string(raw), "the launcher") {
+					t.Errorf("unlisted tool %s failed with unexpected reason: %s", name, raw)
+				}
 			}
 		}
 	}

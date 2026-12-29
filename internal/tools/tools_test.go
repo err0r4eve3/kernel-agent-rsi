@@ -159,6 +159,13 @@ func TestRegistrySchemasAndDispatch(t *testing.T) {
 	if !res.OK {
 		t.Fatalf("dispatch lint_and_check_patch failed: %+v", res)
 	}
+	resMap, _ := res.Data.(map[string]any)
+	if ok, _ := resMap["ok"].(bool); !ok {
+		t.Fatalf("expected lint_and_check_patch payload ok=true, got %+v", resMap)
+	}
+	if lp, _ := resMap["lint_passed"].(bool); !lp {
+		t.Fatalf("expected lint_and_check_patch payload lint_passed=true, got %+v", resMap)
+	}
 	rres := reg.Dispatch(context.Background(), "read_hashlines", json.RawMessage(`{"start_line":1,"end_line":3}`))
 	if !rres.OK || !strings.Contains(rres.RawJSON, "lines") {
 		t.Fatalf("dispatch read_hashlines failed: %+v", rres)
@@ -252,6 +259,25 @@ func TestHWGetAndRecordToolsWithProvenance(t *testing.T) {
 	}`))
 	if !afRes.OK || !strings.Contains(afRes.RawJSON, `"autofixed":true`) {
 		t.Fatalf("expected DefaultAutoFix + diagnostic + Policy.TargetWarpSize=64 to autofix shuffle mask and stdint.h: %+v", afRes)
+	}
+	var afPayload struct {
+		OK             bool                  `json:"ok"`
+		Autofixed      bool                  `json:"autofixed"`
+		AutofixActions []patch.AutofixAction `json:"autofix_actions"`
+	}
+	if err := json.Unmarshal([]byte(afRes.RawJSON), &afPayload); err != nil {
+		t.Fatalf("decode autofix payload: %v (%s)", err, afRes.RawJSON)
+	}
+	if !afPayload.Autofixed || len(afPayload.AutofixActions) < 2 {
+		t.Fatalf("expected at least 2 autofix actions (shuffle mask + stdint.h), got %+v", afPayload)
+	}
+	actionsJSON, _ := json.Marshal(afPayload.AutofixActions)
+	actionsLower := strings.ToLower(string(actionsJSON))
+	if !strings.Contains(actionsLower, "stdint") {
+		t.Fatalf("expected stdint.h autofix action, got %s", actionsJSON)
+	}
+	if !strings.Contains(actionsLower, "warp") && !strings.Contains(actionsLower, "mask") && !strings.Contains(actionsLower, "shfl") {
+		t.Fatalf("expected warp64 shuffle mask autofix action, got %s", actionsJSON)
 	}
 }
 

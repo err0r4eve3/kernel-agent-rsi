@@ -106,6 +106,16 @@ func classifyProfilerBinary(base, tier string) (backend, platform string, ok boo
 // DetectProfilerReadiness inspects PATH (or pathEnv when non-empty) and standard vendor SDK
 // roots (CUDA, MACA, ROCm, plus extraVendorDirs) without spawning any subprocesses.
 func DetectProfilerReadiness(pathEnv string, extraVendorDirs []string) ProfilerReadiness {
+	vendorDirs := defaultVendorProfilerDirs()
+	for _, d := range extraVendorDirs {
+		if d = strings.TrimSpace(d); d != "" {
+			vendorDirs = append(vendorDirs, filepath.Clean(d))
+		}
+	}
+	return detectProfilerReadinessWithVendorDirs(pathEnv, vendorDirs)
+}
+
+func detectProfilerReadinessWithVendorDirs(pathEnv string, vendorDirs []string) ProfilerReadiness {
 	if pathEnv == "" {
 		pathEnv = os.Getenv("PATH")
 	}
@@ -117,12 +127,13 @@ func DetectProfilerReadiness(pathEnv string, extraVendorDirs []string) ProfilerR
 		}
 	}
 
-	vendorDirs := defaultVendorProfilerDirs()
-	for _, d := range extraVendorDirs {
+	cleanedVendorDirs := make([]string, 0, len(vendorDirs))
+	for _, d := range vendorDirs {
 		if d = strings.TrimSpace(d); d != "" {
-			vendorDirs = append(vendorDirs, filepath.Clean(d))
+			cleanedVendorDirs = append(cleanedVendorDirs, filepath.Clean(d))
 		}
 	}
+	vendorDirs = cleanedVendorDirs
 
 	findTool := func(names []string, checkVendor bool) (found []string, unlinked []string) {
 		seenName := make(map[string]bool, len(names))

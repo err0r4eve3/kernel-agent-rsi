@@ -1,6 +1,8 @@
 package funnel
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -108,5 +110,44 @@ func TestCheckPhysicsRecomputesAggregateUQAndMarkdown(t *testing.T) {
 	ust := loadUQState(s.cfg.UQStateFile)
 	if len(ust.AuditLosses) != 1 || ust.AuditLosses[0] != 0.0 {
 		t.Fatalf("expected UQ fnLoss=0 after physics veto, got %+v", ust.AuditLosses)
+	}
+
+	// Production orchestration check (S18): run real RunScreen through T1 prune + audit-promotion + T2
+	// so benchmarkT2() itself must invoke checkPhysics, recompute Aggregate, rewrite VERDICT.md,
+	// and record UQ fnLoss=0 without manual helper calls.
+	cfg, _ := scriptedScreen(t, vc, true, "slow", 0)
+	cfg.Cases = []int{1, 2}
+	cfg.CaseWeights = map[int]float64{1: 1.0, 2: 100.0} // weighted T1 gain ~ -9.7% < -1% -> T1 pruned
+	cfg.OutputDir = filepath.Join(t.TempDir(), "prod-out")
+	cfg.UQStateFile = filepath.Join(cfg.OutputDir, "uq.json")
+	cfg.T1PruneMaxRegressionPct = -1.0
+	cfg.AuditAllRejected = true // audit-promote to T2 (s.t1Rejected = true)
+	cfg.CaseSpecs = map[int]CasePhysicsSpec{
+		1: {Bytes: 1_000_000_000, BandwidthGbps: 100.0}, // 10000us byte floor >> 80us measured on GAIN case 1
+	}
+	rep, err := RunScreen(cfg)
+	if err != nil {
+		t.Fatalf("RunScreen production physics veto: %v", err)
+	}
+	if rep.StageReached != "T2" || rep.Passed {
+		t.Fatalf("expected T2 physics veto (passed=false), got stage=%q passed=%v", rep.StageReached, rep.Passed)
+	}
+	if rep.Aggregate == nil || rep.Aggregate.HasGain || !rep.Aggregate.HasBad || rep.Aggregate.WorstVerdict != "CHECK_MEASUREMENT" {
+		t.Fatalf("production post-physics aggregate mismatch: %+v", rep.Aggregate)
+	}
+	if rep.PromotionStats.AuditFalseNegatives != 0 {
+		t.Fatalf("expected AuditFalseNegatives=0 after physics veto, got %d", rep.PromotionStats.AuditFalseNegatives)
+	}
+	mdBytes, err := os.ReadFile(filepath.Join(cfg.OutputDir, "VERDICT.md"))
+	if err != nil {
+		t.Fatalf("read VERDICT.md: %v", err)
+	}
+	md := string(mdBytes)
+	if !strings.Contains(md, "`CHECK_MEASUREMENT`") || strings.Contains(md, "`GAIN`") {
+		t.Fatalf("production VERDICT.md not rewritten after physics veto:\n%s", md)
+	}
+	prodUQ := loadUQState(cfg.UQStateFile)
+	if len(prodUQ.AuditLosses) != 1 || prodUQ.AuditLosses[0] != 0.0 {
+		t.Fatalf("production UQ state expected [0.0] after physics veto, got %+v", prodUQ.AuditLosses)
 	}
 }

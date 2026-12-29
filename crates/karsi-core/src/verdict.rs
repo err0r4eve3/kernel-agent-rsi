@@ -1027,7 +1027,60 @@ pub fn selftest_verdict_formal() -> bool {
         return false;
     }
 
-    // 5. Randomized 1,000-vector total-specification check against the formal 9-stage model.
+    // 4c. Protocol, identity, A/A drift, and correctness stages (covering all 9 verdict stages).
+    let mut missing_cold = mk_row(vec![[100.0, 80.0]; 4]);
+    missing_cold.cold_protocols = None;
+    if evaluate_case(&missing_cold, &def).verdict != Verdict::CheckMeasurement {
+        return false;
+    }
+    let mut dirty_env = mk_row(vec![[100.0, 80.0]; 4]);
+    dirty_env.environment_protocols = Some(json!({
+        "control": vec![json!({"schema": ENVIRONMENT_SCHEMA, "backend": "mock", "before_percent": 0, "after_percent": 0}); 4],
+        "candidate": vec![json!({"schema": ENVIRONMENT_SCHEMA, "backend": "mock", "before_percent": 15, "after_percent": 0}); 4],
+    }));
+    if evaluate_case(&dirty_env, &def).verdict != Verdict::CheckMeasurement {
+        return false;
+    }
+    let mut shared_cache = mk_row(vec![[100.0, 80.0]; 4]);
+    shared_cache.candidate_cache_dir = shared_cache.control_cache_dir.clone();
+    if evaluate_case(&shared_cache, &def).verdict != Verdict::CheckMeasurement {
+        return false;
+    }
+    let neg_time = mk_row(vec![
+        [100.0, -1.0],
+        [100.0, 80.0],
+        [100.0, 80.0],
+        [100.0, 80.0],
+    ]);
+    if evaluate_case(&neg_time, &def).verdict != Verdict::CheckMeasurement {
+        return false;
+    }
+    let mut aa_drift = mk_row(vec![[100.0, 90.0]; 4]);
+    aa_drift.candidate_source_sha256 = aa_drift.control_source_sha256.clone();
+    if evaluate_case(&aa_drift, &def).verdict != Verdict::CheckMeasurement {
+        return false;
+    }
+    let mut incorrect_row = mk_row(vec![[100.0, 80.0]; 4]);
+    incorrect_row.correct = Some(false);
+    if evaluate_case(&incorrect_row, &def).verdict != Verdict::Incorrect {
+        return false;
+    }
+
+    // 5. Randomized 1,000-vector statistical-stage check against independent reference formulas
+    // (does not share compute_margin or bonferroni_z with the implementation under test).
+    const REF_BONFERRONI_Z_3_M8: f64 = 3.584693328501;
+    if (bonferroni_z(3.0, 8) - REF_BONFERRONI_Z_3_M8).abs() > 1e-4 {
+        return false;
+    }
+    let ref_margin = |reds: &[f64], floor_pct: f64, z: f64| -> f64 {
+        let n = reds.len();
+        if n < 2 {
+            return floor_pct;
+        }
+        let mean = reds.iter().sum::<f64>() / (n as f64);
+        let var = reds.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / ((n - 1) as f64);
+        floor_pct.max(z * var.sqrt() / (n as f64).sqrt())
+    };
     let mut state: u64 = 0xD1B5_4A32_D192_ED03;
     let mut next_u64 = || {
         state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -1047,10 +1100,10 @@ pub fn selftest_verdict_formal() -> bool {
             reds_v.push(100.0 * (1.0 - cand / 100.0));
         }
         let mut row = mk_row(pairs);
-        let fwer = match next_u64() % 3 {
-            0 => 0,
-            1 => 1,
-            _ => 8,
+        let (fwer, ref_z) = match next_u64() % 3 {
+            0 => (0, 3.0),
+            1 => (1, 3.0),
+            _ => (8, REF_BONFERRONI_Z_3_M8),
         };
         let opts = VerdictOptions {
             fwer_comparisons: fwer,
@@ -1064,13 +1117,9 @@ pub fn selftest_verdict_formal() -> bool {
 
         let got = evaluate_case(&row, &opts).verdict;
 
-        // Formal specification evaluation on valid protocol/identity/correct rows:
+        // Independent statistical-stage specification on valid protocol/identity/correct rows:
         let mr = reds_v.iter().sum::<f64>() / (n as f64);
-        let mg = compute_margin(
-            &reds_v,
-            opts.floor_pct,
-            bonferroni_z(opts.sigma_mult, opts.fwer_comparisons),
-        );
+        let mg = ref_margin(&reds_v, opts.floor_pct, ref_z);
         let half_oppose = if n >= 4 {
             let mid = n / 2;
             let f = reds_v[..mid].iter().sum::<f64>() / (mid as f64);

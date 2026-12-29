@@ -111,7 +111,11 @@ func TestRunCascadeTopDownZoomInTargetsTopKernelAndReusesScout(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	readiness := probe.DetectProfilerReadiness("", []string{binDir})
+	readiness := probe.ProfilerReadiness{
+		Tier:            "hardware_pmu",
+		HardwarePMU:     []string{fakeNCU},
+		TimelineTracers: []string{fakeNSys},
+	}
 	res := RunCascade(CascadeConfig{
 		Base: RunConfig{
 			Command:  []string{"/bin/true"},
@@ -137,9 +141,12 @@ func TestRunCascadeTopDownZoomInTargetsTopKernelAndReusesScout(t *testing.T) {
 	if !strings.Contains(string(ncuArgs), "--kernel-name attn_fwd_kernel") {
 		t.Fatalf("expected ncu targeted at Top-1 kernel attn_fwd_kernel, got args: %s", ncuArgs)
 	}
-	runs, _ := os.ReadFile(nsysRunsLog)
-	if got := len(strings.Split(strings.TrimSpace(string(runs)), "\n")); got != 1 {
-		t.Fatalf("expected exactly 1 nsys scout run, got %d", got)
+	runs, err := os.ReadFile(nsysRunsLog)
+	if err != nil {
+		t.Fatalf("read nsys_runs.log: %v", err)
+	}
+	if got := len(strings.Fields(string(runs))); got != 1 {
+		t.Fatalf("expected exactly 1 nsys scout run, got %d (raw=%q)", got, string(runs))
 	}
 }
 
@@ -215,7 +222,11 @@ func TestRunCascadeLaunchBoundEarlyExitSkipsPMU(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	readiness := probe.DetectProfilerReadiness("", []string{binDir})
+	readiness := probe.ProfilerReadiness{
+		Tier:            "hardware_pmu",
+		HardwarePMU:     []string{mcProf},
+		TimelineTracers: []string{mcTracer},
+	}
 	res := RunCascade(CascadeConfig{
 		Base:         RunConfig{Command: []string{"/bin/true"}, Verifier: client},
 		PlatformHint: "xcore1500",

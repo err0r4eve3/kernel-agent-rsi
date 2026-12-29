@@ -175,7 +175,10 @@ func TestRunCascadeCircuitBreakerAndResidentCycleTraceFusion(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	readiness := probe.DetectProfilerReadiness("", []string{binDir})
+	readiness := probe.ProfilerReadiness{
+		Tier:        "hardware_pmu",
+		HardwarePMU: []string{fakeNCU},
+	}
 	cfg := CascadeConfig{
 		Base:         RunConfig{Command: []string{"/bin/true"}, Verifier: client},
 		PlatformHint: "sm_89",
@@ -187,9 +190,12 @@ func TestRunCascadeCircuitBreakerAndResidentCycleTraceFusion(t *testing.T) {
 	}
 	r1 := RunCascade(cfg)
 	r2 := RunCascade(cfg)
-	rawLog, _ := os.ReadFile(countFile)
-	if calls := len(strings.Split(strings.TrimSpace(string(rawLog)), "\n")); calls != 1 {
-		t.Fatalf("expected circuit breaker to cap hard-failing ncu at 1 call, got %d", calls)
+	rawLog, err := os.ReadFile(countFile)
+	if err != nil {
+		t.Fatalf("read ncu calls.log: %v", err)
+	}
+	if calls := len(strings.Fields(string(rawLog))); calls != 1 {
+		t.Fatalf("expected circuit breaker to cap hard-failing ncu at 1 call, got %d (raw=%q)", calls, string(rawLog))
 	}
 	if !strings.Contains(strings.Join(r1.Fallbacks, "\n"), "unrecognised option") {
 		t.Fatalf("expected stdout error captured in fallback, got %v", r1.Fallbacks)

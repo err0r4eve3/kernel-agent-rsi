@@ -105,7 +105,10 @@ func TestMegakernelScheduleAndStageTraceIPC(t *testing.T) {
 
 func TestTaskGraphSpecInterWorkerHandoffRoundTrip(t *testing.T) {
 	in := TaskGraphSpec{
-		Tasks:                []TaskNode{{ID: 0, Opcode: 1}, {ID: 1, Opcode: 2, Parents: []int{0}}},
+		Tasks: []TaskNode{
+			{ID: 0, Opcode: 1, NominalBytes: 1024},
+			{ID: 1, Opcode: 2, NominalBytes: 1024, Parents: []int{0}},
+		},
 		Workers:              2,
 		InterWorkerHandoffUs: 3.5,
 	}
@@ -113,11 +116,45 @@ func TestTaskGraphSpecInterWorkerHandoffRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
 	}
+	var raw map[string]any
+	if err := json.Unmarshal(b, &raw); err != nil {
+		t.Fatalf("unmarshal raw map: %v", err)
+	}
+	if v, ok := raw["inter_worker_handoff_us"].(float64); !ok || v != 3.5 {
+		t.Fatalf("expected wire JSON key inter_worker_handoff_us=3.5, got %v (raw=%s)", raw["inter_worker_handoff_us"], b)
+	}
 	var out TaskGraphSpec
 	if err := json.Unmarshal(b, &out); err != nil {
 		t.Fatalf("unmarshal: %v", err)
 	}
 	if out.InterWorkerHandoffUs != 3.5 {
 		t.Fatalf("InterWorkerHandoffUs=%v want 3.5 (raw=%s)", out.InterWorkerHandoffUs, b)
+	}
+
+	c, err := NewClient("")
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer c.Close()
+
+	bw := 1000.0
+	sameWorker, err := c.ValidateSchedule(in, [][]int{{0, 1}, {}}, &bw)
+	if err != nil {
+		t.Fatalf("ValidateSchedule(sameWorker): %v", err)
+	}
+	crossWorker, err := c.ValidateSchedule(in, [][]int{{0}, {1}}, &bw)
+	if err != nil {
+		t.Fatalf("ValidateSchedule(crossWorker): %v", err)
+	}
+	if !sameWorker.Valid || !crossWorker.Valid {
+		t.Fatalf("expected valid schedules: same=%+v cross=%+v", sameWorker, crossWorker)
+	}
+	if sameWorker.EstimatedMakespanUs == nil || crossWorker.EstimatedMakespanUs == nil {
+		t.Fatalf("expected estimated_makespan_us on both reports: same=%+v cross=%+v", sameWorker, crossWorker)
+	}
+	diff := *crossWorker.EstimatedMakespanUs - *sameWorker.EstimatedMakespanUs
+	if diff < 3.49 || diff > 3.51 {
+		t.Fatalf("expected cross-worker handoff penalty ~3.5us, got diff=%.6f (same=%.6f cross=%.6f)",
+			diff, *sameWorker.EstimatedMakespanUs, *crossWorker.EstimatedMakespanUs)
 	}
 }

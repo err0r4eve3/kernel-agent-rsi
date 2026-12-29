@@ -436,18 +436,31 @@ func TestFlywheelIngestsConfirmedCampaignLedgerAndMasksUnconfirmed(t *testing.T)
 	stateDir := t.TempDir()
 	outDir := filepath.Join(t.TempDir(), "fw-ledger")
 
-	// 1. Seed a NOT_CONFIRMED campaign with a high in-loop score GAIN.
+	// 1. Seed a NOT_CONFIRMED campaign with real source snapshots and a high in-loop score GAIN.
+	unconfCampDir := filepath.Join(t.TempDir(), "camp-unconf")
+	if err := os.MkdirAll(filepath.Join(unconfCampDir, "sources"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeUnconfSource := func(src string) string {
+		sha := fmt.Sprintf("%x", sha256.Sum256([]byte(src)))
+		if err := os.WriteFile(filepath.Join(unconfCampDir, "sources", sha+".py"), []byte(src), 0644); err != nil {
+			t.Fatal(err)
+		}
+		return sha
+	}
+	uBaseSHA := writeUnconfSource("BLOCK_M = 32\n")
+	uWinSHA := writeUnconfSource("BLOCK_M = 128\nnum_warps = 4\n")
 	if err := db.CreateCampaign(ctx, store.Campaign{ID: "c-unconf", State: "active"}); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.CreateCampaignContract(ctx, store.CampaignContract{
-		CampaignID: "c-unconf", ConfigJSON: `{"arch_spec":{"name":"gfx1100"}}`, BaselineSHA256: "sha-u0",
+		CampaignID: "c-unconf", ConfigJSON: `{"arch_spec":{"name":"gfx1100"}}`, BaselineSHA256: uBaseSHA,
 	}); err != nil {
 		t.Fatal(err)
 	}
 	subU, _, err := db.ReserveSubmission(ctx, store.Submission{
 		ID: "c-unconf-s0001", CampaignID: "c-unconf", DedupKey: "dk-u1", Purpose: "score",
-		ParentID: "root", SourceSHA256: "sha-u1", SourceExt: ".py", Family: "tiling-smem", Hypothesis: "unconfirmed tile",
+		ParentID: "root", ParentSHA256: uBaseSHA, SourceSHA256: uWinSHA, SourceExt: ".py", Family: "tiling-smem", Hypothesis: "unconfirmed tile",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -461,7 +474,7 @@ func TestFlywheelIngestsConfirmedCampaignLedgerAndMasksUnconfirmed(t *testing.T)
 	}
 	subUC, _, err := db.ReserveSubmission(ctx, store.Submission{
 		ID: "c-unconf-s0002", CampaignID: "c-unconf", DedupKey: "dk-u2", Purpose: store.PurposeConfirm,
-		ParentID: subU.ID, SourceSHA256: "sha-u1", SourceExt: ".py",
+		ParentID: subU.ID, ParentSHA256: uWinSHA, SourceSHA256: uWinSHA, SourceExt: ".py",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -475,13 +488,33 @@ func TestFlywheelIngestsConfirmedCampaignLedgerAndMasksUnconfirmed(t *testing.T)
 	}
 
 	repUnconf, err := RunFlywheelCycle(ctx, db, FlywheelConfig{
-		RunID:      "fw-unconf",
-		CampaignID: "c-unconf",
-		StateDir:   stateDir,
-		OutDir:     filepath.Join(outDir, "unconf"),
+		RunID:       "fw-unconf",
+		CampaignID:  "c-unconf",
+		CampaignDir: unconfCampDir,
+		StateDir:    stateDir,
+		OutDir:      filepath.Join(outDir, "unconf"),
 	})
 	if err != nil {
 		t.Fatalf("RunFlywheelCycle(unconf): %v", err)
+	}
+	trajsU, err := datarsi.ListTrajectories(ctx, db, "c-unconf")
+	if err != nil {
+		t.Fatalf("ListTrajectories(c-unconf): %v", err)
+	}
+	foundUnconfSrc := false
+	for _, tr := range trajsU {
+		if tr.EpisodeID == "c-unconf-s0001" {
+			foundUnconfSrc = true
+			if strings.TrimSpace(tr.BeforeSlice) == "" || strings.TrimSpace(tr.AfterSlice) == "" {
+				t.Fatalf("unconfirmed trajectory must have real BeforeSlice/AfterSlice so confirmation gate is isolated: %+v", tr)
+			}
+			if !tr.MaskSample || tr.MaskReason != "unconfirmed_campaign" {
+				t.Fatalf("expected unconfirmed trajectory masked by unconfirmed_campaign, got %+v", tr)
+			}
+		}
+	}
+	if !foundUnconfSrc {
+		t.Fatalf("missing c-unconf-s0001 trajectory in %+v", trajsU)
 	}
 	if repUnconf.CurateReport.PairsAdded != 0 {
 		t.Fatalf("unconfirmed campaign must admit 0 slow->fast pairs, got %+v", repUnconf.CurateReport)

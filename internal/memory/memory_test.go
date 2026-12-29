@@ -175,12 +175,25 @@ func TestReindexRecallExcerptsAndDiff(t *testing.T) {
 		t.Fatalf("expected verbatim L2 source excerpt in Recall hits: %+v", hitsBefore)
 	}
 
-	// Delete cache completely and verify Reindex produces identical IDs.
-	_ = os.RemoveAll(filepath.Join(st.Root, "cache"))
-	if err := st.Reindex(); err != nil {
+	// Close store, delete cache completely, reopen a fresh store, and verify Reindex rebuilds from disk.
+	rootDir := st.Root
+	vc := st.Verifier
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close before reindex: %v", err)
+	}
+	cacheDir := filepath.Join(rootDir, "cache")
+	if err := os.RemoveAll(cacheDir); err != nil {
+		t.Fatalf("RemoveAll cache: %v", err)
+	}
+	reopened, err := Open(rootDir, vc)
+	if err != nil {
+		t.Fatalf("reopen after cache deletion: %v", err)
+	}
+	defer reopened.Close()
+	if err := reopened.Reindex(); err != nil {
 		t.Fatalf("Reindex: %v", err)
 	}
-	hitsAfter, err := st.Recall("swizzle stalls", 5)
+	hitsAfter, err := reopened.Recall("swizzle stalls", 5)
 	if err != nil || len(hitsAfter) != len(hitsBefore) {
 		t.Fatalf("Recall mismatch after Reindex: before=%d after=%d err=%v", len(hitsBefore), len(hitsAfter), err)
 	}
@@ -190,7 +203,7 @@ func TestReindexRecallExcerptsAndDiff(t *testing.T) {
 		}
 	}
 
-	diff, err := st.DiffEpisodes("exp-a", "exp-b")
+	diff, err := reopened.DiffEpisodes("exp-a", "exp-b")
 	if err != nil || !strings.Contains(diff, "-line2_old") || !strings.Contains(diff, "+line2_new") {
 		t.Fatalf("unexpected diff: %q err=%v", diff, err)
 	}
@@ -364,6 +377,16 @@ func TestProvenanceWarningsSupportDuplicateAndTaint(t *testing.T) {
 	if err != nil || len(hits) == 0 {
 		t.Fatalf("expected tainted note still searchable via Recall, got %+v err=%v", hits, err)
 	}
+	foundTaintedNote := false
+	for _, h := range hits {
+		if h.Layer == "note" && h.ID == "tainted-note.md" {
+			foundTaintedNote = true
+			break
+		}
+	}
+	if !foundTaintedNote {
+		t.Fatalf("expected tainted-note itself in Recall hits (not only ep-web), got %+v", hits)
+	}
 	l0, _, err := st.RebuildL0Index(20)
 	if err != nil {
 		t.Fatalf("RebuildL0Index: %v", err)
@@ -477,12 +500,15 @@ func TestEpisodeArchMetadataIndexed(t *testing.T) {
 
 func TestOpenRejectsDisabledSentinels(t *testing.T) {
 	dir := t.TempDir()
+	t.Chdir(dir)
 	for _, sentinel := range []string{"disabled", "none", "off", "false", "/dev/null"} {
 		if _, err := Open(sentinel, nil); err == nil {
 			t.Fatalf("Open(%q) should fail closed", sentinel)
 		}
-		if _, err := os.Stat(filepath.Join(dir, sentinel)); err == nil {
-			t.Fatalf("sentinel dir %q must not be created", sentinel)
+		if sentinel != "/dev/null" {
+			if _, err := os.Stat(filepath.Join(dir, sentinel)); err == nil {
+				t.Fatalf("sentinel dir %q must not be created", sentinel)
+			}
 		}
 	}
 }

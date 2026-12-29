@@ -64,9 +64,14 @@ func TestPolymorphicBridgeSpeaksTheAdapterProtocol(t *testing.T) {
 		return reply.Results
 	}
 
-	for id, res := range multi("good.py") {
-		if !res.Correct || len(res.SamplesUs) != 3 || res.WallUs == nil {
-			t.Errorf("good case %s = %+v", id, res)
+	good := multi("good.py")
+	if len(good) != 2 {
+		t.Fatalf("good expected 2 cases, got %d: %+v", len(good), good)
+	}
+	for _, id := range []string{"1", "2"} {
+		res, ok := good[id]
+		if !ok || !res.Correct || len(res.SamplesUs) != 3 || res.WallUs == nil {
+			t.Errorf("good case %s (present=%v) = %+v", id, ok, res)
 		}
 	}
 	var single MeasureResult
@@ -79,12 +84,24 @@ func TestPolymorphicBridgeSpeaksTheAdapterProtocol(t *testing.T) {
 		Results map[string]MeasureResult `json:"results"`
 	}
 	decodeJSON(t, run("preflight-multi", "bad.py", "--cases", "1,2,3"), &reply)
-	if bad := reply.Results; !bad["1"].Correct || bad["2"].Correct || bad["3"].Correct || !strings.Contains(bad["2"].CheckStderr, "case2") {
-		t.Errorf("cases 2 and 3 must fail and be named: %+v", bad)
+	bad := reply.Results
+	if len(bad) != 3 {
+		t.Fatalf("bad expected 3 cases, got %d: %+v", len(bad), bad)
 	}
-	for id, res := range multi("inplace.py") {
-		if res.Correct {
-			t.Errorf("a candidate that emptied its input passed case %s", id)
+	r1, ok1 := bad["1"]
+	r2, ok2 := bad["2"]
+	r3, ok3 := bad["3"]
+	if !ok1 || !ok2 || !ok3 || !r1.Correct || r2.Correct || r3.Correct || !strings.Contains(r2.CheckStderr, "case2") || r3.CheckStderr == "" {
+		t.Errorf("cases 1/2/3 must all be present and 2,3 must fail with diagnostics: %+v", bad)
+	}
+	inplace := multi("inplace.py")
+	if len(inplace) != 2 {
+		t.Fatalf("inplace expected 2 cases, got %d: %+v", len(inplace), inplace)
+	}
+	for _, id := range []string{"1", "2"} {
+		res, ok := inplace[id]
+		if !ok || res.Correct {
+			t.Errorf("a candidate that emptied its input must be present and fail case %s (present=%v, res=%+v)", id, ok, res)
 		}
 	}
 

@@ -222,6 +222,15 @@ func TestResidentT2ExcludesOwnPGIDAndMarksJitterNoisyInsteadOfRegression(t *test
 				if rep.Passed {
 					t.Fatalf("noisy resident T2 run must not pass: %+v", rep)
 				}
+				if rep.StageReached != "T2" {
+					t.Fatalf("expected %s/%s to reach T2 (not fail early at %q): %+v", backend, jitter, rep.StageReached, rep)
+				}
+				if len(rep.Verdicts) != 2 {
+					t.Fatalf("expected 2 T2 case verdicts on %s/%s, got %d: %+v", backend, jitter, len(rep.Verdicts), rep.Verdicts)
+				}
+				if rep.Aggregate == nil || !rep.Aggregate.HasNoisy || rep.Aggregate.WorstVerdict != "NOISY" {
+					t.Fatalf("expected aggregate NOISY on %s/%s, got %+v", backend, jitter, rep.Aggregate)
+				}
 				for _, v := range rep.Verdicts {
 					if v.Verdict != "NOISY" {
 						t.Fatalf("expected NOISY (not REGRESSION or CHECK_MEASUREMENT) on %s/%s, got %s (%v)",

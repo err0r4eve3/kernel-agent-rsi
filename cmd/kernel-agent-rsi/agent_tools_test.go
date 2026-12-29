@@ -81,8 +81,25 @@ func TestAgentToolsWorkOnTheCampaignTheyServe(t *testing.T) {
 	shuffle := map[string]any{"domain": "kernel", "content": "float f(float v){ return __shfl_down_sync(0xffffffffu, v, 16); }"}
 	own := callText(t, c, "lint", shuffle)
 	other := callText(t, f.serve("--tools", "all", "c2"), "lint", shuffle)
-	if own == other {
-		t.Errorf("lint ignores the campaign's lint policy: %s", own)
+	if strings.HasPrefix(own, "ERROR") || strings.HasPrefix(other, "ERROR") {
+		t.Fatalf("lint returned tool error instead of policy verdict: own=%s other=%s", own, other)
+	}
+	var ownLint, otherLint struct {
+		Passed       bool `json:"passed"`
+		ErrorCount   int  `json:"error_count"`
+		WarningCount int  `json:"warning_count"`
+		Diagnostics  []struct {
+			RuleID string `json:"rule_id"`
+		} `json:"diagnostics"`
+	}
+	if err := json.Unmarshal([]byte(own), &ownLint); err != nil {
+		t.Fatalf("decode own lint JSON: %v (%s)", err, own)
+	}
+	if err := json.Unmarshal([]byte(other), &otherLint); err != nil {
+		t.Fatalf("decode other lint JSON: %v (%s)", err, other)
+	}
+	if own == other || ownLint.WarningCount+ownLint.ErrorCount == 0 || len(ownLint.Diagnostics) == 0 || otherLint.WarningCount+otherLint.ErrorCount != 0 || len(otherLint.Diagnostics) != 0 {
+		t.Errorf("lint ignores the campaign's lint policy (want c1 warp64 diagnostics, c2 clean): own=%s other=%s", own, other)
 	}
 
 	k := f.write("k.c", strings.Replace(kernelSource(100, ""), "int kernel_run", "#define BLOCK 64\nint kernel_run", 1))
@@ -98,8 +115,8 @@ func TestAgentToolsWorkOnTheCampaignTheyServe(t *testing.T) {
 	if got := callText(t, c, "lint_and_check_patch", secret); !strings.Contains(got, "SECRET_KNOB") {
 		t.Errorf("lint_and_check_patch ignores the campaign's protected patterns: %s", got)
 	}
-	if got := callText(t, c, "hw_get", map[string]any{"arch": "zzz", "strict": true}); strings.Contains(got, `\\\"`) {
-		t.Errorf("hw_get encodes its error twice: %s", got)
+	if got := callText(t, c, "hw_get", map[string]any{"arch": "zzz", "strict": true}); !strings.HasPrefix(got, "ERROR") || strings.Contains(got, `\\\"`) {
+		t.Errorf("hw_get strict miss must return a single-encoded error, got: %s", got)
 	}
 
 	var rep search.SubmissionReply
@@ -122,7 +139,10 @@ func TestAgentToolsWorkOnTheCampaignTheyServe(t *testing.T) {
 	}
 
 	var frictions json.RawMessage
-	if err := f.try(&frictions, "friction", "--campaign", "c1"); err == nil && strings.Contains(string(frictions), "SECRET_KNOB") {
+	if err := f.try(&frictions, "friction", "--list", "--campaign", "c1"); err != nil {
+		t.Fatalf("friction --list --campaign c1 failed: %v", err)
+	}
+	if strings.Contains(string(frictions), "SECRET_KNOB") {
 		t.Errorf("a negative verdict of a lint tool counts as a broken tool: %s", frictions)
 	}
 }
@@ -171,7 +191,22 @@ func TestSpentBudgetUnderTheLauncherNamesNoForbiddenTool(t *testing.T) {
 			"edits": []map[string]any{{"search": "latency_us = 100", "replace": "latency_us = " + us}}})
 	}
 	first := submit("80")
-	for _, got := range []string{first, submit("70"), callText(t, c, "campaign_next", map[string]any{})} {
+	if strings.HasPrefix(first, "ERROR") {
+		t.Fatalf("expected first submission within budget=1 to succeed, got: %s", first)
+	}
+	var firstRep search.SubmissionReply
+	if err := json.Unmarshal([]byte(first), &firstRep); err != nil || firstRep.State != "done" {
+		t.Fatalf("expected first submission to finish with state=done, err=%v got=%s", err, first)
+	}
+	second := submit("70")
+	if !strings.HasPrefix(second, "ERROR") || !strings.Contains(strings.ToLower(second), "budget") {
+		t.Fatalf("expected second submission beyond max-submissions=1 to fail with budget exhaustion, got: %s", second)
+	}
+	next := callText(t, c, "campaign_next", map[string]any{})
+	if strings.HasPrefix(next, "ERROR") {
+		t.Fatalf("expected campaign_next after budget exhaustion to succeed, got: %s", next)
+	}
+	for _, got := range []string{first, second, next} {
 		if strings.Contains(got, "campaign_finish") {
 			t.Errorf("the agent is told to call campaign_finish, which this server refuses: %s", got)
 		}

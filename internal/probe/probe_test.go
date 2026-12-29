@@ -2,9 +2,11 @@ package probe
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -72,18 +74,32 @@ func TestGPUProbeMockAndRegistryPreflight(t *testing.T) {
 
 func TestRegistryConcurrentRunRace(t *testing.T) {
 	reg := NewRegistry()
+	var calls int64
 	reg.Register(NewFuncProbe("p1", KindHost, func(_ context.Context) Report {
+		atomic.AddInt64(&calls, 1)
 		return Report{Status: StatusPass}
 	}))
+	const workers = 8
+	errs := make(chan string, workers)
 	var wg sync.WaitGroup
-	for i := 0; i < 8; i++ {
+	for i := 0; i < workers; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			_ = reg.RunAll(context.Background())
+			reps := reg.RunAll(context.Background())
+			if len(reps) != 1 || reps[0].ProbeID != "p1" || reps[0].Status != StatusPass {
+				errs <- fmt.Sprintf("unexpected RunAll reports: %+v", reps)
+			}
 		}()
 	}
 	wg.Wait()
+	close(errs)
+	for msg := range errs {
+		t.Fatal(msg)
+	}
+	if got := atomic.LoadInt64(&calls); got != workers {
+		t.Fatalf("expected %d probe invocations, got %d", workers, got)
+	}
 }
 
 func TestLivenessProbeLocal(t *testing.T) {

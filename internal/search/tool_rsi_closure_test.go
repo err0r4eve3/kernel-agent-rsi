@@ -64,7 +64,18 @@ func TestExperienceEntriesAttributedSettledAndRatchetEvicted(t *testing.T) {
 		t.Fatalf("expected exp:exp-bad-tiling in recalledSessionRefs, got %v", refs)
 	}
 
-	// Simulate 3 harmful submissions carrying exp:exp-bad-tiling until ratchet evicts it.
+	// Simulate 4 harmful submissions carrying exp:exp-bad-tiling until ratchet evicts it.
+	// Also seed a non-evicted sibling experience (exp-good-tiling) as a positive control so
+	// initLongHorizon cannot pass vacuously by recalling nothing at all.
+	if err := db.PutExperience(ctx, store.ExperienceEntry{
+		ID:      "exp-good-tiling",
+		TaskID:  "other-task-good",
+		Title:   "sm_89 tiling good vectorized load",
+		Summary: "use float4 vectorized tiling loads on sm_89",
+		Tags:    "sm_89 tiling",
+	}); err != nil {
+		t.Fatal(err)
+	}
 	campDir := filepath.Join(root, "c1")
 	_ = os.MkdirAll(campDir, 0o755)
 	svc := &CampaignService{Root: root}
@@ -118,6 +129,9 @@ func TestExperienceEntriesAttributedSettledAndRatchetEvicted(t *testing.T) {
 	r.initLongHorizon(ctx)
 	if r.lh == nil || strings.Contains(r.lh.ActiveHint(), "exp-bad-tiling") {
 		t.Fatalf("initLongHorizon leaked evicted experience entry into initial ActiveHint:\n%s", r.lh.ActiveHint())
+	}
+	if !strings.Contains(r.lh.ActiveHint(), "exp-good-tiling") {
+		t.Fatalf("positive control failed: initLongHorizon must still recall non-evicted exp-good-tiling, got:\n%s", r.lh.ActiveHint())
 	}
 }
 

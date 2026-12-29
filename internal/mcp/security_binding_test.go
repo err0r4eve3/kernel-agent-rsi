@@ -23,9 +23,13 @@ func TestMCPRejectsDependencyAndSandboxBypassGuards(t *testing.T) {
 	srv.Focused = true
 	srv.NoFinish = true
 
-	// 1. Unlisted non-focused tool calls must be rejected even if the underlying handler exists.
+	// 1. Unlisted non-focused tool calls must be rejected by Focused mode even when paths lie inside Server.Roots.
+	insideValid := filepath.Join(root, "valid.cu")
+	if err := os.WriteFile(insideValid, []byte("__global__ void k() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	screenArgs, _ := json.Marshal(map[string]any{
-		"control_path":   outsideSecret,
+		"control_path":   insideValid,
 		"candidate_path": filepath.Join(root, "out.cu"),
 		"cases":          []int{1},
 	})
@@ -33,13 +37,13 @@ func TestMCPRejectsDependencyAndSandboxBypassGuards(t *testing.T) {
 	if resUnlisted["isError"] != true {
 		t.Fatalf("expected unlisted tool screen to be refused in Focused mode, got %v", resUnlisted)
 	}
+	resUnlistedBytes, _ := json.Marshal(resUnlisted)
+	if !strings.Contains(string(resUnlistedBytes), "is off in this server") {
+		t.Fatalf("expected Focused-mode refusal for screen, got %s", string(resUnlistedBytes))
+	}
 
 	// 2. Even when `path` lies INSIDE Server.Roots, injecting unregistered/forged parameters
 	// (`roots`, `user`, `verifier`, `extra_field`) must be rejected across MCP tools (PR #7558).
-	insideValid := filepath.Join(root, "valid.cu")
-	if err := os.WriteFile(insideValid, []byte("__global__ void k() {}\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
 	allSrv := newRootedServer(t, root)
 	for _, tc := range []struct {
 		tool string

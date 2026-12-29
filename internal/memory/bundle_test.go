@@ -108,10 +108,20 @@ func TestExperienceBundleExportScrubAndIdempotentImport(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ExportExperienceBundle(nil mem): %v", err)
 	}
+	sawSecretRow := false
 	for _, ex := range dbOnlyBundle.Experiences {
 		if strings.Contains(ex.Summary, fakeKey) {
 			t.Fatalf("expected secret redacted even when mem==nil, got %+v", ex)
 		}
+		if ex.ID == "exp-secret" {
+			sawSecretRow = true
+			if !strings.Contains(ex.Summary, "Leaked key") || !strings.Contains(ex.Summary, "in sqlite row") {
+				t.Fatalf("expected non-secret context preserved on exp-secret, got %+v", ex)
+			}
+		}
+	}
+	if !sawSecretRow {
+		t.Fatalf("expected exp-secret present in DB-only export, got %+v", dbOnlyBundle.Experiences)
 	}
 
 	dstMem, err := Open(filepath.Join(t.TempDir(), "dst-mem"), srcMem.Verifier)

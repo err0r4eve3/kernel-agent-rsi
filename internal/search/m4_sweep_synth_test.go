@@ -25,19 +25,52 @@ func writeM4ResidentAndBridge(t *testing.T, dir string) (string, string) {
 	// A synthesized Python per-bucket router combining BLOCK=128 (for small shapes) and BLOCK=512 (for large shapes)
 	// achieves [6.0, 8.0, 15.0, 40.0] us -> geomean 4.16x vs ~2.7x for any single kernel!
 	logic := `
+import re, types
+
+CASE_SHAPES = {1: (1, 128), 2: (16, 128), 3: (512, 1024), 4: (4096, 1024)}
+
+class _FakeTensor:
+    def __init__(self, shape):
+        self.shape = shape
+        self.ndim = len(shape)
+    def numel(self):
+        n = 1
+        for d in self.shape:
+            n *= d
+        return n
+
+def _latency_for_block(block: int, cid: int) -> float:
+    if block == 128:
+        return {1: 6.0, 2: 8.0, 3: 35.0, 4: 95.0}[cid]
+    if block == 512:
+        return {1: 18.0, 2: 16.0, 3: 15.0, 4: 40.0}[cid]
+    return {1: 12.0, 2: 12.0, 3: 24.0, 4: 65.0}[cid]
+
 def eval_latency_for_case(src: str, cid: int) -> float:
     ctrl = {1: 30.0, 2: 32.0, 3: 60.0, 4: 160.0}[cid]
     if "CONTROL_KERNEL" in src:
         return ctrl
-    # Synthesized per-bucket router contains both BucketVariant0Model and BucketVariant1Model + monotonic thresholds (never EXACT_SHAPE_ROUTE)!
-    if "select_bucket_slot" in src and "BucketVariant0Model" in src and "BucketVariant1Model" in src:
-        return {1: 6.0, 2: 8.0, 3: 15.0, 4: 40.0}[cid]
-    if "BLOCK = 128" in src or "SPEC_V0_BLOCK = 128" in src or "SPEC_V1_BLOCK = 128" in src:
-        return {1: 6.0, 2: 8.0, 3: 35.0, 4: 95.0}[cid]
-    if "BLOCK = 512" in src or "SPEC_V0_BLOCK = 512" in src or "SPEC_V1_BLOCK = 512" in src:
-        return {1: 18.0, 2: 16.0, 3: 15.0, 4: 40.0}[cid]
-    # Default BLOCK = 256
-    return {1: 12.0, 2: 12.0, 3: 24.0, 4: 65.0}[cid]
+    # For a synthesized router, ACTUALLY execute its select_bucket_slot(args, kwargs) on the case's tensor shape
+    # and resolve the routed slot's SPEC_V<slot>_BLOCK constant. Inverted or wrong routing branches will pick
+    # the wrong block and suffer the true slow latency!
+    if "def select_bucket_slot(" in src and "BucketVariant0Model" in src:
+        idx = src.find("BUCKET_NUMEL_THRESHOLDS")
+        if idx < 0:
+            idx = src.find("def select_bucket_slot(")
+        end = src.find("\nclass ", idx)
+        snippet = src[idx:end] if end > idx else src[idx:]
+        fake_torch = types.SimpleNamespace(is_tensor=lambda x: isinstance(x, _FakeTensor))
+        ns = {"torch": fake_torch}
+        exec(snippet, ns)
+        slot = int(ns["select_bucket_slot"]((_FakeTensor(CASE_SHAPES[cid]),), {}))
+        m = re.search(rf"SPEC_V{slot}_BLOCK\s*=\s*(\d+)", src)
+        if not m:
+            raise RuntimeError(f"routed slot {slot} missing SPEC_V{slot}_BLOCK")
+        return _latency_for_block(int(m.group(1)), cid)
+    m = re.search(r"\bBLOCK\s*=\s*(\d+)", src)
+    if m:
+        return _latency_for_block(int(m.group(1)), cid)
+    return _latency_for_block(256, cid)
 `
 	resPy := filepath.Join(dir, "m4_resident.py")
 	resBody := "#!/usr/bin/env python3\nimport hashlib, json, sys\n" + logic + `

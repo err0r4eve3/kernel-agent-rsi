@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -35,18 +36,27 @@ func activeQueueJobID(t *testing.T, root, camp string) string {
 
 func TestInFlightAutoPromoteAndPreFinishQuickSurviveWallExpiry(t *testing.T) {
 	dir := t.TempDir()
+	slowCounterFile := filepath.Join(dir, "slow_calls.cnt")
 	// newLongEffTestService runs SearchResidentT2=true: the first 2 resident calls for SLOW_SCORE_WIN
-	// are T1 quick (cases 1, 2), and calls 3..8 are the 3-pair T2 score evaluation. Sleeping 0.18s on
-	// calls >= 3 lets T1 quick finish immediately inside budget while T2 score (~1.1s) deterministically
-	// crosses the remaining 750ms wall-clock deadline mid-evaluation.
+	// are T1 quick (cases 1, 2), and calls 3..8 are the 3-pair T2 score evaluation. Persisting the call
+	// counter on disk survives any worker restart, and sleeping 0.18s on calls >= 3 lets T1 quick finish
+	// inside budget while T2 score (~1.1s) deterministically crosses the remaining 750ms wall-clock deadline.
 	svc, base := newLongEffTestService(t, dir, `
-import time
-_slow_calls = 0
+import os, time
+_cnt_path = `+strconv.Quote(slowCounterFile)+`
+def _inc_slow():
+    n = 0
+    if os.path.exists(_cnt_path):
+        try:
+            n = int(open(_cnt_path).read().strip() or "0")
+        except Exception:
+            n = 0
+    n += 1
+    open(_cnt_path, "w").write(str(n))
+    return n
 def eval_latency_for_case(src, c):
-    global _slow_calls
     if "SLOW_SCORE_WIN" in src:
-        _slow_calls += 1
-        if _slow_calls >= 3:
+        if _inc_slow() >= 3:
             time.sleep(0.18)
         return 40.0
     if "QUICK_ONLY_WIN" in src:
@@ -84,6 +94,7 @@ def eval_latency_for_case(src, c):
 		t.Fatal(err)
 	}
 	setCampaignLeft("camp-inflight", 750*time.Millisecond)
+	wallDeadline := time.Now().UTC().Add(750 * time.Millisecond)
 	waitCh := make(chan struct {
 		raw any
 		err error
@@ -112,6 +123,18 @@ def eval_latency_for_case(src, c):
 				t.Fatalf("expected auto-promoted score to complete past wall expiry, got purpose=%q state=%q reason=%q result=%s",
 					scored.Purpose, scored.State, scored.Reason, scored.Result)
 			}
+			if !time.Now().UTC().After(wallDeadline) {
+				t.Fatalf("precondition failed: auto-promoted score finished BEFORE wallDeadline (%v); did not actually cross wall expiry", wallDeadline)
+			}
+			dbCheck, derr := store.Open(filepath.Join(svc.Root, "campaigns.db"))
+			if derr != nil {
+				t.Fatal(derr)
+			}
+			uCheck, uerr := dbCheck.GetCampaignUsage(ctx, "camp-inflight")
+			dbCheck.Close()
+			if uerr != nil || uCheck.WallMillis < wall*1000 {
+				t.Fatalf("expected net WallMillis >= %d after crossing wall expiry, got %d (err=%v)", wall*1000, uCheck.WallMillis, uerr)
+			}
 			goto partADone
 		default:
 		}
@@ -123,8 +146,8 @@ def eval_latency_for_case(src, c):
 	}
 	t.Fatal("timed out waiting for Part A Submit")
 partADone:
-	// New external submission after wall expiry must still fail with ErrBudgetExhausted.
-	setCampaignLeft("camp-inflight", -2*time.Second)
+	// Wall clock is ALREADY expired (verified above) — new external submission must fail with ErrBudgetExhausted
+	// without manually forcing expiry.
 	candLate := filepath.Join(dir, "late_new.py")
 	if err := os.WriteFile(candLate, []byte(strings.ReplaceAll(string(srcBytes), "return x\n", "return x + 0  # LATE_NEW\n")+"\nLATE_NEW = 1\n"), 0o644); err != nil {
 		t.Fatal(err)

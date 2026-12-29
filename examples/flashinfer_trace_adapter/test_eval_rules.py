@@ -114,6 +114,13 @@ class EvalRulesTest(unittest.TestCase):
                     f"bug {bug} escaped on seed {seed} (max_diff={max_diff}, cons_err={cons_err})",
                 )
                 self.assertGreater(max_diff, 1e-2, f"bug {bug} output did not diverge on corner layout seed {seed}")
+                if bug in ("b5", "b7"):
+                    self.assertIsNotNone(
+                        cons_err,
+                        f"bug {bug} must be caught independently by verify_bucket_conservation on seed {seed}",
+                    )
+                else:
+                    self.assertIsNone(cons_err, f"bug b6 preserves offsets; unexpected cons_err={cons_err}")
 
     def test_uses_nondeterministic_atomics(self):
         self.assertTrue(uses_nondeterministic_atomics("tl.atomic_add(ptr, val)"))

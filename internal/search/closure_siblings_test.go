@@ -319,13 +319,39 @@ func TestExperienceRecallFits1200BWithoutInvisibleAttribution(t *testing.T) {
 	}
 	lh := newLongHorizonEngine(ctx, db, "", "sm_89", 2)
 	raw := lh.RecallForMode(ctx, "tiling", "q2")
+	if len(raw) == 0 {
+		t.Fatal("RecallForMode returned empty string; expected at least one recalled experience")
+	}
 	if len(raw) > activeHintMaxBytes {
 		t.Fatalf("RecallForMode exceeded activeHintMaxBytes (%d > %d)", len(raw), activeHintMaxBytes)
 	}
 	shown := clipMiddle(raw, activeHintMaxBytes)
+	visibleCount := strings.Count(shown, "[EXPERIENCE ")
+	if visibleCount == 0 {
+		t.Fatalf("expected at least one visible [EXPERIENCE ...] header in:\n%s", shown)
+	}
 	refs := filterVisibleExperienceRefs(shown, recalledSessionRefs(lh))
-	if len(refs) != strings.Count(shown, "[EXPERIENCE ") {
-		t.Fatalf("attributed refs %v do not match visible headers (%d) in:\n%s", refs, strings.Count(shown, "[EXPERIENCE "), shown)
+	if len(refs) == 0 || len(refs) != visibleCount {
+		t.Fatalf("attributed refs %v (len=%d) must be non-empty and match visible headers (%d) in:\n%s", refs, len(refs), visibleCount, shown)
+	}
+	for _, ref := range refs {
+		id := strings.TrimPrefix(ref, "exp:")
+		if !strings.Contains(shown, "[EXPERIENCE "+id+"]") {
+			t.Fatalf("attributed ref %q is not visible in clipped hint:\n%s", ref, shown)
+		}
+	}
+	for _, id := range []string{"alpha", "bravo", "gamma"} {
+		isVisible := strings.Contains(shown, "[EXPERIENCE "+id+"]")
+		isAttributed := false
+		for _, ref := range refs {
+			if ref == "exp:"+id {
+				isAttributed = true
+				break
+			}
+		}
+		if isVisible != isAttributed {
+			t.Fatalf("experience %q visibility (%v) != attribution (%v) in refs=%v", id, isVisible, isAttributed, refs)
+		}
 	}
 }
 
@@ -385,7 +411,18 @@ func TestCloseWithdrawsOnMissingPairedAndSealFailureAndFreezesWallClock(t *testi
 				t.Fatal(err)
 			}
 		}
-		res, _ := json.Marshal(ConfirmOutcome{Verdict: "CONFIRMED", Champion: "win", GainPct: 20, SourcePath: win})
+		res, _ := json.Marshal(ConfirmOutcome{
+			Verdict:    "CONFIRMED",
+			Champion:   "win",
+			GainPct:    20,
+			SourcePath: win,
+			SourceSHA:  strings.Repeat("a", 64),
+			Evidence: &funnel.RetestEvidence{
+				ControlSHA256:   strings.Repeat("0", 64),
+				CandidateSHA256: strings.Repeat("a", 64),
+				PlannedPairs:    1,
+			},
+		})
 		if _, err := db.FinishSubmission(ctx, sub.ID, store.SubmissionOutcome{State: store.SubmissionDone, ResultJSON: string(res)}); err != nil {
 			t.Fatal(err)
 		}
@@ -424,6 +461,9 @@ func TestCloseWithdrawsOnMissingPairedAndSealFailureAndFreezesWallClock(t *testi
 		rb, err := os.ReadFile(filepath.Join(o.Dir, "report.json"))
 		if err != nil || !strings.Contains(string(rb), `"verdict": "NOT_SUPPORTED"`) {
 			t.Fatalf("report.json inconsistent: %s err=%v", rb, err)
+		}
+		if !strings.Contains(string(rb), "paired.json") {
+			t.Fatalf("expected missing_paired rejection to reach paired.json read, got report.json:\n%s", rb)
 		}
 	})
 
@@ -604,12 +644,13 @@ else:
 func TestStageDreamSkipsDisabledMemoryAndCloseSealErrorLeavesActive(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
-	// Seed a non-empty default memory store; disabled memory_root must never touch it.
+	// Seed a Dream-eligible default memory store (positive control proves enabled mode stages/promotes).
 	defEpDir := filepath.Join(root, "memory", "episodes")
 	if err := os.MkdirAll(defEpDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(defEpDir, "episodes.jsonl"), []byte(`{"id":"ep-1","kind":"experiment"}`+"\n"), 0o644); err != nil {
+	epLine := `{"id":"ep-1","kind":"experiment","family":"tiling","verdict":"GAIN","speedup_pct":15.0,"summary":"tiling gain"}` + "\n"
+	if err := os.WriteFile(filepath.Join(defEpDir, "episodes.jsonl"), []byte(epLine), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	db, err := store.Open(store.CampaignsDBPath(root))
@@ -623,6 +664,16 @@ func TestStageDreamSkipsDisabledMemoryAndCloseSealErrorLeavesActive(t *testing.T
 	stageDreamOnConfirmedCampaign(ctx, db, root, "disabled", "c-nodream")
 	if _, err := os.Stat(filepath.Join(root, "memory", "staging")); err == nil {
 		t.Fatal("disabled memory_root must not stage dream into default memory dir")
+	}
+	// Positive control: empty explicitMemRoot uses default memory dir and actually runs Dream.
+	if err := db.CreateCampaign(ctx, store.Campaign{ID: "c-dream-on", State: "active"}); err != nil {
+		t.Fatal(err)
+	}
+	stageDreamOnConfirmedCampaign(ctx, db, root, "", "c-dream-on")
+	_, stagErr := os.Stat(filepath.Join(root, "memory", "staging"))
+	_, notesErr := os.Stat(filepath.Join(root, "memory", "notes"))
+	if stagErr != nil && notesErr != nil {
+		t.Fatalf("positive control failed: expected enabled default memory_root to produce staging or notes, got staging=%v notes=%v", stagErr, notesErr)
 	}
 
 	// If sealing report.json fails during close(), campaign must stay active with nil champion.

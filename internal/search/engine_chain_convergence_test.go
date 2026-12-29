@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -78,6 +79,7 @@ func TestEngineChainColocatedContractStartSubmitFinishAndLessonHints(t *testing.
 		t.Fatal(err)
 	}
 
+	adpLog := filepath.Join(tmp, "adapter_calls.log")
 	adpScript := filepath.Join(tmp, "mini_py_adapter.py")
 	adpCode := `import argparse, json, shutil
 p = argparse.ArgumentParser()
@@ -88,6 +90,9 @@ p.add_argument("--case", type=int, default=1)
 p.add_argument("--cases", default="1,2")
 p.add_argument("--samples", type=int, default=4)
 a = p.parse_args()
+if a.cmd != "inspect":
+    with open(` + strconv.Quote(adpLog) + `, "a") as lf:
+        lf.write(f"{a.cmd}:{a.source}:{a.artifact}\n")
 if a.cmd == "inspect":
     print(json.dumps({"available": True, "cases": [{"case": 1, "summary": "B=1"}, {"case": 2, "summary": "B=2"}]}))
 elif a.cmd == "compile":
@@ -246,6 +251,12 @@ elif a.cmd == "bench-multi":
 		t.Fatalf("Result badCand: %v", err)
 	}
 	subBad := subBadRaw.(SubmissionReply)
+	if !strings.Contains(string(subBad.Result), `"stage":"T1_MICRO"`) && !strings.Contains(string(subBad.Result), `"error_stage":"T1_MICRO"`) {
+		t.Fatalf("expected T1_MICRO stage recorded in badCand result, got %s", subBad.Result)
+	}
+	if calls, _ := os.ReadFile(adpLog); len(strings.TrimSpace(string(calls))) != 0 {
+		t.Fatalf("expected T1_MICRO short-circuit to avoid invoking adapter compile/check/bench, got calls:\n%s", string(calls))
+	}
 	if !strings.Contains(subBad.NextStep, "P1_NO_INPLACE_MUTATION") {
 		t.Fatalf("expected whitebox T1-micro precondition ID in NextStep, got %q", subBad.NextStep)
 	}
@@ -295,6 +306,21 @@ elif a.cmd == "bench-multi":
 	if finRep.Autonomy == nil || !finRep.Autonomy.CloseEpochSettled || finRep.Autonomy.ContractSHA256 == "" {
 		t.Fatalf("expected Finish to settle Autonomy receipt (close_epoch+contract), got %+v", finRep.Autonomy)
 	}
+	// Verify cached receipt file exists and idempotent Finish rereads it WITHOUT re-settling.
+	receiptPath := filepath.Join(karsiRoot, "c-engine-chain", "retro", "autonomy-receipt.json")
+	receiptBytes, rerr := os.ReadFile(receiptPath)
+	if rerr != nil {
+		t.Fatalf("expected cached autonomy-receipt.json at %s: %v", receiptPath, rerr)
+	}
+	var cachedDoc map[string]any
+	if err := json.Unmarshal(receiptBytes, &cachedDoc); err != nil {
+		t.Fatalf("unmarshal autonomy-receipt.json: %v", err)
+	}
+	cachedDoc["contract_path"] = "/cached/sentinel/contract.json"
+	patchedReceipt, _ := json.Marshal(cachedDoc)
+	if err := os.WriteFile(receiptPath, append(patchedReceipt, '\n'), 0o644); err != nil {
+		t.Fatalf("stamp autonomy-receipt.json sentinel: %v", err)
+	}
 
 	finAgainRaw, err := svc.Finish(ctx, tools.CampaignFinishArgs{Campaign: "c-engine-chain"})
 	if err != nil {
@@ -303,6 +329,9 @@ elif a.cmd == "bench-multi":
 	finAgain := finAgainRaw.(CampaignReport)
 	if finAgain.Autonomy == nil || finAgain.Autonomy.ContractSHA256 != finRep.Autonomy.ContractSHA256 {
 		t.Fatalf("expected cached Autonomy receipt on idempotent Finish reread, got %+v", finAgain.Autonomy)
+	}
+	if finAgain.Autonomy.ContractPath != "/cached/sentinel/contract.json" {
+		t.Fatalf("expected idempotent Finish reread to return cached autonomy-receipt.json without re-settling, got contract_path=%q", finAgain.Autonomy.ContractPath)
 	}
 }
 

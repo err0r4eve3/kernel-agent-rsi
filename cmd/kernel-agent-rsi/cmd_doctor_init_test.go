@@ -5,6 +5,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"testing"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 )
 
 func TestDoctorInitAndExperienceBundleCLI(t *testing.T) {
@@ -51,6 +53,21 @@ func TestDoctorInitAndExperienceBundleCLI(t *testing.T) {
 		"bundle", "--import", "--root", memDst, "--db", dbDst, "--file", bundleFile,
 	}); err != nil {
 		t.Fatalf("cmdMemory bundle --import: %v", err)
+	}
+	dstStore, err := memory.Open(memDst, nil)
+	if err != nil {
+		t.Fatalf("open memDst: %v", err)
+	}
+	defer dstStore.Close()
+	ep, ok, err := dstStore.GetEpisode("ep-cli-1")
+	if err != nil {
+		t.Fatalf("memDst.GetEpisode(ep-cli-1): %v", err)
+	}
+	if !ok {
+		t.Fatalf("expected ep-cli-1 imported into memDst, not found")
+	}
+	if ep.Family != "vec4_load" || ep.Verdict != "GAIN" || ep.Summary != "Coalesced 128-bit load gain" {
+		t.Fatalf("imported episode mismatch: got %+v", ep)
 	}
 
 	// 3. Verify `doctor --require-profiler` fails closed when PATH has no hardware PMU profiler,

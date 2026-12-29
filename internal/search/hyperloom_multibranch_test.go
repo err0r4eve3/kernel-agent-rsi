@@ -198,9 +198,26 @@ func TestMultiStartSalvagesAbandonedSiblingSpecialistAndAudits(t *testing.T) {
 	// - ms-hl (index 0): 85 us on both shapes (~1.18x)
 	// - ms-hl-s2 (index 1, non-parent winner): 95 us on case 1, 35 us on case 2 (~1.73x)
 	// - ms-hl-s3 (index 2, abandoned loser with complementary win on case 1): 40 us on case 1, 98 us on case 2 (~1.60x)
-	runOne(plan.Campaigns[0], slow1, campaign.PurposeScore)
-	runOne(plan.Campaigns[1], winLarge, campaign.PurposeScore)
-	runOne(plan.Campaigns[2], winSmall, campaign.PurposeScore)
+	for i, tc := range []struct {
+		cid  string
+		path string
+	}{
+		{plan.Campaigns[0], slow1},
+		{plan.Campaigns[1], winLarge},
+		{plan.Campaigns[2], winSmall},
+	} {
+		sub := runOne(tc.cid, tc.path, campaign.PurposeScore)
+		if sub.State != store.SubmissionDone {
+			t.Fatalf("stage-1 submission %d (%s): expected state=%s, got %s", i, tc.cid, store.SubmissionDone, sub.State)
+		}
+		var out ScoreOutcome
+		if err := json.Unmarshal([]byte(sub.ResultJSON), &out); err != nil {
+			t.Fatalf("stage-1 submission %d (%s): unmarshal ResultJSON: %v", i, tc.cid, err)
+		}
+		if out.Verdict != "GAIN" {
+			t.Fatalf("stage-1 submission %d (%s): expected verdict=GAIN, got %q (raw=%s)", i, tc.cid, out.Verdict, sub.ResultJSON)
+		}
+	}
 
 	settled, err := svc.SettleStage1AndExtendWinner(ctx, plan)
 	if err != nil {

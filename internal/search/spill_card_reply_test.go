@@ -69,8 +69,30 @@ def eval_latency_for_case(src, c):
 	}
 	hints := raw.(SubmissionReply).ToolHints()
 	all := strings.Join(hints, "\n")
-	if !strings.Contains(all, "PRIORITY SPILL FIX") || !strings.Contains(all, "[Micro-KB karsi::amd.gfx1100.triton.dynamic-ktile-vs-static-range-spill]") {
+	wantCardID := "karsi::amd.gfx1100.triton.dynamic-ktile-vs-static-range-spill"
+	if !strings.Contains(all, "PRIORITY SPILL FIX") || !strings.Contains(all, "[Micro-KB "+wantCardID+"]") {
 		t.Fatalf("the reply must carry the spill warning and the spill card, got %d hints:\n%s", len(hints), all)
+	}
+	// Verify session attribution credits ONLY the card that actually reached the agent in ToolHints,
+	// and never credits any Micro-KB card that was evicted or not shown.
+	st, err := loadSessionAttribution(filepath.Join(svc.Root, "camp"))
+	if err != nil {
+		t.Fatalf("loadSessionAttribution: %v", err)
+	}
+	wantRef := "kb:" + wantCardID
+	seenWant := false
+	for _, ref := range st.PendingRefs {
+		if ref == wantRef {
+			seenWant = true
+		}
+		if cardID, ok := strings.CutPrefix(ref, "kb:"); ok {
+			if !strings.Contains(all, cardID) {
+				t.Fatalf("unshown Micro-KB card %q was credited in PendingRefs (%v) despite not appearing in ToolHints:\n%s", cardID, st.PendingRefs, all)
+			}
+		}
+	}
+	if !seenWant {
+		t.Fatalf("expected shown spill card %q to be credited in PendingRefs, got %v", wantRef, st.PendingRefs)
 	}
 }
 
@@ -78,5 +100,11 @@ func TestCreditedHintSurvivesAFullList(t *testing.T) {
 	got := withLastHint([]string{"a", "b", "c"}, "card")
 	if len(got) != tools.MaxToolHints || got[0] != "a" || got[len(got)-1] != "card" {
 		t.Fatalf("got %v", got)
+	}
+	// Verify dropped hint ("c") is excluded from returned hints so only visible cards can be attributed.
+	for _, h := range got {
+		if h == "c" {
+			t.Fatalf("expected evicted hint \"c\" to be dropped from bounded hint list, got %v", got)
+		}
 	}
 }

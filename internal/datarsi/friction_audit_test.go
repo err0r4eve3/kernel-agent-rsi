@@ -80,12 +80,26 @@ func TestEveryFrictionClassHasAValidRubric(t *testing.T) {
 func TestAuditTraceVerificationAltitudeAndEfficiencyGate(t *testing.T) {
 	ctx := context.Background()
 	p := filepath.Join(t.TempDir(), "campaigns.db")
-	seedAuditTestLedger(t, p) // seeds campaign "camp-audit-1" with real submissions
+	seedAuditTestLedger(t, p) // seeds campaign "camp-audit" with real finished submissions
 	db, err := store.Open(p)
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Create a second campaign with one real submission so we can test cross-campaign fabricated submission IDs.
+	realSubs, err := db.ListSubmissions(ctx, "camp-audit", "")
+	if err != nil || len(realSubs) == 0 {
+		t.Fatalf("ListSubmissions(camp-audit): err=%v len=%d", err, len(realSubs))
+	}
+	realFinishedID := ""
+	for _, s := range realSubs {
+		if s.State == store.SubmissionDone {
+			realFinishedID = s.ID
+			break
+		}
+	}
+	if realFinishedID == "" {
+		t.Fatalf("expected at least one finished submission in camp-audit")
+	}
+	// Create a second campaign with one non-terminal submission and one cross-campaign citation to camp-audit's real submission.
 	if err := db.CreateCampaign(ctx, store.Campaign{ID: "camp-audit-2"}); err != nil {
 		t.Fatal(err)
 	}
@@ -103,8 +117,16 @@ func TestAuditTraceVerificationAltitudeAndEfficiencyGate(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	// Oodle-style hallucinated submission IDs ("fabricated-sub") in both campaigns -> must fail trace verification, keep Hits=0, and NOT escalate.
-	for _, cid := range []string{"camp-audit-1", "camp-audit-2"} {
+	// Cross-campaign citation of a real finished submission from camp-audit inside camp-audit-2 must fail trace check.
+	if _, _, err := db.RecordFriction(ctx, store.Friction{
+		CampaignID: "camp-audit-2", Source: store.FrictionAgent, Kind: "tool-failure",
+		Signature: "tool-failure:cross-campaign-real", Text: "cited real sub from another campaign",
+		Evidence: "cross-campaign trace", Submissions: []string{realFinishedID},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Oodle-style hallucinated submission IDs ("fabricated-sub") in both real campaigns -> must fail trace verification, keep Hits=0, and NOT escalate.
+	for _, cid := range []string{"camp-audit", "camp-audit-2"} {
 		if _, _, err := db.RecordFriction(ctx, store.Friction{
 			CampaignID: cid, Source: store.FrictionAgent, Kind: "tool-failure",
 			Signature: "tool-failure:hallucinated", Text: "6h query returned 0 rows",
@@ -119,20 +141,32 @@ func TestAuditTraceVerificationAltitudeAndEfficiencyGate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	foundHallucinated, foundNonTerminal, foundCrossCampaign := false, false, false
 	for _, g := range suite.Frictions {
-		if g.Signature == "tool-failure:hallucinated" {
+		switch g.Signature {
+		case "tool-failure:hallucinated":
+			foundHallucinated = true
 			if g.TraceVerified || g.TraceMismatchCount != 2 || g.Hits != 0 || g.Open || g.Escalation != nil {
 				t.Fatalf("expected fabricated trace to be rejected with Hits=0 and no escalation, got %+v", g)
 			}
 			if g.TargetAltitude != "tool_code" {
 				t.Errorf("TargetAltitude = %q, want tool_code", g.TargetAltitude)
 			}
-		}
-		if g.Signature == "tool-failure:non-terminal" {
+		case "tool-failure:non-terminal":
+			foundNonTerminal = true
 			if g.TraceVerified || g.TraceMismatchCount != 1 {
 				t.Fatalf("expected non-terminal submission trace to fail verification, got %+v", g)
 			}
+		case "tool-failure:cross-campaign-real":
+			foundCrossCampaign = true
+			if g.TraceVerified || g.TraceMismatchCount != 1 || g.Hits != 0 {
+				t.Fatalf("expected cross-campaign real submission citation to fail verification, got %+v", g)
+			}
 		}
+	}
+	if !foundHallucinated || !foundNonTerminal || !foundCrossCampaign {
+		t.Fatalf("missing expected friction groups: hallucinated=%v nonTerminal=%v crossCampaign=%v (got %+v)",
+			foundHallucinated, foundNonTerminal, foundCrossCampaign, suite.Frictions)
 	}
 
 	// Empty ledger (0 submissions total) must ALSO reject agent frictions citing fabricated submission IDs.

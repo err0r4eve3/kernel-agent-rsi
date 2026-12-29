@@ -26,13 +26,24 @@ func TestTermGraceLetsChildCleanUp(t *testing.T) {
 }
 
 func TestTermGraceEndsInSIGKILL(t *testing.T) {
+	mark := filepath.Join(t.TempDir(), "saw_term")
 	start := time.Now()
-	_, _ = RunIsolated(context.Background(), RunOptions{
-		Command:   []string{"/bin/sh", "-c", "trap '' TERM; sleep 10"},
+	_, err := RunIsolated(context.Background(), RunOptions{
+		Command:   []string{"/bin/sh", "-c", "trap 'echo got_term > " + mark + "' TERM; while true; do sleep 0.05; done"},
 		Timeout:   200 * time.Millisecond,
 		TermGrace: 500 * time.Millisecond,
 	})
-	if d := time.Since(start); d > 3*time.Second {
+	d := time.Since(start)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected DeadlineExceeded, got err=%v", err)
+	}
+	if _, statErr := os.Stat(mark); statErr != nil {
+		t.Fatalf("expected child to receive SIGTERM before SIGKILL: %v", statErr)
+	}
+	if d < 550*time.Millisecond {
+		t.Fatalf("returned too early (%v); SIGTERM grace period was not respected", d)
+	}
+	if d > 3*time.Second {
 		t.Fatalf("returned after %v", d)
 	}
 }

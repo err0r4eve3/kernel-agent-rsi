@@ -70,8 +70,12 @@ func TestOfflineProfilersAndL2Archive(t *testing.T) {
 		t.Fatalf("expected archived episode ep-prof-ncu, got %q", ncuRaw.EpisodeID)
 	}
 	vrep, err := store.VerifyEpisodes()
-	if err != nil || !vrep.Passed {
-		t.Fatalf("L2 verify failed after profile archive: %+v err=%v", vrep, err)
+	if err != nil || !vrep.Passed || vrep.Total != 1 {
+		t.Fatalf("L2 verify failed after profile archive (want Passed=true, Total=1): %+v err=%v", vrep, err)
+	}
+	ep, ok, err := store.GetEpisode("ep-prof-ncu")
+	if err != nil || !ok || ep.ID != "ep-prof-ncu" || ep.Family != "occupancy" {
+		t.Fatalf("archived episode ep-prof-ncu missing or mismatched: ok=%v ep=%+v err=%v", ok, ep, err)
 	}
 
 	// 2. NCU details CSV -> static+dynamic shared mem summed (8192 bytes) and compute_mte_bound.

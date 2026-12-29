@@ -86,12 +86,7 @@ if cmd == "profile":
 		t.Fatalf("SealedFiles: files=%v missing=%v err=%v", sealedFiles, missing, err)
 	}
 
-	bridgeCmd := []string{"go", "run", "../../cmd/kernel-agent-rsi", "adapter-cmd", "--spec", specPath}
-	if binAbs, berr := filepath.Abs("../../bin/kernel-agent-rsi"); berr == nil {
-		if _, stErr := os.Stat(binAbs); stErr == nil {
-			bridgeCmd = []string{binAbs, "adapter-cmd", "--spec", specPath}
-		}
-	}
+	bridgeCmd := []string{buildCLIForSearch(t), "adapter-cmd", "--spec", specPath}
 
 	baselinePath := filepath.Join(work, "kernel.py")
 	if err := os.WriteFile(baselinePath, []byte("def kernel(x):\n    return x\n"), 0o644); err != nil {
@@ -100,7 +95,7 @@ if cmd == "profile":
 
 	svc := &CampaignService{
 		Root:      root,
-		WorkerCmd: []string{"true"},
+		WorkerCmd: idleWorkerCmd,
 		Prepare: func(a tools.CampaignStartArgs) (CampaignSpec, []string, error) {
 			return CampaignSpec{
 				Optimize: OptimizeConfig{

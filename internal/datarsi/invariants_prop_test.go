@@ -188,6 +188,10 @@ func TestPropertyLineagePermutationAndRawArmImmutability(t *testing.T) {
 			t.Fatal(err)
 		}
 		rawFinal := regradeArms(t, dbWhole, nil)[ArmRaw]
+		if len(rawBefore) != n || len(rawAfter) != n || len(rawFinal) != n {
+			t.Fatalf("trial %d ArmRaw cardinality mismatch: before=%d after=%d final=%d want=%d",
+				trial, len(rawBefore), len(rawAfter), len(rawFinal), n)
+		}
 		for id, want := range rawBefore {
 			wantS := fmt.Sprintf("%+v", want)
 			if got := fmt.Sprintf("%+v", rawAfter[id]); got != wantS {

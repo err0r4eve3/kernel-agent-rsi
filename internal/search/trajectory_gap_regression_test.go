@@ -287,7 +287,7 @@ for line in sys.stdin:
             "gpu_event_us": us,
             "wall_us": us + 5.0,
             "corner_checks_passed": True,
-            "cache_dir": "/tmp/m",
+            "cache_dir": req.get("cache_dir") or ("/tmp/m-" + str(us)),
             "cold_protocol": {
                 "schema": "kernel-agent-rsi-cold/v1",
                 "timing_mode": "cold",
@@ -314,15 +314,15 @@ for line in sys.stdin:
 		t.Fatal(err)
 	}
 
-	makeKern := func(hdr string) string {
-		return "import torch\nimport torch.nn as nn\nimport triton\nimport triton.language as tl\n" + hdr + "\n@triton.jit\ndef _k(x_ptr, o_ptr, n, BLOCK: tl.constexpr):\n    pid = tl.program_id(0)\n    offs = pid * BLOCK + tl.arange(0, BLOCK)\n    m = offs < n\n    tl.store(o_ptr + offs, tl.load(x_ptr + offs, mask=m), mask=m)\nclass Model(nn.Module):\n    def __init__(self):\n        super().__init__()\n    def forward(self, x):\n        o = torch.empty_like(x)\n        _k[(1,)](x, o, x.numel(), BLOCK=256)\n        return o\n"
+	makeKern := func(hdr, launchBlock string) string {
+		return "import torch\nimport torch.nn as nn\nimport triton\nimport triton.language as tl\n" + hdr + "\n@triton.jit\ndef _k(x_ptr, o_ptr, n, BLOCK: tl.constexpr):\n    pid = tl.program_id(0)\n    offs = pid * BLOCK + tl.arange(0, BLOCK)\n    m = offs < n\n    tl.store(o_ptr + offs, tl.load(x_ptr + offs, mask=m), mask=m)\nclass Model(nn.Module):\n    def __init__(self):\n        super().__init__()\n    def forward(self, x):\n        o = torch.empty_like(x)\n        _k[(1,)](x, o, x.numel(), BLOCK=" + launchBlock + ")\n        return o\n"
 	}
 	ctrlPath := filepath.Join(dir, "ref.py")
 	specA := filepath.Join(dir, "a.py")
 	specB := filepath.Join(dir, "b.py")
-	_ = os.WriteFile(ctrlPath, []byte(makeKern("# CTRL")), 0o644)
-	_ = os.WriteFile(specA, []byte(makeKern("BLOCK = 256")), 0o644)
-	_ = os.WriteFile(specB, []byte(makeKern("BLOCK = 512")), 0o644)
+	_ = os.WriteFile(ctrlPath, []byte(makeKern("# CTRL", "256")), 0o644)
+	_ = os.WriteFile(specA, []byte(makeKern("BLOCK = 256", "256")), 0o644)
+	_ = os.WriteFile(specB, []byte(makeKern("BLOCK = 512", "512")), 0o644)
 
 	root := filepath.Join(dir, "camps")
 	t.Setenv("KARSI_MOCK_ENV_FINGERPRINT_JSON", `{"backend":"rocm","vendor":"AMD","device_name":"RX 7900 XTX","arch":"gfx1100","device_count":1}`)
@@ -363,6 +363,7 @@ for line in sys.stdin:
 	wl := `{"available":true,"cases":[{"case":1,"tensors":[{"name":"x","dtype":"float16","shape":[1,256],"numel":256}]},{"case":2,"tensors":[{"name":"x","dtype":"float16","shape":[16,256],"numel":4096}]}]}`
 	_ = os.WriteFile(filepath.Join(root, "no-noise-router", "workloads.json"), []byte(wl), 0o644)
 
+	var subIDs []string
 	for _, p := range []string{specA, specB} {
 		subRaw, err := svc.Submit(ctx, tools.CampaignSubmitArgs{
 			Campaign: "no-noise-router", Path: p, Parent: "root", Purpose: campaign.PurposeScore, Family: "tiling",
@@ -370,10 +371,25 @@ for line in sys.stdin:
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := svc.Worker(ctx, "no-noise-router", "job-"+subRaw.(SubmissionReply).ID); err != nil {
+		sid := subRaw.(SubmissionReply).ID
+		subIDs = append(subIDs, sid)
+		if err := svc.Worker(ctx, "no-noise-router", "job-"+sid); err != nil {
 			t.Fatal(err)
 		}
 	}
+	// Verify both specialists actually completed and entered the pool before sweep synthesis.
+	dbCheck, err := store.Open(filepath.Join(root, "campaigns.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, sid := range subIDs {
+		sub, serr := dbCheck.GetSubmission(ctx, sid)
+		if serr != nil || sub.State != store.SubmissionDone || !strings.Contains(sub.ResultJSON, `"verdict":"GAIN"`) {
+			dbCheck.Close()
+			t.Fatalf("expected specialist %s to complete as GAIN before sweep, got state=%q result=%s err=%v", sid, sub.State, sub.ResultJSON, serr)
+		}
+	}
+	dbCheck.Close()
 
 	swRaw, err := svc.Sweep(ctx, tools.CampaignSweepArgs{
 		Campaign: "no-noise-router", Mode: "synthesize", Promote: true,
@@ -382,6 +398,9 @@ for line in sys.stdin:
 		t.Fatal(err)
 	}
 	sw := swRaw.(CampaignSweepReply)
+	if len(sw.Trials) != 1 || sw.Trials[0].ID != "bucket-router" || !sw.Trials[0].AllCorrect {
+		t.Fatalf("expected Sweep(mode=synthesize) to build and evaluate bucket-router from both GAIN specialists before rejecting on marginal gain, got trials=%+v", sw.Trials)
+	}
 	if sw.Synthesized || sw.PromotedSubmission != nil {
 		t.Fatalf("expected <1.5%% marginal router to be rejected (Synthesized=false, PromotedSubmission=nil), got %+v", sw)
 	}
@@ -522,9 +541,25 @@ func TestSweepSynthesizeSkipsPyTorchRootAndHarvestsNoisyScoreSpecialists(t *test
 		if e := conn.QueryRowContext(ctx, `SELECT result_json FROM campaign_submissions WHERE campaign_id = ? AND id = ?`, "glm53-noisy-synth", subBID).Scan(&rj); e != nil {
 			return e
 		}
+		if !strings.Contains(rj, `"verdict":"REGRESSION_VS_PARENT"`) {
+			return fmt.Errorf("expected specialist B initial verdict REGRESSION_VS_PARENT before NOISY rewrite, got %s", rj)
+		}
 		rj = strings.Replace(rj, `"verdict":"REGRESSION_VS_PARENT"`, `"verdict":"NOISY"`, 1)
-		_, e := conn.ExecContext(ctx, `UPDATE campaign_submissions SET result_json = ?, retryable = 1 WHERE campaign_id = ? AND id = ?`, rj, "glm53-noisy-synth", subBID)
-		return e
+		res, e := conn.ExecContext(ctx, `UPDATE campaign_submissions SET result_json = ?, retryable = 1 WHERE campaign_id = ? AND id = ?`, rj, "glm53-noisy-synth", subBID)
+		if e != nil {
+			return e
+		}
+		if n, _ := res.RowsAffected(); n != 1 {
+			return fmt.Errorf("expected 1 row updated for specialist B, got %d", n)
+		}
+		var verifyRJ string
+		if e := conn.QueryRowContext(ctx, `SELECT result_json FROM campaign_submissions WHERE campaign_id = ? AND id = ?`, "glm53-noisy-synth", subBID).Scan(&verifyRJ); e != nil {
+			return e
+		}
+		if !strings.Contains(verifyRJ, `"verdict":"NOISY"`) {
+			return fmt.Errorf("persisted specialist B result_json missing NOISY verdict: %s", verifyRJ)
+		}
+		return nil
 	})
 	_ = db.Close()
 	if err != nil {
@@ -545,5 +580,8 @@ func TestSweepSynthesizeSkipsPyTorchRootAndHarvestsNoisyScoreSpecialists(t *test
 	}
 	if !sw.Synthesized || !sw.AllShapesCorrect || sw.GeomeanSpeedup < 4.15 {
 		t.Fatalf("expected Sweep(mode=synthesize) to harvest all-correct NOISY score specialist and synthesize >=4.15x bucket router, got %+v", sw)
+	}
+	if sw.RoutingTable[3] != subBID || sw.RoutingTable[4] != subBID {
+		t.Fatalf("expected NOISY specialist B (%s) selected for large cases 3 & 4 in RoutingTable, got %+v", subBID, sw.RoutingTable)
 	}
 }

@@ -3,8 +3,6 @@ package tools
 import (
 	"context"
 	"encoding/json"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 
@@ -20,13 +18,15 @@ func TestHashlineToolsRoundTripAndDriftReject(t *testing.T) {
 		"}",
 	}, "\n")
 
-	var verifier *verify.Client
-	binPath := filepath.Join("..", "..", "target", "release", "karsi-verify")
-	if _, err := os.Stat(binPath); err == nil {
-		if c, err := verify.NewClient(binPath); err == nil {
-			verifier = c
-		}
+	binPath, err := verify.DiscoverBinary("")
+	if err != nil {
+		t.Fatalf("verify.DiscoverBinary: %v", err)
 	}
+	verifier, err := verify.NewClient(binPath)
+	if err != nil {
+		t.Fatalf("verify.NewClient(%s): %v", binPath, err)
+	}
+	defer verifier.Close()
 
 	reg := NewBuiltinRegistry(BuiltinConfig{
 		Verifier: verifier,
@@ -98,8 +98,8 @@ func TestHashlineToolsRoundTripAndDriftReject(t *testing.T) {
 		t.Fatalf("expected detailed hash mismatch with actual hash & hint, got %+v", badMap)
 	}
 
-	// 4. When real karsi-verify binary is available, verify T0 KP16 catches bad async copy via hashline_edits.
-	if verifier != nil {
+	// 4. Verify real T0 KP16 catches bad async copy via hashline_edits.
+	t.Run("kp16_real_verifier", func(t *testing.T) {
 		argsKP16, _ := json.Marshal(map[string]any{
 			"hashline_edits": []map[string]any{
 				{
@@ -121,5 +121,9 @@ func TestHashlineToolsRoundTripAndDriftReject(t *testing.T) {
 		if lp, _ := kpMap["lint_passed"].(bool); lp {
 			t.Fatalf("expected lint_passed=false for KP16 violation, got %+v", kpMap)
 		}
-	}
+		rawKP, _ := json.Marshal(kpMap)
+		if !strings.Contains(string(rawKP), "KP16") {
+			t.Fatalf("expected KP16 diagnostic rule in lint output, got %s", rawKP)
+		}
+	})
 }

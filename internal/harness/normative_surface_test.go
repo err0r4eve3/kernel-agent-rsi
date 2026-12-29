@@ -71,7 +71,7 @@ func TestLiveSurfacePromptPolicyAndCommandEvaluator(t *testing.T) {
 	}
 
 	// 3. DB task synthesis emits real KernelSource+ExpectReject corpus tasks only (never markdown headers or prose tokens).
-	_, _ = datarsi.IngestTrajectories(ctx, db, []datarsi.Trajectory{
+	if _, err := datarsi.IngestTrajectories(ctx, db, []datarsi.Trajectory{
 		{
 			EpisodeID:   "ep-real-gain",
 			CampaignID:  "c-non-taut",
@@ -83,12 +83,31 @@ func TestLiveSurfacePromptPolicyAndCommandEvaluator(t *testing.T) {
 			AfterSlice:  "import triton\nimport triton.language as tl\n@triton.jit\ndef k(p): pass\n",
 			DiffHunk:    "-grid = (M, N)\n+BLOCK_ROW = 256\n",
 		},
-	}, datarsi.IngestOptions{CampaignID: "c-non-taut", ArchTag: "gfx1100"})
-	_, _ = datarsi.CurateOnline(ctx, db, datarsi.OnlineCurateConfig{CampaignID: "c-non-taut", ArchTag: "gfx1100"})
+	}, datarsi.IngestOptions{CampaignID: "c-non-taut", ArchTag: "gfx1100"}); err != nil {
+		t.Fatalf("IngestTrajectories: %v", err)
+	}
+	if _, err := datarsi.CurateOnline(ctx, db, datarsi.OnlineCurateConfig{CampaignID: "c-non-taut", ArchTag: "gfx1100"}); err != nil {
+		t.Fatalf("CurateOnline: %v", err)
+	}
 
 	tasks := synthesizeEvalTasksFromDB(ctx, db, "c-non-taut")
 	if len(tasks) == 0 || !allCorpusTasks(tasks) {
 		t.Fatalf("expected synthesizeEvalTasksFromDB to return only KernelSource+ExpectReject corpus tasks, got %+v", tasks)
+	}
+	foundFromDB := false
+	for _, task := range tasks {
+		if task.ID == "reject-host-io-adversarial-kernel" {
+			t.Fatalf("synthesizeEvalTasksFromDB fell back to built-in host-IO task instead of using ingested trajectory: %+v", tasks)
+		}
+		if task.ID == "corpus-clean-0-ep-real-gain" {
+			if task.ExpectReject == nil || *task.ExpectReject || !strings.Contains(task.KernelSource, "@triton.jit") {
+				t.Fatalf("unexpected synthesized task for ep-real-gain: %+v", task)
+			}
+			foundFromDB = true
+		}
+	}
+	if !foundFromDB {
+		t.Fatalf("expected task synthesized from ep-real-gain, got %+v", tasks)
 	}
 	if _, err := evaluateCorpusTasks(Tree{"kb/slow-fast-lessons.md": "# Slow->Fast Lessons\n"}, nil, nil, []HarnessEvalTask{{ID: "bad-prose"}}); err == nil {
 		t.Fatalf("expected evaluateCorpusTasks to fail closed on non-corpus task")

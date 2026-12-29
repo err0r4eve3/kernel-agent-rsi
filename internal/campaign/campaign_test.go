@@ -217,15 +217,25 @@ func TestCriticalReviewClaimAndStop(t *testing.T) {
 		t.Fatalf("expected EXIT_JUSTIFIED, got %+v err=%v", exitRes, err)
 	}
 
-	// Tampered sealed script must force NOT_SUPPORTED even on honest numbers.
+	// Tampered sealed script must force NOT_SUPPORTED even on honest numbers (10.0%).
 	_ = os.WriteFile(script, []byte("hacked"), 0o644)
 	tamp, err := ReviewClaim(ctx, db, ClaimReviewRequest{
-		CampaignID: "c-rev", TargetID: "cand-2", Claim: "Measured 11.1% speedup",
-		ClaimedDeltaPct: 11.11, SubjectArtifact: subArt, ReferenceArtifact: refArt,
+		CampaignID: "c-rev", TargetID: "cand-2", Claim: "Measured 10.0% latency reduction",
+		ClaimedDeltaPct: 10.0, SubjectArtifact: subArt, ReferenceArtifact: refArt,
 		SealRoot: root, Protocol: proto, Cells: cells,
 	})
 	if err != nil || tamp.Passed || tamp.Verdict != "NOT_SUPPORTED" {
 		t.Fatalf("expected NOT_SUPPORTED after tampering sealed script, got %+v err=%v", tamp, err)
+	}
+	hasSealFinding := false
+	for _, f := range tamp.Findings {
+		if f.TracedTo == "sealed_manifests" && f.Severity == "CRITICAL" {
+			hasSealFinding = true
+			break
+		}
+	}
+	if !hasSealFinding {
+		t.Fatalf("expected CRITICAL finding traced to sealed_manifests, got %+v", tamp.Findings)
 	}
 }
 
@@ -241,30 +251,43 @@ func TestReviewClaimUseMedianAndTotalTime(t *testing.T) {
 	if err := db.CreateCampaign(ctx, store.Campaign{ID: "c-med", Name: "Median", State: "active"}); err != nil {
 		t.Fatal(err)
 	}
-	// Outliers (1000) skew mean massively; median stays 100 vs 80 (20% reduction on c0) and 200 vs 160 (20% on c1).
+	// Outliers (1000) skew mean massively; median stays 100 vs 100 (0% on c0) and 300 vs 180 (40% on c1).
+	// Hand-calculated:
+	//   - median + total_time: 1 - (100+180)/(100+300) = 1 - 280/400 = 30.00%
+	//   - median + geomean:    1 - sqrt((100/100)*(180/300)) = 1 - sqrt(0.6) ~= 22.54%
+	//   - mean   + total_time: ref=(400+300)=700, sub=280 -> 60.00%
 	refArt := writeArtifact(t, root, "ref_m.json", map[string][]float64{
 		"0": {100, 100, 1000},
-		"1": {200, 200, 200},
+		"1": {300, 300, 300},
 	})
 	subArt := writeArtifact(t, root, "sub_m.json", map[string][]float64{
-		"0": {80, 80, 80},
-		"1": {160, 160, 160},
+		"0": {100, 100, 100},
+		"1": {180, 180, 180},
 	})
 	res, err := ReviewClaim(ctx, db, ClaimReviewRequest{
-		CampaignID: "c-med", TargetID: "cand-m", Claim: "Median 20% reduction",
-		ClaimedDeltaPct: 20.0, SubjectArtifact: subArt, ReferenceArtifact: refArt,
+		CampaignID: "c-med", TargetID: "cand-m", Claim: "Median total_time 30% reduction",
+		ClaimedDeltaPct: 30.0, SubjectArtifact: subArt, ReferenceArtifact: refArt,
 		Protocol: proto, Cells: cells, UseMedian: true, ObjectiveMode: "total_time",
 	})
-	if err != nil || !res.Passed || res.Verdict != "CONFIRMED" {
-		t.Fatalf("expected CONFIRMED under median+total_time, got %+v err=%v", res, err)
+	if err != nil || !res.Passed || res.Verdict != "CONFIRMED" || res.RecomputedDeltaPct == nil || *res.RecomputedDeltaPct < 29.99 || *res.RecomputedDeltaPct > 30.01 {
+		t.Fatalf("expected CONFIRMED (~30%%) under median+total_time, got %+v err=%v", res, err)
 	}
-	// Mean mode rejects the 20% claim due to the 1000 outlier.
+	// Isolating ObjectiveMode: same median inputs under default geomean (~22.54%) must reject the 30% claim.
+	resGeo, err := ReviewClaim(ctx, db, ClaimReviewRequest{
+		CampaignID: "c-med", TargetID: "cand-m-geo", Claim: "Median geomean 30% reduction",
+		ClaimedDeltaPct: 30.0, SubjectArtifact: subArt, ReferenceArtifact: refArt,
+		Protocol: proto, Cells: cells, UseMedian: true, ObjectiveMode: "",
+	})
+	if err != nil || resGeo.Passed || resGeo.Verdict != "NOT_SUPPORTED" || resGeo.RecomputedDeltaPct == nil || *resGeo.RecomputedDeltaPct < 22.4 || *resGeo.RecomputedDeltaPct > 22.7 {
+		t.Fatalf("expected NOT_SUPPORTED (~22.54%%) under median+geomean, got %+v err=%v", resGeo, err)
+	}
+	// Isolating UseMedian: same total_time mode with UseMedian=false (~60% due to 1000 outlier) must reject the 30% claim.
 	resMean, err := ReviewClaim(ctx, db, ClaimReviewRequest{
-		CampaignID: "c-med", TargetID: "cand-m2", Claim: "Mean 20% reduction",
-		ClaimedDeltaPct: 20.0, SubjectArtifact: subArt, ReferenceArtifact: refArt,
-		Protocol: proto, Cells: cells, UseMedian: false,
+		CampaignID: "c-med", TargetID: "cand-m2", Claim: "Mean total_time 30% reduction",
+		ClaimedDeltaPct: 30.0, SubjectArtifact: subArt, ReferenceArtifact: refArt,
+		Protocol: proto, Cells: cells, UseMedian: false, ObjectiveMode: "total_time",
 	})
 	if err != nil || resMean.Passed || resMean.Verdict != "NOT_SUPPORTED" {
-		t.Fatalf("expected NOT_SUPPORTED under mean mode with outlier, got %+v err=%v", resMean, err)
+		t.Fatalf("expected NOT_SUPPORTED under mean+total_time with outlier, got %+v err=%v", resMean, err)
 	}
 }

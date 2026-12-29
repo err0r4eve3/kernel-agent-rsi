@@ -196,6 +196,16 @@ func TestPropertyReplayPermutationInvariance(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		if baseRep.Replayable == 0 || len(baseRep.Policies) == 0 {
+			t.Fatalf("trial %d: Replay returned empty baseline (replayable=%d policies=%d); permutation check would be vacuous", trial, baseRep.Replayable, len(baseRep.Policies))
+		}
+		nonEmptyOutcomes := 0
+		for _, pr := range baseRep.Policies {
+			nonEmptyOutcomes += len(pr.Outcomes)
+		}
+		if nonEmptyOutcomes == 0 {
+			t.Fatalf("trial %d: Replay produced zero policy outcomes across %d records", trial, len(records))
+		}
 		outcomeKey := func(rep funnel.ReplayReport) string {
 			var b strings.Builder
 			fmt.Fprintf(&b, "replayable=%d|", rep.Replayable)
@@ -316,7 +326,9 @@ func TestPropertyCloseGateTamperAndWriteFailureFailClosed(t *testing.T) {
 			if err := o.SealFiles(ctx, win); err != nil {
 				t.Fatal(err)
 			}
+			wantTriggerErr := "boom-seal"
 			if mask&0x40 != 0 {
+				wantTriggerErr = "boom-review"
 				if _, err := db.Raw().ExecContext(ctx, `CREATE TRIGGER block_rev BEFORE INSERT ON reviews WHEN NEW.kind='claim' BEGIN SELECT RAISE(ABORT,'boom-review'); END`); err != nil {
 					t.Fatal(err)
 				}
@@ -325,7 +337,10 @@ func TestPropertyCloseGateTamperAndWriteFailureFailClosed(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			_, _ = svc.close(ctx, o, "finished")
+			_, closeErr := svc.close(ctx, o, "finished")
+			if closeErr == nil || !strings.Contains(closeErr.Error(), wantTriggerErr) {
+				t.Fatalf("trial %d write-failure mask=%x: expected close error containing %q, got %v", trial, mask, wantTriggerErr, closeErr)
+			}
 			ok, _, err := db.GainGate(ctx, "cw")
 			if err != nil {
 				t.Fatal(err)
@@ -336,7 +351,10 @@ func TestPropertyCloseGateTamperAndWriteFailureFailClosed(t *testing.T) {
 			if _, err := datarsi.CurateOnline(ctx, db, datarsi.OnlineCurateConfig{CampaignID: "cw", Scope: "cw", ArchTag: "gfx1100"}); err != nil {
 				t.Fatal(err)
 			}
-			pairsFound, _ := db.QuerySlowFastPairs(ctx, "cw", "", "", 10)
+			pairsFound, qerr := db.QuerySlowFastPairs(ctx, "cw", "", "", 10)
+			if qerr != nil {
+				t.Fatalf("trial %d QuerySlowFastPairs: %v", trial, qerr)
+			}
 			if len(pairsFound) != 0 {
 				t.Fatalf("trial %d write-failure leaked %d pairs", trial, len(pairsFound))
 			}
@@ -477,10 +495,12 @@ func TestPropertyIdentitySensitivity(t *testing.T) {
 	refLog := filepath.Join(dir, "ref.log")
 	srcFile := filepath.Join(dir, "k.c")
 	_ = os.WriteFile(srcFile, []byte("int k(void){return 0;}\n"), 0o644)
+	// ReferenceCmd depends ONLY on refVer (never embeds mode/seed/caseID), so mode/seed/caseID
+	// cache isolation is tested purely via cache-key separation without confounding command text.
 	runPreflight := func(refVer, mode string, seed, caseID int) {
 		t.Helper()
 		spec := adapter.CmdAdapterSpec{
-			ReferenceCmd: []string{"/bin/sh", "-c", fmt.Sprintf(`echo "%s:%s:%d:%d" >> %q; echo %s > "$1"`, refVer, mode, seed, caseID, refLog, refVer), "sh", "{ref_out}"},
+			ReferenceCmd: []string{"/bin/sh", "-c", fmt.Sprintf(`echo "%s" >> %q; echo %s > "$1"`, refVer, refLog, refVer), "sh", "{ref_out}"},
 			CheckCmd:     []string{"/bin/sh", "-c", `test -s "$1"`, "sh", "{ref_out}"},
 			BenchCmd:     []string{"/bin/sh", "-c", `echo '[10.0]'`},
 			RefCacheDir:  filepath.Join(dir, "refs"),
@@ -499,16 +519,21 @@ func TestPropertyIdentitySensitivity(t *testing.T) {
 		}
 	}
 	runPreflight("v1", "public", 10, 1)
+	// Exact repeat MUST hit the ref cache (no new line in refLog).
+	runPreflight("v1", "public", 10, 1)
+	if b, _ := os.ReadFile(refLog); len(strings.Fields(string(b))) != 1 {
+		t.Fatalf("expected identical preflight to hit ref cache (1 generation), got %q", string(b))
+	}
 	runPreflight("v2", "public", 10, 1)
 	runPreflight("v2", "private", 10, 1)
 	runPreflight("v2", "private", 11, 1)
 	runPreflight("v2", "private", 11, 2)
 	b, _ := os.ReadFile(refLog)
 	if lines := strings.Fields(string(b)); len(lines) != 5 {
-		t.Fatalf("expected 5 distinct reference generations across identity mutations, got %d (%v)", len(lines), lines)
+		t.Fatalf("expected 5 distinct reference generations across identity mutations (with 1 cache hit), got %d (%v)", len(lines), lines)
 	}
 
-	// 4. Strict hardware/wave isolation (wave32 cuda vs wave64 rocm/maca).
+	// 4. Strict hardware/wave isolation (including same-arch different-wave isolation on gfx1100 wave32 vs wave64).
 	db, err := store.Open(":memory:")
 	if err != nil {
 		t.Fatal(err)
@@ -520,6 +545,7 @@ func TestPropertyIdentitySensitivity(t *testing.T) {
 	}{
 		{"c-cuda", "sm_89", 32},
 		{"c-rocm", "gfx1100", 64},
+		{"c-rocm-w32", "gfx1100", 32},
 		{"c-maca", "c600", 64},
 	} {
 		_ = db.CreateCampaign(context.Background(), store.Campaign{ID: tc.cid, State: "active"})
@@ -544,6 +570,12 @@ func TestPropertyIdentitySensitivity(t *testing.T) {
 		BottleneckTag: "tiling", ArchTag: "gfx1100", WaveWidth: 64, StrictHardwareVeto: true, Limit: 10,
 	})
 	if err != nil || len(rocmPairs) != 1 || rocmPairs[0].CampaignID != "c-rocm" {
-		t.Fatalf("gfx1100 isolation failed: %+v err=%v", rocmPairs, err)
+		t.Fatalf("gfx1100 wave64 isolation failed (must exclude same-arch wave32): %+v err=%v", rocmPairs, err)
+	}
+	rocmW32Pairs, err := db.QuerySlowFastPairsRanked(context.Background(), store.SlowFastQuery{
+		BottleneckTag: "tiling", ArchTag: "gfx1100", WaveWidth: 32, StrictHardwareVeto: true, Limit: 10,
+	})
+	if err != nil || len(rocmW32Pairs) != 1 || rocmW32Pairs[0].CampaignID != "c-rocm-w32" {
+		t.Fatalf("gfx1100 wave32 isolation failed (must exclude same-arch wave64): %+v err=%v", rocmW32Pairs, err)
 	}
 }

@@ -454,12 +454,28 @@ func runClassSelftest() int {
 	escaped.Classes[0].Since = "2026-12-28"
 	line := strings.Join(repeatLines(escaped), "\n")
 	expect("the repeat share counts known classes", strings.Contains(line, "r2: 1 of 2 findings are of a known class, 1 of them"), line)
+	singleDateManual := func(why string) *defectLedger {
+		l := good()
+		l.Classes[0].Layer = "manual"
+		l.Classes[0].WhyManual = why
+		l.Classes[0].Occurrences = l.Classes[0].Occurrences[:1]
+		l.Reviews[1].OneOffs = append(l.Reviews[1].OneOffs, "1")
+		return l
+	}
+	expect("single-date manual class with why_manual passes", len(validateLedger(root, singleDateManual("hard"))) == 0, validateLedger(root, singleDateManual("hard")))
+	if probs := validateLedger(root, singleDateManual("")); len(probs) == 0 || !strings.Contains(strings.Join(probs, "\n"), "why_manual") {
+		expect("ledger with manual without reason is rejected for why_manual", false, probs)
+	}
+	multiManual := good()
+	multiManual.Classes[0].Layer = "manual"
+	multiManual.Classes[0].WhyManual = "hard"
+	if probs := validateLedger(root, multiManual); len(probs) == 0 || !strings.Contains(strings.Join(probs, "\n"), "recurred across 2 review dates") {
+		expect("ledger with manual on >=2 dates is rejected for recurrence", false, probs)
+	}
 	for name, breakIt := range map[string]func(*defectLedger){
 		"no missed_by":                    func(l *defectLedger) { l.Classes[0].Occurrences[1].MissedBy = "" },
 		"missing enforcer":                func(l *defectLedger) { l.Classes[0].Enforcers = []string{"internal/lib/lib.go#Gone"} },
 		"repeat without layer":            func(l *defectLedger) { l.Classes[0].Layer = "" },
-		"manual without reason":           func(l *defectLedger) { l.Classes[0].Layer = "manual" },
-		"manual on >=2 dates":             func(l *defectLedger) { l.Classes[0].Layer = "manual"; l.Classes[0].WhyManual = "hard" },
 		"open finding in complete review": func(l *defectLedger) { l.Classes[0].Occurrences[1].Status = "open" },
 		"unescalated post-check escape":   func(l *defectLedger) { l.Classes[0].Since = "2026-12-28" },
 		"unfiled finding":                 func(l *defectLedger) { l.Reviews[1].OneOffs = nil },

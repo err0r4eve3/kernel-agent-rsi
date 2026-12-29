@@ -34,8 +34,9 @@ func TestBudgetAccountingAcrossSubmitSweepAndProfile(t *testing.T) {
 	defer db.Close()
 
 	// 1. Sub-second MaxGPUMillis accounting across profile GPU + lock wait + sweep meters.
+	// Keep MaxWallMillis well above elapsed wall time so GPU exhaustion is tested in isolation.
 	maxGPUMs := int64(500)
-	maxWallMs := int64(1000)
+	maxWallMs := int64(60000)
 	if err := db.CreateCampaign(ctx, store.Campaign{
 		ID:    "budget-prop",
 		State: "active",
@@ -74,6 +75,9 @@ func TestBudgetAccountingAcrossSubmitSweepAndProfile(t *testing.T) {
 	if usage.GPULockWaitMillis != 400 {
 		t.Fatalf("expected GPULockWaitMillis = 400, got %d", usage.GPULockWaitMillis)
 	}
+	if usage.WallMillis >= maxWallMs {
+		t.Fatalf("precondition failed: WallMillis (%d) must be below MaxWallMillis (%d) to isolate GPU cap", usage.WallMillis, maxWallMs)
+	}
 	oc := &openCampaign{
 		Ledger: &campaign.Ledger{ID: "budget-prop", DB: db},
 		contract: store.CampaignContract{
@@ -83,7 +87,7 @@ func TestBudgetAccountingAcrossSubmitSweepAndProfile(t *testing.T) {
 		},
 	}
 	if !oc.isGPUOrWallExhausted(ctx, nil) {
-		t.Fatalf("expected sub-second cap (530ms >= 500ms) to report exhausted")
+		t.Fatalf("expected sub-second GPU cap (530ms >= 500ms) to report exhausted while wall=%dms < %dms", usage.WallMillis, maxWallMs)
 	}
 
 	// 2. Sweep entry refuses immediately when GPU budget is exhausted even with <1s cap.
@@ -148,21 +152,36 @@ else:
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Lock wait exceeding MaxWallSeconds is excluded from net WallMillis so shared-GPU contention does not false-expire.
-	start2, err := time.Parse(time.RFC3339Nano, o2.contract.StartedAt)
-	if err != nil {
+	// Backdate started_at by 4s so raw wall clock (~4000ms) genuinely exceeds MaxWallSeconds (2000ms).
+	pastStart := time.Now().UTC().Add(-4 * time.Second)
+	if _, err := o2.DB.Raw().ExecContext(ctx, `UPDATE campaign_contracts SET started_at = ? WHERE campaign_id = ?`, pastStart.Format(time.RFC3339Nano), o2.ID); err != nil {
 		close2()
-		t.Fatal(err)
+		t.Fatalf("backdate started_at: %v", err)
 	}
+	o2.contract.StartedAt = pastStart.Format(time.RFC3339Nano)
+	if !o2.isGPUOrWallExhausted(ctx, nil) {
+		close2()
+		t.Fatalf("precondition failed: expected raw wall (~4s) >= MaxWallSeconds (2s) to report exhausted before lock-wait deduction")
+	}
+	// Record 3s of past lock wait; net WallMillis (~1s) drops below MaxWallSeconds (2s) so shared-GPU contention does not false-expire.
 	if err := o2.DB.RecordGPULockWaitSpans(ctx, o2.ID, "lock-over", "", []proc.TimeSpan{
-		{Start: start2, End: start2.Add(5 * time.Second)},
+		{Start: pastStart, End: pastStart.Add(3 * time.Second)},
 	}); err != nil {
 		close2()
 		t.Fatal(err)
 	}
+	u2, err := o2.DB.GetCampaignUsage(ctx, o2.ID)
+	if err != nil {
+		close2()
+		t.Fatal(err)
+	}
+	if u2.RawWallMillis < 2000 || u2.WallMillis >= 2000 {
+		close2()
+		t.Fatalf("expected RawWallMillis>=2000 and net WallMillis<2000 after 3s lock-wait deduction, got raw=%d net=%d lock=%d", u2.RawWallMillis, u2.WallMillis, u2.GPULockWaitMillis)
+	}
 	if o2.isGPUOrWallExhausted(ctx, nil) {
 		close2()
-		t.Fatalf("expected lock wait (2500ms) to be excluded from net wall clock budget")
+		t.Fatalf("expected 3000ms lock wait to be excluded from net wall clock budget (raw=%dms net=%dms)", u2.RawWallMillis, u2.WallMillis)
 	}
 	// Once metered profile GPU reaches MaxGPUMillis (1000ms), Sweep must refuse immediately at entry.
 	if err := o2.DB.RecordProfileGPUMillis(ctx, o2.ID, "prof-cap", 1000); err != nil {

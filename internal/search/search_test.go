@@ -51,6 +51,26 @@ func TestArchiveStrategiesAndMigration(t *testing.T) {
 		if p := a.SelectParent(1); p == nil {
 			t.Fatalf("strategy %s: SelectParent returned nil", strat)
 		}
+		if strat == StrategyMAPElites {
+			// Record() with MigrationInterval=2 auto-migrated island 0 elite c1 into island 1 cell "1:0".
+			if got := a.islands[1]["1:0"]; got == nil || got.ID != "c1" {
+				t.Fatalf("expected auto-migration to copy island 0 elite c1 into island 1 cell 1:0, got %+v", got)
+			}
+			// Also verify explicit Migrate() moves elites when auto-migration has not fired yet.
+			b := NewArchive(StrategyMAPElites, 2, 2, 10)
+			b.Record(Candidate{ID: "root", SourcePath: "r", SpeedupPct: 0, Island: 0, Valid: true}, "src0")
+			b.Record(Candidate{ID: "c1", ParentID: "root", SourcePath: "c1", SpeedupPct: 10, FeatureX: 1, FeatureY: 0, Island: 0, Valid: true}, "src1")
+			b.Record(Candidate{ID: "c2", ParentID: "root", SourcePath: "c2", SpeedupPct: 5, FeatureX: 0, FeatureY: 1, Island: 1, Valid: true}, "src2")
+			if b.islands[1]["1:0"] != nil {
+				t.Fatalf("precondition failed: c1 already in island 1 before Migrate()")
+			}
+			if m := b.Migrate(); m == 0 {
+				t.Fatalf("MAP-Elites Migrate() moved 0 candidates across 2 populated islands")
+			}
+			if got := b.islands[1]["1:0"]; got == nil || got.ID != "c1" {
+				t.Fatalf("expected island 0 elite c1 to migrate into island 1 cell 1:0, got %+v", got)
+			}
+		}
 	}
 }
 

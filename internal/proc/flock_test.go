@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 )
@@ -40,15 +41,23 @@ func TestLockFileFollowsARecreatedFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	waitingOnOld := make(chan struct{})
+	var markOnce sync.Once
 	got := make(chan func(), 1)
 	go func() {
-		unlock, err := LockFile(context.Background(), path)
+		unlock, err := lockFileWithTick(context.Background(), path, func() {
+			markOnce.Do(func() { close(waitingOnOld) })
+		})
 		if err != nil {
 			t.Error(err)
 		}
 		got <- unlock
 	}()
-	time.Sleep(3 * lockPoll) // let the waiter open the first file
+	select {
+	case <-waitingOnOld:
+	case <-time.After(2 * time.Second):
+		t.Fatal("waiter did not enter flockWait on the initial file")
+	}
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}

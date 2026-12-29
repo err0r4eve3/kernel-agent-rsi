@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -52,11 +53,8 @@ func TestPromotedScoreSurvivesWallAndGPUBudgetExpiry(t *testing.T) {
 		t.Fatalf("FinishSubmission quick: %v", err)
 	}
 
-	// Even after BOTH MaxWallMillis and MaxGPUMillis are exhausted, promoted and pre-finish
-	// score submissions must reserve, claim, and complete under ScoreWallCompletionGrace.
-	wallExpired := int64(1)
-	contract.MaxWallMillis = &wallExpired
-	time.Sleep(5 * time.Millisecond)
+	// Wait until the real DB MaxWallSeconds (1s) is genuinely exceeded, not just a local copy.
+	time.Sleep(1050 * time.Millisecond)
 
 	promotedScore, _, err := l.DB.ReserveSubmission(ctx, store.Submission{
 		CampaignID:   l.ID,
@@ -146,5 +144,110 @@ func TestPromotedScoreSurvivesWallAndGPUBudgetExpiry(t *testing.T) {
 	}
 	if evCapped.State != store.SubmissionVoid {
 		t.Fatalf("expected non-exempt manual score under exhausted GPU cap to truncate to void, got state=%q", evCapped.State)
+	}
+}
+
+// TestPromotedScoreSurvivesWallOnlyBudgetExpiry isolates the wall-clock grace branch while
+// keeping GPU budget plentiful so GPU expiry cannot mask wall-clock enforcement.
+func TestPromotedScoreSurvivesWallOnlyBudgetExpiry(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	db, err := store.Open(filepath.Join(dir, "wall-only.sqlite"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer db.Close()
+
+	base := write(t, filepath.Join(dir, "base.py"), "k = 0\n")
+	judge := write(t, filepath.Join(dir, "judge.py"), "j = 1\n")
+	oneSec := int64(1)
+	plentyGPU := int64(60)
+	_, err = StartLedger(ctx, db, StartOptions{
+		ID:           "grace-wall-only",
+		Dir:          filepath.Join(dir, "camp"),
+		BaselinePath: base,
+		SealFiles:    []string{judge},
+		ConfigJSON:   "{}",
+		Budget: Budget{
+			MaxWallSeconds: &oneSec,
+			MaxGPUSeconds:  &plentyGPU,
+		},
+	})
+	if err != nil {
+		t.Fatalf("StartLedger: %v", err)
+	}
+	l, contract, err := OpenLedger(ctx, db, filepath.Join(dir, "camp"), "grace-wall-only")
+	if err != nil {
+		t.Fatalf("OpenLedger: %v", err)
+	}
+
+	src := write(t, filepath.Join(dir, "k_win.py"), "k = 42\n")
+	quickSub := reserveSealedSubmission(t, ctx, l, src, PurposeQuick)
+	if _, err := l.DB.FinishSubmission(ctx, quickSub.ID, store.SubmissionOutcome{
+		State:      store.SubmissionDone,
+		GPUMillis:  50, // well below 60s GPU cap
+		ResultJSON: `{"verdict":"PASS_FASTER","all_cases":true}`,
+	}); err != nil {
+		t.Fatalf("FinishSubmission quick: %v", err)
+	}
+
+	// Expire DB wall clock (1s) while GPU budget remains plentiful.
+	time.Sleep(1050 * time.Millisecond)
+
+	// Confirm non-exempt quick is rejected specifically due to wall-clock exhaustion.
+	if _, _, err := l.DB.ReserveSubmission(ctx, store.Submission{
+		CampaignID:   l.ID,
+		DedupKey:     "quick|wall-blocked|" + quickSub.SourceSHA256,
+		Purpose:      PurposeQuick,
+		SourceSHA256: quickSub.SourceSHA256,
+		SourceExt:    quickSub.SourceExt,
+		CasesJSON:    "[]",
+	}); !errors.Is(err, store.ErrBudgetExhausted) || !strings.Contains(err.Error(), "wall clock") {
+		t.Fatalf("expected wall-clock ErrBudgetExhausted, got %v", err)
+	}
+
+	// Promoted score must still reserve, claim, and complete under ScoreWallCompletionGrace.
+	promoted, _, err := l.DB.ReserveSubmission(ctx, store.Submission{
+		CampaignID:   l.ID,
+		DedupKey:     "score|wall-only|" + quickSub.SourceSHA256,
+		Purpose:      PurposeScore,
+		SourceSHA256: quickSub.SourceSHA256,
+		SourceExt:    quickSub.SourceExt,
+		CasesJSON:    "[]",
+		ExemptReason: store.ExemptAutoPromoteQuick,
+	})
+	if err != nil {
+		t.Fatalf("ReserveSubmission promoted score past wall-only cap: %v", err)
+	}
+	claimed, ok, err := l.DB.ClaimNextSubmission(ctx, l.ID, "w-wall-only")
+	if err != nil || !ok || claimed.ID != promoted.ID {
+		t.Fatalf("ClaimNextSubmission past wall-only cap: ok=%v id=%q err=%v", ok, claimed.ID, err)
+	}
+	evDone, err := l.evalOne(ctx, contract, claimed, func(runCtx context.Context, _ store.Submission, _ string) (Evaluation, error) {
+		select {
+		case <-runCtx.Done():
+			return Evaluation{}, runCtx.Err()
+		case <-time.After(120 * time.Millisecond):
+			return Evaluation{SubmissionOutcome: store.SubmissionOutcome{State: store.SubmissionDone, GPUMillis: 120}}, nil
+		}
+	})
+	if err != nil || evDone.State != store.SubmissionDone {
+		t.Fatalf("expected promoted score to complete past wall-only cap, got state=%q err=%v", evDone.State, err)
+	}
+
+	// Non-exempt manual score must truncate to void under wall-only exhaustion.
+	manual := claimed
+	manual.ExemptReason = ""
+	manual.QuotaExempt = false
+	evCapped, err := l.evalOne(ctx, contract, manual, func(runCtx context.Context, _ store.Submission, _ string) (Evaluation, error) {
+		select {
+		case <-runCtx.Done():
+			return Evaluation{}, runCtx.Err()
+		case <-time.After(120 * time.Millisecond):
+			return Evaluation{SubmissionOutcome: store.SubmissionOutcome{State: store.SubmissionDone, GPUMillis: 120}}, nil
+		}
+	})
+	if err != nil || evCapped.State != store.SubmissionVoid {
+		t.Fatalf("expected non-exempt manual score under wall-only cap to truncate to void, got state=%q err=%v", evCapped.State, err)
 	}
 }

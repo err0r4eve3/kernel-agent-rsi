@@ -72,16 +72,21 @@ func TestProfilerStageTraceAlignmentAndZeroOverheadHeader(t *testing.T) {
 		t.Fatalf("expected GOS axis S lever injected into kernel diagnosis, got %q", levers)
 	}
 
-	// Verify karsi_stage_trace.h exists and passes T0 lint kernel without warnings/errors.
+	// Verify karsi_stage_trace.h exists, compiles out to zero-overhead no-ops when disabled,
+	// and passes T0 lint kernel without warnings or errors.
 	hdrBytes, err := os.ReadFile(filepath.Join("..", "..", "examples", "profilers", "karsi_stage_trace.h"))
 	if err != nil {
 		t.Fatalf("read karsi_stage_trace.h: %v", err)
 	}
-	lrep, err := vc.LintKernel(string(hdrBytes), nil)
+	hdr := string(hdrBytes)
+	if !strings.Contains(hdr, "#ifdef KARSI_ENABLE_STAGE_TRACE") || !strings.Contains(hdr, "((void)0)") {
+		t.Fatalf("karsi_stage_trace.h missing zero-overhead compile-out guard")
+	}
+	lrep, err := vc.LintKernel(hdr, nil)
 	if err != nil {
 		t.Fatalf("LintKernel on karsi_stage_trace.h: %v", err)
 	}
-	if !lrep.Passed {
-		t.Fatalf("karsi_stage_trace.h failed T0 lint: %+v", lrep)
+	if !lrep.Passed || len(lrep.Diagnostics) != 0 {
+		t.Fatalf("karsi_stage_trace.h failed T0 lint or emitted warnings: %+v", lrep)
 	}
 }

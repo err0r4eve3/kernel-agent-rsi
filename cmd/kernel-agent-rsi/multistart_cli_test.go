@@ -1,11 +1,14 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 )
 
 func TestCampaignStartExtendsActiveBudgetAndMultiStartRun(t *testing.T) {
@@ -73,6 +76,26 @@ esac
 	}
 	if _, err := os.Stat(filepath.Join(f.root, "ms-cli", "multi_start_plan.json")); err != nil {
 		t.Fatalf("expected multi_start_plan.json persisted: %v", err)
+	}
+	db, err := store.OpenReadOnly(filepath.Join(f.root, "campaigns.db"))
+	if err != nil {
+		t.Fatalf("open campaigns.db: %v", err)
+	}
+	defer db.Close()
+	for _, cid := range []string{"ms-cli", "ms-cli-s2"} {
+		subs, err := db.ListSubmissions(context.Background(), cid, "")
+		if err != nil {
+			t.Fatalf("ListSubmissions(%s): %v", cid, err)
+		}
+		done := 0
+		for _, s := range subs {
+			if s.State == store.SubmissionDone {
+				done++
+			}
+		}
+		if done == 0 {
+			t.Fatalf("expected at least 1 finished submission in multi-start campaign %s, got %+v", cid, subs)
+		}
 	}
 }
 

@@ -325,8 +325,47 @@ esac
 	if raw, ok := LoadMultiStartPlan(root, "ms-demo"); !ok || raw.WinnerCampaign != settled.WinnerCampaign {
 		t.Fatalf("expected persisted winner plan, got ok=%v plan=%+v", ok, raw)
 	}
+	// Verify losers are actually closed/abandoned in DB and winner's MaxSubmissions was actually extended above Stage-1 limit (2).
+	checkDB, err := store.Open(store.CampaignsDBPath(root))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, cid := range plan.Campaigns {
+		camp, gerr := checkDB.GetCampaign(ctx, cid)
+		if gerr != nil {
+			checkDB.Close()
+			t.Fatalf("GetCampaign(%s): %v", cid, gerr)
+		}
+		if cid == settled.WinnerCampaign {
+			if camp.State != "active" {
+				checkDB.Close()
+				t.Fatalf("expected winner %s to remain active, got state=%q", cid, camp.State)
+			}
+			con, cerr := checkDB.GetCampaignContract(ctx, cid)
+			if cerr != nil || con.MaxSubmissions == nil || *con.MaxSubmissions <= *plan.Stage1MaxSubmissions {
+				checkDB.Close()
+				t.Fatalf("expected winner %s MaxSubmissions extended above stage1 (%d), got %v err=%v", cid, *plan.Stage1MaxSubmissions, con.MaxSubmissions, cerr)
+			}
+		} else {
+			if camp.State != "closed" {
+				checkDB.Close()
+				t.Fatalf("expected loser %s to be closed/abandoned after Stage-1 settle, got state=%q", cid, camp.State)
+			}
+			if camp.CloseReason == nil || !strings.Contains(*camp.CloseReason, "abandon") {
+				checkDB.Close()
+				t.Fatalf("expected loser %s CloseReason to record abandonment, got %v", cid, camp.CloseReason)
+			}
+		}
+	}
+	checkDB.Close()
 
-	// Stage 2: winner continues with extended budget and submits 30 us candidate (~3.33x).
+	// Stage 2: winner submits TWO more candidates (bringing total scored submissions to 3 > stage1 cap 2),
+	// proving Stage-2 budget extension actually took effect.
+	fast2a := filepath.Join(dir, "fast2a.c")
+	if err := os.WriteFile(fast2a, []byte("static const int latency_us = 35;\nint k(int x) { return x + latency_us; }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runQueued(settled.WinnerCampaign, fast2a)
 	runQueued(settled.WinnerCampaign, fast2b)
 
 	// Confirm and close winner.

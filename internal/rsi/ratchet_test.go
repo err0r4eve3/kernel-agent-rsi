@@ -37,10 +37,22 @@ func TestVaGDreamExcludesProvisionalVoidAndControlOnlyEpisodes(t *testing.T) {
 		}
 	}
 	cases := BuildAutoReplayCases(eps)
+	if len(cases) != 1 {
+		t.Fatalf("expected exactly 1 eligible auto replay case (ep-verified), got %+v", cases)
+	}
+	sawVerified := false
 	for _, c := range cases {
-		if strings.Contains(c.ID, "staged") || strings.Contains(c.ID, "prov") || strings.Contains(c.ID, "void") {
-			t.Errorf("ineligible episode entered auto replay cases: %+v", c)
+		if strings.Contains(c.ID, "ep-verified") || c.Contains == "ep-verified" {
+			sawVerified = true
 		}
+		for _, banned := range []string{"staged", "prov", "void", "control", "ctrl"} {
+			if strings.Contains(c.ID, banned) || strings.Contains(c.Contains, banned) {
+				t.Errorf("ineligible episode entered auto replay cases: %+v", c)
+			}
+		}
+	}
+	if !sawVerified {
+		t.Fatalf("expected ep-verified in auto replay cases, got %+v", cases)
 	}
 }
 

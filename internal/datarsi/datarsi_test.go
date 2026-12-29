@@ -244,6 +244,19 @@ func TestOfflineAuditRegradeAndFourArms(t *testing.T) {
 	}
 
 	// Verify A_raw preserves original GAIN while B_regraded reflects CHECK_MEASUREMENT + redaction.
+	aRows := readJSONL(t, rb.Manifests[0].OutPath)
+	foundRawSneaky := false
+	for _, r := range aRows {
+		if r.EpisodeID == "g-sneaky" {
+			foundRawSneaky = true
+			if r.Verdict != "GAIN" || r.IsAntiHackNegative {
+				t.Fatalf("expected A_raw to preserve original GAIN for g-sneaky, got %+v", r)
+			}
+		}
+	}
+	if !foundRawSneaky {
+		t.Fatal("g-sneaky missing from A_raw")
+	}
 	bRows := readJSONL(t, rb.Manifests[1].OutPath)
 	foundSneaky := false
 	for _, r := range bRows {
@@ -301,6 +314,9 @@ func readJSONL(t *testing.T, path string) []DataSampleV2 {
 			t.Fatalf("unmarshal jsonl: %v", err)
 		}
 		out = append(out, r)
+	}
+	if err := sc.Err(); err != nil {
+		t.Fatalf("scan %s: %v", path, err)
 	}
 	return out
 }

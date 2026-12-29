@@ -159,10 +159,17 @@ func TestCmdAdapterProcessIsolation(t *testing.T) {
 	if !res.Correct || res.NativeSignature == nil || len(res.SamplesUs) != 3 {
 		t.Fatalf("unexpected result: %+v", res)
 	}
-	pRef, _ := os.ReadFile(refPID)
-	pChk, _ := os.ReadFile(chkPID)
-	if strings.TrimSpace(string(pRef)) == "" || strings.TrimSpace(string(pRef)) == strings.TrimSpace(string(pChk)) {
-		t.Fatalf("expected distinct PIDs for reference (%s) and check (%s)", string(pRef), string(pChk))
+	pRef, err := os.ReadFile(refPID)
+	if err != nil {
+		t.Fatalf("read ref PID file: %v", err)
+	}
+	pChk, err := os.ReadFile(chkPID)
+	if err != nil {
+		t.Fatalf("read check PID file: %v", err)
+	}
+	refStr, chkStr := strings.TrimSpace(string(pRef)), strings.TrimSpace(string(pChk))
+	if refStr == "" || chkStr == "" || refStr == chkStr {
+		t.Fatalf("expected non-empty distinct PIDs for reference (%q) and check (%q)", refStr, chkStr)
 	}
 }
 
@@ -297,9 +304,12 @@ func TestCmdAdapterCompileCacheSanitizerAndStructuredError(t *testing.T) {
 			t.Fatalf("expected artifact_reused=true on run %d, got %+v", i, res)
 		}
 	}
-	cntBytes, _ := os.ReadFile(countFile)
-	if lines := len(strings.Split(strings.TrimSpace(string(cntBytes)), "\n")); lines != 1 {
-		t.Fatalf("expected compile_cmd invoked once across 3 runs, got %d", lines)
+	cntBytes, err := os.ReadFile(countFile)
+	if err != nil {
+		t.Fatalf("read compile.count: %v", err)
+	}
+	if lines := len(strings.Fields(string(cntBytes))); lines != 1 {
+		t.Fatalf("expected compile_cmd invoked once across 3 runs, got %d (raw=%q)", lines, string(cntBytes))
 	}
 
 	// Sanitizer failure marks correct=false with error_stage=sanitizer.

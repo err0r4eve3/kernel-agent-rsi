@@ -61,6 +61,29 @@ func TestRunnerPrepareStartFollowCollectAndEmptyExitCode(t *testing.T) {
 	if err != nil || !sum.Verified {
 		t.Fatalf("Collect failed: sum=%+v err=%v", sum, err)
 	}
+	if sum.State != "SUCCEEDED" || sum.ExitCode == nil || *sum.ExitCode != 0 || len(sum.InputIssues) != 0 {
+		t.Fatalf("unexpected collect summary metadata: %+v", sum)
+	}
+	gotOut, err := os.ReadFile(filepath.Join(dest, "out.txt"))
+	if err != nil || string(gotOut) != "hello" {
+		t.Fatalf("collected out.txt mismatch: got=%q err=%v", string(gotOut), err)
+	}
+	const wantHelloSHA256 = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+	if sum.OutputHashes["out.txt"] != wantHelloSHA256 {
+		t.Fatalf("collected out.txt sha256 = %q, want %q", sum.OutputHashes["out.txt"], wantHelloSHA256)
+	}
+
+	// Tampering with a frozen input after job completion must be rejected by Collect.
+	if err := os.WriteFile(filepath.Join(attempt, "inputs", "input.txt"), []byte("tampered"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tamperedSum, err := Collect(attempt, filepath.Join(tmp, "collected-tampered"))
+	if err != nil {
+		t.Fatalf("Collect after frozen input tamper returned unexpected error: %v", err)
+	}
+	if tamperedSum.Verified || len(tamperedSum.InputIssues) != 1 || !strings.Contains(tamperedSum.InputIssues[0], "input.txt") {
+		t.Fatalf("expected Collect to reject tampered frozen input, got %+v", tamperedSum)
+	}
 
 	// Empty exit_code file must never be misread as exit 0 / SUCCEEDED.
 	emptyAtt := filepath.Join(tmp, "att-empty")

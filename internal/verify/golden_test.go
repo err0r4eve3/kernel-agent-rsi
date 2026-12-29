@@ -4,16 +4,18 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
 type goldenFile struct {
 	Schema       string `json:"schema"`
 	VerdictCases []struct {
-		Name            string         `json:"name"`
-		Options         VerdictOptions `json:"options"`
-		Row             map[string]any `json:"row"`
-		ExpectedVerdict string         `json:"expected_verdict"`
+		Name                 string         `json:"name"`
+		Options              VerdictOptions `json:"options"`
+		Row                  map[string]any `json:"row"`
+		ExpectedVerdict      string         `json:"expected_verdict"`
+		ExpectedReasonSubstr string         `json:"expected_reason_substr"`
 	} `json:"verdict_cases"`
 	UQCRC map[string]struct {
 		Alpha     float64 `json:"alpha"`
@@ -78,6 +80,13 @@ func TestGoldenVectorsViaGoIPC(t *testing.T) {
 	if g.Schema != "karsi-golden/v1" {
 		t.Fatalf("unexpected schema: %s", g.Schema)
 	}
+	if len(g.VerdictCases) == 0 || len(g.UQCRC) == 0 || len(g.UQEarlyStop) == 0 ||
+		len(g.UQMonitorLoss) == 0 || len(g.OracleByteFloor) == 0 ||
+		len(g.OracleRoofline) == 0 || len(g.LintKernel) == 0 {
+		t.Fatalf("golden vector groups must all be non-empty: verdicts=%d crc=%d early=%d monitor=%d bytefloor=%d roofline=%d lint=%d",
+			len(g.VerdictCases), len(g.UQCRC), len(g.UQEarlyStop), len(g.UQMonitorLoss),
+			len(g.OracleByteFloor), len(g.OracleRoofline), len(g.LintKernel))
+	}
 
 	c, err := NewClient("")
 	if err != nil {
@@ -93,6 +102,18 @@ func TestGoldenVectorsViaGoIPC(t *testing.T) {
 		}
 		if len(res.Verdicts) != 1 || res.Verdicts[0].Verdict != tc.ExpectedVerdict {
 			t.Fatalf("verdict %s mismatch: got %+v want %s", tc.Name, res.Verdicts, tc.ExpectedVerdict)
+		}
+		if tc.ExpectedReasonSubstr != "" {
+			matched := false
+			for _, r := range res.Verdicts[0].Reasons {
+				if strings.Contains(r, tc.ExpectedReasonSubstr) {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				t.Fatalf("verdict %s reasons %v missing expected substring %q", tc.Name, res.Verdicts[0].Reasons, tc.ExpectedReasonSubstr)
+			}
 		}
 	}
 

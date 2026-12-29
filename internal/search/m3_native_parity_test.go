@@ -110,7 +110,11 @@ void kernel_run(const float *a, const float *b, float *out, size_t n) {
 	}
 
 	// Must compile cleanly with system C compiler alongside examples/c_cpu_adapter/harness.c and pass real check!
-	if ccPath, lookErr := exec.LookPath("cc"); lookErr == nil {
+	t.Run("compile_and_check_with_cc", func(t *testing.T) {
+		ccPath, lookErr := exec.LookPath("cc")
+		if lookErr != nil {
+			t.Fatalf("C compiler (cc) not available: %v", lookErr)
+		}
 		tmp := t.TempDir()
 		routerFile := filepath.Join(tmp, "router.c")
 		if err := os.WriteFile(routerFile, []byte(router.Source), 0o644); err != nil {
@@ -142,7 +146,7 @@ void kernel_run(const float *a, const float *b, float *out, size_t n) {
 				t.Fatalf("synthesized C router failed real check on case %s: %v (%s)", tc.cid, kerr, out)
 			}
 		}
-	}
+	})
 
 	// Saw-tooth alternating assignments (1->A, 2->B, 3->A, 4->B = 4 regimes > 3) must be rejected.
 	sawTooth := []PythonSpecialist{

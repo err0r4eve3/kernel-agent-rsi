@@ -123,8 +123,121 @@ func TestAutotuneAndDropoutHonorGeomeanObjective(t *testing.T) {
 	if tot <= 0 || geo >= 0 {
 		t.Fatalf("expected total_time>0 and geomean<0, got total_time=%.2f geomean=%.2f", tot, geo)
 	}
-	if math.Abs(geo-100*(1-math.Sqrt(1.5))) > 0.01 {
+	wantGeo := 100 * (1 - math.Sqrt(1.5))
+	if math.Abs(geo-wantGeo) > 0.01 {
 		t.Fatalf("unexpected geomean gain: %.4f", geo)
+	}
+
+	// Verify both upper entrypoints (RunAutotune and optimizeRun.dropoutT1Gain) actually forward ObjectiveMode.
+	dir := t.TempDir()
+	bridge := filepath.Join(dir, "bridge.py")
+	script := `#!/usr/bin/env python3
+import json, sys
+if sys.argv[1] == "case-info":
+    print(json.dumps({"cases": [{"case": 1, "name": "c1"}, {"case": 2, "name": "c2"}]}))
+    sys.exit(0)
+src = ""
+case_id = 1
+for i, a in enumerate(sys.argv):
+    if a == "--source" and i + 1 < len(sys.argv):
+        src = open(sys.argv[i + 1]).read()
+    if a == "--case" and i + 1 < len(sys.argv):
+        case_id = int(sys.argv[i + 1])
+is_cand = "CAND=1" in src
+if case_id == 1:
+    lat = 50.0 if is_cand else 100.0
+else:
+    lat = 30.0 if is_cand else 10.0
+print(json.dumps({"correct": True, "samples_us": [lat, lat], "median_us": lat}))
+`
+	if err := os.WriteFile(bridge, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ctrl := filepath.Join(dir, "ctrl.c")
+	cand := filepath.Join(dir, "cand.c")
+	tmpl := filepath.Join(dir, "tmpl.c")
+	if err := os.WriteFile(ctrl, []byte("// CTRL\nint f(void) { return 0; }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cand, []byte("// CAND=1\nint f(void) { return 1; }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(tmpl, []byte("// CAND={{VAL}}\nint f(void) { return {{VAL}}; }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	vc, err := verify.NewClient("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer vc.Close()
+	adp := &adapter.Runner{BridgeCmd: []string{"python3", bridge}}
+
+	// 1. Autotune upper entrypoint (tuner.evalOne in T1-only screening mode).
+	runTune := func(mode string) float64 {
+		t.Helper()
+		tr, err := RunAutotune(TuneConfig{
+			TemplatePath:  tmpl,
+			ControlPath:   ctrl,
+			Cases:         []int{1, 2},
+			ObjectiveMode: mode,
+			Space: TuneSpace{
+				Params:    map[string][]string{"VAL": {"1"}},
+				Strategy:  "grid",
+				MaxTrials: 1,
+			},
+			Adapter:      adp,
+			Verifier:     vc,
+			OutputDir:    filepath.Join(dir, "tune-"+mode),
+			SkipT0:       true,
+			TimingMode:   "warm",
+			PairedProcs:  2,
+			PairedSample: 2,
+			FlushBytes:   1 << 20,
+		})
+		if err != nil {
+			t.Fatalf("RunAutotune(%s) failed: %v", mode, err)
+		}
+		if len(tr.Trials) != 1 {
+			t.Fatalf("RunAutotune(%s): expected 1 trial, got %+v", mode, tr.Trials)
+		}
+		return tr.Trials[0].SpeedupPct
+	}
+	tuneTot := runTune("total_time")
+	tuneGeo := runTune("geomean")
+	if tuneTot <= 20 || tuneGeo >= -15 {
+		t.Fatalf("RunAutotune failed to honor ObjectiveMode: total_time=%.2f%% (want >20%%), geomean=%.2f%% (want <-15%%)", tuneTot, tuneGeo)
+	}
+
+	// 2. Dropout upper entrypoint (optimizeRun.dropoutT1Gain).
+	runDrop := func(mode string) float64 {
+		t.Helper()
+		outDir := filepath.Join(dir, "drop-"+mode)
+		r := &optimizeRun{
+			outDir: outDir,
+			cfg: OptimizeConfig{
+				ControlPath:   ctrl,
+				Cases:         []int{1, 2},
+				ObjectiveMode: mode,
+				Adapter:       adp,
+				Verifier:      vc,
+				OutputDir:     outDir,
+				SkipT0:        true,
+				TimingMode:    "warm",
+				PairedProcs:   2,
+				PairedSamples: 2,
+				FlushBytes:    1 << 20,
+			},
+		}
+		g, ok := r.dropoutT1Gain(context.Background(), "drop-"+mode, cand, "tiling")
+		if !ok {
+			t.Fatalf("dropoutT1Gain(%s) returned ok=false", mode)
+		}
+		return g
+	}
+	dropTot := runDrop("total_time")
+	dropGeo := runDrop("geomean")
+	if dropTot <= 20 || dropGeo >= -15 {
+		t.Fatalf("dropoutT1Gain failed to honor ObjectiveMode: total_time=%.2f%% (want >20%%), geomean=%.2f%% (want <-15%%)", dropTot, dropGeo)
 	}
 }
 

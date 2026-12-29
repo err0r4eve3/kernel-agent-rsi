@@ -11,6 +11,7 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/campaign"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/datarsi"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/tools"
 )
 
 // TestSingleReadSnapshotAndStoreIsolation enforces the incomplete-identity class invariant:
@@ -231,13 +232,46 @@ func TestSingleReadSnapshotAndStoreIsolation(t *testing.T) {
 		}
 	}
 
-	// 4. Recurring open structural frictions surface in CampaignNextView.ActiveFrictions and [ActiveFriction] hint.
+	// 4. Recurring open structural frictions surface end-to-end through CampaignService.Next into ActiveFrictions and [ActiveFriction] hint.
+	fRoot := t.TempDir()
+	fDB, err := store.Open(store.CampaignsDBPath(fRoot))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fDB.Close()
+	fCtrlSrc := "int k(void){return 0;}\n"
+	fCtrlSHA := hashContent(fCtrlSrc)
+	fCtrl := filepath.Join(fRoot, "ref.c")
+	if err := os.WriteFile(fCtrl, []byte(fCtrlSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	fCamp := "friction-camp"
-	if err := db.CreateCampaign(ctx, store.Campaign{ID: fCamp, State: "active"}); err != nil {
+	fSrcDir := filepath.Join(fRoot, fCamp, "sources")
+	if err := os.MkdirAll(fSrcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(fSrcDir, fCtrlSHA+".c"), []byte(fCtrlSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := fDB.CreateCampaign(ctx, store.Campaign{ID: fCamp, State: "active"}); err != nil {
+		t.Fatal(err)
+	}
+	fCfgJSON, _ := json.Marshal(CampaignSpec{
+		Optimize: OptimizeConfig{
+			ControlPath: fCtrl,
+			Cases:       []int{1},
+			MemoryRoot:  "none",
+		},
+	})
+	if err := fDB.CreateCampaignContract(ctx, store.CampaignContract{
+		CampaignID:     fCamp,
+		ConfigJSON:     string(fCfgJSON),
+		BaselineSHA256: fCtrlSHA,
+	}); err != nil {
 		t.Fatal(err)
 	}
 	for range 2 {
-		if _, _, err := db.RecordFriction(ctx, store.Friction{
+		if _, _, err := fDB.RecordFriction(ctx, store.Friction{
 			CampaignID: fCamp,
 			Source:     store.FrictionAgent,
 			Kind:       "tool-failure",
@@ -249,13 +283,29 @@ func TestSingleReadSnapshotAndStoreIsolation(t *testing.T) {
 			t.Fatalf("RecordFriction: %v", err)
 		}
 	}
-	frList, err := db.ListActiveRecurringFrictions(ctx, fCamp, 2)
+	frList, err := fDB.ListActiveRecurringFrictions(ctx, fCamp, 2)
 	if err != nil || len(frList) == 0 || frList[0].Hits < 2 {
 		t.Fatalf("expected open recurring friction (hits>=2), got %+v err=%v", frList, err)
 	}
-	view := CampaignNextView{
-		Campaign:        fCamp,
-		ActiveFrictions: []string{"[eval.oom-loop x2] repeated OOM under large batch (workaround: halve tile size)"},
+	fSvc := &CampaignService{
+		Root: fRoot,
+		Connect: func(cs CampaignSpec) (OptimizeConfig, func(), error) {
+			return cs.Optimize, func() {}, nil
+		},
+	}
+	nextRaw, err := fSvc.Next(ctx, tools.CampaignNextArgs{Campaign: fCamp})
+	if err != nil {
+		t.Fatalf("CampaignService.Next: %v", err)
+	}
+	view, ok := nextRaw.(CampaignNextView)
+	if !ok {
+		t.Fatalf("expected CampaignNextView, got %T", nextRaw)
+	}
+	if len(view.ActiveFrictions) == 0 || !strings.Contains(strings.Join(view.ActiveFrictions, "\n"), "eval.oom-loop") {
+		t.Fatalf("expected real Next() to populate ActiveFrictions with eval.oom-loop, got %+v", view.ActiveFrictions)
+	}
+	if !strings.Contains(strings.Join(view.ToolHints(), "\n"), "[ActiveFriction]") {
+		t.Fatalf("expected real Next() ToolHints to contain [ActiveFriction], got %+v", view.ToolHints())
 	}
 	hints := throttleNextHints(t.TempDir(), view)
 	if !strings.Contains(strings.Join(hints, "\n"), "[ActiveFriction]") {

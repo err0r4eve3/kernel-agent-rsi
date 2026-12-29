@@ -18,7 +18,12 @@ func TestDetectProfilerReadinessTiersAndVendorDiscovery(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 1. Empty PATH and empty vendor dir -> tier=none (unless default /usr/local/cuda etc. exist; isolate by checking compiler_static first).
+	// 1. Empty PATH and empty vendor dirs -> tier=none; adding python3 on PATH -> exact tier=compiler_static.
+	rNone := detectProfilerReadinessWithVendorDirs(pathDir, nil)
+	if rNone.Tier != "none" || len(rNone.StaticCompilers) != 0 || len(rNone.HardwarePMU) != 0 {
+		t.Fatalf("expected tier=none with empty PATH/vendor dirs, got %+v", rNone)
+	}
+
 	writeExec := func(dir, name string) string {
 		p := filepath.Join(dir, name)
 		if err := os.WriteFile(p, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
@@ -27,15 +32,18 @@ func TestDetectProfilerReadinessTiersAndVendorDiscovery(t *testing.T) {
 		return p
 	}
 
-	writeExec(pathDir, "python3")
-	rStatic := DetectProfilerReadiness(pathDir, nil)
-	if rStatic.Tier == "none" {
-		t.Fatalf("expected at least compiler_static when python3 is on PATH, got %+v", rStatic)
+	pyPath := writeExec(pathDir, "python3")
+	rStatic := detectProfilerReadinessWithVendorDirs(pathDir, nil)
+	if rStatic.Tier != "compiler_static" {
+		t.Fatalf("expected tier=compiler_static when only python3 is on PATH, got %+v", rStatic)
+	}
+	if len(rStatic.StaticCompilers) != 1 || rStatic.StaticCompilers[0] != pyPath {
+		t.Fatalf("expected StaticCompilers=[%s], got %v", pyPath, rStatic.StaticCompilers)
 	}
 
 	// 2. Vendor SDK binary off PATH is auto-discovered and flagged in UnlinkedVendorBins.
 	mcPath := writeExec(vendorDir, "mcProfiler")
-	rVendor := DetectProfilerReadiness(pathDir, []string{vendorDir})
+	rVendor := detectProfilerReadinessWithVendorDirs(pathDir, []string{vendorDir})
 	if rVendor.Tier != "hardware_pmu" {
 		t.Fatalf("expected tier=hardware_pmu with vendor mcProfiler, got %+v", rVendor)
 	}
@@ -53,7 +61,7 @@ func TestDetectProfilerReadinessTiersAndVendorDiscovery(t *testing.T) {
 	}
 
 	// 3. Once vendor dir is on PATH, UnlinkedVendorBins no longer flags mcProfiler.
-	rLinked := DetectProfilerReadiness(pathDir+string(os.PathListSeparator)+vendorDir, []string{vendorDir})
+	rLinked := detectProfilerReadinessWithVendorDirs(pathDir+string(os.PathListSeparator)+vendorDir, []string{vendorDir})
 	for _, u := range rLinked.UnlinkedVendorBins {
 		if u == mcPath {
 			t.Fatalf("did not expect %s in UnlinkedVendorBins when on PATH", mcPath)
@@ -74,7 +82,7 @@ func TestDetectProfilerReadinessTiersAndVendorDiscovery(t *testing.T) {
 	nsysPath := writeExec(cudaDir, "nsys")
 	rocPath := writeExec(rocmDir, "rocprofv3")
 
-	rMulti := DetectProfilerReadiness(pathDir, []string{vendorDir, tracerDir, cudaDir, rocmDir})
+	rMulti := detectProfilerReadinessWithVendorDirs(pathDir, []string{vendorDir, tracerDir, cudaDir, rocmDir})
 	macaCands := rMulti.OrderedCandidates("metax-maca-xcore1500")
 	if len(macaCands) != 2 || macaCands[0].Backend != "mcprofiler" || macaCands[0].Binary != mcPath ||
 		macaCands[1].Backend != "mctracer" || macaCands[1].Binary != mtPath {
@@ -85,7 +93,13 @@ func TestDetectProfilerReadinessTiersAndVendorDiscovery(t *testing.T) {
 		t.Fatalf("unexpected CUDA candidates: %+v", cudaCands)
 	}
 	rocmCands := rMulti.OrderedCandidates("gfx1100")
-	if len(rocmCands) < 1 || rocmCands[0].Backend != "rocprofv3" || rocmCands[0].Binary != rocPath {
+	if len(rocmCands) != 1 || rocmCands[0].Backend != "rocprofv3" || rocmCands[0].Binary != rocPath {
 		t.Fatalf("unexpected ROCm candidates: %+v", rocmCands)
+	}
+
+	// 5. Public entrypoint also discovers extra vendor directories.
+	rPublic := DetectProfilerReadiness(pathDir, []string{vendorDir})
+	if rPublic.Tier != "hardware_pmu" {
+		t.Fatalf("expected public DetectProfilerReadiness tier=hardware_pmu, got %+v", rPublic)
 	}
 }

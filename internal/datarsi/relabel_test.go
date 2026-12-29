@@ -43,6 +43,14 @@ func TestRegradeKeepsTheRawArm(t *testing.T) {
 	after := regradeArms(t, db, map[string]string{"g": "CHECK_MEASUREMENT"})
 	ingest() // the same measurement again: neither the regrade nor the snapshot may get lost
 	again := regradeArms(t, db, nil)
+	if len(before) != len(batch) || len(after[ArmRaw]) != len(before) || len(again[ArmRaw]) != len(before) {
+		t.Fatalf("ArmRaw cardinality changed: before=%d after=%d again=%d want=%d", len(before), len(after[ArmRaw]), len(again[ArmRaw]), len(batch))
+	}
+	for _, tr := range batch {
+		if _, ok := before[tr.EpisodeID]; !ok {
+			t.Fatalf("ArmRaw missing expected episode %q", tr.EpisodeID)
+		}
+	}
 	for id := range before {
 		want := fmt.Sprintf("%+v", before[id])
 		if got := fmt.Sprintf("%+v", after[ArmRaw][id]); got != want {

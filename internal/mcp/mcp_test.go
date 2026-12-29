@@ -241,13 +241,18 @@ func TestMCPV07DiagResourceDiffAndKBSearchSchemaSlim(t *testing.T) {
 	if len(defs) > 22 {
 		t.Fatalf("expected <= 22 MCP tools, got %d", len(defs))
 	}
+	foundKBSearch := false
 	for _, d := range defs {
 		if d["name"] == "kb_search" {
+			foundKBSearch = true
 			props := d["inputSchema"].(map[string]any)["properties"].(map[string]any)
 			if len(props) != 5 {
 				t.Fatalf("expected kb_search to expose 5 properties, got %d: %v", len(props), props)
 			}
 		}
+	}
+	if !foundKBSearch {
+		t.Fatalf("kb_search tool missing from toolDefs()")
 	}
 	reqs := strings.Join([]string{
 		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"diag_resource_diff","arguments":{"control_stderr":"ptxas info : Used 64 registers, 16384 bytes smem","candidate_stderr":"ptxas info : Used 128 registers, 32768 bytes smem, 32 bytes spill stores"}}}`,
@@ -533,6 +538,16 @@ func TestMCPKBSearchAutoBindsActiveCampaignArchAndSignalVeto(t *testing.T) {
 	}
 	blocks := res["content"].([]map[string]any)
 	txt := blocks[0]["text"].(string)
+	var searchResp struct {
+		Count int               `json:"count"`
+		Hits  []json.RawMessage `json:"hits"`
+	}
+	if err := json.Unmarshal([]byte(txt), &searchResp); err != nil {
+		t.Fatalf("decode kb_search payload: %v\n%s", err, txt)
+	}
+	if len(searchResp.Hits) == 0 {
+		t.Fatalf("expected non-empty kb_search hits for GQA flash decoding query, got:\n%s", txt)
+	}
 	if len(txt) > 3600 {
 		t.Fatalf("expected compact kb_search JSON payload <=3600B (was 9KB+ before slimming), got %dB", len(txt))
 	}

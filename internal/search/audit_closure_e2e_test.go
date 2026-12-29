@@ -10,6 +10,7 @@ import (
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/campaign"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/tools"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
@@ -163,7 +164,22 @@ elif cmd == "bench-multi":
 			}
 			cfg.Verifier = v
 			cfg.Adapter = &adapter.Runner{BridgeCmd: bridgeCmd}
-			return cfg, func() { v.Close() }, nil
+			var ms *memory.Store
+			if cfg.MemoryRoot != "" && !store.IsDisabledPath(cfg.MemoryRoot) {
+				var merr error
+				ms, merr = memory.Open(cfg.MemoryRoot, v)
+				if merr != nil {
+					v.Close()
+					return cfg, nil, merr
+				}
+				cfg.MemoryStore = ms
+			}
+			return cfg, func() {
+				if ms != nil {
+					_ = ms.Close()
+				}
+				v.Close()
+			}, nil
 		},
 	}
 
@@ -404,18 +420,49 @@ elif cmd == "bench-multi":
 	if len(revs) < 2 {
 		t.Fatalf("expected stop + claim reviews on CONFIRMED close, got %+v", revs)
 	}
-	// Verify Dream -> RunGate -> Apply left no un-gated staging directory behind: either notes/ was promoted
-	// or gate_report.json was emitted in staging.
-	stagingRoot := filepath.Join(store.MemoryDir(root), "staging")
+	// Verify Dream -> RunGate -> Apply actually executed on CONFIRMED close and left no un-gated staging directory:
+	// either gates/<run>.json was recorded or notes/ was promoted.
+	memRoot := store.MemoryDir(root)
+	stagingRoot := filepath.Join(memRoot, "staging")
+	gatesRoot := filepath.Join(memRoot, "gates")
+	notesRoot := filepath.Join(memRoot, "notes")
+	gateReports := 0
+	if gents, gerr := os.ReadDir(gatesRoot); gerr == nil {
+		for _, ge := range gents {
+			if !ge.IsDir() && strings.HasSuffix(ge.Name(), ".json") {
+				gateReports++
+			}
+		}
+	} else if !os.IsNotExist(gerr) {
+		t.Fatalf("failed to read Dream gates dir %s: %v", gatesRoot, gerr)
+	}
 	if ents, serr := os.ReadDir(stagingRoot); serr == nil {
 		for _, ent := range ents {
 			if !ent.IsDir() {
 				continue
 			}
-			if _, gerr := os.Stat(filepath.Join(stagingRoot, ent.Name(), "gate_report.json")); gerr != nil {
-				t.Fatalf("Dream staged %s without running RunGate (missing gate_report.json)", ent.Name())
+			_, perRunGateErr := os.Stat(filepath.Join(gatesRoot, ent.Name()+".json"))
+			_, inStagingGateErr := os.Stat(filepath.Join(stagingRoot, ent.Name(), "gate_report.json"))
+			if perRunGateErr != nil && inStagingGateErr != nil {
+				t.Fatalf("Dream staged %s without running RunGate (missing gate report in gates/ or staging/)", ent.Name())
+			}
+			gateReports++
+		}
+	} else if !os.IsNotExist(serr) {
+		t.Fatalf("failed to read Dream staging dir %s: %v", stagingRoot, serr)
+	}
+	promotedNotes := 0
+	if nents, nerr := os.ReadDir(notesRoot); nerr == nil {
+		for _, ne := range nents {
+			if !ne.IsDir() && strings.HasSuffix(ne.Name(), ".md") {
+				promotedNotes++
 			}
 		}
+	} else if !os.IsNotExist(nerr) {
+		t.Fatalf("failed to read Dream notes dir %s: %v", notesRoot, nerr)
+	}
+	if gateReports == 0 && promotedNotes == 0 {
+		t.Fatalf("expected Dream -> RunGate -> Apply to produce a gate report in %s or promoted notes in %s, got neither", gatesRoot, notesRoot)
 	}
 
 	// Negative test 1: Tamper with sealed report.json on disk -> Audit MUST detect tampering and fail!

@@ -1,6 +1,7 @@
 package funnel
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
@@ -92,7 +93,7 @@ func TestRound2PhysicsCRCAndBalancedOrderOffset(t *testing.T) {
 		t.Fatalf("expected CalibrateCRC to succeed on 2-element monotone grid: %v", err)
 	}
 
-	// 3. BalancedOrderOffset continues alternating schedule without bias.
+	// 3. BalancedOrderOffset continues alternating schedule without bias and honors offset.
 	off := BalancedOrderOffset(4, 8)
 	if len(off) != 8 {
 		t.Fatalf("expected 8 entries, got %d", len(off))
@@ -105,5 +106,14 @@ func TestRound2PhysicsCRCAndBalancedOrderOffset(t *testing.T) {
 	}
 	if zeros != 4 {
 		t.Fatalf("expected 50/50 balance in BalancedOrderOffset, got %v", off)
+	}
+	if want := []int{0, 1, 1, 0, 1, 0, 0, 1}; !slices.Equal(off, want) {
+		t.Fatalf("BalancedOrderOffset(4, 8) = %v, want %v", off, want)
+	}
+	if got, want := BalancedOrderOffset(4, 4), []int{1, 0, 0, 1, 0, 1, 1, 0}; !slices.Equal(got, want) {
+		t.Fatalf("BalancedOrderOffset(4, 4) = %v, want %v", got, want)
+	}
+	if got, want := BalancedOrderOffset(2, 2), []int{1, 0, 1, 0}; !slices.Equal(got, want) {
+		t.Fatalf("BalancedOrderOffset(2, 2) = %v, want %v", got, want)
 	}
 }

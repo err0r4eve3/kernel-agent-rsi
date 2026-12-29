@@ -19,6 +19,7 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/harness"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/search"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 )
 
 func TestCampaignLauncherConsumesPromotedLiveHarnessSurface(t *testing.T) {
@@ -84,14 +85,19 @@ func TestCampaignLauncherConsumesPromotedLiveHarnessSurface(t *testing.T) {
 		t.Fatalf("expected Turn-1 snapshot to promote inline Action Fusion & skip workloads.json:\n%s", snap)
 	}
 
-	// Verify claude session env defaults & caller override respect.
+	// Verify claude session env defaults (CLI default 32000, disabled 0, explicit 2048) & caller override respect.
 	t.Setenv("MAX_THINKING_TOKENS", "")
 	t.Setenv("CLAUDE_CODE_MAX_OUTPUT_TOKENS", "")
-	l.maxThinkingTokens = 0
+	l.maxThinkingTokens = 32000
 	l.maxOutputTokens = 65536
-	envDefault := strings.Join(l.sessionEnv(), "\n")
-	if strings.Contains(envDefault, "MAX_THINKING_TOKENS=") || !strings.Contains(envDefault, "CLAUDE_CODE_MAX_OUTPUT_TOKENS=65536") {
-		t.Fatalf("expected default claude sessionEnv to omit MAX_THINKING_TOKENS and set 65536 output cap, got %q", envDefault)
+	envCLIDefault := strings.Join(l.sessionEnv(), "\n")
+	if !strings.Contains(envCLIDefault, "MAX_THINKING_TOKENS=32000") || !strings.Contains(envCLIDefault, "CLAUDE_CODE_MAX_OUTPUT_TOKENS=65536") {
+		t.Fatalf("expected CLI default claude sessionEnv to set MAX_THINKING_TOKENS=32000 and 65536 output cap, got %q", envCLIDefault)
+	}
+	l.maxThinkingTokens = 0
+	envDisabled := strings.Join(l.sessionEnv(), "\n")
+	if strings.Contains(envDisabled, "MAX_THINKING_TOKENS=") || !strings.Contains(envDisabled, "CLAUDE_CODE_MAX_OUTPUT_TOKENS=65536") {
+		t.Fatalf("expected disabled maxThinkingTokens=0 to omit MAX_THINKING_TOKENS and keep 65536 output cap, got %q", envDisabled)
 	}
 	l.maxThinkingTokens = 2048
 	env := strings.Join(l.sessionEnv(), "\n")
@@ -409,16 +415,17 @@ func TestCLICampaignSubmitPatchFileFusion(t *testing.T) {
 		t.Fatalf("expected fused_cand.c written with latency_us = 35, got %q err=%v", b, err)
 	}
 
-	// Verify campaign run --workers 2 end-to-end with a custom agent command produces distinct session IDs.
+	// Verify campaign run --workers 2 end-to-end with a custom agent command produces distinct session IDs and real submissions.
 	agentScript := f.write("fake_worker.sh", `#!/bin/sh
+set -e
 ws="$1"
 patch_p="$ws/w.patch"
 if echo "$ws" | grep -q "worker-1"; then
   printf '<<<<<<< SEARCH\nstatic const int latency_us = 35;\n=======\nstatic const int latency_us = 25;\n>>>>>>> REPLACE\n' > "$patch_p"
-  "`+f.bin+`" campaign submit --root "`+f.root+`" --campaign cli-fuse --path "$ws/kernel.c" --parent cli-fuse-s0002 --purpose quick --patch-file "$patch_p" --wait >/dev/null 2>&1 || true
+  "`+f.bin+`" campaign submit --root "`+f.root+`" --campaign cli-fuse --path "$ws/kernel.c" --parent cli-fuse-s0002 --purpose quick --patch-file "$patch_p" --wait >/dev/null
 else
   printf '<<<<<<< SEARCH\nstatic const int latency_us = 35;\n=======\nstatic const int latency_us = 28;\n>>>>>>> REPLACE\n' > "$patch_p"
-  "`+f.bin+`" campaign submit --root "`+f.root+`" --campaign cli-fuse --path "$ws/kernel.c" --parent cli-fuse-s0002 --purpose quick --patch-file "$patch_p" --wait >/dev/null 2>&1 || true
+  "`+f.bin+`" campaign submit --root "`+f.root+`" --campaign cli-fuse --path "$ws/kernel.c" --parent cli-fuse-s0002 --purpose quick --patch-file "$patch_p" --wait >/dev/null
 fi
 `)
 	runCmd := f.command("campaign", "run", "--root", f.root, "--campaign", "cli-fuse", "--workspace", filepath.Join(f.dir, "multi-ws"), "--workers", "2", "--max-sessions", "1", "--agent", "custom", "--", agentScript, "{workspace}")
@@ -430,11 +437,39 @@ fi
 		t.Fatalf("read sessions.jsonl: %v", err)
 	}
 	lines := strings.Split(strings.TrimSpace(string(jBytes)), "\n")
-	if len(lines) != 2 || !strings.Contains(lines[0], `"session":`) || lines[0] == lines[1] {
-		t.Fatalf("expected 2 distinct worker session records, got:\n%s", jBytes)
+	if len(lines) != 2 {
+		t.Fatalf("expected 2 worker session records, got:\n%s", jBytes)
 	}
-	if strings.Contains(lines[0], `"session":1`) && strings.Contains(lines[1], `"session":1`) {
-		t.Fatalf("duplicate session:1 across parallel workers:\n%s", jBytes)
+	seenSessions := map[int]bool{}
+	for _, ln := range lines {
+		var rec struct {
+			Session int `json:"session"`
+		}
+		if err := json.Unmarshal([]byte(ln), &rec); err != nil {
+			t.Fatalf("decode session record %q: %v", ln, err)
+		}
+		if rec.Session <= 0 || seenSessions[rec.Session] {
+			t.Fatalf("expected positive distinct session IDs across parallel workers, got:\n%s", jBytes)
+		}
+		seenSessions[rec.Session] = true
+	}
+	dbCheck, err := store.OpenReadOnly(filepath.Join(f.root, "campaigns.db"))
+	if err != nil {
+		t.Fatalf("open campaigns.db: %v", err)
+	}
+	subs, err := dbCheck.ListSubmissions(context.Background(), "cli-fuse", "")
+	_ = dbCheck.Close()
+	if err != nil {
+		t.Fatalf("ListSubmissions(cli-fuse): %v", err)
+	}
+	workerDone := 0
+	for _, s := range subs {
+		if s.ParentID == "cli-fuse-s0002" && s.State == store.SubmissionDone {
+			workerDone++
+		}
+	}
+	if workerDone != 2 {
+		t.Fatalf("expected 2 finished worker submissions under cli-fuse-s0002, got %d (total=%d)", workerDone, len(subs))
 	}
 
 	// What the launcher showed a worker and what that worker submits must meet in the worker's own pool.

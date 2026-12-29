@@ -2,6 +2,7 @@ package datarsi
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -226,6 +227,24 @@ func TestDistillCampaignReadOnlyLegacyDBAndRound4(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = rw.Close()
+	// Explicitly drop datarsi_trajectories to simulate a true pre-datarsi legacy database.
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rawDB.ExecContext(ctx, `DROP TABLE IF EXISTS datarsi_trajectories`); err != nil {
+		rawDB.Close()
+		t.Fatalf("drop datarsi_trajectories: %v", err)
+	}
+	var tableCount int
+	if err := rawDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='datarsi_trajectories'`).Scan(&tableCount); err != nil {
+		rawDB.Close()
+		t.Fatal(err)
+	}
+	_ = rawDB.Close()
+	if tableCount != 0 {
+		t.Fatalf("expected legacy DB precondition without datarsi_trajectories, got count=%d", tableCount)
+	}
 	ro, err := store.OpenReadOnly(dbPath)
 	if err != nil {
 		t.Fatal(err)

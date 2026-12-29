@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
@@ -149,6 +150,21 @@ func TestEpRefEntersRatchetPoolAndEvicts(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	// Positive control: before eviction, ep-bad MUST be recallable.
+	preHits, err := ms.RecallWithOptions("harmful tiling", memory.RecallOptions{Arch: "gfx1100", Limit: 5})
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundPre := false
+	for _, h := range preHits {
+		if h.Layer == "episode" && h.ID == "ep-bad" {
+			foundPre = true
+			break
+		}
+	}
+	if !foundPre {
+		t.Fatalf("positive control failed: expected ep-bad to be recalled before eviction, got %+v", preHits)
+	}
 	_ = ms.Close()
 
 	db, err := store.Open(store.CampaignsDBPath(root))
@@ -215,15 +231,121 @@ func TestEpRefEntersRatchetPoolAndEvicts(t *testing.T) {
 			t.Fatalf("evicted episode ep-bad still recalled: %+v", hits)
 		}
 	}
-	// Also verify tryWarmStartVerifiedChampion respects KBHoldoutSameTask without panicking or submitting.
+	// Also verify tryWarmStartVerifiedChampion respects KBHoldoutSameTask, with a positive control
+	// proving that the exact same setup DOES produce a warmstart seed when KBHoldoutSameTask is false.
+	baseSrc := "def kernel(x):\n    return x * 1\n"
+	champSrc := "def kernel(x):\n    return x * 2\n"
+	basePath := filepath.Join(campDir, "base.py")
+	if err := os.WriteFile(basePath, []byte(baseSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	priorID := "c-prior-win"
+	if err := db.CreateCampaign(ctx, store.Campaign{ID: priorID, State: "active"}); err != nil {
+		t.Fatal(err)
+	}
+	priorCfgJSON, _ := json.Marshal(CampaignSpec{
+		Optimize: OptimizeConfig{
+			ControlPath:   basePath,
+			ArchSpec:      &verify.ArchSpec{Name: "gfx1100"},
+			Cases:         []int{1},
+			ObjectiveMode: "geomean",
+			TimingMode:    "cold",
+		},
+	})
+	if err := db.CreateCampaignContract(ctx, store.CampaignContract{
+		CampaignID:     priorID,
+		ConfigJSON:     string(priorCfgJSON),
+		BaselineSHA256: hashContent(baseSrc),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.PutCampaignSource(ctx, store.CampaignSource{CampaignID: priorID, SHA256: hashContent(baseSrc), Ext: ".py", Role: "baseline", Content: baseSrc}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.PutCampaignSource(ctx, store.CampaignSource{CampaignID: priorID, SHA256: hashContent(champSrc), Ext: ".py", Role: "champion", Content: champSrc}); err != nil {
+		t.Fatal(err)
+	}
+	pSub, _, err := db.ReserveSubmission(ctx, store.Submission{
+		CampaignID:   priorID,
+		DedupKey:     "confirm:" + priorID,
+		Purpose:      store.PurposeConfirm,
+		SourceSHA256: hashContent(champSrc),
+		SourceExt:    ".py",
+		CasesJSON:    "[1]",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.InsertReview(ctx, store.Review{
+		CampaignID: priorID,
+		Kind:       "claim",
+		TargetID:   pSub.ID,
+		Reviewer:   store.ReviewerCloseGate,
+		Verdict:    "CONFIRMED",
+		Passed:     true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := db.ClaimNextSubmission(ctx, priorID, "w1"); err != nil {
+		t.Fatal(err)
+	}
+	pRes, _ := json.Marshal(ConfirmOutcome{Verdict: "CONFIRMED", Champion: pSub.ID, SourceSHA: hashContent(champSrc), GainPct: 25.0})
+	if _, err := db.FinishSubmission(ctx, pSub.ID, store.SubmissionOutcome{State: store.SubmissionDone, ResultJSON: string(pRes)}); err != nil {
+		t.Fatal(err)
+	}
+	closeReason := "fixture"
+	if err := db.UpdateCampaignProgress(ctx, priorID, &pSub.ID, 0, "closed", &closeReason); err != nil {
+		t.Fatal(err)
+	}
+
+	wsSvc := &CampaignService{
+		Root:      root,
+		WorkerCmd: []string{"/bin/echo", "worker"},
+	}
+	wsOpt := OptimizeConfig{
+		ControlPath:   basePath,
+		MemoryRoot:    memDir,
+		ArchSpec:      &verify.ArchSpec{Name: "gfx1100"},
+		Cases:         []int{1},
+		ObjectiveMode: "geomean",
+		TimingMode:    "cold",
+	}
+	// Negative case: KBHoldoutSameTask=true must skip warm start.
+	wsOptHold := wsOpt
+	wsOptHold.KBHoldoutSameTask = true
 	oHold := &openCampaign{
 		Ledger:   &campaign.Ledger{ID: "c-ep", Dir: campDir, DB: db},
-		spec:     CampaignSpec{Optimize: OptimizeConfig{MemoryRoot: memDir, KBHoldoutSameTask: true}},
-		contract: store.CampaignContract{BaselineSHA256: "base"},
+		spec:     CampaignSpec{Optimize: wsOptHold},
+		contract: store.CampaignContract{BaselineSHA256: hashContent(baseSrc)},
 	}
-	svc.tryWarmStartVerifiedChampion(ctx, oHold, "gfx1100", filepath.Join(campDir, "missing.py"))
+	wsSvc.tryWarmStartVerifiedChampion(ctx, oHold, "gfx1100", basePath)
 	if _, err := os.Stat(filepath.Join(campDir, "eval", "warmstart-seed.py")); !os.IsNotExist(err) {
 		t.Fatalf("expected warmstart to skip under KBHoldoutSameTask, got stat err=%v", err)
+	}
+	// Positive control: with KBHoldoutSameTask=false, the same setup MUST create warmstart-seed.py.
+	allowDir := filepath.Join(root, "c-ep-allow")
+	if err := os.MkdirAll(allowDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CreateCampaign(ctx, store.Campaign{ID: "c-ep-allow", State: "active"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CreateCampaignContract(ctx, store.CampaignContract{
+		CampaignID:     "c-ep-allow",
+		ConfigJSON:     string(priorCfgJSON),
+		BaselineSHA256: hashContent(baseSrc),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	oAllow := &openCampaign{
+		Ledger:   &campaign.Ledger{ID: "c-ep-allow", Dir: allowDir, DB: db},
+		spec:     CampaignSpec{Optimize: wsOpt},
+		contract: store.CampaignContract{BaselineSHA256: hashContent(baseSrc)},
+	}
+	wsSvc.tryWarmStartVerifiedChampion(ctx, oAllow, "gfx1100", basePath)
+	seedBytes, serr := os.ReadFile(filepath.Join(allowDir, "eval", "warmstart-seed.py"))
+	if serr != nil || string(seedBytes) != champSrc {
+		t.Fatalf("positive control failed: expected warmstart-seed.py with prior champion when KBHoldoutSameTask=false, err=%v got=%q", serr, string(seedBytes))
 	}
 }
 
@@ -336,6 +458,13 @@ esac
 	}
 	if rep.SourceSHA256 != shaA {
 		t.Fatalf("auto-promoted score tested wrong source SHA: got %s, want %s (A)", rep.SourceSHA256, shaA)
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatalf("expected harness mutation marker %s to exist, proving workspace was mutated mid-flight: %v", marker, err)
+	}
+	mutatedWS, err := os.ReadFile(wsFile)
+	if err != nil || !strings.Contains(string(mutatedWS), "latency_us = 10") {
+		t.Fatalf("expected workspace file %s to have been mutated to latency_us = 10 during quick eval, got %q (err=%v)", wsFile, string(mutatedWS), err)
 	}
 
 	// P1-#5: Inline ablation from workspace A producing draft B with ProfileCases must NOT return cached ablation A!

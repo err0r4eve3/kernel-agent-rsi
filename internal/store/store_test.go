@@ -236,6 +236,11 @@ func TestUnifiedPathsRedactAndExperienceActiveContext(t *testing.T) {
 	if strings.Contains(red, "sk-1234567890") || strings.Contains(red, "node1.internal") || strings.Contains(red, "secretproj") {
 		t.Fatalf("Redact leaked sensitive tokens: %q", red)
 	}
+	for _, keep := range []string{"token=", "host=", "project="} {
+		if !strings.Contains(red, keep) {
+			t.Fatalf("Redact dropped non-sensitive context %q: %q", keep, red)
+		}
+	}
 
 	ctx := context.Background()
 	db := openTestDB(t)

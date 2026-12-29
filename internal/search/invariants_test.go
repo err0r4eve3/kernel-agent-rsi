@@ -72,13 +72,34 @@ func checkOptimizeConfigFieldsConsumed(dir string, cliOnly map[string]bool) ([]s
 		if perr != nil {
 			return nil, perr
 		}
+		// Collect write-only LHS selector targets (e.g. cfg.Foo = 1) so pure writes do not count as reads.
+		writeOnlySel := map[*ast.SelectorExpr]bool{}
+		ast.Inspect(pf, func(n ast.Node) bool {
+			if as, ok := n.(*ast.AssignStmt); ok && as.Tok == token.ASSIGN {
+				for _, lhs := range as.Lhs {
+					if sel, ok := lhs.(*ast.SelectorExpr); ok {
+						writeOnlySel[sel] = true
+					}
+				}
+			}
+			return true
+		})
 		ast.Inspect(pf, func(n ast.Node) bool {
 			if sel, ok := n.(*ast.SelectorExpr); ok {
-				used[sel.Sel.Name] = true
+				if !writeOnlySel[sel] {
+					used[sel.Sel.Name] = true
+				}
 			}
-			if kv, ok := n.(*ast.KeyValueExpr); ok {
-				if id, ok := kv.Key.(*ast.Ident); ok {
-					used[id.Name] = true
+			// Only count KeyValueExpr keys inside OptimizeConfig composite literals (not unrelated structs).
+			if cl, ok := n.(*ast.CompositeLit); ok {
+				if id, ok := cl.Type.(*ast.Ident); ok && id.Name == "OptimizeConfig" {
+					for _, elt := range cl.Elts {
+						if kv, ok := elt.(*ast.KeyValueExpr); ok {
+							if kid, ok := kv.Key.(*ast.Ident); ok {
+								used[kid.Name] = true
+							}
+						}
+					}
 				}
 			}
 			return true
@@ -135,11 +156,11 @@ func TestOptimizeConfigFieldsConsumedInSearch(t *testing.T) {
 
 	t.Run("catches_unread_field", func(t *testing.T) {
 		tmp := t.TempDir()
-		_ = os.WriteFile(filepath.Join(tmp, "optimize_config.go"), []byte("package search\ntype OptimizeConfig struct {\n\tUsed string\n\tUnusedFlag string\n}\n"), 0o644)
-		_ = os.WriteFile(filepath.Join(tmp, "run.go"), []byte("package search\nfunc f(c OptimizeConfig) string { return c.Used }\n"), 0o644)
+		_ = os.WriteFile(filepath.Join(tmp, "optimize_config.go"), []byte("package search\ntype OptimizeConfig struct {\n\tUsed string\n\tUnusedFlag string\n\tWriteOnly string\n\tOtherStructName string\n}\n"), 0o644)
+		_ = os.WriteFile(filepath.Join(tmp, "run.go"), []byte("package search\ntype Other struct{ OtherStructName string }\nfunc f(c *OptimizeConfig) string {\n\tc.WriteOnly = \"x\"\n\t_ = Other{OtherStructName: \"y\"}\n\treturn c.Used\n}\n"), 0o644)
 		got, err := checkOptimizeConfigFieldsConsumed(tmp, nil)
-		if err != nil || len(got) != 1 || got[0] != "UnusedFlag" {
-			t.Fatalf("expected [UnusedFlag], got %v err=%v", got, err)
+		if err != nil || len(got) != 3 || got[0] != "OtherStructName" || got[1] != "UnusedFlag" || got[2] != "WriteOnly" {
+			t.Fatalf("expected [OtherStructName UnusedFlag WriteOnly], got %v err=%v", got, err)
 		}
 	})
 }
@@ -200,31 +221,107 @@ func checkNoDeadUnexportedFuncs(dir string) ([]string, error) {
 		return nil, err
 	}
 	fset := token.NewFileSet()
-	defs := map[string]string{}
-	refs := map[string]int{}
+	type funcDef struct {
+		name     string
+		isMethod bool
+		loc      string
+		decl     *ast.FuncDecl
+	}
+	var allDefs []funcDef
+	parsed := make(map[string]*ast.File, len(files))
 	for name, src := range files {
 		pf, perr := parser.ParseFile(fset, filepath.Join(dir, name), src, 0)
 		if perr != nil {
 			return nil, perr
 		}
+		parsed[name] = pf
 		for _, d := range pf.Decls {
 			fn, ok := d.(*ast.FuncDecl)
 			if !ok || fn.Name.IsExported() || fn.Name.Name == "init" || fn.Name.Name == "main" {
 				continue
 			}
-			defs[fn.Name.Name] = fmt.Sprintf("%s:%d", name, fset.Position(fn.Pos()).Line)
+			allDefs = append(allDefs, funcDef{
+				name:     fn.Name.Name,
+				isMethod: fn.Recv != nil && len(fn.Recv.List) > 0,
+				loc:      fmt.Sprintf("%s:%d", name, fset.Position(fn.Pos()).Line),
+				decl:     fn,
+			})
 		}
-		ast.Inspect(pf, func(n ast.Node) bool {
-			if id, ok := n.(*ast.Ident); ok {
-				refs[id.Name]++
+	}
+	// Count external references per symbol: exclude each function's own declaration and self-recursive
+	// calls inside its own body, and exclude local variable declarations/shadowing in other functions.
+	extRefs := map[string]int{}
+	for _, pf := range parsed {
+		for _, d := range pf.Decls {
+			switch decl := d.(type) {
+			case *ast.FuncDecl:
+				selfName := decl.Name.Name
+				// Collect local variable / param names declared in this function to ignore shadowed idents.
+				locals := map[string]bool{}
+				if decl.Type != nil && decl.Type.Params != nil {
+					for _, fl := range decl.Type.Params.List {
+						for _, id := range fl.Names {
+							locals[id.Name] = true
+						}
+					}
+				}
+				if decl.Recv != nil {
+					for _, fl := range decl.Recv.List {
+						for _, id := range fl.Names {
+							locals[id.Name] = true
+						}
+					}
+				}
+				if decl.Body != nil {
+					ast.Inspect(decl.Body, func(n ast.Node) bool {
+						switch x := n.(type) {
+						case *ast.AssignStmt:
+							if x.Tok == token.DEFINE {
+								for _, lhs := range x.Lhs {
+									if id, ok := lhs.(*ast.Ident); ok {
+										locals[id.Name] = true
+									}
+								}
+							}
+						case *ast.ValueSpec:
+							for _, id := range x.Names {
+								locals[id.Name] = true
+							}
+						}
+						return true
+					})
+					ast.Inspect(decl.Body, func(n ast.Node) bool {
+						switch x := n.(type) {
+						case *ast.SelectorExpr:
+							if x.Sel.Name != selfName {
+								extRefs[x.Sel.Name]++
+							}
+							ast.Inspect(x.X, func(inner ast.Node) bool { return true })
+							return true
+						case *ast.Ident:
+							if x.Name != selfName && !locals[x.Name] {
+								extRefs[x.Name]++
+							}
+						}
+						return true
+					})
+				}
+			default:
+				ast.Inspect(decl, func(n ast.Node) bool {
+					if id, ok := n.(*ast.Ident); ok {
+						extRefs[id.Name]++
+					}
+					return true
+				})
 			}
-			return true
-		})
+		}
 	}
 	var dead []string
-	for name, loc := range defs {
-		if refs[name] <= 1 {
-			dead = append(dead, fmt.Sprintf("%s (%s)", name, loc))
+	seen := map[string]bool{}
+	for _, def := range allDefs {
+		if extRefs[def.name] == 0 && !seen[def.name] {
+			seen[def.name] = true
+			dead = append(dead, fmt.Sprintf("%s (%s)", def.name, def.loc))
 		}
 	}
 	sort.Strings(dead)
@@ -243,10 +340,10 @@ func TestZeroDeadUnexportedFuncsInSearch(t *testing.T) {
 
 	t.Run("catches_unused_helper", func(t *testing.T) {
 		tmp := t.TempDir()
-		_ = os.WriteFile(filepath.Join(tmp, "h.go"), []byte("package search\nfunc unusedHelper() {}\nfunc usedHelper() {}\nfunc Caller() { usedHelper() }\n"), 0o644)
+		_ = os.WriteFile(filepath.Join(tmp, "h.go"), []byte("package search\nfunc unusedHelper() {}\nfunc selfRec() { selfRec() }\nfunc shadowed() {}\nfunc usedHelper() {}\nfunc Caller() { shadowed := 1; _ = shadowed; usedHelper() }\n"), 0o644)
 		dead, err := checkNoDeadUnexportedFuncs(tmp)
-		if err != nil || len(dead) != 1 || !strings.Contains(dead[0], "unusedHelper") {
-			t.Fatalf("expected unusedHelper caught, got %v err=%v", dead, err)
+		if err != nil || len(dead) != 3 {
+			t.Fatalf("expected [selfRec shadowed unusedHelper] caught, got %v err=%v", dead, err)
 		}
 	})
 }
@@ -293,10 +390,10 @@ func TestOptimizeConfigPublicJSONSurfaceBounded(t *testing.T) {
 			return false
 		}
 		for _, fl := range st.Fields.List {
-			if fl.Tag == nil {
-				continue
+			tag := ""
+			if fl.Tag != nil {
+				tag = fl.Tag.Value
 			}
-			tag := fl.Tag.Value
 			isHidden := strings.Contains(tag, `json:"-"`)
 			for _, id := range fl.Names {
 				if internalOnly[id.Name] && !isHidden {

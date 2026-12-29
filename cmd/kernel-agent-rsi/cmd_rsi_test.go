@@ -152,12 +152,14 @@ func TestUnifiedRSIFlywheelDistillRollbackAndFrictionExport(t *testing.T) {
 		t.Fatal(err)
 	}
 	secretPath := "/" + "home/someone/projectx/k.cu"
-	_, _, _ = db.RecordFriction(ctx, store.Friction{
+	if _, _, err := db.RecordFriction(ctx, store.Friction{
 		CampaignID: "projectx-1", Source: store.FrictionAgent, Kind: "other",
 		RawKind: "custom_bug", PatternKey: "eval.slow-loader",
 		Signature: "s", Text: "loader reads " + secretPath, Evidence: "host 10.1.2.3 refused",
 		WhatITried: "submit " + secretPath, Workaround: "copied without projectx",
-	})
+	}); err != nil {
+		t.Fatalf("RecordFriction: %v", err)
+	}
 	_ = db.Close()
 
 	if err := dispatch([]string{"rsi", "ingest", "--db", dbPath, "--campaign", "cli-ledger"}); err != nil {
@@ -227,6 +229,9 @@ func TestUnifiedRSIFlywheelDistillRollbackAndFrictionExport(t *testing.T) {
 	fb, err := os.ReadFile(fricOut)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if strings.TrimSpace(string(fb)) == "" || !strings.Contains(string(fb), "eval.slow-loader") {
+		t.Fatalf("expected friction-export to preserve pattern key eval.slow-loader in non-empty output, got: %q", string(fb))
 	}
 	for _, leak := range []string{"someone", "projectx", "10.1.2.3"} {
 		if strings.Contains(string(fb), leak) {

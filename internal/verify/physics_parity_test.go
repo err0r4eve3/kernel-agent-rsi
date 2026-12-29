@@ -19,8 +19,16 @@ func TestPhysicsSpecMatchesRustAttentionRoofline(t *testing.T) {
 
 	peak := 100000.0
 	bw := 2000.0
+	readBW := 2400.0
+	writeBW := 800.0
 	lf := 2.0
-	arch := ArchSpec{PeakGFLOPS: &peak, CopyBandwidthGBPS: &bw, LaunchFloorUs: &lf}
+	arch := ArchSpec{
+		PeakGFLOPS:             &peak,
+		CopyBandwidthGBPS:      &bw,
+		PureReadBandwidthGBPS:  &readBW,
+		PureWriteBandwidthGBPS: &writeBW,
+		LaunchFloorUs:          &lf,
+	}
 
 	u64 := func(v uint64) *uint64 { return &v }
 	f64 := func(v float64) *float64 { return &v }
@@ -124,9 +132,21 @@ func TestPhysicsSpecMatchesRustAttentionRoofline(t *testing.T) {
 		if total != rep.MinHBMBytes {
 			t.Fatalf("case %d (%s): Go total bytes %d != Rust min_hbm_bytes %d (spec=%+v)", idx, tc.name, total, rep.MinHBMBytes, tc.spec)
 		}
+		if math.Abs(ps.Flops-rep.FLOPs) > 1e-6*math.Max(1.0, rep.FLOPs) {
+			t.Fatalf("case %d (%s): Go flops %.6f != Rust flops %.6f (spec=%+v)", idx, tc.name, ps.Flops, rep.FLOPs, tc.spec)
+		}
 		rb, wb := ps.ReadBytes, ps.WriteBytes
-		if _, err := c.RooflineDirectional(tc.spec.MeasuredUs, ps.Flops, ps.Bytes, &rb, &wb, peak, bw, bw, bw, lf); err != nil {
+		dir, err := c.RooflineDirectional(tc.spec.MeasuredUs, ps.Flops, ps.Bytes, &rb, &wb, peak, bw, readBW, writeBW, lf)
+		if err != nil {
 			t.Fatalf("case %d (%s): RooflineDirectional rejected Go physics spec: %v", idx, tc.name, err)
+		}
+		if math.Abs(dir.MemoryUs-rep.Roofline.MemoryUs) > 1e-6*math.Max(1.0, rep.Roofline.MemoryUs) {
+			t.Fatalf("case %d (%s): directional MemoryUs %.6f != AttentionRoofline MemoryUs %.6f (read=%.0f write=%.0f)",
+				idx, tc.name, dir.MemoryUs, rep.Roofline.MemoryUs, rb, wb)
+		}
+		if math.Abs(dir.ComputeUs-rep.Roofline.ComputeUs) > 1e-6*math.Max(1.0, rep.Roofline.ComputeUs) {
+			t.Fatalf("case %d (%s): directional ComputeUs %.6f != AttentionRoofline ComputeUs %.6f",
+				idx, tc.name, dir.ComputeUs, rep.Roofline.ComputeUs)
 		}
 	}
 }

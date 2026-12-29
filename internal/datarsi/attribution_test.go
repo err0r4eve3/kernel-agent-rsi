@@ -75,8 +75,13 @@ func TestSummaryImportCreditsEachStep(t *testing.T) {
 	// champ: the step is 50% in the loop, scaled by ln(1/0.3)/ln(1/0.2) from its re-test.
 	champ := 100 * (1 - math.Exp(-math.Log(2)*math.Log(0.3)/math.Log(0.2)))
 	for id, want := range map[string]float64{"a": 60, "b": 2.5, "slow": -25, "broken": 0, "champ": champ, "onstaged": 50} {
-		if math.Abs(got[id].SpeedupPct-want) > 0.01 {
-			t.Errorf("%s: want a step of %.2f%%, got %.2f%%", id, want, got[id].SpeedupPct)
+		tr, ok := got[id]
+		if !ok {
+			t.Errorf("%s: missing from imported trajectories", id)
+			continue
+		}
+		if math.Abs(tr.SpeedupPct-want) > 0.01 {
+			t.Errorf("%s: want a step of %.2f%%, got %.2f%%", id, want, tr.SpeedupPct)
 		}
 	}
 	if got["slow"].Verdict != "REGRESSION_VS_PARENT" {

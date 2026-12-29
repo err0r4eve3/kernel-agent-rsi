@@ -1093,15 +1093,14 @@ pub fn selftest_megakernel() -> bool {
         return false;
     }
 
-    // 3. Cost-grid deduplication: uniform scalar scaling (1.0 vs 2.0) yields identical queues -> 1 unique plan!
-    let mut global = BTreeMap::new();
-    global.insert(1, vec![1.0, 2.0]);
+    // 3. Cost-grid deduplication: uniform scalar scaling (1.0 vs 2.0 across both opcodes)
+    // yields identical queues -> 1 unique plan across initial RR + 4 grid trials.
     let spec = CostTableSpec {
         base: "unit".into(),
         global: {
             let mut m = BTreeMap::new();
-            m.insert(1, vec![1.0]);
-            m.insert(2, vec![1.0]);
+            m.insert(1, vec![1.0, 2.0]);
+            m.insert(2, vec![1.0, 2.0]);
             m
         },
         layers: BTreeMap::new(),
@@ -1110,8 +1109,26 @@ pub fn selftest_megakernel() -> bool {
         Ok(r) => r,
         Err(_) => return false,
     };
-    if grid_rep.total_trials != 2 || grid_rep.unique_plans != 1 || grid_rep.duplicates_skipped != 1
+    if grid_rep.total_trials != 5
+        || grid_rep.unique_plans != 1
+        || grid_rep.duplicates_skipped != 4
+        || grid_rep.best_queues != rr
     {
+        return false;
+    }
+    let has_unit_scale = grid_rep.candidates.iter().any(|c| {
+        c.is_duplicate
+            && c.duplicate_of_trial == Some(0)
+            && c.cost_table.global.get(&1) == Some(&1.0)
+            && c.cost_table.global.get(&2) == Some(&1.0)
+    });
+    let has_double_scale = grid_rep.candidates.iter().any(|c| {
+        c.is_duplicate
+            && c.duplicate_of_trial == Some(0)
+            && c.cost_table.global.get(&1) == Some(&2.0)
+            && c.cost_table.global.get(&2) == Some(&2.0)
+    });
+    if !has_unit_scale || !has_double_scale {
         return false;
     }
 

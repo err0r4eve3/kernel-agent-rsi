@@ -164,6 +164,16 @@ func TestDreamGateRatchetIncludesUntriedNotesAndEnforcersSync(t *testing.T) {
 	if len(rec.RatchetEvicted) < 2 {
 		t.Fatalf("expected untried notes extra1/extra2 to be merged and evicted under Capacity=1, got evicted=%v", rec.RatchetEvicted)
 	}
+	evictedSet := make(map[string]bool, len(rec.RatchetEvicted))
+	for _, id := range rec.RatchetEvicted {
+		evictedSet[id] = true
+	}
+	if !evictedSet["extra1"] || !evictedSet["extra2"] {
+		t.Fatalf("expected both extra1 and extra2 to be evicted, got evicted=%v", rec.RatchetEvicted)
+	}
+	if evictedSet["family-vec4"] {
+		t.Fatalf("primary note family-vec4 must not be evicted, got evicted=%v", rec.RatchetEvicted)
+	}
 
 	// 3. SyncDefaultEnforcers backfills missing default rules into an existing partial registry.
 	regPath := filepath.Join(t.TempDir(), "enforcers.json")

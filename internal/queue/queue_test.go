@@ -101,6 +101,9 @@ func TestQueueTickFailsStalePreparedAndPreservesCorruptFile(t *testing.T) {
 	if st.RunningCount != 0 || st.DoneCount != 1 {
 		t.Fatalf("expected stale PREPARED job marked FAILED, got %+v", st)
 	}
+	if len(st.Jobs) != 1 || st.Jobs[0].ID != "stale-1" || st.Jobs[0].State != StateFailed {
+		t.Fatalf("expected stale-1 state=%q, got %+v", StateFailed, st.Jobs)
+	}
 
 	// Corrupt queue.json must cause error rather than silent wipe.
 	badDir := t.TempDir()

@@ -109,15 +109,18 @@ func TestCampaignSubmitMicroCounterexampleCLIAndMCPReceipts(t *testing.T) {
 	base := f.write("sparse_op.c", kernelSource(100, ""))
 	task := memory.CanonicalTaskName(base)
 
-	// Seed a real operator contract in <root>/contracts/<task>.json checking unmasked_neg1 and mutated_input bugs.
-	probeSh := `#!/bin/sh
+	// Seed a real operator contract in <root>/contracts/<task>.json checking unmasked_neg1 (P2) and mutated_input (P5) independently.
+	maskProbeSh := `#!/bin/sh
+cand="$2"
+if grep -q "UNMASKED_NEG1_BUG" "$cand"; then
+  echo "scattered -1 index contributed non-zero weight (max_abs_err=3.75)" >&2
+  exit 1
+fi
+`
+	purityProbeSh := `#!/bin/sh
 cand="$2"
 if grep -q "MUTATED_INPUT_BUG" "$cand"; then
   echo "mutated input buffer x[0] in place" >&2
-  exit 1
-fi
-if grep -q "UNMASKED_NEG1_BUG" "$cand"; then
-  echo "scattered -1 index contributed non-zero weight (max_abs_err=3.75)" >&2
   exit 1
 fi
 `
@@ -130,7 +133,8 @@ fi
 			{ID: "P5", Category: "purity", Statement: "Candidate must not mutate input tensors in place."},
 		},
 		MicroCases: []harness.MicroCounterexampleSpec{
-			{Name: "scattered_nonprefix_neg1", PreconditionID: "P2", Summary: "Non-prefix -1 sparse index probe", ScriptBody: probeSh},
+			{Name: "scattered_nonprefix_neg1", PreconditionID: "P2", Summary: "Non-prefix -1 sparse index probe", ScriptBody: maskProbeSh},
+			{Name: "input_purity_mutation", PreconditionID: "P5", Summary: "In-place input tensor mutation probe", ScriptBody: purityProbeSh},
 		},
 	}
 	if _, err := harness.SaveOperatorContract(store.ContractPath(f.root, task), contract); err != nil {
@@ -139,14 +143,14 @@ fi
 
 	runFixtureCLI(t, f, "campaign", "start", "--root", f.root, "--campaign", "micro-e2e", "--baseline", base, "--adapter-spec", f.spec, "--config", f.cfg, "--max-submissions", "6")
 
-	// 1. CLI submit (purpose=quick) with scattered -1 mask bug -> caught at T1_MICRO with whitebox receipt.
+	// 1. CLI submit (purpose=quick) with scattered -1 mask bug -> caught at T1_MICRO with P2 whitebox receipt.
 	badMask := f.write("bad_mask.c", kernelSource(50, "/* UNMASKED_NEG1_BUG */ a += 0;"))
 	quickRaw := runFixtureCLI(t, f, "campaign", "submit", "--root", f.root, "--campaign", "micro-e2e", "--path", badMask, "--parent", "root", "--purpose", "quick", "--wait")
 	if !strings.Contains(quickRaw, "T1_MICRO") || !strings.Contains(quickRaw, "scattered_nonprefix_neg1") || !strings.Contains(quickRaw, "P2") {
 		t.Fatalf("expected CLI quick receipt to report T1_MICRO, scattered_nonprefix_neg1, and P2:\n%s", quickRaw)
 	}
 
-	// 2. Real stdio MCP subprocess submit (purpose=score) with input mutation bug -> caught at T1_MICRO with whitebox hint.
+	// 2. Real stdio MCP subprocess submit (purpose=score) with input mutation bug -> caught at T1_MICRO with P5 whitebox hint.
 	badMut := f.write("bad_mut.c", kernelSource(45, "/* MUTATED_INPUT_BUG */ a += 0;"))
 	mcpReqs := strings.Join([]string{
 		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}}`,
@@ -161,8 +165,8 @@ fi
 		t.Fatalf("mcp subprocess failed: %v\n%s", err, mcpOut.String())
 	}
 	mcpText := mcpOut.String()
-	if !strings.Contains(mcpText, "Whitebox Micro-Counterexample") || !strings.Contains(mcpText, "scattered_nonprefix_neg1") || !strings.Contains(mcpText, "P2") {
-		t.Fatalf("expected MCP score receipt & hint to contain Whitebox Micro-Counterexample diagnosis:\n%s", mcpText)
+	if !strings.Contains(mcpText, "Whitebox Micro-Counterexample") || !strings.Contains(mcpText, "input_purity_mutation") || !strings.Contains(mcpText, "P5") {
+		t.Fatalf("expected MCP score receipt & hint to contain Whitebox Micro-Counterexample diagnosis for input_purity_mutation / P5:\n%s", mcpText)
 	}
 
 	// 3. Valid faster candidate passes T1-micro and promotes to GAIN.

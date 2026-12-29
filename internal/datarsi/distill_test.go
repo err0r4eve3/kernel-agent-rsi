@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/rsi"
@@ -75,35 +76,51 @@ func TestDistillCampaignDeterministicAndLLMAntiFabrication(t *testing.T) {
 		t.Fatalf("expected technique-card lineage reconciled on compiler drift (hardware_limit stays), got %+v", rep2)
 	}
 
-	// 2. LLM mode: fabricated metric MUST be rejected by wiki-gate!
+	// 2. LLM mode: a fully valid candidate card with a fabricated metric MUST be rejected specifically by anti-fabrication!
 	fabDir := filepath.Join(t.TempDir(), "fab")
-	badCaller := func(_ context.Context, _, _ string, _ map[string]any) (string, error) {
+	sawGain := false
+	badCaller := func(_ context.Context, _, user string, _ map[string]any) (string, error) {
+		if !strings.Contains(user, "ep-g1") {
+			return `{"should_emit_card":false}`, nil
+		}
+		sawGain = true
 		b, _ := json.Marshal(DistillOutput{
-			ErrorOrGainIdentification: "claimed 9x gain",
-			RootCauseAnalysis:         "fake",
-			CorrectApproach:           "none",
+			ErrorOrGainIdentification: "claimed 9.99x gain on split_kv decode",
+			RootCauseAnalysis:         "Split-KV increases wave32 occupancy across gfx1100 CUs.",
+			CorrectApproach:           "Split KV across CTAs with LSE reduction.",
 			ShouldEmitCard:            true,
 			CandidateCard: &rsi.CandidateCard{
 				Source:           "kernel_wiki",
 				Type:             "technique-card",
 				Arch:             []string{"gfx1100"},
-				Mechanism:        "Fabricated speedup number that does not match extracted evidence packet.",
+				WaveMode:         "wave32",
+				WhenNarrow:       "small batch MLA decode on gfx1100",
+				WhenBroad:        "memory-bound attention decode with low CTA occupancy",
+				Boundary:         "Do not apply when batch size already saturates all 96 CUs.",
+				IndexSummary:     "Split KV across CTAs with LSE combine on gfx1100.",
+				Mechanism:        "Splitting KV across CTAs increases Wave32 occupancy across all 96 CUs on gfx1100.",
 				MeasuredEvidence: map[string]float64{"speedup_median": 9.99},
 			},
 		})
 		return string(b), nil
 	}
 	repFab, err := DistillCampaign(ctx, db, DistillConfig{
-		CampaignID:      "c1",
-		Hardware:        HardwareContext{Vendor: "amd", Arch: "gfx1100", WaveMode: "wave32", DSL: "triton"},
-		OutDir:          fabDir,
-		MaxTrajectories: 1,
+		CampaignID: "c1",
+		Hardware:   HardwareContext{Vendor: "amd", Arch: "gfx1100", WaveMode: "wave32", DSL: "triton", Compiler: "triton-3.5.1"},
+		Limits:     rsi.HardwareLimits{MaxLDSBytes: 65536, RequireBoundary: true},
+		OutDir:     fabDir,
 	}, badCaller)
 	if err != nil {
 		t.Fatal(err)
 	}
+	if !sawGain {
+		t.Fatalf("expected badCaller to receive positive trajectory ep-g1")
+	}
 	if repFab.Admitted != 0 || repFab.Rejected != 1 {
 		t.Fatalf("expected fabricated LLM card rejected, got %+v", repFab)
+	}
+	if reasons := strings.Join(repFab.RejectReasons, "; "); !strings.Contains(reasons, `fabricated metric "speedup_median"`) {
+		t.Fatalf("expected rejection reason to cite fabricated speedup_median, got %+v", repFab.RejectReasons)
 	}
 	if ents, _ := os.ReadDir(fabDir); len(ents) != 0 {
 		t.Fatalf("expected zero card files written on rejection, got %v", ents)

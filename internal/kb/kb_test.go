@@ -278,10 +278,18 @@ func TestLoadSkipsSymlinks(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	for _, c := range st.List() {
+	cards := st.List()
+	sawLocal := false
+	for _, c := range cards {
 		if c.ID == "ext" {
 			t.Fatalf("expected symlink card to be skipped, found %+v", c)
 		}
+		if c.ID == "local" {
+			sawLocal = true
+		}
+	}
+	if !sawLocal || len(cards) != 1 {
+		t.Fatalf("expected exactly 1 local card loaded, got %+v", cards)
 	}
 }
 

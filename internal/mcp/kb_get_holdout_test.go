@@ -38,6 +38,15 @@ func TestKBGetOptEpisodeEnforcesHoldoutAndArchIsolation(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := mem.AppendEpisode(memory.EpisodeInput{
+		ID:       "opt-wrong-arch-ep",
+		Family:   "tiling",
+		Verdict:  "GAIN",
+		Summary:  "foreign-arch lesson",
+		Metadata: map[string]string{memory.MetaArch: "sm_90", memory.MetaTask: "other_op"},
+	}); err != nil {
+		t.Fatal(err)
+	}
 	srv := &Server{
 		Memory: mem,
 		KBDir:  "../../kb",
@@ -52,6 +61,11 @@ func TestKBGetOptEpisodeEnforcesHoldoutAndArchIsolation(t *testing.T) {
 	blocked := srv.toolKBGet(blockedRaw)
 	if isErr, _ := blocked["isError"].(bool); !isErr {
 		t.Fatalf("expected kb_get(opt-holdout-ep) to be denied under holdout, got %+v", blocked)
+	}
+	wrongArchRaw, _ := json.Marshal(map[string]any{"id": "opt-wrong-arch-ep"})
+	wrongArch := srv.toolKBGet(wrongArchRaw)
+	if isErr, _ := wrongArch["isError"].(bool); !isErr {
+		t.Fatalf("expected kb_get(opt-wrong-arch-ep) to be denied under arch isolation, got %+v", wrongArch)
 	}
 	okRaw, _ := json.Marshal(map[string]any{"id": "opt-ok-ep"})
 	okRes := srv.toolKBGet(okRaw)

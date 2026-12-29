@@ -3,7 +3,6 @@ package search
 import (
 	"context"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -300,44 +299,79 @@ def run(x):
 	}
 	defer db.Close()
 	var unknownCnt, sm89Cnt int
-	_ = db.Raw().QueryRow(`SELECT COUNT(*) FROM playbook_bullets WHERE content LIKE '%unknown-arch%'`).Scan(&unknownCnt)
-	_ = db.Raw().QueryRow(`SELECT COUNT(*) FROM playbook_bullets WHERE content LIKE '%[sm_89]%'`).Scan(&sm89Cnt)
+	if err := db.Raw().QueryRow(`SELECT COUNT(*) FROM playbook_bullets WHERE content LIKE '%unknown-arch%'`).Scan(&unknownCnt); err != nil {
+		t.Fatalf("query unknown-arch bullets: %v", err)
+	}
+	if err := db.Raw().QueryRow(`SELECT COUNT(*) FROM playbook_bullets WHERE content LIKE '%[sm_89]%'`).Scan(&sm89Cnt); err != nil {
+		t.Fatalf("query sm_89 bullets: %v", err)
+	}
 	if unknownCnt != 0 || sm89Cnt == 0 {
 		t.Fatalf("expected >0 [sm_89] bullets and 0 unknown-arch bullets, got sm_89=%d unknown=%d", sm89Cnt, unknownCnt)
 	}
+	var unknownPairs, sm89Pairs int
+	if err := db.Raw().QueryRow(`SELECT COUNT(*) FROM slow_fast_pairs WHERE arch_tag = 'unknown-arch' OR arch_tag = ''`).Scan(&unknownPairs); err != nil {
+		t.Fatalf("query unknown-arch slow_fast_pairs: %v", err)
+	}
+	if err := db.Raw().QueryRow(`SELECT COUNT(*) FROM slow_fast_pairs WHERE arch_tag = 'sm_89'`).Scan(&sm89Pairs); err != nil {
+		t.Fatalf("query sm_89 slow_fast_pairs: %v", err)
+	}
+	if unknownPairs != 0 || sm89Pairs == 0 {
+		t.Fatalf("expected >0 sm_89 slow_fast_pairs and 0 unknown-arch pairs, got sm_89=%d unknown=%d", sm89Pairs, unknownPairs)
+	}
 
-	// 5. Verify MigrateUnknownArch on a copied sealed L4 baseline DB (if present in scratch/).
-	sealedDB := filepath.Clean("../../scratch/2026-12-23-colab-l4-baseline/campaigns/mla_decode_attention/campaigns.db")
-	if st, err := os.Stat(sealedDB); err == nil && st.Size() > 0 {
-		copiedDB := filepath.Join(dir, "copied_mla_l4.db")
-		inF, err := os.Open(sealedDB)
-		if err != nil {
-			t.Fatal(err)
-		}
-		outF, err := os.Create(copiedDB)
-		if err != nil {
-			inF.Close()
-			t.Fatal(err)
-		}
-		if _, err := io.Copy(outF, inF); err != nil {
-			inF.Close()
-			outF.Close()
-			t.Fatal(err)
-		}
-		inF.Close()
-		outF.Close()
-
-		mdb, err := store.Open(copiedDB)
+	// 5a. Deterministic self-contained MigrateUnknownArch test (always runs, no scratch/ dependency).
+	t.Run("deterministic_migrate_unknown_arch", func(t *testing.T) {
+		mdb, err := store.Open(filepath.Join(t.TempDir(), "migrate_unknown.db"))
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer mdb.Close()
+		if err := mdb.CreateCampaign(ctx, store.Campaign{ID: "legacy-c", State: "active"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := mdb.ApplyPlaybookDeltas(ctx, []store.PlaybookDelta{{
+			Action:  "add",
+			Scope:   "global",
+			Section: "lesson",
+			Content: "[unknown-arch] use tile 64 for small decode",
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		if pr, err := mdb.PromoteGain(ctx, store.GainPromotion{
+			CampaignID: "legacy-c",
+			EvidenceID: "legacy-e1",
+			Strategy:   "tiling",
+			PairOnly:   true,
+			Pair: store.SlowFastPair{
+				BottleneckTag:     "tiling",
+				ArchTag:           "",
+				BeforeSlice:       "BLOCK=32",
+				AfterSlice:        "BLOCK=64",
+				Verified:          true,
+				MonotoneAllShapes: true,
+			},
+		}); err != nil || !pr.Promoted {
+			t.Fatalf("PromoteGain legacy pair: pr=%+v err=%v", pr, err)
+		}
+		if _, err := mdb.Raw().ExecContext(ctx, `UPDATE slow_fast_pairs SET arch_tag = 'unknown-arch' WHERE campaign_id = 'legacy-c'`); err != nil {
+			t.Fatal(err)
+		}
 		mrep, err := mdb.MigrateUnknownArch(ctx, "sm_89")
 		if err != nil {
 			t.Fatalf("MigrateUnknownArch failed: %v", err)
 		}
 		if mrep.PlaybookUpdated == 0 || mrep.RemainingUnknownArch != 0 {
-			t.Fatalf("expected migrated L4 bullets with 0 remaining unknown-arch, got %+v", mrep)
+			t.Fatalf("expected migrated bullets with 0 remaining unknown-arch, got %+v", mrep)
 		}
-	}
+		var remPairs, migPairs int
+		if err := mdb.Raw().QueryRow(`SELECT COUNT(*) FROM slow_fast_pairs WHERE arch_tag = 'unknown-arch'`).Scan(&remPairs); err != nil {
+			t.Fatal(err)
+		}
+		if err := mdb.Raw().QueryRow(`SELECT COUNT(*) FROM slow_fast_pairs WHERE arch_tag = 'sm_89'`).Scan(&migPairs); err != nil {
+			t.Fatal(err)
+		}
+		if remPairs != 0 || migPairs == 0 {
+			t.Fatalf("expected slow_fast_pairs migrated to sm_89 (0 unknown-arch), got sm_89=%d unknown=%d", migPairs, remPairs)
+		}
+	})
 }

@@ -180,17 +180,45 @@ else:
                         os.environ["C600_BUILD_CMD"] = old_build
 
                 # --check-graph-capture rejects sync_violation / mutated_replay_verified=False and accepts clean Graph8.
-                sync_bad_py = td_path / "sync_bad_bench.py"
-                sync_bad_py.write_text(
+                from contextlib import redirect_stderr
+
+                gc_mock_py = td_path / "gc_mock_bench.py"
+                gc_mock_py.write_text(
                     "import json, os, sys\nfrom pathlib import Path\n"
                     "args = sys.argv[1:]\n"
+                    "mode = args[0]\n"
                     "out = Path(args[args.index('--output') + 1])\n"
-                    "assert os.environ.get('KARSI_CHECK_GRAPH_CAPTURE') == '1'\n"
-                    "out.write_text(json.dumps({'passed': True, 'rows': [{'case': 'qb-T768', 'passed': True, 'graph': {'soft_fp8': {'replays': 8, 'bitwise_equal': True, 'sync_violation': True}}}]}))\n",
+                    "if os.environ.get('KARSI_CHECK_GRAPH_CAPTURE') != '1':\n"
+                    "    sys.stderr.write('MOCK_ENV_MISSING_GRAPH_CAPTURE\\n')\n"
+                    "    sys.exit(9)\n"
+                    "graph = {'replays': 8, 'bitwise_equal': True}\n"
+                    "if mode == 'sync_violation':\n"
+                    "    graph['sync_violation'] = True\n"
+                    "elif mode == 'mutated_replay_false':\n"
+                    "    graph['mutated_replay_verified'] = False\n"
+                    "elif mode == 'clean':\n"
+                    "    graph.update({'sync_violation': False, 'zero_host_sync': True, 'mutated_replay_verified': True})\n"
+                    "out.write_text(json.dumps({'passed': True, 'rows': [{'case': 'qb-T768', 'passed': True, 'graph': {'soft_fp8': graph}}]}))\n",
                     encoding="utf-8",
                 )
-                os.environ["C600_BENCH_CMD"] = f"{sys.executable} {sync_bad_py}"
-                self.assertNotEqual(adp.main(["check-multi", "--artifact", str(artifact), "--cases", "4", "--check-graph-capture"]), 0)
+                for mode, want_substr in (
+                    ("sync_violation", "host sync violation"),
+                    ("mutated_replay_false", "mutated-input copy_ replay failed"),
+                ):
+                    os.environ["C600_BENCH_CMD"] = f"{sys.executable} {gc_mock_py} {mode}"
+                    err_buf = io.StringIO()
+                    with redirect_stderr(err_buf):
+                        rc_gc = adp.main(["check-multi", "--artifact", str(artifact), "--cases", "4", "--check-graph-capture"])
+                    self.assertEqual(rc_gc, 1, f"mode={mode} stderr={err_buf.getvalue()!r}")
+                    self.assertNotIn("MOCK_ENV_MISSING_GRAPH_CAPTURE", err_buf.getvalue())
+                    self.assertIn("graph_capture:", err_buf.getvalue())
+                    self.assertIn(want_substr, err_buf.getvalue())
+
+                os.environ["C600_BENCH_CMD"] = f"{sys.executable} {gc_mock_py} clean"
+                err_clean = io.StringIO()
+                with redirect_stderr(err_clean):
+                    rc_clean = adp.main(["check-multi", "--artifact", str(artifact), "--cases", "4", "--check-graph-capture"])
+                self.assertEqual(rc_clean, 0, f"clean Graph8 rejected: {err_clean.getvalue()!r}")
 
                 # Item #18: slicing 12->10 keeps pre_call_flushes consistent with flush proof.
                 slice_py = td_path / "slice_bench.py"

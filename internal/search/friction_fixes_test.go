@@ -15,6 +15,7 @@ func TestRejectAblationDraftAllowsUnlaunchedTritonKernel(t *testing.T) {
 	if err != nil {
 		t.Skipf("karsi-verify binary not available: %v", err)
 	}
+	defer v.Close()
 	// Exact W6L-muse ablation pattern: stage-2 combine kernel defined, launch stubbed out.
 	src := `import torch
 import triton

@@ -106,25 +106,32 @@ func TestProfileGateUsesPhysicalRooflineOverRelativeWeightedSOL(t *testing.T) {
 }
 
 func TestResidentWorkerPGIDWiredIntoGPUProbe(t *testing.T) {
-	rw := &adapter.ResidentWorker{}
+	rw := &adapter.ResidentWorker{Cmd: []string{"/bin/sh", "-c", "sleep 20"}}
+	defer rw.Close()
 	if got := rw.PGID(); got != 0 {
 		t.Fatalf("expected idle ResidentWorker.PGID()=0, got %d", got)
 	}
-	pgid := 0
-	gp, err := probe.NewGPUProbe(probe.GPUConfig{
-		ID:            "gpu-0",
-		Backend:       "nvidia-smi",
-		DeviceIndex:   0,
-		ExcludePGIDFn: func() int { return pgid },
-	})
-	if err != nil {
-		t.Fatal(err)
+	// Verify real optimizeRun.initProbes() wires T1Resident.PGID into the registered GPUProbe.
+	r := &optimizeRun{
+		cfg: OptimizeConfig{
+			Monitor:    "nvidia-smi",
+			T1Resident: rw,
+		},
+		defaultDev: 0,
 	}
-	if gp.Config.ExcludePGIDFn() != 0 {
-		t.Fatalf("expected dynamic pgid=0 before start")
+	r.initProbes()
+	p, ok := r.probeReg.Get("gpu-0")
+	if !ok {
+		t.Fatalf("expected initProbes() to register gpu-0 probe, got %v", r.probeReg.List())
 	}
-	pgid = 4242
-	if gp.Config.ExcludePGIDFn() != 4242 {
-		t.Fatalf("expected dynamic pgid=4242 after start, got %d", gp.Config.ExcludePGIDFn())
+	gp, ok := p.(*probe.GPUProbe)
+	if !ok {
+		t.Fatalf("expected *probe.GPUProbe, got %T", p)
+	}
+	if gp.Config.ExcludePGIDFn == nil {
+		t.Fatal("expected initProbes() to wire ExcludePGIDFn from T1Resident.PGID, got nil")
+	}
+	if got := gp.Config.ExcludePGIDFn(); got != 0 {
+		t.Fatalf("expected wired ExcludePGIDFn()=0 before worker start, got %d", got)
 	}
 }

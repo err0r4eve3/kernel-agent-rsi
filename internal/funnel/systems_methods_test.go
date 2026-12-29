@@ -46,6 +46,7 @@ one() {
     if [ "$1" = 2 ]; then
       case %[2]q in
         wobble) if [ $(((n + 2) / 2 %% 2)) = 0 ]; then us=$((100 - %[3]d)); else us=$((100 + %[3]d)); fi ;;
+        noisy) if [ $(((n - 1) %% 9)) -lt 5 ]; then us=$((100 - %[3]d)); else us=$((100 + %[3]d)); fi ;;
         slow) us=110 ;;
         wrong) us=80; [ "$n" -gt 2 ] && ok=false ;;
       esac
@@ -282,13 +283,36 @@ func TestIdenticalBinaryReusesT2(t *testing.T) {
 
 func TestNoisyResultIsNotReused(t *testing.T) {
 	t.Parallel()
-	cfg, _ := scriptedScreen(t, newVerifier(t), true, "wrong", 0)
-	cfg.ResultCacheFile = filepath.Join(filepath.Dir(cfg.CacheFile), "t2.json")
-	for range 2 {
-		if rep, err := RunScreen(cfg); err != nil || rep.ReusedFrom != "" {
-			t.Fatalf("err=%v reused=%q", err, rep.ReusedFrom)
+	// Verify true NOISY verdict (HasNoisy=true, HasBad=false) is not cached/reused.
+	t.Run("noisy_drift", func(t *testing.T) {
+		t.Parallel()
+		cfg, _ := scriptedScreen(t, newVerifier(t), true, "noisy", 40)
+		cfg.PairedProcs = 8
+		cfg.ResultCacheFile = filepath.Join(filepath.Dir(cfg.CacheFile), "t2-noisy.json")
+		for i := range 2 {
+			rep, err := RunScreen(cfg)
+			if err != nil {
+				t.Fatalf("run %d: err=%v", i, err)
+			}
+			if rep.StageReached != "T2" || rep.Passed || rep.ReusedFrom != "" {
+				t.Fatalf("run %d: expected uncached non-passing T2 NOISY, got stage=%q passed=%v reused=%q", i, rep.StageReached, rep.Passed, rep.ReusedFrom)
+			}
+			if rep.Aggregate == nil || !rep.Aggregate.HasNoisy || rep.Aggregate.HasBad {
+				t.Fatalf("run %d: expected HasNoisy=true and HasBad=false (so HasNoisy branch is isolated), got agg=%+v verdicts=%+v", i, rep.Aggregate, rep.Verdicts)
+			}
 		}
-	}
+	})
+	// Preserve check that INCORRECT (HasBad=true) is also never reused.
+	t.Run("incorrect_wrong", func(t *testing.T) {
+		t.Parallel()
+		cfg, _ := scriptedScreen(t, newVerifier(t), true, "wrong", 0)
+		cfg.ResultCacheFile = filepath.Join(filepath.Dir(cfg.CacheFile), "t2-wrong.json")
+		for i := range 2 {
+			if rep, err := RunScreen(cfg); err != nil || rep.ReusedFrom != "" {
+				t.Fatalf("run %d: err=%v reused=%q", i, err, rep.ReusedFrom)
+			}
+		}
+	})
 }
 
 // TestGuardrailErrorRates simulates 6 cases with a shared drift per process and noise per case.

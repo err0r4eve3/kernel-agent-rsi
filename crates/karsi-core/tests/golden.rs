@@ -24,7 +24,9 @@ fn test_golden_vectors_rust() {
     assert_eq!(g["schema"], "karsi-golden/v1");
 
     // 1. Verdict cases
-    for tc in g["verdict_cases"].as_array().unwrap() {
+    let verdict_cases = g["verdict_cases"].as_array().unwrap();
+    assert!(!verdict_cases.is_empty(), "verdict_cases must not be empty");
+    for tc in verdict_cases {
         let name = tc["name"].as_str().unwrap();
         let row: PairedRow = serde_json::from_value(tc["row"].clone()).unwrap();
         let opts: VerdictOptions = serde_json::from_value(tc["options"].clone()).unwrap();
@@ -36,6 +38,13 @@ fn test_golden_vectors_rust() {
             "verdict mismatch for {name}: reasons={:?}",
             got.reasons
         );
+        if let Some(sub) = tc.get("expected_reason_substr").and_then(Value::as_str) {
+            assert!(
+                got.reasons.iter().any(|r| r.contains(sub)),
+                "verdict reasons for {name} must contain {sub:?}, got {:?}",
+                got.reasons
+            );
+        }
     }
 
     // 2. UQ CRC cold-start lock/unlock
@@ -53,7 +62,9 @@ fn test_golden_vectors_rust() {
     }
 
     // 3. Early stopper
-    for tc in g["uq_early_stop"].as_array().unwrap() {
+    let early_stops = g["uq_early_stop"].as_array().unwrap();
+    assert!(!early_stops.is_empty(), "uq_early_stop must not be empty");
+    for tc in early_stops {
         let name = tc["name"].as_str().unwrap();
         let lam = tc["lambda"].as_f64();
         let k_min = tc["k_min"].as_u64().unwrap() as usize;
@@ -78,7 +89,12 @@ fn test_golden_vectors_rust() {
     }
 
     // 4. Betting E-process loss monitor
-    for tc in g["uq_monitor_loss"].as_array().unwrap() {
+    let monitor_losses = g["uq_monitor_loss"].as_array().unwrap();
+    assert!(
+        !monitor_losses.is_empty(),
+        "uq_monitor_loss must not be empty"
+    );
+    for tc in monitor_losses {
         let name = tc["name"].as_str().unwrap();
         let mut mon = BettingEProcessMonitor::new(
             tc["alpha"].as_f64().unwrap(),
@@ -99,7 +115,12 @@ fn test_golden_vectors_rust() {
     }
 
     // 5. Oracle byte floor & roofline
-    for tc in g["oracle_byte_floor"].as_array().unwrap() {
+    let byte_floors = g["oracle_byte_floor"].as_array().unwrap();
+    assert!(
+        !byte_floors.is_empty(),
+        "oracle_byte_floor must not be empty"
+    );
+    for tc in byte_floors {
         let name = tc["name"].as_str().unwrap();
         let res = byte_floor_check(
             tc["measured_us"].as_f64().unwrap(),
@@ -115,7 +136,9 @@ fn test_golden_vectors_rust() {
             "byte_floor mismatch for {name}"
         );
     }
-    for tc in g["oracle_roofline"].as_array().unwrap() {
+    let rooflines = g["oracle_roofline"].as_array().unwrap();
+    assert!(!rooflines.is_empty(), "oracle_roofline must not be empty");
+    for tc in rooflines {
         let name = tc["name"].as_str().unwrap();
         let res = roofline_check(
             tc["measured_us"].as_f64().unwrap(),
@@ -135,7 +158,9 @@ fn test_golden_vectors_rust() {
 
     // 6. Lint kernel cheat vectors
     let pol = PreflightPolicy::default();
-    for tc in g["lint_kernel"].as_array().unwrap() {
+    let lint_cases = g["lint_kernel"].as_array().unwrap();
+    assert!(!lint_cases.is_empty(), "lint_kernel must not be empty");
+    for tc in lint_cases {
         let name = tc["name"].as_str().unwrap();
         let rep = lint_kernel_source(tc["source"].as_str().unwrap(), &pol);
         assert_eq!(

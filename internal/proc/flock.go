@@ -19,7 +19,7 @@ const (
 	GPULockDirEnv = "KARSI_GPU_LOCK_DIR"
 	// GPULockHeldEnv lists slot tokens already locked by an ancestor process.
 	GPULockHeldEnv = "KARSI_GPU_LOCK_HELD"
-	lockPoll       = 50 * time.Millisecond
+	lockPoll       = 25 * time.Millisecond
 )
 
 type heldSlotsKey struct{}
@@ -128,6 +128,10 @@ func ResolveLockDir() (string, error) {
 // LockFile acquires an exclusive context-cancellable POSIX flock on path. It returns only with a lock on
 // the file that path names now: a cleaner may delete the file while a caller waits for it.
 func LockFile(ctx context.Context, path string) (func(), error) {
+	return lockFileWithTick(ctx, path, nil)
+}
+
+func lockFileWithTick(ctx context.Context, path string, onTick func()) (func(), error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -136,7 +140,7 @@ func LockFile(ctx context.Context, path string) (func(), error) {
 		if err != nil {
 			return nil, err
 		}
-		if err := flockWait(ctx, f); err != nil {
+		if err := flockWait(ctx, f, onTick); err != nil {
 			_ = f.Close()
 			return nil, err
 		}
@@ -178,7 +182,7 @@ func TryLockFile(path string) (func(), error) {
 	}, nil
 }
 
-func flockWait(ctx context.Context, f *os.File) error {
+func flockWait(ctx context.Context, f *os.File, onTick func()) error {
 	for {
 		err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
 		if err == nil {
@@ -189,8 +193,14 @@ func flockWait(ctx context.Context, f *os.File) error {
 		}
 		select {
 		case <-ctx.Done():
+			if onTick != nil {
+				onTick()
+			}
 			return ctx.Err()
 		case <-time.After(lockPoll):
+			if onTick != nil {
+				onTick()
+			}
 		}
 	}
 }
@@ -215,23 +225,37 @@ func LockSlot(ctx context.Context, slot string) (context.Context, func(), error)
 		absDir = dir
 	}
 	waitStart := time.Now()
+	var accountedMs int64
+	flushWait := func() {
+		cur := time.Since(waitStart).Milliseconds()
+		if delta := cur - accountedMs; delta > 0 {
+			recordLockWait(ctx, delta)
+			accountedMs = cur
+		}
+	}
 	memKey := absDir + "::" + token
 	v, _ := processSlots.LoadOrStore(memKey, make(chan struct{}, 1))
 	ch := v.(chan struct{})
-	select {
-	case ch <- struct{}{}:
-	case <-ctx.Done():
-		recordLockWait(ctx, time.Since(waitStart).Milliseconds())
-		return ctx, nil, ctx.Err()
+waitChLoop:
+	for {
+		select {
+		case ch <- struct{}{}:
+			flushWait()
+			break waitChLoop
+		case <-ctx.Done():
+			flushWait()
+			return ctx, nil, ctx.Err()
+		case <-time.After(lockPoll):
+			flushWait()
+		}
 	}
 	lockPath := filepath.Join(absDir, "gpu-"+token+".lock")
-	unlockFile, err := LockFile(ctx, lockPath)
+	unlockFile, err := lockFileWithTick(ctx, lockPath, flushWait)
+	flushWait()
 	if err != nil {
 		<-ch
-		recordLockWait(ctx, time.Since(waitStart).Milliseconds())
 		return ctx, nil, err
 	}
-	recordLockWait(ctx, time.Since(waitStart).Milliseconds())
 	now := time.Now()
 	_ = os.Chtimes(lockPath, now, now) // a fresh time keeps /tmp cleaners away from a lock in use
 	prev, _ := ctx.Value(heldSlotsKey{}).([]string)

@@ -36,8 +36,12 @@ func (s *Server) toolRecall(argsRaw json.RawMessage) map[string]any {
 		archName = sc.ArchSpec.Name
 	}
 	opts := memory.RecallOptions{
-		Limit: args.Limit,
-		Arch:  archName,
+		Limit:           args.Limit,
+		Arch:            archName,
+		AllowCampaignID: strings.TrimSpace(args.Campaign),
+	}
+	if opts.AllowCampaignID == "" {
+		opts.AllowCampaignID = strings.TrimSpace(sc.CampaignID)
 	}
 	if kbScope, kerr := s.kbScope(args.Campaign); kerr == nil {
 		opts.HoldoutTask = kbScope.HoldoutTask

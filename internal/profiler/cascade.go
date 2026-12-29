@@ -448,12 +448,16 @@ func diagnoseLoweredIRDir(verifier *verify.Client, cacheDir string) string {
 		}
 		return found[i].path < found[j].path
 	})
-	var parts []string
-	seenFormat := make(map[string]bool)
+	type diagEntry struct {
+		base   string
+		stem   string
+		prio   int
+		spills int
+		ops    int
+		line   string
+	}
+	bestByStem := make(map[string]diagEntry)
 	for _, f := range found {
-		if len(parts) >= 2 {
-			break
-		}
 		raw, rerr := os.ReadFile(f.path)
 		if rerr != nil {
 			continue
@@ -462,18 +466,78 @@ func diagnoseLoweredIRDir(verifier *verify.Client, cacheDir string) string {
 		if derr != nil || strings.TrimSpace(rep.Summary) == "" || (rep.TotalOps == 0 && rep.SpillOpCount == 0) {
 			continue
 		}
-		key := rep.Summary
-		if seenFormat[key] {
-			continue
-		}
-		seenFormat[key] = true
-		line := fmt.Sprintf("static_ir[%s]: %s", filepath.Base(f.path), strings.TrimSpace(rep.Summary))
+		base := filepath.Base(f.path)
+		stem := irKernelStem(base)
+		line := fmt.Sprintf("static_ir[%s]: %s", base, strings.TrimSpace(rep.Summary))
 		if len(rep.Hints) > 0 {
 			line += " | hints: " + strings.Join(rep.Hints[:min(2, len(rep.Hints))], "; ")
 		}
-		parts = append(parts, line)
+		cand := diagEntry{
+			base:   base,
+			stem:   stem,
+			prio:   f.prio,
+			spills: rep.SpillOpCount,
+			ops:    rep.TotalOps,
+			line:   line,
+		}
+		prev, exists := bestByStem[stem]
+		if !exists ||
+			(cand.spills > 0) != (prev.spills > 0) && cand.spills > 0 ||
+			cand.spills > prev.spills ||
+			(cand.spills == prev.spills && cand.prio < prev.prio) ||
+			(cand.spills == prev.spills && cand.prio == prev.prio && cand.ops > prev.ops) {
+			bestByStem[stem] = cand
+		}
+	}
+	if len(bestByStem) == 0 {
+		return ""
+	}
+	entries := make([]diagEntry, 0, len(bestByStem))
+	for _, e := range bestByStem {
+		entries = append(entries, e)
+	}
+	sort.SliceStable(entries, func(i, j int) bool {
+		si, sj := entries[i].spills > 0, entries[j].spills > 0
+		if si != sj {
+			return si
+		}
+		if entries[i].spills != entries[j].spills {
+			return entries[i].spills > entries[j].spills
+		}
+		if entries[i].prio != entries[j].prio {
+			return entries[i].prio < entries[j].prio
+		}
+		if entries[i].ops != entries[j].ops {
+			return entries[i].ops > entries[j].ops
+		}
+		return entries[i].base < entries[j].base
+	})
+	var parts []string
+	seenSummary := make(map[string]bool)
+	for _, e := range entries {
+		if len(parts) >= 2 && e.spills == 0 {
+			break
+		}
+		if len(parts) >= 4 {
+			break
+		}
+		if seenSummary[e.line] {
+			continue
+		}
+		seenSummary[e.line] = true
+		parts = append(parts, e.line)
 	}
 	return strings.Join(parts, "\n")
+}
+
+func irKernelStem(base string) string {
+	low := strings.ToLower(base)
+	for _, suf := range []string{".dlink-asm", ".maca.s", ".amdgcn", ".ptx", ".ttgir", ".ir"} {
+		if strings.HasSuffix(low, suf) {
+			return strings.TrimSpace(base[:len(base)-len(suf)])
+		}
+	}
+	return base
 }
 
 func classifyIRPath(path string) (hint string, prio int, ok bool) {

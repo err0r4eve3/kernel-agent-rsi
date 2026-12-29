@@ -261,6 +261,10 @@ func registerSubmissionWorkspace(campaignDir, subID, candPath string) {
 	if campaignDir == "" || subID == "" || ws == "" {
 		return
 	}
+	campNorm := normalizeWorkspaceKey(filepath.Join(campaignDir, "_"))
+	if campNorm != "" && (ws == campNorm || strings.HasPrefix(ws, campNorm+string(filepath.Separator))) {
+		return
+	}
 	unlock := lockTeamInbox(campaignDir)
 	defer unlock()
 	st := loadTeamInboxLocked(campaignDir)
@@ -293,15 +297,33 @@ func recordAndCollectTeamDelta(campaignDir, workerID, candPath string, sub store
 		return
 	}
 	ws := normalizeWorkspaceKey(candPath)
+	campNorm := normalizeWorkspaceKey(filepath.Join(campaignDir, "_"))
 	unlock := lockTeamInbox(campaignDir)
 	defer unlock()
 
 	st := loadTeamInboxLocked(campaignDir)
+	isInternalCampPath := ws != "" && campNorm != "" && (ws == campNorm || strings.HasPrefix(ws, campNorm+string(filepath.Separator)))
+	if isInternalCampPath {
+		// Internal auto_promote (<campaignDir>/sources/*) and sweep (<campaignDir>/sweeps/*) paths
+		// belong to the originating parent's workspace rather than a synthetic peer workspace.
+		ws = ""
+		if sub.ParentID != "" && sub.ParentID != "root" {
+			ws = st.SubWorkspace[sub.ParentID]
+		}
+		if ws == "" && len(st.Cursors) == 1 {
+			for k := range st.Cursors {
+				ws = k
+			}
+		}
+	}
 	if ws == "" && sub.ID != "" {
 		ws = st.SubWorkspace[sub.ID]
 	}
 	if ws == "" {
 		return
+	}
+	if sub.ID != "" && st.SubWorkspace[sub.ID] != ws {
+		st.SubWorkspace[sub.ID] = ws
 	}
 	dirty := false
 	now := time.Now().UTC().Format(time.RFC3339)

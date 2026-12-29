@@ -146,6 +146,15 @@ func tokenizeCode(src string) []string {
 	return toks
 }
 
+func isTunerMetaFamily(f string) bool {
+	switch strings.ToLower(strings.TrimSpace(f)) {
+	case "knob_sweep", "autotune", "bucket_router_synthesis", "probe":
+		return true
+	default:
+		return false
+	}
+}
+
 func readSourceForPivot(c *Candidate) string {
 	if c == nil || c.SourcePath == "" {
 		return ""
@@ -194,6 +203,12 @@ func selectHeterogeneousArchivePivot(arch *Archive, cases []int, trailingBarren,
 		dissim := 0.0
 		if bestSrc != "" && candSrc != "" {
 			dissim = token5GramDissimilarity(bestSrc, candSrc)
+		}
+		if len(winCases) == 0 && isTunerMetaFamily(best.Family) && best.ParentID == cand.ID && cand.ID != "root" {
+			continue
+		}
+		if len(winCases) == 0 && dissim < 0.25 && (isTunerMetaFamily(best.Family) || isTunerMetaFamily(cand.Family) || best.ParentID == cand.ID) {
+			famDiff = false
 		}
 		if len(winCases) == 0 && !famDiff && dissim < 0.25 && cand.ID != "root" {
 			continue

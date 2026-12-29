@@ -1,6 +1,7 @@
 package profiler
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -94,5 +95,44 @@ exit 1
 	}
 	if !strings.Contains(res.Summary, "degraded_from: ncu(hardware_pmu):") {
 		t.Fatalf("expected explicit PMU fallback provenance in summary, got:\n%s", res.Summary)
+	}
+}
+
+func TestDiagnoseLoweredIRPrioritizesSpillingSubkernelOverLargerSpecializations(t *testing.T) {
+	vc, err := verify.NewClient("")
+	if err != nil {
+		t.Skipf("verifier unavailable: %v", err)
+	}
+	defer vc.Close()
+
+	cacheDir := t.TempDir()
+	for idx, extra := range []string{"v_add_f32 v0, v1, v2", "v_add_f32 v0, v1, v2\n\tv_mul_f32 v3, v0, v1"} {
+		subDir := filepath.Join(cacheDir, fmt.Sprintf("spec_%d", idx))
+		if err := os.MkdirAll(subDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		largeClean := ".text\n" + strings.Repeat("\tv_fma_f32 v0, v1, v2, v3\n\tds_read_b128 v[4:7], v8\n", 40) + "\t" + extra + "\n\ts_endpgm\n"
+		if err := os.WriteFile(filepath.Join(subDir, "_chunk_delta_out_kernel.amdgcn"), []byte(largeClean), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	spillDir := filepath.Join(cacheDir, "spec_spill")
+	if err := os.MkdirAll(spillDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	smallSpill := ".text\n\tbuffer_store_dword v10, off, s[0:3], s32 offset:16 ; 4-byte Folded Spill\n\tbuffer_load_dword v10, off, s[0:3], s32 offset:16 ; 4-byte Folded Reload\n\tv_fma_f32 v0, v1, v2, v3\n\ts_endpgm\n"
+	if err := os.WriteFile(filepath.Join(spillDir, "_chunk_delta_attn_kernel.amdgcn"), []byte(smallSpill), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	got := diagnoseLoweredIRDir(vc, cacheDir)
+	if !strings.Contains(got, "static_ir[_chunk_delta_attn_kernel.amdgcn]:") {
+		t.Fatalf("expected spilling sub-kernel surfaced in static_ir summary, got:\n%s", got)
+	}
+	if strings.Index(got, "_chunk_delta_attn_kernel.amdgcn") > strings.Index(got, "_chunk_delta_out_kernel.amdgcn") {
+		t.Fatalf("expected spilling sub-kernel ranked first ahead of larger clean kernel, got:\n%s", got)
+	}
+	if strings.Count(got, "static_ir[_chunk_delta_out_kernel.amdgcn]:") != 1 {
+		t.Fatalf("expected duplicate shape specializations of _chunk_delta_out_kernel deduplicated to 1 line, got:\n%s", got)
 	}
 }

@@ -24,19 +24,25 @@ func TestWithLockWaitTrackerMeasuresContention(t *testing.T) {
 		t.Fatalf("expected 0 wait on re-entrant LockSlot, got %d ms", reentWait.Load())
 	}
 
-	// Release holder after 180ms and assert both parent and child trackers record the wait.
+	// Release holder after 220ms and assert live mid-wait increments occur BEFORE unlock (so Ledger
+	// net-wall watchdogs never false-void an evaluation still queued on LockSlot).
+	var outer, inner, midSample atomic.Int64
 	go func() {
-		time.Sleep(180 * time.Millisecond)
+		time.Sleep(110 * time.Millisecond)
+		midSample.Store(outer.Load())
+		time.Sleep(110 * time.Millisecond)
 		unlockHolder()
 	}()
-	var outer, inner atomic.Int64
 	waitCtx := WithLockWaitTracker(WithLockWaitTracker(context.Background(), &outer), &inner)
 	_, unlockWaiter, err := LockSlot(waitCtx, "gpu-7")
 	if err != nil {
 		t.Fatal(err)
 	}
 	unlockWaiter()
-	if outer.Load() < 100 || inner.Load() < 100 || outer.Load() != inner.Load() {
-		t.Fatalf("expected chained trackers >= 100ms and equal, got outer=%d inner=%d", outer.Load(), inner.Load())
+	if midSample.Load() <= 0 {
+		t.Fatalf("expected live mid-wait tracker > 0ms while LockSlot still blocked, got %d ms", midSample.Load())
+	}
+	if outer.Load() < 150 || inner.Load() < 150 || outer.Load() != inner.Load() {
+		t.Fatalf("expected chained trackers >= 150ms and equal, got outer=%d inner=%d", outer.Load(), inner.Load())
 	}
 }

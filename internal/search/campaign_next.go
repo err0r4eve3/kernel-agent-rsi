@@ -279,9 +279,10 @@ func (s *CampaignService) Next(ctx context.Context, a tools.CampaignNextArgs) (a
 		if r.cfg.MemoryStore != nil {
 			evicted, _ := kb.LoadRatchetFilter(store.RSIDir(s.Root))
 			routes, auditRefs, merr := r.cfg.MemoryStore.RoutesForScope(memory.RecallOptions{
-				Arch:        out.Arch,
-				HoldoutTask: holdoutTask(o.spec.Optimize),
-				ExcludedIDs: evicted,
+				Arch:            out.Arch,
+				HoldoutTask:     holdoutTask(o.spec.Optimize),
+				AllowCampaignID: o.ID,
+				ExcludedIDs:     evicted,
 			}, 900)
 			if merr != nil {
 				recordEngineRSIFailure(ctx, o.DB, o.ID, "rsi:memory_routes_failed", merr)
@@ -344,6 +345,11 @@ func (s *CampaignService) Next(ctx context.Context, a tools.CampaignNextArgs) (a
 			msg += " For C600 DSL compiler ceilings, inspect kb_get(id=\"karsi::maca.c600.tilelang-and-cpp-lowering\") for mxcc --dlink-asm and native MACA C++ lowering."
 		}
 		out.NextStep = msg
+	case len(out.Pending) > 0:
+		out.NextStep = fmt.Sprintf(
+			"Submission(s) %v are still evaluating. Call campaign_result(submission=%q) to await the verdict before editing %s.",
+			out.Pending, out.Pending[len(out.Pending)-1], parent.ID,
+		)
 	default:
 		out.NextStep = "Copy parent.source_path to your workspace and edit the copy, then call campaign_submit with parent=" + parent.ID + "."
 	}

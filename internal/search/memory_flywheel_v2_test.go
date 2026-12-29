@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/campaign"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/harness"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/kb"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
@@ -166,5 +167,104 @@ func TestSettleLockedUpdatesMemoryUsageAndRatchet(t *testing.T) {
 		if h.ID == "attr-note.md" {
 			t.Fatalf("evicted note:attr-note still returned after real settleLocked eviction: %+v", afterHits)
 		}
+	}
+}
+
+func TestCampaignRunConfigPreservesTaskAndRelatedEpisodesEnforceHoldout(t *testing.T) {
+	dir := t.TempDir()
+	opDir := filepath.Join(dir, "chunk_delta_rule_output")
+	if err := os.MkdirAll(opDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	origCtrl := filepath.Join(opDir, "reference.py")
+	if err := os.WriteFile(origCtrl, []byte("def run(x): return x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ledger := &campaign.Ledger{ID: "h29-cdro-r1", Dir: filepath.Join(dir, "camp")}
+	sha := "bd6fe9b4923da379508ebf3f987258fe1083f1e6cd25bc86e2433e0a4b22d6a8"
+	rcfg := campaignRunConfig(OptimizeConfig{ControlPath: origCtrl}, ledger, sha)
+	if rcfg.taskName != "chunk_delta_rule_output" {
+		t.Fatalf("expected canonical taskName chunk_delta_rule_output preserved across sealed ControlPath rewrite, got %q (ControlPath=%q)", rcfg.taskName, rcfg.ControlPath)
+	}
+
+	vc, err := verify.NewClient("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer vc.Close()
+	memDir := filepath.Join(dir, "memory")
+	ms, err := memory.Open(memDir, vc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ep := range []memory.EpisodeInput{
+		{ID: "ep-same-task", Family: "fusion", Verdict: "GAIN", Summary: "cdro same-task spill fix", Metadata: map[string]string{memory.MetaArch: "gfx1100", memory.MetaTask: "chunk_delta_rule_output"}},
+		{ID: "ep-no-arch", Family: "fusion", Verdict: "GAIN", Summary: "untagged arch spill fix", Metadata: map[string]string{memory.MetaTask: "other_op"}},
+		{ID: "ep-evicted", Family: "fusion", Verdict: "GAIN", Summary: "evicted gfx1100 spill fix", Metadata: map[string]string{memory.MetaArch: "gfx1100", memory.MetaTask: "other_op"}},
+		{ID: "ep-valid-cross", Family: "fusion", Verdict: "GAIN", Summary: "valid cross-task gfx1100 spill fix", Metadata: map[string]string{memory.MetaArch: "gfx1100", memory.MetaTask: "dsa_sparse_attention"}},
+	} {
+		if _, err := ms.AppendEpisode(ep); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = ms.Close()
+
+	rel := matchRelatedEpisodes(memDir, "rx7900xtx-gfx1100", "chunk_delta_rule_output", "", "fusion", "spill fix", map[string]bool{"ep:ep-evicted": true}, 5)
+	if len(rel) != 1 || rel[0].ID != "ep-valid-cross" {
+		t.Fatalf("expected only ep-valid-cross after arch/holdout/ratchet filtering, got %+v", rel)
+	}
+}
+
+func TestTeamDeltaSuppressesInternalSelfEchoAndKnobSweepDominatedPivot(t *testing.T) {
+	campDir := filepath.Join(t.TempDir(), "h29-cdro-r1")
+	wsDir := filepath.Join(t.TempDir(), "ws_agent")
+	if err := os.MkdirAll(filepath.Join(campDir, "sources"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(wsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	wsFile := filepath.Join(wsDir, "cand1.py")
+	internalFile := filepath.Join(campDir, "sources", "promoted.py")
+
+	// 1) Quick submission from agent workspace initializes cursor.
+	registerSubmissionWorkspace(campDir, "s0001", wsFile)
+	rep1 := &SubmissionReply{NextState: &SubmissionNextState{ParentID: "root"}}
+	recordAndCollectTeamDelta(campDir, "", wsFile, store.Submission{
+		ID: "s0001", Purpose: campaign.PurposeQuick, State: store.SubmissionDone, Family: "tiling",
+		ResultJSON: `{"verdict":"PASS_FASTER"}`,
+	}, harness.DefaultHintPolicy(), rep1)
+
+	// 2) Auto-promoted score submission runs on internal <campDir>/sources/promoted.py with ParentID="s0001".
+	registerSubmissionWorkspace(campDir, "s0002", internalFile)
+	rep2 := &SubmissionReply{NextState: &SubmissionNextState{ParentID: "s0002", BestID: "s0002", BestGainPct: 81.2}}
+	recordAndCollectTeamDelta(campDir, "", internalFile, store.Submission{
+		ID: "s0002", ParentID: "s0001", Purpose: campaign.PurposeScore, State: store.SubmissionDone, Family: "tiling",
+		ResultJSON: `{"verdict":"GAIN"}`,
+	}, harness.DefaultHintPolicy(), rep2)
+
+	// 3) Next submission from the SAME agent workspace must NOT receive a self-echo "Peer promoted s0002".
+	rep3 := &SubmissionReply{NextState: &SubmissionNextState{ParentID: "s0002", BestID: "s0002", BestGainPct: 81.2}}
+	recordAndCollectTeamDelta(campDir, "", wsFile, store.Submission{
+		ID: "s0003", ParentID: "s0002", Purpose: campaign.PurposeQuick, State: store.SubmissionDone, Family: "tiling",
+		ResultJSON: `{"verdict":"PASS_SLOWER"}`,
+	}, harness.DefaultHintPolicy(), rep3)
+	if len(rep3.NextState.TeamDelta) != 0 {
+		t.Fatalf("expected 0 self-echo team_delta items in single-workspace campaign, got %v", rep3.NextState.TeamDelta)
+	}
+
+	// 4) Dominated pre-sweep parent s0004 (tiling, +81.2%) must NOT be suggested as ArchivePivot over s0005 (knob_sweep, +82.5%).
+	s4Src := filepath.Join(wsDir, "s4.py")
+	s5Src := filepath.Join(wsDir, "s5.py")
+	_ = os.WriteFile(s4Src, []byte("def k():\n    num_warps = 8\n    return num_warps\n"), 0o644)
+	_ = os.WriteFile(s5Src, []byte("def k():\n    num_warps = 4\n    return num_warps\n"), 0o644)
+	arch := NewArchive(StrategyMAPElites, 2, 2, 4)
+	c4 := &Candidate{ID: "s0004", ParentID: "root", Family: "tiling", Valid: true, Verdict: "GAIN", SpeedupPct: 81.23, SourcePath: s4Src, CaseLatenciesUs: map[int]float64{1: 42.0, 2: 210.0}}
+	c5 := &Candidate{ID: "s0005", ParentID: "s0004", Family: "knob_sweep", Valid: true, Verdict: "GAIN", SpeedupPct: 82.51, SourcePath: s5Src, CaseLatenciesUs: map[int]float64{1: 39.0, 2: 195.0}}
+	arch.All = append(arch.All, c4, c5)
+	arch.rebuildDerived()
+	piv := selectHeterogeneousArchivePivot(arch, []int{1, 2}, 3, 2)
+	if piv != nil && piv.ParentID == "s0004" {
+		t.Fatalf("dominated pre-sweep parent s0004 must not be suggested as heterogeneous pivot: %+v", piv)
 	}
 }

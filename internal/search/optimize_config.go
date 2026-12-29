@@ -80,6 +80,9 @@ type OptimizeConfig struct {
 	// dropoutHarmfulOnly keeps hunks that cost nothing measurable, compares with the baseline first, and
 	// explains itself in finalAblation. Campaigns set it: a neutral hunk may guard an input no case covers.
 	dropoutHarmfulOnly bool
+	// taskName preserves the canonical operator task name before campaignRunConfig replaces ControlPath
+	// with the content-addressed sealed copy under <campaignDir>/sources/<sha256>.<ext>.
+	taskName string
 
 	T1PruneMaxRegressionPct float64         `json:"-"`
 	T1PruneAuditRate        float64         `json:"-"`

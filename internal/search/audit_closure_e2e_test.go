@@ -16,6 +16,7 @@ import (
 )
 
 func TestEndToEndCampaignLogicalChainsAreFullyAuditable(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	tmp := t.TempDir()
 	root := filepath.Join(tmp, ".karsi")

@@ -2440,6 +2440,37 @@ pub fn diagnose_lowered_ir(ir_text: &str, format_hint: Option<&str>) -> IrDiagRe
 
     for raw in ir_text.lines() {
         let line = raw.trim();
+        let low_pre = line.to_ascii_lowercase();
+        if low_pre.starts_with(".vgpr_spill_count:") || low_pre.starts_with("vgpr_spill_count:") {
+            if let Some(v) = low_pre
+                .split(':')
+                .nth(1)
+                .and_then(|s| s.trim().parse::<usize>().ok())
+            {
+                if v > 0 && spill_op_count == 0 {
+                    spill_op_count = v;
+                }
+            }
+            continue;
+        }
+        if low_pre.starts_with(".private_segment_fixed_size:")
+            || low_pre.starts_with("private_segment_fixed_size:")
+        {
+            if let Some(nb) = low_pre
+                .split(':')
+                .nth(1)
+                .and_then(|s| s.trim().parse::<u64>().ok())
+            {
+                if nb > 0 {
+                    saw_spill_meta = true;
+                    spill_bytes_total = spill_bytes_total.max(nb);
+                    if spill_op_count == 0 {
+                        spill_op_count = 1;
+                    }
+                }
+            }
+            continue;
+        }
         if line.is_empty()
             || line.starts_with("//")
             || line.starts_with(';')
@@ -2625,6 +2656,8 @@ pub fn diagnose_lowered_ir(ir_text: &str, format_hint: Option<&str>) -> IrDiagRe
             if (low.contains("alloca ") && (low.contains("spill") || low.contains("addrspace(5)")))
                 || low.starts_with("scratch_load")
                 || low.starts_with("scratch_store")
+                || low.contains("folded spill")
+                || low.contains("folded reload")
             {
                 spill_op_count += 1;
             }

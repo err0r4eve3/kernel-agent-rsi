@@ -21,6 +21,7 @@ import (
 )
 
 func TestAuditCatchesDeletedAndRelocatedSealedManifests(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	origRoot := t.TempDir()
 	cloneRoot := t.TempDir()
@@ -138,6 +139,7 @@ func TestAuditCatchesDeletedAndRelocatedSealedManifests(t *testing.T) {
 }
 
 func TestPropertyReplayPermutationInvariance(t *testing.T) {
+	t.Parallel()
 	vc, err := verify.NewClient("")
 	if err != nil {
 		t.Fatal(err)
@@ -232,6 +234,7 @@ func TestPropertyReplayPermutationInvariance(t *testing.T) {
 }
 
 func TestPropertyCloseGateTamperAndWriteFailureFailClosed(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(20261227, 4004))
 
 	// Zero-fault control above 10x (12.5x: 100us -> 8us) must confirm and pass GainGate.
@@ -392,6 +395,7 @@ func TestPropertyCloseGateTamperAndWriteFailureFailClosed(t *testing.T) {
 }
 
 func TestPropertyIdentitySensitivity(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(20261227, 5005))
 
 	// 1. CanonicalCodeHash: comments/trailing spaces invariant; indentation/strings/constants/operators strictly sensitive.

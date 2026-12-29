@@ -15,7 +15,6 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/rsi"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/tools"
-	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
 // RelatedEpisode points a failed submission to a verified or informative historical L2 episode on compatible hardware.
@@ -38,8 +37,8 @@ func campaignArchName(cfg OptimizeConfig) string {
 	return ""
 }
 
-// matchRelatedEpisodes performs zero-subprocess, arch-isolated matching against effective L2 episodes.
-func matchRelatedEpisodes(memRoot, arch, excludeID, family, diagText string, limit int) []RelatedEpisode {
+// matchRelatedEpisodes performs zero-subprocess, arch-isolated, holdout-safe matching against effective L2 episodes.
+func matchRelatedEpisodes(memRoot, arch, holdout, excludeID, family, diagText string, excluded map[string]bool, limit int) []RelatedEpisode {
 	if limit <= 0 || strings.TrimSpace(memRoot) == "" || store.IsDisabledPath(memRoot) {
 		return nil
 	}
@@ -62,6 +61,7 @@ func matchRelatedEpisodes(memRoot, arch, excludeID, family, diagText string, lim
 	if len(effective) == 0 {
 		return nil
 	}
+	canonHoldout := memory.CanonicalTaskName(holdout)
 	qTokens := extractDiagTokens(family + " " + diagText)
 	type scored struct {
 		ep    memory.Episode
@@ -69,12 +69,22 @@ func matchRelatedEpisodes(memRoot, arch, excludeID, family, diagText string, lim
 		idx   int
 	}
 	var hits []scored
+	recallOpts := memory.RecallOptions{
+		Arch:        arch,
+		HoldoutTask: canonHoldout,
+		ExcludedIDs: excluded,
+	}
 	for idx, ep := range effective {
 		if ep.ID == excludeID || excludeID != "" && ep.Metadata[memory.MetaSubmissionID] == excludeID {
 			continue
 		}
-		if epArch := strings.TrimSpace(ep.Metadata[memory.MetaArch]); arch != "" && epArch != "" && !verify.SameArch(epArch, arch) {
+		if ok, _ := memory.IsEpisodeAllowed(ep, nil, recallOpts); !ok {
 			continue
+		}
+		if arch != "" {
+			if strings.TrimSpace(ep.Metadata[memory.MetaArch]) == "" {
+				continue
+			}
 		}
 		verdict := strings.ToUpper(strings.TrimSpace(ep.Verdict))
 		switch verdict {

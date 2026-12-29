@@ -15,6 +15,7 @@ import (
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/campaign"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/scheduler"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
@@ -118,6 +119,9 @@ type ConfirmOutcome struct {
 func campaignRunConfig(cfg OptimizeConfig, l *campaign.Ledger, baselineSHA string) OptimizeConfig {
 	if strings.TrimSpace(cfg.ObjectiveMode) == "" {
 		cfg.ObjectiveMode = "geomean"
+	}
+	if cfg.taskName == "" {
+		cfg.taskName = memory.CanonicalTaskName(cfg.ControlPath)
 	}
 	cfg.ControlPath = l.SourcePath(baselineSHA, filepath.Ext(cfg.ControlPath))
 	cfg.StateFile = filepath.Join(l.Dir, "state.json")

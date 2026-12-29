@@ -117,6 +117,11 @@ func cmdMemory(args []string) error {
 		if cctx, hasCamp, err = resolveCLIActiveCampaign(); err != nil {
 			return err
 		}
+		if !hasCamp {
+			if err := guardAmbiguousHoldoutCampaign("memory " + sub); err != nil {
+				return err
+			}
+		}
 		if !flagWasSet(fs, "root") && hasCamp && cctx.scope.MemoryRoot != "" {
 			o.root = cctx.scope.MemoryRoot
 		}
@@ -260,11 +265,13 @@ func memoryEpisodeCmd(st *memory.Store, sub string, o *memoryOptions, cctx cliCa
 		}
 		arch := o.archTag
 		camp := ""
+		task := ""
 		if hasCamp {
 			if arch == "" && cctx.scope.ArchSpec != nil {
 				arch = cctx.scope.ArchSpec.Name
 			}
 			camp = cctx.campaignID
+			task = cctx.scope.TaskName
 		}
 		if o.campaign != "" && o.campaign != "rewind" {
 			camp = o.campaign
@@ -275,6 +282,7 @@ func memoryEpisodeCmd(st *memory.Store, sub string, o *memoryOptions, cctx cliCa
 			Content:    content,
 			Arch:       arch,
 			Family:     o.family,
+			Task:       task,
 			CampaignID: camp,
 		})
 		if err != nil {
@@ -287,6 +295,7 @@ func memoryEpisodeCmd(st *memory.Store, sub string, o *memoryOptions, cctx cliCa
 			Arch:  o.archTag,
 		}
 		if hasCamp && cctx.svc != nil {
+			opts.AllowCampaignID = cctx.campaignID
 			if opts.Arch == "" && cctx.scope.ArchSpec != nil {
 				opts.Arch = cctx.scope.ArchSpec.Name
 			}

@@ -20,10 +20,11 @@ const (
 // RecallOptions scopes memory recall, L0 routing, and ReadItem by architecture,
 // same-task holdout, and ratchet-evicted IDs.
 type RecallOptions struct {
-	Limit       int             `json:"limit,omitempty"`
-	Arch        string          `json:"arch,omitempty"`
-	HoldoutTask string          `json:"holdout_task,omitempty"`
-	ExcludedIDs map[string]bool `json:"excluded_ids,omitempty"`
+	Limit           int             `json:"limit,omitempty"`
+	Arch            string          `json:"arch,omitempty"`
+	HoldoutTask     string          `json:"holdout_task,omitempty"`
+	AllowCampaignID string          `json:"allow_campaign_id,omitempty"`
+	ExcludedIDs     map[string]bool `json:"excluded_ids,omitempty"`
 }
 
 // MemoryReadResult returns a bounded line slice of one L1 note or L2 episode.
@@ -146,7 +147,7 @@ func collectNoteArches(name, raw string, epMap map[string]Episode) []string {
 	return out
 }
 
-func collectNoteTasks(raw string, epMap map[string]Episode) []string {
+func collectNoteTasks(raw string, epMap map[string]Episode, allowCamp string) []string {
 	var out []string
 	seen := make(map[string]bool)
 	add := func(t string) {
@@ -163,8 +164,25 @@ func collectNoteTasks(raw string, epMap map[string]Episode) []string {
 	for _, t := range parseFrontmatterList(raw, "derived_from") {
 		add(t)
 	}
-	for _, sid := range parseSourcesFrontmatter(raw) {
+	srcs := parseSourcesFrontmatter(raw)
+	if allowCamp != "" && len(srcs) > 0 {
+		allSameCamp := true
+		for _, sid := range srcs {
+			ep, ok := epMap[sid]
+			if !ok || strings.TrimSpace(ep.Metadata[MetaCampaignID]) != allowCamp {
+				allSameCamp = false
+				break
+			}
+		}
+		if allSameCamp {
+			return nil
+		}
+	}
+	for _, sid := range srcs {
 		if ep, ok := epMap[sid]; ok {
+			if allowCamp != "" && strings.TrimSpace(ep.Metadata[MetaCampaignID]) == allowCamp {
+				continue
+			}
 			if tk := strings.TrimSpace(ep.Metadata[MetaTask]); tk != "" {
 				add(tk)
 			} else if strings.TrimSpace(ep.Parent) != "" {
@@ -173,6 +191,35 @@ func collectNoteTasks(raw string, epMap map[string]Episode) []string {
 		}
 	}
 	return out
+}
+
+// IsEpisodeAllowed enforces ratchet exclusion, supersession, 3-layer architecture isolation, and
+// same-task holdout (with Parent fallback when MetaTask is absent) across recall and hint paths.
+func IsEpisodeAllowed(ep Episode, superseded map[string]bool, opts RecallOptions) (bool, string) {
+	if isExcludedID("episode", ep.ID, opts.ExcludedIDs) {
+		return false, "excluded by ratchet filter"
+	}
+	if superseded[ep.ID] {
+		return false, "episode superseded by later correction"
+	}
+	archTrim := strings.TrimSpace(opts.Arch)
+	if archTrim != "" {
+		if epArch := strings.TrimSpace(ep.Metadata[MetaArch]); epArch != "" && !verify.SameArch(epArch, archTrim) {
+			return false, fmt.Sprintf("episode arch %q does not match %q", epArch, archTrim)
+		}
+	}
+	hold := CanonicalTaskName(opts.HoldoutTask)
+	allowCamp := strings.TrimSpace(opts.AllowCampaignID)
+	if hold != "" && (allowCamp == "" || strings.TrimSpace(ep.Metadata[MetaCampaignID]) != allowCamp) {
+		epTask := CanonicalTaskName(ep.Metadata[MetaTask])
+		if epTask == "" && strings.TrimSpace(ep.Parent) != "" {
+			epTask = CanonicalTaskName(ep.Parent)
+		}
+		if epTask != "" && epTask == hold {
+			return false, fmt.Sprintf("episode withheld by same-task holdout (%s)", hold)
+		}
+	}
+	return true, ""
 }
 
 // isItemAllowed enforces ratchet exclusion, 3-layer architecture isolation, and same-task holdout
@@ -205,21 +252,7 @@ func isItemAllowed(layer, id, rawNote string, epMap map[string]Episode, old map[
 		if !ok {
 			return true, ""
 		}
-		if archTrim != "" {
-			if epArch := strings.TrimSpace(ep.Metadata[MetaArch]); epArch != "" && !verify.SameArch(epArch, archTrim) {
-				return false, fmt.Sprintf("episode arch %q does not match %q", epArch, archTrim)
-			}
-		}
-		if hold != "" {
-			epTask := CanonicalTaskName(ep.Metadata[MetaTask])
-			if epTask == "" && strings.TrimSpace(ep.Parent) != "" {
-				epTask = CanonicalTaskName(ep.Parent)
-			}
-			if epTask != "" && epTask == hold {
-				return false, fmt.Sprintf("episode withheld by same-task holdout (%s)", hold)
-			}
-		}
-		return true, ""
+		return IsEpisodeAllowed(ep, old, opts)
 	case "note":
 		if archTrim != "" {
 			arches := collectNoteArches(id, rawNote, epMap)
@@ -237,7 +270,7 @@ func isItemAllowed(layer, id, rawNote string, epMap map[string]Episode, old map[
 			}
 		}
 		if hold != "" {
-			for _, tk := range collectNoteTasks(rawNote, epMap) {
+			for _, tk := range collectNoteTasks(rawNote, epMap, strings.TrimSpace(opts.AllowCampaignID)) {
 				if tk == hold {
 					return false, fmt.Sprintf("note withheld by same-task holdout (%s)", hold)
 				}
@@ -320,6 +353,9 @@ func (s *Store) RecallWithOptions(query string, opts RecallOptions) ([]RecallHit
 			continue
 		}
 		for _, sid := range hits[i].Sources {
+			if ok, _ := isItemAllowed("episode", sid, "", epMap, old, opts); !ok {
+				continue
+			}
 			ep, ok := epMap[sid]
 			if !ok {
 				continue
@@ -499,29 +535,62 @@ func extractNoteHook(body string, maxRunes int) string {
 		}
 	}
 	if candidate == "" {
+		var gainBullet, adHocBullet, antiBullet, obsBullet, ruleBullet string
 		inSec := ""
 		for _, line := range strings.Split(rest, "\n") {
 			t := strings.TrimSpace(line)
 			if strings.HasPrefix(t, "## ") {
 				low := strings.ToLower(t)
 				switch {
-				case strings.Contains(low, "conditional search rules"):
-					inSec = "rules"
 				case strings.Contains(low, "verified gains"):
 					inSec = "gains"
+				case strings.Contains(low, "anti-strategies"):
+					inSec = "anti"
+				case strings.Contains(low, "observations"):
+					inSec = "obs"
+				case strings.Contains(low, "conditional search rules"):
+					inSec = "rules"
 				default:
 					inSec = "other"
 				}
 				continue
 			}
-			if inSec == "rules" && strings.HasPrefix(t, "- ") && strings.Contains(t, "`PROPOSAL`") {
-				candidate = strings.TrimPrefix(t, "- ")
-				break
+			if !strings.HasPrefix(t, "- ") || strings.HasPrefix(t, "- ... (") {
+				continue
 			}
-			if inSec == "gains" && strings.HasPrefix(t, "- ") {
-				candidate = strings.TrimPrefix(t, "- ")
-				break
+			item := strings.TrimPrefix(t, "- ")
+			switch inSec {
+			case "gains":
+				if gainBullet == "" {
+					gainBullet = item
+				}
+			case "obs":
+				if strings.Contains(item, "[ad-hoc note]") && adHocBullet == "" {
+					adHocBullet = item
+				} else if obsBullet == "" {
+					obsBullet = item
+				}
+			case "anti":
+				if antiBullet == "" {
+					antiBullet = item
+				}
+			case "rules":
+				if strings.Contains(item, "`PROPOSAL`") && ruleBullet == "" {
+					ruleBullet = item
+				}
 			}
+		}
+		switch {
+		case gainBullet != "":
+			candidate = gainBullet
+		case adHocBullet != "":
+			candidate = adHocBullet
+		case antiBullet != "":
+			candidate = antiBullet
+		case obsBullet != "":
+			candidate = obsBullet
+		case ruleBullet != "":
+			candidate = ruleBullet
 		}
 	}
 	if candidate == "" {
@@ -542,14 +611,64 @@ func extractNoteHook(body string, maxRunes int) string {
 	return candidate
 }
 
+func classifyNoteSignalTier(body string) int {
+	hasGain := false
+	hasAdHoc := false
+	hasAnti := false
+	inSec := ""
+	for _, line := range strings.Split(body, "\n") {
+		t := strings.TrimSpace(line)
+		if strings.HasPrefix(t, "## ") {
+			low := strings.ToLower(t)
+			switch {
+			case strings.Contains(low, "verified gains"):
+				inSec = "gains"
+			case strings.Contains(low, "anti-strategies"):
+				inSec = "anti"
+			case strings.Contains(low, "observations"):
+				inSec = "obs"
+			default:
+				inSec = ""
+			}
+			continue
+		}
+		if !strings.HasPrefix(t, "- ") || strings.HasPrefix(t, "- ... (") {
+			continue
+		}
+		switch inSec {
+		case "gains":
+			hasGain = true
+		case "obs":
+			if strings.Contains(t, "[ad-hoc note]") {
+				hasAdHoc = true
+			}
+		case "anti":
+			hasAnti = true
+		}
+	}
+	switch {
+	case hasGain && hasAdHoc:
+		return 4
+	case hasGain:
+		return 3
+	case hasAdHoc:
+		return 2
+	case hasAnti:
+		return 1
+	default:
+		return 0
+	}
+}
+
 type rankedNoteEntry struct {
-	name     string
-	slug     string
-	title    string
-	hook     string
-	verified string
-	net      int
-	usage    int
+	name       string
+	slug       string
+	title      string
+	hook       string
+	verified   string
+	net        int
+	usage      int
+	signalTier int
 }
 
 func (s *Store) rankedActiveNotes(opts RecallOptions, checkScope bool) ([]rankedNoteEntry, error) {
@@ -591,13 +710,14 @@ func (s *Store) rankedActiveNotes(opts RecallOptions, checkScope bool) ([]ranked
 		fm, _ := splitFrontmatterFields(body)
 		st := usageStats[NormalizeUsageKey("note:"+slug)]
 		entries = append(entries, rankedNoteEntry{
-			name:     name,
-			slug:     slug,
-			title:    extractNoteTitle(name, body),
-			hook:     extractNoteHook(body, 120),
-			verified: fm["verified"],
-			net:      st.net(),
-			usage:    st.UsageCount,
+			name:       name,
+			slug:       slug,
+			title:      extractNoteTitle(name, body),
+			hook:       extractNoteHook(body, 120),
+			verified:   fm["verified"],
+			net:        st.net(),
+			usage:      st.UsageCount,
+			signalTier: classifyNoteSignalTier(body),
 		})
 	}
 	s.mu.RUnlock()
@@ -608,6 +728,9 @@ func (s *Store) rankedActiveNotes(opts RecallOptions, checkScope bool) ([]ranked
 		}
 		if entries[i].usage != entries[j].usage {
 			return entries[i].usage > entries[j].usage
+		}
+		if entries[i].signalTier != entries[j].signalTier {
+			return entries[i].signalTier > entries[j].signalTier
 		}
 		if entries[i].verified != entries[j].verified {
 			return entries[i].verified > entries[j].verified

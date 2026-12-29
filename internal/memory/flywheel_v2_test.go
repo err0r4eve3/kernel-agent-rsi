@@ -206,3 +206,168 @@ func TestRoutesForScopeAndRebuildL0Hooks(t *testing.T) {
 		t.Fatalf("expected usage_stats.json on disk: %v", err)
 	}
 }
+
+func TestRoutesRankVerifiedGainsAndAdHocAboveBoilerplate(t *testing.T) {
+	st := openTestMemoryStore(t)
+	for _, id := range []string{"ep-prov", "ep-adhoc", "ep-win"} {
+		if _, err := st.AppendEpisode(EpisodeInput{
+			ID:       id,
+			Family:   "layout",
+			Verdict:  "GAIN",
+			Summary:  "episode " + id,
+			Metadata: map[string]string{MetaArch: "gfx1100", MetaTask: "cdro"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	boiler := strings.Join([]string{
+		"---",
+		"verified: 2026-12-29",
+		"arch: gfx1100",
+		"sources:",
+		"  - ep-prov",
+		"---",
+		"",
+		"# Family: fusion [arch=gfx1100] (gains=0, fails=0)",
+		"",
+		"## Conditional Search Rules (proposal / diagnosis / switching)",
+		"- [ep-prov] `PROPOSAL`: When fusion [arch=gfx1100] stalls on local parameter tweaks -> preserve verified core.",
+		"",
+		"## Observations",
+		"- [gfx1100] [ep-prov] (provisional-unconfirmed) `GAIN`: unconfirmed mid-run screen",
+	}, "\n")
+	adhoc := strings.Join([]string{
+		"---",
+		"verified: 2026-12-29",
+		"arch: gfx1100",
+		"sources:",
+		"  - ep-adhoc",
+		"---",
+		"",
+		"# Family: layout [arch=gfx1100] (gains=0, fails=0)",
+		"",
+		"## Conditional Search Rules (proposal / diagnosis / switching)",
+		"- [ep-adhoc] `PROPOSAL`: When layout [arch=gfx1100] stalls on local parameter tweaks -> preserve verified core.",
+		"",
+		"## Observations",
+		"- [gfx1100] [ep-adhoc] `OBSERVATION`: Single-wave32 4-head split_k=32 eliminates LDS barriers (34.0x). [ad-hoc note]",
+	}, "\n")
+	winner := strings.Join([]string{
+		"---",
+		"verified: 2026-12-29",
+		"arch: gfx1100",
+		"sources:",
+		"  - ep-win",
+		"---",
+		"",
+		"# Family: tuning [arch=gfx1100] (gains=1, fails=0)",
+		"",
+		"## Conditional Search Rules (proposal / diagnosis / switching)",
+		"- [ep-win] `PROPOSAL`: When optimizing tuning [arch=gfx1100] -> generic boilerplate.",
+		"",
+		"## Verified Gains (technique-card)",
+		"- [gfx1100] [ep-win] `GAIN`: Confirmed 8.23x with evict_first on streaming h/o and unscaled fp32 g_diff.",
+	}, "\n")
+
+	if _, err := st.WriteNote("family-gfx1100-fusion", boiler, verify.MemoryLintConfig{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.WriteNote("family-gfx1100-layout", adhoc, verify.MemoryLintConfig{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.WriteNote("family-gfx1100-tuning", winner, verify.MemoryLintConfig{}); err != nil {
+		t.Fatal(err)
+	}
+
+	routes, refs, err := st.RoutesForScope(RecallOptions{Arch: "gfx1100"}, 900)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(refs) < 3 || refs[0] != "note_idx:family-gfx1100-tuning" || refs[1] != "note_idx:family-gfx1100-layout" {
+		t.Fatalf("expected verified-gain then ad-hoc notes ahead of alphabetical fusion boilerplate, got refs=%v routes=%v", refs, routes)
+	}
+	if !strings.Contains(routes[0], "Confirmed 8.23x") || strings.Contains(routes[0], "generic boilerplate") {
+		t.Fatalf("expected Verified Gains hook in top route, got %q", routes[0])
+	}
+	if !strings.Contains(routes[1], "Single-wave32 4-head") || strings.Contains(routes[1], "stalls on local parameter tweaks") {
+		t.Fatalf("expected [ad-hoc note] hook in second route, got %q", routes[1])
+	}
+}
+
+func TestRecallSourceExcerptsFilterEvictedAndHoldoutSources(t *testing.T) {
+	st := openTestMemoryStore(t)
+	if _, err := st.AppendEpisode(EpisodeInput{
+		ID:       "ep-ok",
+		Family:   "tiling",
+		Verdict:  "GAIN",
+		Summary:  "safe gfx1100 lesson",
+		Metadata: map[string]string{MetaArch: "gfx1100", MetaTask: "other_op"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.AppendEpisode(EpisodeInput{
+		ID:       "ep-evict",
+		Family:   "tiling",
+		Verdict:  "FAIL",
+		Summary:  "evicted secret lesson",
+		Metadata: map[string]string{MetaArch: "gfx1100", MetaTask: "other_op"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.AppendEpisode(EpisodeInput{
+		ID:       "ep-foreign",
+		Family:   "tiling",
+		Verdict:  "FAIL",
+		Summary:  "foreign arch lesson",
+		Metadata: map[string]string{MetaArch: "sm_89", MetaTask: "other_op"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.AppendEpisode(EpisodeInput{
+		ID:       "ep-parent-holdout",
+		Family:   "tiling",
+		Verdict:  "FAIL",
+		Summary:  "holdout parent lesson",
+		Parent:   "/tmp/foo.py",
+		Metadata: map[string]string{MetaArch: "gfx1100"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	holdoutNote := "---\nverified: 2026-12-29\narch: gfx1100\nsources:\n  - ep-ok\n  - ep-parent-holdout\n---\n\n# Holdout Tiling Note\ntiling shared lesson body\n"
+	if _, err := st.WriteNote("holdout-tiling", holdoutNote, verify.MemoryLintConfig{}); err != nil {
+		t.Fatal(err)
+	}
+	note := "---\nverified: 2026-12-29\narch: gfx1100\nsources:\n  - ep-ok\n  - ep-evict\n  - ep-foreign\n---\n\n# Shared Tiling Note\ntiling shared lesson body\n"
+	if _, err := st.WriteNote("shared-tiling", note, verify.MemoryLintConfig{}); err != nil {
+		t.Fatal(err)
+	}
+	hits, err := st.RecallWithOptions("tiling shared lesson", RecallOptions{
+		Arch:        "gfx1100",
+		HoldoutTask: "foo",
+		ExcludedIDs: map[string]bool{"ep:ep-evict": true},
+		Limit:       10,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var noteHit *RecallHit
+	for i := range hits {
+		id := strings.TrimSuffix(hits[i].ID, ".md")
+		if hits[i].Layer == "note" && id == "holdout-tiling" {
+			t.Fatalf("expected holdout-tiling withheld via ep.Parent fallback on foo, got %+v", hits[i])
+		}
+		if hits[i].Layer == "note" && id == "shared-tiling" {
+			noteHit = &hits[i]
+		}
+	}
+	if noteHit == nil {
+		t.Fatalf("expected shared-tiling note hit, got %+v", hits)
+	}
+	var seen []string
+	for _, ex := range noteHit.SourceExcerpts {
+		seen = append(seen, ex.EpisodeID)
+	}
+	if len(seen) != 1 || seen[0] != "ep-ok" {
+		t.Fatalf("expected only ep-ok excerpt after filtering evicted & foreign-arch sources, got %v", seen)
+	}
+}

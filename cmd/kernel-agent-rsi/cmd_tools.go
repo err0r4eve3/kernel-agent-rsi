@@ -161,6 +161,11 @@ func cmdKB(args []string) error {
 	if err != nil {
 		return err
 	}
+	if !hasCamp {
+		if err := guardAmbiguousHoldoutCampaign("kb " + sub); err != nil {
+			return err
+		}
+	}
 	kbDir := *dir
 	if kbDir == "" && hasCamp {
 		kbDir = cctx.scope.KBDir

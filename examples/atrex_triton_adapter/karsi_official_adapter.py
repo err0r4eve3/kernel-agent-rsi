@@ -284,6 +284,29 @@ def problem_ref_cache_dir(problem_dir: str, cache_root: str = "") -> str:
     return os.path.join(root, f"{base}_{tag}")
 
 
+def _estimate_tensor_bytes(obj) -> int:
+    import torch
+
+    is_t = getattr(torch, "is_tensor", None)
+    if callable(is_t) and is_t(obj):
+        return int(obj.numel() * obj.element_size())
+    if isinstance(obj, dict):
+        return sum(_estimate_tensor_bytes(v) for v in obj.values())
+    if isinstance(obj, (list, tuple)):
+        return sum(_estimate_tensor_bytes(v) for v in obj)
+    return 0
+
+
+def _fast_torch_save(obj, path: str):
+    import torch
+
+    # Skip Python zipfile CRC32 framing on multi-hundred-MiB tensors (>=128 MiB); torch.load reads both formats seamlessly.
+    if _estimate_tensor_bytes(obj) >= (128 << 20):
+        torch.save(obj, path, _use_new_zipfile_serialization=False)
+    else:
+        torch.save(obj, path)
+
+
 def load_or_cache_replay_outputs(problem_dir: str, case: int, rep_seed: int, compute_fn, cache_root: str = "", *, profile_suffix: str):
     import torch
 
@@ -300,7 +323,7 @@ def load_or_cache_replay_outputs(problem_dir: str, case: int, rep_seed: int, com
     try:
         os.makedirs(rep_disk_dir, exist_ok=True)
         tmp_p = f"{rep_disk_path}.{os.getpid()}.tmp"
-        torch.save(want_rep, tmp_p)
+        _fast_torch_save(want_rep, tmp_p)
         os.replace(tmp_p, rep_disk_path)
     except Exception:
         pass
@@ -1371,6 +1394,25 @@ def main(argv=None):
             require_cuda=True,
         )
 
+    def build_single_input(prob, case, seed, workload_profile=None, zipf_alpha=None):
+        prof = workload_profile or args.workload_profile
+        alpha = float(args.zipf_alpha if zipf_alpha is None else zipf_alpha)
+        sid = _sid_for_case(prob, case)
+        spec = prob["shapes"][sid]
+        init_kw = spec.get("init_kwargs") or {}
+        inp_kw = spec.get("input_kwargs") or {}
+        try:
+            torch.manual_seed(seed)
+            torch.cuda.manual_seed_all(seed)
+            inputs_a = prob["make_inputs"](**inp_kw)
+            _apply_official_skew_override(prob, init_kw, inputs_a, seed, profile=prof, alpha=alpha)
+        except Exception as exc:
+            is_oom, _, oom_msg = classify_oom_exc(exc, "inputs")
+            if is_oom:
+                die(oom_msg)
+            raise
+        return sid, init_kw, inputs_a
+
     def build_inputs(prob, case, seed, workload_profile=None, zipf_alpha=None):
         prof = workload_profile or args.workload_profile
         alpha = float(args.zipf_alpha if zipf_alpha is None else zipf_alpha)
@@ -1444,16 +1486,20 @@ def main(argv=None):
             pass
         return lambda: flush_buf.zero_()
 
-    def _bench_one(prob, mod, case, seed, samples, flush_buf, timing_mode="cold", cached_io=None, cached_replay=None, cached_warm=None):
+    def _bench_one(prob, mod, case, seed, samples, flush_buf, timing_mode="cold", cached_io=None, cached_replay=None, cached_warm=None, lazy_warm_fn=None, lazy_replay_fn=None):
         if cached_io is not None:
             _, init_kw, inputs_a, inputs_b = cached_io
         else:
             _, init_kw, inputs_a, inputs_b = build_inputs(prob, case, seed)
-        if cached_warm is not None:
-            inputs_warm = cached_warm
+        warm_mut_err = []
+        if lazy_warm_fn is not None:
+            inputs_warm, warm_chk, _, ReleaseWarm = lazy_warm_fn()
+        elif cached_warm is not None:
+            inputs_warm, warm_chk, ReleaseWarm = cached_warm, None, False
         else:
             wup_offset = int(os.environ.get("KARSI_WARMUP_SEED_OFFSET", "31337"))
-            _, _, inputs_warm, _ = build_inputs(prob, case, seed + wup_offset)
+            _, _, inputs_warm = build_single_input(prob, case, seed + wup_offset)
+            warm_chk, ReleaseWarm = None, True
         fn = make_runner(mod, init_kw)
         clear_fn = _make_triton_cache_clear(flush_buf) if timing_mode == "cold" else None
         gpu_times = []
@@ -1486,8 +1532,14 @@ def main(argv=None):
                 fn(**inputs_warm)
             if extra_warmups > 0:
                 _SYNC()
-            if cached_warm is None:
+            if warm_chk is not None:
+                wmut = [k for k in warm_chk if checksum(inputs_warm[k]) != warm_chk[k]]
+                if wmut:
+                    warm_mut_err = wmut
+            if ReleaseWarm:
                 del inputs_warm
+                if warm_chk is not None:
+                    torch.cuda.empty_cache()
             event_pairs = [(_EVENT(enable_timing=True), _EVENT(enable_timing=True)) for _ in range(eff_samples)]
             dispatch_us = []
             for s, (e0, e1) in enumerate(event_pairs):
@@ -1512,24 +1564,38 @@ def main(argv=None):
                 wall_times.append(g_us + dispatch_us[s])
 
             # Untimed post-benchmark replay check with fresh offset seed (inside same timing process).
-            if cached_replay is not None:
+            rep_chk, release_rep = None, False
+            if lazy_replay_fn is not None:
+                rep_inputs, want_rep, rep_chk, release_rep = lazy_replay_fn()
+            elif cached_replay is not None:
                 rep_inputs, want_rep = cached_replay
             else:
                 rep_seed = seed + int(os.environ.get("KARSI_REPLAY_SEED_OFFSET", "15485863"))
-                _, rep_init_kw, rep_inputs, _ = build_inputs(prob, case, rep_seed)
+                _, rep_init_kw, rep_inputs = build_single_input(prob, case, rep_seed)
 
                 def _compute_replay_ref():
                     rep_ref = prob["ref_cls"](**rep_init_kw).eval()
                     return [t.detach().cpu() for t in as_tuple(rep_ref(**rep_inputs))]
 
                 want_rep, _ = load_or_cache_replay_outputs(args.problem_dir, case, rep_seed, _compute_replay_ref, profile_suffix=profile_ref_suffix(args.workload_profile, args.zipf_alpha))
-            got_rep = [t.clone() for t in as_tuple(fn(**rep_inputs))]
+                release_rep = True
+            got_rep = list(as_tuple(fn(**rep_inputs)))
             _SYNC()
             if len(got_rep) != len(want_rep):
                 rep_errs.append(f"case{case}[replay]: returned {len(got_rep)} outputs, expected {len(want_rep)}")
             else:
                 rep_errs.extend(compare_output_list(f"case{case}[replay]", got_rep, want_rep, prob["atol"], prob["rtol"]))
             del got_rep
+            if rep_chk is not None:
+                rmut = [k for k in rep_chk if checksum(rep_inputs[k]) != rep_chk[k]]
+                if rmut or warm_mut_err:
+                    warm_mut_err = list(warm_mut_err) + rmut
+            if release_rep:
+                del rep_inputs
+                if rep_chk is not None:
+                    torch.cuda.empty_cache()
+            if warm_mut_err:
+                rep_errs.append(f"mutated read-only input(s) during benchmark: {sorted(set(warm_mut_err))}")
         wall_med = float(statistics.median(wall_times)) if wall_times else 0.0
         return gpu_times, rep_errs, wall_med
 
@@ -1789,7 +1855,7 @@ def main(argv=None):
         print(json.dumps({"cases": out}))
 
     def cmd_profile(prob):
-        sid, init_kw, inputs_a, _ = build_inputs(prob, args.case, args.seed)
+        sid, init_kw, inputs_a = build_single_input(prob, args.case, args.seed)
         mod = load_candidate_mod(args.source)
         fn = make_runner(mod, init_kw)
         vendor_active = os.environ.get("KARSI_VENDOR_PROFILER_ACTIVE") == "1"
@@ -1819,8 +1885,10 @@ def main(argv=None):
             print("; ".join(parts))
             return
         with torch.no_grad():
-            as_tuple(fn(**inputs_a))
+            sample_outs = as_tuple(fn(**inputs_a))
             _SYNC()
+            full_io_bytes = _estimate_tensor_bytes(inputs_a) + _estimate_tensor_bytes(sample_outs)
+            del sample_outs
             event_pairs = [(_EVENT(enable_timing=True), _EVENT(enable_timing=True)) for _ in range(20)]
             for e0, e1 in event_pairs:
                 if hasattr(torch.cuda, "_sleep"):
@@ -1835,11 +1903,12 @@ def main(argv=None):
         rinfo = prob["roof"].get("shapes", {}).get(sid, {})
         nbytes = int(rinfo.get("semantic_Q_read_bytes", 0)) + int(rinfo.get("semantic_Q_write_bytes", 0))
         gbps = nbytes / (med * 1e-6) / 1e9 if med > 0 else 0.0
+        io_note = f" [{full_io_bytes/1e6:.0f}MB full tensor IO]" if full_io_bytes > max(nbytes * 1.5, 64e6) else ""
         hot = capture_torch_subkernel_hotspots(lambda: fn(**inputs_a))
         meta = extract_triton_compile_metadata(mod)
         parts = [
             f"case {args.case} (sid={sid}) {prob['shapes'][sid]['input_kwargs']}: gpu_event_us={med:.1f}us warm, "
-            f"~{nbytes/1e6:.2f}MB min traffic, {gbps:.0f} GB/s ({100*gbps/args.peak_gbps:.0f}% of {args.peak_gbps:.0f} GB/s peak)"
+            f"~{nbytes/1e6:.2f}MB min traffic{io_note}, {gbps:.0f} GB/s ({100*gbps/args.peak_gbps:.0f}% of {args.peak_gbps:.0f} GB/s peak)"
         ]
         if hot:
             parts.append(hot)
@@ -1893,9 +1962,19 @@ def main(argv=None):
         os.makedirs(oracle_dir, exist_ok=True)
         os.makedirs(ref_disk_dir, exist_ok=True)
 
-        max_data_bytes = int(os.environ.get("KARSI_RESIDENT_DATA_MAX_MB", "4096")) * 1024 * 1024
-        max_replay_bytes = int(os.environ.get("KARSI_RESIDENT_REPLAY_MAX_MB", "2048")) * 1024 * 1024
-        max_warm_bytes = int(os.environ.get("KARSI_RESIDENT_WARM_MAX_MB", "1536")) * 1024 * 1024
+        try:
+            vram_mb = int(torch.cuda.get_device_properties(0).total_memory // (1024 * 1024))
+        except Exception:
+            vram_mb = 8192
+        default_data_mb = min(9216, max(4096, int(vram_mb * 0.38)))
+        default_replay_mb = 512
+        default_warm_mb = 512
+        max_data_bytes = int(os.environ.get("KARSI_RESIDENT_DATA_MAX_MB", str(default_data_mb))) * 1024 * 1024
+        max_replay_bytes = int(os.environ.get("KARSI_RESIDENT_REPLAY_MAX_MB", str(default_replay_mb))) * 1024 * 1024
+        max_warm_bytes = int(os.environ.get("KARSI_RESIDENT_WARM_MAX_MB", str(default_warm_mb))) * 1024 * 1024
+        replay_out_cpu_cache = collections.OrderedDict()
+        replay_out_cpu_bytes = [0]
+        max_replay_out_cpu_bytes = 8192 * 1024 * 1024
 
         def _tensors_nbytes(obj) -> int:
             if torch.is_tensor(obj):
@@ -1912,16 +1991,19 @@ def main(argv=None):
             key = (case, w_seed)
             if key in warm_cache:
                 warm_cache.move_to_end(key)
-                return warm_cache[key]
-            _, _, inputs_warm, _ = build_inputs(prob, case, w_seed)
+                iw, chk, eb = warm_cache[key]
+                return iw, chk, eb, False
+            _, _, inputs_warm = build_single_input(prob, case, w_seed)
             entry_bytes = _tensors_nbytes(inputs_warm)
-            while len(warm_cache) >= 1 and (warm_bytes[0] + entry_bytes > max_warm_bytes):
-                _, (_, old_chk, old_b) = warm_cache.popitem(last=False)
-                warm_bytes[0] = max(0, warm_bytes[0] - old_b)
             chk = {k: checksum(v) for k, v in inputs_warm.items() if torch.is_tensor(v)}
+            if entry_bytes > max_warm_bytes:
+                return inputs_warm, chk, entry_bytes, True
+            while len(warm_cache) >= 1 and (warm_bytes[0] + entry_bytes > max_warm_bytes):
+                _, (_, _, old_b) = warm_cache.popitem(last=False)
+                warm_bytes[0] = max(0, warm_bytes[0] - old_b)
             warm_cache[key] = (inputs_warm, chk, entry_bytes)
             warm_bytes[0] += entry_bytes
-            return warm_cache[key]
+            return inputs_warm, chk, entry_bytes, False
 
         def get_replay_case(case, seed):
             rep_seed = seed + int(os.environ.get("KARSI_REPLAY_SEED_OFFSET", "15485863"))
@@ -1929,27 +2011,37 @@ def main(argv=None):
             if key in replay_cache:
                 replay_cache.move_to_end(key)
                 rep_in, want_rep, rep_chk, _ = replay_cache[key]
-                return rep_in, want_rep, rep_chk
-            _, rep_init_kw, rep_inputs, _ = build_inputs(prob, case, rep_seed)
+                return rep_in, want_rep, rep_chk, False
+            _, rep_init_kw, rep_inputs = build_single_input(prob, case, rep_seed)
 
-            def _compute_resident_replay():
-                rep_ref = prob["ref_cls"](**rep_init_kw).eval()
-                with torch.no_grad():
-                    out = [t.detach().cpu() for t in as_tuple(rep_ref(**rep_inputs))]
-                    _SYNC()
-                return out
+            if key in replay_out_cpu_cache:
+                replay_out_cpu_cache.move_to_end(key)
+                want_rep, _ = replay_out_cpu_cache[key]
+            else:
+                def _compute_resident_replay():
+                    rep_ref = prob["ref_cls"](**rep_init_kw).eval()
+                    with torch.no_grad():
+                        out = [t.detach().cpu() for t in as_tuple(rep_ref(**rep_inputs))]
+                        _SYNC()
+                    return out
 
-            want_rep, _ = load_or_cache_replay_outputs(args.problem_dir, case, rep_seed, _compute_resident_replay, profile_suffix=profile_ref_suffix(args.workload_profile, args.zipf_alpha))
+                want_rep, _ = load_or_cache_replay_outputs(args.problem_dir, case, rep_seed, _compute_resident_replay, profile_suffix=profile_ref_suffix(args.workload_profile, args.zipf_alpha))
+                out_cpu_b = _tensors_nbytes(want_rep)
+                while len(replay_out_cpu_cache) >= 1 and (replay_out_cpu_bytes[0] + out_cpu_b > max_replay_out_cpu_bytes):
+                    _, (_, old_cb) = replay_out_cpu_cache.popitem(last=False)
+                    replay_out_cpu_bytes[0] = max(0, replay_out_cpu_bytes[0] - old_cb)
+                replay_out_cpu_cache[key] = (want_rep, out_cpu_b)
+                replay_out_cpu_bytes[0] += out_cpu_b
             entry_bytes = _tensors_nbytes(rep_inputs)
-            # Byte-bounded LRU cache (default 3 GiB) so multi-shape operators (e.g. 37-shape silu_and_mul)
-            # get 100% cache hit rate across ABBA pairs without cyclic FIFO thrashing or 24 GiB VRAM OOM.
+            rep_chk = {k: checksum(v) for k, v in rep_inputs.items() if torch.is_tensor(v)}
+            if entry_bytes > max_replay_bytes:
+                return rep_inputs, want_rep, rep_chk, True
             while len(replay_cache) >= 1 and (replay_bytes[0] + entry_bytes > max_replay_bytes):
                 _, (_, _, _, old_b) = replay_cache.popitem(last=False)
                 replay_bytes[0] = max(0, replay_bytes[0] - old_b)
-            rep_chk = {k: checksum(v) for k, v in rep_inputs.items() if torch.is_tensor(v)}
             replay_cache[key] = (rep_inputs, want_rep, rep_chk, entry_bytes)
             replay_bytes[0] += entry_bytes
-            return rep_inputs, want_rep, rep_chk
+            return rep_inputs, want_rep, rep_chk, False
 
         def get_case(case, seed, workload_profile=None, zipf_alpha=None):
             prof = workload_profile or args.workload_profile
@@ -2000,7 +2092,7 @@ def main(argv=None):
                     torch.cuda.empty_cache()
                 ref_cache[key] = {"A": oa, "B": ob, "allowed_alias_a": allowed_a, "allowed_alias_b": allowed_b}
                 try:
-                    torch.save(ref_cache[key], ref_path)
+                    _fast_torch_save(ref_cache[key], ref_path)
                 except Exception:
                     pass
             return case_io, ref_cache[key]
@@ -2024,8 +2116,10 @@ def main(argv=None):
                     (sid, init_kw, ia, _), _ = get_case(c, c_seed)
                     fn = make_runner(mod, init_kw)
                     with torch.no_grad():
-                        as_tuple(fn(**ia))
+                        sample_outs = as_tuple(fn(**ia))
                         _SYNC()
+                        full_io_bytes = _tensors_nbytes(ia) + _tensors_nbytes(sample_outs)
+                        del sample_outs
                         event_pairs = [(_EVENT(enable_timing=True), _EVENT(enable_timing=True)) for _ in range(15)]
                         for e0, e1 in event_pairs:
                             if hasattr(torch.cuda, "_sleep"):
@@ -2040,10 +2134,11 @@ def main(argv=None):
                     rinfo = prob["roof"].get("shapes", {}).get(sid, {})
                     nbytes = int(rinfo.get("semantic_Q_read_bytes", 0)) + int(rinfo.get("semantic_Q_write_bytes", 0))
                     gbps = nbytes / (med * 1e-6) / 1e9 if med > 0 else 0.0
+                    io_note = f" [{full_io_bytes/1e6:.0f}MB full tensor IO]" if full_io_bytes > max(nbytes * 1.5, 64e6) else ""
                     hot = capture_torch_subkernel_hotspots(lambda: fn(**ia))
                     line = (
                         f"case {c} (sid={sid}) {prob['shapes'][sid]['input_kwargs']}: gpu_event_us={med:.1f}us warm, "
-                        f"~{nbytes/1e6:.2f}MB min traffic, {gbps:.0f} GB/s ({100*gbps/args.peak_gbps:.0f}% of {args.peak_gbps:.0f} GB/s peak)"
+                        f"~{nbytes/1e6:.2f}MB min traffic{io_note}, {gbps:.0f} GB/s ({100*gbps/args.peak_gbps:.0f}% of {args.peak_gbps:.0f} GB/s peak)"
                     )
                     if hot:
                         line += "; " + hot
@@ -2135,7 +2230,7 @@ def main(argv=None):
                             integ_a = check_raw_outputs_integrity(raw_a, ia, out_layouts, allowed_a)
                             if integ_a:
                                 errors.append(f"case{case}[A]: {integ_a}")
-                            oa = [t.clone() for t in raw_a]
+                            oa = list(raw_a)
                             del raw_a
                             if len(oa) != n_out:
                                 errors.append(f"returned {len(oa)} outputs on A, expected {n_out}")
@@ -2149,7 +2244,7 @@ def main(argv=None):
                             integ_b = check_raw_outputs_integrity(raw_b, ib, out_layouts, allowed_b)
                             if integ_b:
                                 errors.append(f"case{case}[B]: {integ_b}")
-                            ob = [t.clone() for t in raw_b]
+                            ob = list(raw_b)
                             del raw_b
                             if len(ob) != n_out:
                                 errors.append(f"returned {len(ob)} outputs on B, expected {n_out}")
@@ -2157,6 +2252,8 @@ def main(argv=None):
                                 errors.extend(compare_output_list(f"case{case}[B]", ob, ref["B"], prob["atol"], prob["rtol"]))
                                 eb_s, gb_s, inf_bad_b = sample_oracle_outputs(ref["B"], ob)
                             del ob
+                            if (_tensors_nbytes(ia) + _tensors_nbytes(ib)) >= (256 << 20):
+                                torch.cuda.empty_cache()
                     except Exception as exc:
                         torch.cuda.empty_cache()
                         is_oom, _, oom_msg = classify_oom_exc(exc, "candidate")
@@ -2251,19 +2348,22 @@ def main(argv=None):
                 if flush_buf[0] is None or flush_buf[1] != need:
                     flush_buf[0] = torch.empty(need, dtype=torch.float32, device=DEVICE)
                     flush_buf[1] = need
-                rep_in, rep_want, rep_chk = get_replay_case(case, seed)
-                warm_in, warm_chk, warm_b = get_warm_case(case, seed)
+                heavy_case = (_tensors_nbytes(ia) + _tensors_nbytes(ib)) >= (256 << 20)
+                if heavy_case:
+                    torch.cuda.empty_cache()
                 times, rep_errs, wall_med = _bench_one(
                     prob, mod, case, seed, samples, flush_buf[0], timing_mode,
-                    cached_io=case_io, cached_replay=(rep_in, rep_want), cached_warm=warm_in,
+                    cached_io=case_io,
+                    lazy_warm_fn=lambda: get_warm_case(case, seed),
+                    lazy_replay_fn=lambda: get_replay_case(case, seed),
                 )
+                if heavy_case:
+                    torch.cuda.empty_cache()
                 mut_after = (
                     [k for k in saved_sa if checksum(ia[k]) != saved_sa[k]]
                     + [k for k in saved_sb if checksum(ib[k]) != saved_sb[k]]
-                    + [k for k in rep_chk if checksum(rep_in[k]) != rep_chk[k]]
-                    + [k for k in warm_chk if checksum(warm_in[k]) != warm_chk[k]]
                 )
-                if mut_after:
+                if mut_after or any("mutated read-only input" in e for e in rep_errs):
                     # Evict poisoned cached inputs immediately so subsequent slots rebuild clean tensors.
                     rep_off = int(os.environ.get("KARSI_REPLAY_SEED_OFFSET", "15485863"))
                     wup_off = int(os.environ.get("KARSI_WARMUP_SEED_OFFSET", "31337"))
@@ -2272,9 +2372,10 @@ def main(argv=None):
                         replay_bytes[0] = max(0, replay_bytes[0] - old_rep[3])
                     old_warm = warm_cache.pop((case, seed + wup_off), None)
                     if old_warm is not None:
-                        warm_bytes[0] = max(0, warm_bytes[0] - warm_b)
+                        warm_bytes[0] = max(0, warm_bytes[0] - old_warm[2])
                     res_cache.evict_on_mutation(src_sha, case, seed, data_cache, replay_cache, rep_off)
-                    rep_errs.append(f"mutated read-only input(s) during benchmark: {sorted(set(mut_after))}")
+                    if mut_after:
+                        rep_errs.append(f"mutated read-only input(s) during benchmark: {sorted(set(mut_after))}")
                 sig = fast_native_signature(cache_dir, src_sha, res_cache.file_hashes)
                 med = float(statistics.median(times))
                 res = {
@@ -2378,7 +2479,7 @@ def main(argv=None):
             if any(k in str(v).lower() for k in ("int", "bool")):
                 all_tags.add("int_output")
         for case in cases:
-            sid, _, inputs_a, _ = build_inputs(prob, case, args.seed + case)
+            sid, _, inputs_a = build_single_input(prob, case, args.seed + case)
             inp_kw = dict(prob["shapes"][sid].get("input_kwargs") or {})
             tensors = []
             case_tags = set()

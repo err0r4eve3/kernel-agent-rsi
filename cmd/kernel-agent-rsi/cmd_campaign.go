@@ -216,7 +216,14 @@ func connectCampaign(spec search.CampaignSpec) (search.OptimizeConfig, func(), e
 	}
 	cfg.KBStore = loadOptimizeKB(kb.DiscoverDir(spec.KBDir))
 	if len(cfg.ResidentCmd) > 0 {
-		rw := &adapter.ResidentWorker{Cmd: cfg.ResidentCmd}
+		var rwTimeout time.Duration
+		if spec.AdapterSpec != "" {
+			var cs adapter.CmdAdapterSpec
+			if raw, rerr := os.ReadFile(spec.AdapterSpec); rerr == nil && json.Unmarshal(raw, &cs) == nil && cs.TimeoutSec > 0 {
+				rwTimeout = time.Duration(cs.TimeoutSec) * time.Second
+			}
+		}
+		rw := &adapter.ResidentWorker{Cmd: cfg.ResidentCmd, Timeout: rwTimeout}
 		closers = append(closers, func() { rw.Close() })
 		cfg.T1Resident = rw
 	}
@@ -393,6 +400,14 @@ func cmdCampaign(args []string) error {
 				if waited, werr := s.Result(ctx, tools.CampaignResultArgs{Campaign: *id, Submission: srep.PromotedSubmission.ID}); werr == nil {
 					if wrep, wok := waited.(search.SubmissionReply); wok {
 						srep.PromotedSubmission = &wrep
+						srep.Budget = wrep.Budget
+						if wrep.State == store.SubmissionDone {
+							var vr struct {
+								Verdict string `json:"verdict"`
+							}
+							_ = json.Unmarshal(wrep.Result, &vr)
+							srep.NextStep = fmt.Sprintf("Promoted submission %s finished with verdict=%s (no campaign_result call needed).", wrep.ID, vr.Verdict)
+						}
 						return srep, nil
 					}
 				}

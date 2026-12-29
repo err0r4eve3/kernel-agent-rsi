@@ -99,6 +99,7 @@ for line in sys.stdin:
 }
 
 func TestM2CampaignQuickAndScorePureGPUEventGeomeanMetadataSOLAndCorners(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	vc, err := verify.NewClient("")
 	if err != nil {

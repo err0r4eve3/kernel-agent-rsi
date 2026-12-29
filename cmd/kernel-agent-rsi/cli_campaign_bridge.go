@@ -74,6 +74,38 @@ func loadCLICampaign(root, cid string) (cliCampaignCtx, error) {
 	return cliCampaignCtx{svc: svc, campaignID: cid, scope: sc}, nil
 }
 
+// guardAmbiguousHoldoutCampaign refuses unscoped KB/memory reads when multiple active campaigns
+// share defaultCampaignRoot() and at least one enables kb_holdout_same_task, preventing holdout bypass.
+func guardAmbiguousHoldoutCampaign(cmdLabel string) error {
+	if strings.TrimSpace(os.Getenv("KARSI_CAMPAIGN")) != "" {
+		return nil
+	}
+	root := defaultCampaignRoot()
+	dbPath := store.CampaignsDBPath(root)
+	if _, err := os.Stat(dbPath); err != nil {
+		return nil
+	}
+	db, err := store.OpenReadOnly(dbPath)
+	if err != nil {
+		return nil
+	}
+	active, err := db.ActiveCampaigns(context.Background())
+	_ = db.Close()
+	if err != nil || len(active) <= 1 {
+		return nil
+	}
+	svc, err := newCampaignService(root, campaignJudge{})
+	if err != nil {
+		return nil
+	}
+	for _, cid := range active {
+		if sc, serr := svc.ActiveKBScope(context.Background(), cid); serr == nil && strings.TrimSpace(sc.HoldoutTask) != "" {
+			return fmt.Errorf("%s: %w (%v) with kb_holdout_same_task enabled; set KARSI_CAMPAIGN=<id> to enforce holdout isolation", cmdLabel, tools.ErrAmbiguousCampaign, active)
+		}
+	}
+	return nil
+}
+
 // cliLintScope returns the policy, hardware spec and evolved rules for a source that a command screens.
 // The settings of the command's own config win over those of the active campaign.
 func cliLintScope(cfg search.OptimizeConfig, cfgPath string) (*verify.PreflightPolicy, *verify.ArchSpec, []harness.VerifierRule, error) {

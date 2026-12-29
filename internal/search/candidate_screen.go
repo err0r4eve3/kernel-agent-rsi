@@ -29,7 +29,7 @@ func (r *optimizeRun) checkTuneParams(space TuneSpace) string {
 func (r *optimizeRun) screenCandidate(ctx context.Context, c *candidateEval) attemptResult {
 	screenCfg := r.screenConfig(c.id, c.path, c.fam)
 	screenCfg.CampaignID = r.campaignID
-	screenCfg.Task = memory.CanonicalTaskName(r.cfg.ControlPath)
+	screenCfg.Task = nonEmpty(r.cfg.taskName, memory.CanonicalTaskName(r.cfg.ControlPath))
 	screenCfg.Hypothesis = c.prop.Hypothesis
 	screenCfg.Confirmed = r.campaignID == ""
 	screenCfg.Parent = r.episodeParent(c.snap.parentID)

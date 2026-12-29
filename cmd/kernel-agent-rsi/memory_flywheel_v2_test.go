@@ -16,6 +16,7 @@ import (
 )
 
 func TestMemoryFlywheelArchHoldoutAndCitationRatchet(t *testing.T) {
+	t.Parallel()
 	f := newCampaignFixture(t)
 	memDir := filepath.Join(f.dir, "mymem")
 	vc, err := verify.NewClient(f.verify)
@@ -64,10 +65,11 @@ func TestMemoryFlywheelArchHoldoutAndCitationRatchet(t *testing.T) {
 	f.cfg = f.write("cli.json", `{"cases":[1,2],"timing_mode":"warm","paired_procs":4,"paired_samples":4,"flush_bytes":1024,"adaptive_t2":false,"memory_root":"mymem","kb_holdout_same_task":true,"arch_spec":`+string(prof.ArchSpec)+`}`)
 	f.start()
 
+	gpuLocks := "KARSI_GPU_LOCK_DIR=" + filepath.Join(f.dir, "gpu-locks")
 	runCLI := func(args ...string) (string, error) {
 		cmd := exec.Command(testCLIBin(t), args...)
 		cmd.Dir = f.dir
-		cmd.Env = append(os.Environ(), "KARSI_ROOT="+f.root, "KARSI_CAMPAIGN_ROOT="+f.root)
+		cmd.Env = append(os.Environ(), "KARSI_ROOT="+f.root, "KARSI_CAMPAIGN_ROOT="+f.root, gpuLocks)
 		if f.verify != "" {
 			cmd.Env = append(cmd.Env, "KARSI_VERIFY_BIN="+f.verify)
 		}
@@ -150,6 +152,36 @@ func TestMemoryFlywheelArchHoldoutAndCitationRatchet(t *testing.T) {
 	}
 	if out, err := runCLI("memory", "recall", "--id", "sm89-same.md"); err == nil || !strings.Contains(out, "blocked") {
 		t.Fatalf("expected cli memory recall --id sm89-same.md blocked, err=%v out=%s", err, out)
+	}
+
+	// 4b. CLI memory ad-hoc inside active campaign tags canonical task name (recallable within c1, withheld from c2),
+	// and having 2 active holdout campaigns fails closed when KARSI_CAMPAIGN is unset.
+	adHocSameOut, err := runCLI("memory", "ad-hoc", "--slug", "same-task-adhoc", "--family", "tiling", "--summary", "unique_same_task_adhoc_token lesson")
+	if err != nil {
+		t.Fatalf("cli memory ad-hoc inside campaign failed: %v\n%s", err, adHocSameOut)
+	}
+	inC1Recall, err := runCLI("memory", "recall", "--query", "unique_same_task_adhoc_token")
+	if err != nil || !strings.Contains(inC1Recall, "unique_same_task_adhoc_token") {
+		t.Fatalf("expected active-campaign ad-hoc note recallable within owning campaign c1, err=%v out=%s", err, inC1Recall)
+	}
+	basePath := f.write("base.c", kernelSource(100, ""))
+	if out, err := runCLI("campaign", "start", "--campaign", "c2", "--baseline", basePath, "--adapter-spec", f.spec, "--config", f.cfg); err != nil {
+		t.Fatalf("start second campaign c2: %v\n%s", err, out)
+	}
+	if out, err := runCLI("memory", "recall", "--query", "tile optimization"); err == nil || !strings.Contains(out, "KARSI_CAMPAIGN") {
+		t.Fatalf("expected unscoped memory recall with 2 active holdout campaigns to fail closed, err=%v out=%s", err, out)
+	}
+	cmdC2 := exec.Command(testCLIBin(t), "memory", "recall", "--query", "unique_same_task_adhoc_token")
+	cmdC2.Dir = f.dir
+	cmdC2.Env = append(os.Environ(), "KARSI_ROOT="+f.root, "KARSI_CAMPAIGN_ROOT="+f.root, "KARSI_CAMPAIGN=c2", gpuLocks)
+	if f.verify != "" {
+		cmdC2.Env = append(cmdC2.Env, "KARSI_VERIFY_BIN="+f.verify)
+	}
+	if outC2, err := cmdC2.CombinedOutput(); err != nil || strings.Contains(string(outC2), "unique_same_task_adhoc_token") {
+		t.Fatalf("expected c1 ad-hoc note withheld from sibling same-task campaign c2: err=%v out=%s", err, string(outC2))
+	}
+	if out, err := runCLI("campaign", "finish", "--campaign", "c2", "--abandon"); err != nil {
+		t.Fatalf("abandon c2: %v\n%s", err, out)
 	}
 
 	// 5. Simulate ratchet eviction of note:sm89-good -> next recall & campaign next routes drop it.

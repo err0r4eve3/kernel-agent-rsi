@@ -17,6 +17,7 @@ import (
 )
 
 func TestExperienceEntriesAttributedSettledAndRatchetEvicted(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	root := t.TempDir()
 	db, err := store.Open(store.CampaignsDBPath(root))
@@ -144,6 +145,7 @@ func TestStaticFeasibilityChecksNumWarpsAndWorkgroupSmem(t *testing.T) {
 }
 
 func TestBuildClaimArtifactsAndReviewClaimDetectsTamper(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	dir := t.TempDir()
 	db, err := store.Open(store.CampaignsDBPath(dir))
@@ -190,6 +192,7 @@ func TestBuildClaimArtifactsAndReviewClaimDetectsTamper(t *testing.T) {
 }
 
 func TestCampaignSweepUsesEagleAndPrunesInfeasible(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	dir := t.TempDir()
 	vc, err := verify.NewClient("")

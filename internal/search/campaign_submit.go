@@ -18,6 +18,7 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/datarsi"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/funnel"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/gateway"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/kb"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/rsi"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
@@ -241,12 +242,15 @@ func (o *openCampaign) reply(ctx context.Context, s store.Submission) (Submissio
 			out.NextStep = msg
 		}
 		if verdict != "" && verdict != "GAIN" && verdict != "PASS_FASTER" && verdict != "ABLATION_TIMED" && verdict != "CONFIRMED" {
+			evicted, _ := kb.LoadRatchetFilter(store.RSIDir(filepath.Dir(o.Dir)))
 			out.RelatedEpisodes = matchRelatedEpisodes(
 				o.spec.Optimize.MemoryRoot,
 				campaignArchName(o.spec.Optimize),
+				holdoutTask(o.spec.Optimize),
 				s.ID,
 				s.Family,
 				diag,
+				evicted,
 				2,
 			)
 		}

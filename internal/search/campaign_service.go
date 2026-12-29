@@ -596,6 +596,7 @@ func (s *CampaignService) ActiveScope(ctx context.Context, campaignID string) (t
 		return tools.CampaignScope{}, fmt.Errorf("verifier rules of campaign %q: %w", o.ID, err)
 	}
 	return tools.CampaignScope{
+		CampaignID:        o.ID,
 		ArchSpec:          cfg.ArchSpec,
 		LintPolicy:        cfg.LintPolicy,
 		EvolvedRules:      rules,
@@ -603,6 +604,7 @@ func (s *CampaignService) ActiveScope(ctx context.Context, campaignID string) (t
 		MemoryRoot:        cfg.MemoryRoot,
 		KBDir:             o.spec.KBDir,
 		HardwareDir:       cfg.HardwareDir,
+		TaskName:          memory.CanonicalTaskName(cfg.ControlPath),
 	}, nil
 }
 

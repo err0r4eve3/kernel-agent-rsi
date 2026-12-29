@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -20,6 +21,9 @@ type AmdahlAllocation struct {
 	SharePct               float64 `json:"share_pct"`
 	MaxE2ESpeedup          float64 `json:"max_e2e_speedup"`
 	RecommendedSubmissions int     `json:"recommended_submissions"`
+	SourceFile             string  `json:"source_file,omitempty"`
+	SourceLine             *int    `json:"source_line,omitempty"`
+	SourceSymbol           string  `json:"source_symbol,omitempty"`
 }
 
 // AmdahlCampaignPlan is a multi-operator optimization budget plan derived from Amdahl ranking
@@ -30,14 +34,22 @@ type AmdahlCampaignPlan struct {
 	Targets     []AmdahlAllocation `json:"targets"`
 }
 
-// AllocateAmdahlBudget distributes totalBudget submissions across the top-K Amdahl-ranked
-// operators proportionally to their recoverable end-to-end latency share (floor >= 2 when feasible).
+// AllocateAmdahlBudget distributes totalBudget submissions across the top-K patchable
+// Amdahl-ranked operators proportionally to their recoverable end-to-end latency share
+// (floor >= 2 when feasible). Non-patchable operators receive zero budget.
 func AllocateAmdahlBudget(rep verify.AmdahlRankReport, totalBudget, topK int) AmdahlCampaignPlan {
 	if topK <= 0 {
 		topK = 5
 	}
-	if len(rep.Ranked) < topK {
-		topK = len(rep.Ranked)
+	var patchable []verify.AmdahlOpRanked
+	for _, op := range rep.Ranked {
+		if !op.Patchable || op.SpeedupCapUsed <= 1.0 {
+			continue
+		}
+		patchable = append(patchable, op)
+	}
+	if len(patchable) < topK {
+		topK = len(patchable)
 	}
 	plan := AmdahlCampaignPlan{
 		TotalBudget: totalBudget,
@@ -46,7 +58,7 @@ func AllocateAmdahlBudget(rep verify.AmdahlRankReport, totalBudget, topK int) Am
 	if totalBudget <= 0 || topK == 0 {
 		return plan
 	}
-	selected := append([]verify.AmdahlOpRanked{}, rep.Ranked[:topK]...)
+	selected := append([]verify.AmdahlOpRanked{}, patchable[:topK]...)
 	sort.Slice(selected, func(i, j int) bool {
 		if selected[i].CappedCeiling != selected[j].CappedCeiling {
 			return selected[i].CappedCeiling > selected[j].CappedCeiling
@@ -108,6 +120,9 @@ func AllocateAmdahlBudget(rep verify.AmdahlRankReport, totalBudget, topK int) Am
 			SharePct:               op.SharePct,
 			MaxE2ESpeedup:          op.CappedCeiling,
 			RecommendedSubmissions: allocs[i],
+			SourceFile:             op.SourceFile,
+			SourceLine:             op.SourceLine,
+			SourceSymbol:           op.SourceSymbol,
 		})
 	}
 	return plan
@@ -192,7 +207,12 @@ func LoadAmdahlOps(path string) ([]verify.AmdahlOpInput, error) {
 		return ops, nil
 	}
 	if strings.HasPrefix(trimmed, "{") && strings.Contains(trimmed, `"traceEvents"`) {
-		return profiler.ExtractAmdahlOpsFromTimeline(raw)
+		traceDir := filepath.Dir(path)
+		roots := []string{traceDir}
+		if wd, werr := os.Getwd(); werr == nil && wd != "" && filepath.Clean(wd) != filepath.Clean(traceDir) {
+			roots = append(roots, wd)
+		}
+		return profiler.ExtractAmdahlOpsFromTimeline(raw, roots, "")
 	}
 	r := csv.NewReader(strings.NewReader(trimmed))
 	rows, err := r.ReadAll()

@@ -55,3 +55,64 @@ func TestLoadAmdahlOpsFromChromeTraceAndAllocateBudget(t *testing.T) {
 		t.Fatalf("expected heavier op to receive more submissions: %+v", plan.Targets)
 	}
 }
+
+func TestLoadAmdahlOpsFiltersNonPatchableAndMapsSources(t *testing.T) {
+	dir := t.TempDir()
+	hipPath := filepath.Join(dir, "dsa.hip")
+	hipSrc := "namespace flash {\n__global__ void dsa_kernel(float* x) {\n    x[0] = 1.0f;\n}\n}\n"
+	if err := os.WriteFile(hipPath, []byte(hipSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pyPath := filepath.Join(dir, "norm_gluon.py")
+	pySrc := "import triton\n\n@gluon.jit\ndef gluon_norm(X):\n    pass\n"
+	if err := os.WriteFile(pyPath, []byte(pySrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	trace := `{
+  "traceEvents": [
+    {"name": "Cijk_Alik_Bljk_BBS_MT128x128x64_SE", "cat": "kernel", "ph": "X", "ts": 10, "dur": 550, "pid": 0, "tid": 7},
+    {"name": "triton_poi_fused_add_0", "cat": "kernel", "ph": "X", "ts": 570, "dur": 150, "pid": 0, "tid": 7, "args": {"kernel_file": "/tmp/torchinductor_u/ab/cd.py"}},
+    {"name": "_ZN5flash10dsa_kernelEPf.kd", "cat": "kernel", "ph": "X", "ts": 730, "dur": 200, "pid": 0, "tid": 7},
+    {"name": "gluon_norm_0d1d2", "cat": "kernel", "ph": "X", "ts": 940, "dur": 100, "pid": 0, "tid": 7, "args": {"kernel_file": "` + pyPath + `(4): gluon_norm"}}
+  ]
+}`
+	tracePath := filepath.Join(dir, "mixed.json")
+	if err := os.WriteFile(tracePath, []byte(trace), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ops, err := LoadAmdahlOps(tracePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := verify.NewClient("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	rep, err := c.AmdahlRank(ops)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.NonPatchableSharePct != 70.0 || rep.PatchableSharePct != 30.0 {
+		t.Fatalf("unexpected share split: patchable=%.2f non_patchable=%.2f (%+v)", rep.PatchableSharePct, rep.NonPatchableSharePct, rep)
+	}
+	for _, item := range rep.Ranked {
+		if !item.Patchable && item.CappedCeiling != 1.0 {
+			t.Fatalf("expected non-patchable op locked at 1.0x, got %+v", item)
+		}
+	}
+	plan := AllocateAmdahlBudget(rep, 40, 5)
+	if plan.TopK != 2 || len(plan.Targets) != 2 {
+		t.Fatalf("expected only 2 patchable targets, got %+v", plan)
+	}
+	if plan.Targets[0].RecommendedSubmissions+plan.Targets[1].RecommendedSubmissions != 40 {
+		t.Fatalf("expected all 40 submissions allocated to patchable targets: %+v", plan)
+	}
+	if plan.Targets[0].SourceFile != hipPath || plan.Targets[0].SourceLine == nil || *plan.Targets[0].SourceLine != 2 {
+		t.Fatalf("expected dsa.hip:2 for top target, got %+v", plan.Targets[0])
+	}
+	if plan.Targets[1].SourceFile != pyPath || plan.Targets[1].SourceLine == nil || *plan.Targets[1].SourceLine != 3 {
+		t.Fatalf("expected norm_gluon.py:3 for second target, got %+v", plan.Targets[1])
+	}
+}

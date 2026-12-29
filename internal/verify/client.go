@@ -763,6 +763,12 @@ type ProfileKernelInput struct {
 	TotalCycles        *float64           `json:"total_cycles,omitempty"`
 	StallTop           []StallSample      `json:"stall_top,omitempty"`
 	RawMetrics         map[string]float64 `json:"raw_metrics,omitempty"`
+	CanonicalName      string             `json:"canonical_name,omitempty"`
+	Patchable          *bool              `json:"patchable,omitempty"`
+	NonPatchableKind   string             `json:"non_patchable_kind,omitempty"`
+	SourceFile         string             `json:"source_file,omitempty"`
+	SourceLine         *int               `json:"source_line,omitempty"`
+	ResolutionMethod   string             `json:"resolution_method,omitempty"`
 }
 
 type ProfileAnalyzeRequest struct {
@@ -799,6 +805,12 @@ type KernelDiagnosis struct {
 	RecommendedLevers []string          `json:"recommended_levers"`
 	AntiPatterns      []string          `json:"anti_patterns"`
 	Warnings          []string          `json:"warnings"`
+	CanonicalName     string            `json:"canonical_name,omitempty"`
+	Patchable         *bool             `json:"patchable,omitempty"`
+	NonPatchableKind  string            `json:"non_patchable_kind,omitempty"`
+	SourceFile        string            `json:"source_file,omitempty"`
+	SourceLine        *int              `json:"source_line,omitempty"`
+	ResolutionMethod  string            `json:"resolution_method,omitempty"`
 }
 
 type CoverageSummary struct {
@@ -884,10 +896,16 @@ type SanitizerReport struct {
 }
 
 type AmdahlOpInput struct {
-	Name          string   `json:"name"`
-	DurationUs    float64  `json:"duration_us"`
-	SpeedupCap    *float64 `json:"speedup_cap,omitempty"`
-	LaunchFloorUs *float64 `json:"launch_floor_us,omitempty"`
+	Name             string   `json:"name"`
+	DurationUs       float64  `json:"duration_us"`
+	SpeedupCap       *float64 `json:"speedup_cap,omitempty"`
+	LaunchFloorUs    *float64 `json:"launch_floor_us,omitempty"`
+	Patchable        *bool    `json:"patchable,omitempty"`
+	NonPatchableKind string   `json:"non_patchable_kind,omitempty"`
+	SourceFile       string   `json:"source_file,omitempty"`
+	SourceLine       *int     `json:"source_line,omitempty"`
+	SourceSymbol     string   `json:"source_symbol,omitempty"`
+	ResolutionMethod string   `json:"resolution_method,omitempty"`
 }
 
 type AmdahlOpRanked struct {
@@ -899,11 +917,19 @@ type AmdahlOpRanked struct {
 	CappedCeiling      float64 `json:"capped_ceiling"`
 	SpeedupCapUsed     float64 `json:"speedup_cap_used"`
 	BelowLaunchFloor   bool    `json:"below_launch_floor"`
+	Patchable          bool    `json:"patchable"`
+	NonPatchableKind   string  `json:"non_patchable_kind,omitempty"`
+	SourceFile         string  `json:"source_file,omitempty"`
+	SourceLine         *int    `json:"source_line,omitempty"`
+	SourceSymbol       string  `json:"source_symbol,omitempty"`
+	ResolutionMethod   string  `json:"resolution_method,omitempty"`
 }
 
 type AmdahlRankReport struct {
-	TotalDurationUs float64          `json:"total_duration_us"`
-	Ranked          []AmdahlOpRanked `json:"ranked"`
+	TotalDurationUs      float64          `json:"total_duration_us"`
+	PatchableSharePct    float64          `json:"patchable_share_pct"`
+	NonPatchableSharePct float64          `json:"non_patchable_share_pct"`
+	Ranked               []AmdahlOpRanked `json:"ranked"`
 }
 
 func (c *Client) ParsePtxas(stderr string) (PtxasReport, error) {

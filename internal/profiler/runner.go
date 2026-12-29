@@ -328,6 +328,12 @@ func runWithRaw(cfg RunConfig) (verify.ProfileAnalysisReport, RawProfile, error)
 		return verify.ProfileAnalysisReport{}, RawProfile{}, err
 	}
 
+	archName := ""
+	if arch != nil {
+		archName = arch.Name
+	}
+	EnrichProfileKernelSources(&rawProf, collectDefaultSearchRoots(cfg), archName)
+
 	rep, err := cfg.Verifier.AnalyzeProfile(verify.ProfileAnalyzeRequest{
 		Backend:                    rawProf.Backend,
 		Kernels:                    rawProf.Kernels,
@@ -477,6 +483,20 @@ func summarizeReport(rep verify.ProfileAnalysisReport) string {
 			break
 		}
 		line := fmt.Sprintf("%s: bottleneck=%s", k.Name, k.Bottleneck)
+		if k.SourceFile != "" {
+			if k.SourceLine != nil && *k.SourceLine > 0 {
+				line += fmt.Sprintf(" [src=%s:%d]", k.SourceFile, *k.SourceLine)
+			} else {
+				line += fmt.Sprintf(" [src=%s]", k.SourceFile)
+			}
+		}
+		if k.Patchable != nil && !*k.Patchable {
+			kind := k.NonPatchableKind
+			if kind == "" {
+				kind = "unknown"
+			}
+			line += fmt.Sprintf(" [non_patchable=%s]", kind)
+		}
 		if us := deviceUs(k); us > 0 {
 			if len(kernels) > 1 && totalUs > 0 {
 				line += fmt.Sprintf(", hotspot=%.1f%% (%.1fus)", 100.0*us/totalUs, us)

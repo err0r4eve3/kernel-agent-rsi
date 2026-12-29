@@ -51,6 +51,12 @@ type RunConfig struct {
 	Verifier       *verify.Client
 }
 
+type kernelTraceHint struct {
+	opName     string
+	kernelFile string
+	callStack  []string
+}
+
 // RawProfile is the backend-agnostic parsed output before Rust physical diagnosis.
 type RawProfile struct {
 	Backend           string                      `json:"backend"`
@@ -58,6 +64,7 @@ type RawProfile struct {
 	MissingDimensions []string                    `json:"collector_missing_dimensions,omitempty"`
 	Warnings          []string                    `json:"collector_warnings,omitempty"`
 	RawBytes          []byte                      `json:"-"`
+	traceHints        []kernelTraceHint
 }
 
 func LoadArchSpec(path string) (*verify.ArchSpec, error) {

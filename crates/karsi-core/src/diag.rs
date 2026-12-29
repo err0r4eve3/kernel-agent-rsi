@@ -191,7 +191,7 @@ pub fn parse_sanitizer_output(output: &str) -> SanitizerReport {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AmdahlOpInput {
     pub name: String,
     pub duration_us: f64,
@@ -199,6 +199,18 @@ pub struct AmdahlOpInput {
     pub speedup_cap: Option<f64>,
     #[serde(default)]
     pub launch_floor_us: Option<f64>,
+    #[serde(default)]
+    pub patchable: Option<bool>,
+    #[serde(default)]
+    pub non_patchable_kind: Option<String>,
+    #[serde(default)]
+    pub source_file: Option<String>,
+    #[serde(default)]
+    pub source_line: Option<usize>,
+    #[serde(default)]
+    pub source_symbol: Option<String>,
+    #[serde(default)]
+    pub resolution_method: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -211,23 +223,41 @@ pub struct AmdahlOpRanked {
     pub capped_ceiling: f64,
     pub speedup_cap_used: f64,
     pub below_launch_floor: bool,
+    pub patchable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub non_patchable_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_line: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_symbol: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution_method: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AmdahlRankReport {
     pub total_duration_us: f64,
+    pub patchable_share_pct: f64,
+    pub non_patchable_share_pct: f64,
     pub ranked: Vec<AmdahlOpRanked>,
 }
 
-/// Ranks operators by Amdahl end-to-end speedup leverage (descending capped ceiling).
+/// Ranks operators by Amdahl end-to-end speedup leverage (descending capped ceiling),
+/// placing patchable operators ahead of non-patchable ones (locked at 1.0x ceiling).
 pub fn amdahl_rank(ops: &[AmdahlOpInput]) -> Result<AmdahlRankReport, String> {
     if ops.is_empty() {
         return Ok(AmdahlRankReport {
             total_duration_us: 0.0,
+            patchable_share_pct: 0.0,
+            non_patchable_share_pct: 0.0,
             ranked: Vec::new(),
         });
     }
     let mut total = 0.0;
+    let mut patchable_dur = 0.0;
+    let mut non_patchable_dur = 0.0;
     for op in ops {
         if !op.duration_us.is_finite() || op.duration_us < 0.0 {
             return Err(format!(
@@ -236,6 +266,11 @@ pub fn amdahl_rank(ops: &[AmdahlOpInput]) -> Result<AmdahlRankReport, String> {
             ));
         }
         total += op.duration_us;
+        if op.patchable.unwrap_or(true) {
+            patchable_dur += op.duration_us;
+        } else {
+            non_patchable_dur += op.duration_us;
+        }
     }
     if total <= 0.0 {
         return Err("total duration_us must be > 0".into());
@@ -245,16 +280,23 @@ pub fn amdahl_rank(ops: &[AmdahlOpInput]) -> Result<AmdahlRankReport, String> {
         .iter()
         .map(|op| {
             let frac = (op.duration_us / total).clamp(0.0, 1.0);
-            let cap = op
-                .speedup_cap
-                .filter(|v| v.is_finite() && *v > 1.0)
-                .unwrap_or(4.0);
-            let theoretical = if frac >= 1.0 {
-                f64::INFINITY
+            let is_patchable = op.patchable.unwrap_or(true);
+            let (cap, theoretical, capped) = if !is_patchable {
+                (1.0, 1.0, 1.0)
             } else {
-                1.0 / (1.0 - frac)
+                let c = op
+                    .speedup_cap
+                    .filter(|v| v.is_finite() && *v > 1.0)
+                    .unwrap_or(4.0);
+                let theo = if frac >= 1.0 {
+                    f64::INFINITY
+                } else {
+                    1.0 / (1.0 - frac)
+                };
+                let cap_ceil = 1.0 / ((1.0 - frac) + frac / c);
+                let theo_clamped = if theo.is_finite() { theo } else { 1_000_000.0 };
+                (c, theo_clamped, cap_ceil)
             };
-            let capped = 1.0 / ((1.0 - frac) + frac / cap);
             let below_floor = op
                 .launch_floor_us
                 .map(|lf| lf.is_finite() && op.duration_us < lf)
@@ -264,21 +306,24 @@ pub fn amdahl_rank(ops: &[AmdahlOpInput]) -> Result<AmdahlRankReport, String> {
                 name: op.name.clone(),
                 duration_us: op.duration_us,
                 share_pct: frac * 100.0,
-                theoretical_ceiling: if theoretical.is_finite() {
-                    theoretical
-                } else {
-                    1_000_000.0
-                },
+                theoretical_ceiling: theoretical,
                 capped_ceiling: capped,
                 speedup_cap_used: cap,
                 below_launch_floor: below_floor,
+                patchable: is_patchable,
+                non_patchable_kind: op.non_patchable_kind.clone(),
+                source_file: op.source_file.clone(),
+                source_line: op.source_line,
+                source_symbol: op.source_symbol.clone(),
+                resolution_method: op.resolution_method.clone(),
             }
         })
         .collect();
 
     ranked.sort_by(|a, b| {
-        b.capped_ceiling
-            .total_cmp(&a.capped_ceiling)
+        b.patchable
+            .cmp(&a.patchable)
+            .then_with(|| b.capped_ceiling.total_cmp(&a.capped_ceiling))
             .then_with(|| b.duration_us.total_cmp(&a.duration_us))
     });
     for (i, item) in ranked.iter_mut().enumerate() {
@@ -287,6 +332,8 @@ pub fn amdahl_rank(ops: &[AmdahlOpInput]) -> Result<AmdahlRankReport, String> {
 
     Ok(AmdahlRankReport {
         total_duration_us: total,
+        patchable_share_pct: (patchable_dur / total) * 100.0,
+        non_patchable_share_pct: (non_patchable_dur / total) * 100.0,
         ranked,
     })
 }
@@ -2846,26 +2893,64 @@ ptxas info    : Used 32 registers, 4096 bytes smem, 320 bytes cmem[0]
                 duration_us: 2.0,
                 speedup_cap: Some(4.0),
                 launch_floor_us: Some(5.0),
+                ..Default::default()
             },
             AmdahlOpInput {
                 name: "attn".into(),
                 duration_us: 60.0,
                 speedup_cap: Some(4.0),
                 launch_floor_us: Some(5.0),
+                ..Default::default()
             },
             AmdahlOpInput {
                 name: "ffn".into(),
                 duration_us: 38.0,
                 speedup_cap: Some(2.0),
                 launch_floor_us: Some(5.0),
+                ..Default::default()
             },
         ];
         let rep = amdahl_rank(&ops).unwrap();
         assert!((rep.total_duration_us - 100.0).abs() < 1e-9);
+        assert!((rep.patchable_share_pct - 100.0).abs() < 1e-9);
+        assert!((rep.non_patchable_share_pct - 0.0).abs() < 1e-9);
         assert_eq!(rep.ranked[0].name, "attn");
         assert!((rep.ranked[0].theoretical_ceiling - 2.5).abs() < 1e-9);
         assert!((rep.ranked[0].capped_ceiling - (1.0 / 0.55)).abs() < 1e-9);
         assert!(rep.ranked[2].below_launch_floor);
+    }
+
+    #[test]
+    fn test_amdahl_rank_locks_non_patchable_ops() {
+        let ops = vec![
+            AmdahlOpInput {
+                name: "Cijk_gemm".into(),
+                duration_us: 70.0,
+                speedup_cap: Some(4.0),
+                patchable: Some(false),
+                non_patchable_kind: Some("tensile_precompiled".into()),
+                ..Default::default()
+            },
+            AmdahlOpInput {
+                name: "dsa_kernel".into(),
+                duration_us: 30.0,
+                speedup_cap: Some(4.0),
+                patchable: Some(true),
+                source_file: Some("dsa.hip".into()),
+                source_line: Some(12),
+                ..Default::default()
+            },
+        ];
+        let rep = amdahl_rank(&ops).unwrap();
+        assert!((rep.patchable_share_pct - 30.0).abs() < 1e-9);
+        assert!((rep.non_patchable_share_pct - 70.0).abs() < 1e-9);
+        assert_eq!(rep.ranked[0].name, "dsa_kernel");
+        assert!(rep.ranked[0].patchable);
+        assert_eq!(rep.ranked[1].name, "Cijk_gemm");
+        assert!(!rep.ranked[1].patchable);
+        assert!((rep.ranked[1].capped_ceiling - 1.0).abs() < 1e-9);
+        assert!((rep.ranked[1].theoretical_ceiling - 1.0).abs() < 1e-9);
+        assert!((rep.ranked[1].speedup_cap_used - 1.0).abs() < 1e-9);
     }
 
     #[test]

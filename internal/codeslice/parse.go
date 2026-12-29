@@ -20,8 +20,8 @@ var supportedExts = map[string]bool{
 	".cu": true, ".cuh": true,
 	".c": true, ".cc": true, ".cpp": true, ".cxx": true,
 	".h": true, ".hpp": true, ".hh": true,
-	".hip": true,
-	".py":  true,
+	".hip": true, ".maca": true,
+	".py": true,
 }
 
 var skipDirs = map[string]bool{
@@ -930,8 +930,17 @@ func parsePython(file, src string, lines []string, fileSet map[string]bool) ([]S
 
 func isKernelDecorator(decs []string) bool {
 	joined := strings.ToLower(strings.Join(decs, " "))
-	for _, tok := range []string{"triton.jit", "tilelang.jit", "t.prim_func", "cuda.jit", "helion.kernel"} {
+	for _, tok := range []string{
+		"triton.jit", "gluon.jit", "triton.autotune", "triton.heuristics",
+		"tilelang.jit", "t.prim_func", "cuda.jit", "helion.kernel",
+	} {
 		if strings.Contains(joined, tok) {
+			return true
+		}
+	}
+	for _, d := range decs {
+		t := strings.ToLower(strings.TrimSpace(d))
+		if t == "@jit" || strings.HasPrefix(t, "@jit(") {
 			return true
 		}
 	}

@@ -228,3 +228,121 @@ func TestRunCascadeLaunchBoundEarlyExitSkipsPMU(t *testing.T) {
 		t.Fatalf("mcProfiler must not run when mcTracer detects launch_bound early exit")
 	}
 }
+
+func TestProfileRunEnrichesOpNameAndSourceLocation(t *testing.T) {
+	dir := t.TempDir()
+	hipPath := filepath.Join(dir, "fused_rmsnorm.cu")
+	if err := os.WriteFile(hipPath, []byte("namespace maca_flash {\n__global__ void fused_rmsnorm(float* x) {}\n}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	trace := `{
+  "traceEvents": [
+    {"name": "aten::miopen_convolution", "cat": "cpu_op", "ph": "X", "ts": 0, "dur": 50, "pid": 1, "tid": 1},
+    {"name": "hipLaunchKernel", "cat": "cuda_runtime", "ph": "X", "ts": 10, "dur": 10, "pid": 1, "tid": 1, "args": {"correlation": 101}},
+    {"name": "opaque_conv_v3", "cat": "kernel", "ph": "X", "ts": 25, "dur": 200, "pid": 0, "tid": 7, "args": {"correlation": 101}},
+    {"name": "_ZN10maca_flash13fused_rmsnormEPf.kd", "cat": "kernel", "ph": "X", "ts": 230, "dur": 80, "pid": 0, "tid": 7}
+  ]
+}`
+	tracePath := filepath.Join(dir, "trace.json")
+	if err := os.WriteFile(tracePath, []byte(trace), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	c, err := verify.NewClient("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	rep, err := Run(RunConfig{
+		Backend:   BackendMcTracer,
+		ParseFile: tracePath,
+		WorkDir:   dir,
+		Verifier:  c,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.Kernels) != 2 {
+		t.Fatalf("expected 2 kernels, got %+v", rep.Kernels)
+	}
+	var convDiag, normDiag *verify.KernelDiagnosis
+	for i := range rep.Kernels {
+		switch rep.Kernels[i].Name {
+		case "opaque_conv_v3":
+			convDiag = &rep.Kernels[i]
+		case "_ZN10maca_flash13fused_rmsnormEPf.kd":
+			normDiag = &rep.Kernels[i]
+		}
+	}
+	if convDiag == nil || convDiag.Patchable == nil || *convDiag.Patchable || convDiag.NonPatchableKind != "miopen_precompiled" {
+		t.Fatalf("expected opaque_conv_v3 flagged miopen_precompiled via enclosing cpu_op, got %+v", convDiag)
+	}
+	if normDiag == nil || normDiag.Patchable == nil || !*normDiag.Patchable || normDiag.SourceFile != hipPath || normDiag.SourceLine == nil || *normDiag.SourceLine != 2 {
+		t.Fatalf("expected fused_rmsnorm mapped to %s:2, got %+v", hipPath, normDiag)
+	}
+	sum := summarizeReport(rep)
+	if !strings.Contains(sum, "[non_patchable=miopen_precompiled]") || !strings.Contains(sum, "[src="+hipPath+":2]") {
+		t.Fatalf("expected summary annotations, got:\n%s", sum)
+	}
+}
+
+func TestParseMcTracerJSON_RealMACA310NanoSchemaAndOccupancy(t *testing.T) {
+	raw := []byte(`{
+		"traceEvents": [
+			{"cat": "__metadata", "name": "process_name", "ph": "M", "pid": 2, "args": {"name": "C500", "version": "0.0.1"}},
+			{"cat": "__metadata", "name": "process_name", "ph": "M", "pid": 50, "args": {"name": "Stream View"}},
+			{"cat": "__metadata", "name": "process_name", "ph": "M", "pid": 51, "args": {"name": "Queue View"}},
+			{"cat": "1", "dur": 457864965, "name": "[stream: 1]", "ph": "X", "pid": 51, "tid": 52, "ts": 1798519493529567482},
+			{"cat": "1", "dur": 160882492, "name": "[queue: 5]", "ph": "X", "pid": 50, "tid": 50, "ts": 1798519493950583563},
+			{"name": "mcMalloc", "ph": "X", "pid": 1, "tid": 658685, "ts": 1798519493531103377, "dur": 63156, "args": {"co_id": 2, "process_id": 658685}},
+			{"name": "mcLaunchKernel", "ph": "X", "pid": 1, "tid": 658685, "ts": 1798519493978300000, "dur": 20000, "args": {"co_id": 28, "process_id": 658685}},
+			{"cat": "1", "name": "mcblas__Mck_sgemm_nn_64x32x64_1m1n4k_256t_fp32_fp32_fp32_sb_0_0", "ph": "X", "pid": 2, "tid": 1024, "ts": 1798519493978352640, "dur": 231680, "args": {"co_id": 28, "complete_ts": 1798519493981419661, "device_id": 0, "stream_id": 1, "grid": {"x": 32, "y": 16, "z": 1}, "block": {"x": 256, "y": 1, "z": 1}, "mem": {"registers_per_thread": 102, "static_shared": 32768, "dynamic_shared": 0}}},
+			{"cat": "1", "name": "memcpy HTOA(device,device)", "ph": "X", "pid": 2, "tid": 1024, "ts": 1798519493978590000, "dur": 100000, "args": {"co_id": 29, "device_id": 0, "stream_id": 1}}
+		]
+	}`)
+	prof, err := ParseMcTracerJSON(raw)
+	if err != nil {
+		t.Fatalf("ParseMcTracerJSON failed: %v", err)
+	}
+	if len(prof.Kernels) != 2 {
+		t.Fatalf("expected exactly 2 device kernels (no view bars/mcMalloc), got %d: %+v", len(prof.Kernels), prof.Kernels)
+	}
+	top := prof.Kernels[0]
+	if top.Name != "mcblas__Mck_sgemm_nn_64x32x64_1m1n4k_256t_fp32_fp32_fp32_sb_0_0" {
+		t.Fatalf("unexpected top kernel: %q", top.Name)
+	}
+	if top.DeviceTimeUs == nil || *top.DeviceTimeUs < 231.6 || *top.DeviceTimeUs > 231.7 {
+		t.Fatalf("expected ns->us conversion 231.68us, got %v", top.DeviceTimeUs)
+	}
+	if top.GridCTAs == nil || *top.GridCTAs != 512 {
+		t.Fatalf("expected GridCTAs=512, got %v", top.GridCTAs)
+	}
+	if top.ThreadsPerBlock == nil || *top.ThreadsPerBlock != 256 {
+		t.Fatalf("expected ThreadsPerBlock=256, got %v", top.ThreadsPerBlock)
+	}
+	if top.RegistersPerThread == nil || *top.RegistersPerThread != 102 {
+		t.Fatalf("expected RegistersPerThread=102, got %v", top.RegistersPerThread)
+	}
+	if top.SharedMemBytes == nil || *top.SharedMemBytes != 32768 {
+		t.Fatalf("expected SharedMemBytes=32768, got %v", top.SharedMemBytes)
+	}
+	if gap := top.RawMetrics["host_launch_gap_us"]; gap < 32.0 || gap > 33.0 {
+		t.Fatalf("expected co_id launch gap ~32.64us, got %.3f", gap)
+	}
+}
+
+func TestParseMcTracerJSON_EpochMicrosNotMisclassifiedAsNanos(t *testing.T) {
+	// 2026 Unix epoch in microseconds (~1.798e15) must remain in microseconds (scale=1.0), not scale=0.001.
+	raw := []byte(`{
+		"traceEvents": [
+			{"cat": "kernel", "name": "k_epoch_us", "ph": "X", "pid": 0, "tid": 7, "ts": 1798519493527920, "dur": 450}
+		]
+	}`)
+	prof, err := ParseMcTracerJSON(raw)
+	if err != nil {
+		t.Fatalf("ParseMcTracerJSON failed: %v", err)
+	}
+	if prof.Kernels[0].DeviceTimeUs == nil || *prof.Kernels[0].DeviceTimeUs != 450.0 {
+		t.Fatalf("expected epoch microsecond duration preserved at 450.0us, got %v", prof.Kernels[0].DeviceTimeUs)
+	}
+}

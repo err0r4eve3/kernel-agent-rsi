@@ -110,6 +110,18 @@ pub struct ProfileKernelInput {
     pub stall_top: Vec<StallSample>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub raw_metrics: BTreeMap<String, f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canonical_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub patchable: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub non_patchable_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_line: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution_method: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -153,6 +165,18 @@ pub struct KernelDiagnosis {
     pub recommended_levers: Vec<String>,
     pub anti_patterns: Vec<String>,
     pub warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canonical_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub patchable: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub non_patchable_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_line: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution_method: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -900,6 +924,13 @@ pub fn analyze_profile(req: &ProfileAnalyzeRequest) -> Result<ProfileAnalysisRep
             }
         }
 
+        if k.patchable == Some(false) {
+            let kind = k.non_patchable_kind.as_deref().unwrap_or("unknown");
+            kwarnings.push(format!(
+                "non_patchable_kernel ({kind}): precompiled or compiler-generated; optimize caller fusion/dispatch instead of editing device symbol"
+            ));
+        }
+
         let (bottleneck, levers, anti) =
             classify_bottleneck(k_for_cls, &occ, roofline.as_ref(), &arch);
         diagnoses.push(KernelDiagnosis {
@@ -912,6 +943,12 @@ pub fn analyze_profile(req: &ProfileAnalyzeRequest) -> Result<ProfileAnalysisRep
             recommended_levers: levers,
             anti_patterns: anti,
             warnings: kwarnings,
+            canonical_name: k.canonical_name.clone(),
+            patchable: k.patchable,
+            non_patchable_kind: k.non_patchable_kind.clone(),
+            source_file: k.source_file.clone(),
+            source_line: k.source_line,
+            resolution_method: k.resolution_method.clone(),
         });
     }
 

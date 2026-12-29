@@ -95,9 +95,11 @@ func cmdBench(args []string) error {
 		if o.totalBudget > 0 {
 			plan := bench.AllocateAmdahlBudget(rep, o.totalBudget, o.topK)
 			return printJSON(map[string]any{
-				"total_duration_us": rep.TotalDurationUs,
-				"ranked":            rep.Ranked,
-				"campaign_plan":     plan,
+				"total_duration_us":       rep.TotalDurationUs,
+				"patchable_share_pct":     rep.PatchableSharePct,
+				"non_patchable_share_pct": rep.NonPatchableSharePct,
+				"ranked":                  rep.Ranked,
+				"campaign_plan":           plan,
 			})
 		}
 		return printJSON(rep)

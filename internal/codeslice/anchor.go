@@ -3,6 +3,8 @@ package codeslice
 import (
 	"os"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -28,6 +30,11 @@ type anchorRule struct {
 	preferKernel bool
 }
 
+var (
+	profileKernelLineRe = regexp.MustCompile(`(?m)^(.+?):\s*bottleneck=`)
+	profileSrcTagRe     = regexp.MustCompile(`\[src=([^:\]\s]+):(\d+)\]`)
+)
+
 // GroundHotspots maps a bottleneck/profile summary to exact non-protected 1-based line spans
 // inside sourcePath. It never fails on unparseable files; it returns nil, err only on read error.
 func GroundHotspots(sourcePath, bottleneck, profileText string, maxSpans int) ([]GroundedSpan, error) {
@@ -45,24 +52,30 @@ func GroundHotspots(sourcePath, bottleneck, profileText string, maxSpans int) ([
 	if len(lines) == 0 {
 		return nil, nil
 	}
-	absDir := filepath.Dir(sourcePath)
-	baseName := filepath.Base(sourcePath)
-	// Parse only the single target file into a Graph to reuse symbol and protected-range extraction.
-	g, gerr := Build(sourcePath)
+	absPath, absErr := filepath.Abs(sourcePath)
+	if absErr != nil {
+		absPath = filepath.Clean(sourcePath)
+	}
+	absDir := filepath.Dir(absPath)
+	baseName := filepath.Base(absPath)
+
+	g, gerr := buildAnchorGraph(absPath, absDir, string(raw))
 	var syms []Symbol
 	var protRanges []LineRange
 	if gerr == nil && g != nil {
 		for _, s := range g.Symbols {
-			if filepath.Base(s.File) == baseName || filepath.Clean(filepath.Join(absDir, s.File)) == filepath.Clean(sourcePath) {
+			if sameSourceFile(s.File, absPath, absDir, baseName) {
 				syms = append(syms, s)
 			}
 		}
 		for _, pr := range g.protectedRanges {
-			if filepath.Base(pr.File) == baseName || filepath.Clean(filepath.Join(absDir, pr.File)) == filepath.Clean(sourcePath) {
+			if sameSourceFile(pr.File, absPath, absDir, baseName) {
 				protRanges = append(protRanges, pr)
 			}
 		}
 	}
+
+	hotspotStart, hotspotEnd, hotspotSym := resolveTargetHotspotRange(g, syms, absPath, absDir, baseName, profileText)
 
 	isProtected := func(lineNo int) bool {
 		for _, pr := range protRanges {
@@ -145,12 +158,40 @@ func GroundHotspots(sourcePath, bottleneck, profileText string, maxSpans int) ([
 		if len(out) >= maxSpans {
 			break
 		}
-		if sp, ok := findRuleSpan(lines, baseName, rule, symAt, isProtected); ok {
+		if hotspotStart > 0 && !rule.hostOnly {
+			if sp, ok := findRuleSpanInRange(lines, baseName, rule, hotspotStart, hotspotEnd, symAt, isProtected); ok {
+				addSpan(sp)
+				continue
+			}
+		}
+		if sp, ok := findRuleSpanInRange(lines, baseName, rule, 1, len(lines), symAt, isProtected); ok {
 			addSpan(sp)
 		}
 	}
 
-	// Fallback: anchor the primary kernel entry symbol when no keyword rule hit.
+	// Fallback: anchor the resolved hotspot symbol first, then the primary kernel entry symbol.
+	if len(out) == 0 && hotspotStart > 0 {
+		name := hotspotSym
+		kind := "kernel"
+		if name == "" {
+			name, kind = symAt(hotspotStart)
+		}
+		end := hotspotEnd
+		if end <= hotspotStart {
+			end = min(len(lines), hotspotStart+20)
+		} else {
+			end = min(end, hotspotStart+20)
+		}
+		addSpan(GroundedSpan{
+			Symbol:    name,
+			Kind:      kind,
+			File:      baseName,
+			StartLine: hotspotStart,
+			EndLine:   end,
+			Target:    "kernel_entry",
+			Action:    "inspect and edit the resolved hotspot kernel span",
+		})
+	}
 	if len(out) == 0 {
 		for _, s := range syms {
 			if s.Protected || !s.Editable {
@@ -177,16 +218,91 @@ func GroundHotspots(sourcePath, bottleneck, profileText string, maxSpans int) ([
 	return out, nil
 }
 
-func findRuleSpan(
+func buildAnchorGraph(absPath, absDir, src string) (*Graph, error) {
+	hasLocalRef := strings.Contains(src, `#include "`) || strings.Contains(src, "from .")
+	if hasLocalRef {
+		if g := BuildSearchGraph([]string{absDir}); g != nil {
+			return g, nil
+		}
+	}
+	return Build(absPath)
+}
+
+func sameSourceFile(candidate, absPath, absDir, baseName string) bool {
+	if filepath.Clean(candidate) == filepath.Clean(absPath) {
+		return true
+	}
+	if filepath.Base(candidate) == baseName && !filepath.IsAbs(candidate) {
+		return true
+	}
+	return filepath.Clean(filepath.Join(absDir, candidate)) == filepath.Clean(absPath)
+}
+
+func resolveTargetHotspotRange(g *Graph, syms []Symbol, absPath, absDir, baseName, profileText string) (start, end int, symName string) {
+	if strings.TrimSpace(profileText) == "" {
+		return 0, 0, ""
+	}
+	for _, m := range profileSrcTagRe.FindAllStringSubmatch(profileText, -1) {
+		tagFile := strings.TrimSpace(m[1])
+		tagLine, _ := strconv.Atoi(m[2])
+		if tagLine > 0 && sameSourceFile(tagFile, absPath, absDir, baseName) {
+			for _, s := range syms {
+				if !s.Protected && s.Editable && tagLine >= s.StartLine && tagLine <= s.EndLine {
+					if s.Kind == "embedded_src" {
+						return tagLine, min(s.EndLine, tagLine+20), ""
+					}
+					return s.StartLine, s.EndLine, s.Name
+				}
+			}
+			return tagLine, tagLine + 20, ""
+		}
+	}
+	if g == nil {
+		return 0, 0, ""
+	}
+	for _, m := range profileKernelLineRe.FindAllStringSubmatch(profileText, 4) {
+		kname := strings.TrimSpace(m[1])
+		res := ResolveKernelSource(ResolveRequest{
+			KernelName:  kname,
+			CallStack:   nil,
+			SearchRoots: []string{absDir},
+		}, g)
+		if !res.Patchable || res.SourceFile == "" || res.SourceLine <= 0 {
+			continue
+		}
+		if !sameSourceFile(res.SourceFile, absPath, absDir, baseName) {
+			continue
+		}
+		for _, s := range syms {
+			if !s.Protected && s.Editable && res.SourceLine >= s.StartLine && res.SourceLine <= s.EndLine {
+				if s.Kind == "embedded_src" {
+					return res.SourceLine, min(s.EndLine, res.SourceLine+20), res.SourceSymbol
+				}
+				return s.StartLine, s.EndLine, s.Name
+			}
+		}
+		return res.SourceLine, res.SourceLine + 20, res.SourceSymbol
+	}
+	return 0, 0, ""
+}
+
+func findRuleSpanInRange(
 	lines []string,
 	fileName string,
 	rule anchorRule,
+	rangeStart, rangeEnd int,
 	symAt func(int) (string, string),
 	isProtected func(int) bool,
 ) (GroundedSpan, bool) {
+	if rangeStart < 1 {
+		rangeStart = 1
+	}
+	if rangeEnd > len(lines) {
+		rangeEnd = len(lines)
+	}
 	var best *GroundedSpan
-	for i, rawLine := range lines {
-		lineNo := i + 1
+	for lineNo := rangeStart; lineNo <= rangeEnd; lineNo++ {
+		rawLine := lines[lineNo-1]
 		if isProtected(lineNo) {
 			continue
 		}

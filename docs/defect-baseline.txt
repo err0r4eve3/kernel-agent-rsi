@@ -3,7 +3,7 @@
 # When you fix a line, run: go run ./scripts --classes --prune-baseline
 # To accept a new D1 or D3 violation, add a block at the end: a comment with the reason, then the line.
 # To accept a lost error (D2), put "// best-effort: <reason>" in the code.
-# legacy: 258
+# legacy: 226
 D1 adapter.MultiMeasureRequest.Timeout
 D1 adapter.Runner.AdapterPath
 D1 bench.SWEKernelImportConfig.SourceType
@@ -15,7 +15,6 @@ D1 datarsi.RegradeRebuildConfig.Verifier
 D1 datarsi.RetroPipelineConfig.EmitKBCardsDir
 D1 funnel.ScreenConfig.AuditAllRejected
 D1 funnel.ScreenConfig.AuditLosses
-D1 funnel.ScreenConfig.CaseSpecs
 D1 funnel.ScreenConfig.DisableISAGate
 D1 funnel.ScreenConfig.DisableIdenticalBinaryShortCircuit
 D1 funnel.ScreenConfig.DriftAlpha
@@ -70,22 +69,12 @@ D1 queue.EnqueueRequest.Files
 D1 queue.EnqueueRequest.WaitIdleCmd
 D1 queue.Queue.HostGuard
 D1 rsi.GateConfig.JudgeFalsePositiveRate
-D1 rsi.GateConfig.RatchetItems
 D1 rsi.GateConfig.RequireImprovement
 D1 search.CampaignService.FastWait
 D1 search.SchedulePlanConfig.EvaluateQueues
 D1 search.TuneConfig.CacheFile
-D1 search.TuneConfig.CaseWeights
 D1 search.TuneConfig.EpisodeParent
-D1 search.TuneConfig.GuardrailMaxPairs
-D1 search.TuneConfig.GuardrailPct
-D1 search.TuneConfig.Monitor
-D1 search.TuneConfig.ObjectiveMode
-D1 search.TuneConfig.PairedProcs
-D1 search.TuneConfig.PairedSample
-D1 search.TuneConfig.PromotionRule
 D1 search.TuneConfig.ResultCacheFile
-D1 search.TuneConfig.Seed
 D1 search.TuneConfig.Store
 D1 search.TuneConfig.StudyID
 D1 search.TuneConfig.T1Resident
@@ -126,9 +115,7 @@ D2 main.agentLauncher.runSingleWorker -> WriteFileAtomic
 D2 main.agentLauncher.runSingleWorker -> status
 D2 main.agentLauncher.sessionWithExtraEnv -> Open
 D2 main.agentLauncher.sessionWithExtraEnv -> RecordFriction
-D2 main.cmdCampaign -> Result
 D2 main.cmdCampaignHookWithOpts -> WriteFileAtomic
-D2 main.cmdRSIEnforcers -> Save
 D2 main.demoFunnel -> WriteFile
 D2 main.demoFunnel -> WriteFile #2
 D2 main.demoProfiler -> WriteFile
@@ -159,7 +146,6 @@ D2 scheduler.Scheduler.saveJob -> RecordFriction
 D2 search.CampaignService.Finish -> RecordFriction
 D2 search.CampaignService.ObserveContextReadWithResult -> OpenFile
 D2 search.CampaignService.SettleStage1AndExtendWinner -> awaitConfirm
-D2 search.CampaignService.Start -> WriteFile
 D2 search.CampaignService.Start -> open
 D2 search.CampaignService.captureHotspotIfNeeded -> RecordFriction
 D2 search.CampaignService.checkStuckBreaker -> RecordFriction
@@ -168,7 +154,6 @@ D2 search.CampaignService.submitWithOpts -> RecordFriction
 D2 search.CampaignService.submitWithOpts -> RecordFriction #2
 D2 search.CampaignService.submitWithOpts -> RecordFriction #3
 D2 search.CampaignService.submitWithOpts -> Wait
-D2 search.CampaignService.submitWithOpts -> submitWithOpts
 D2 search.CampaignService.sweepWithOpts -> SaveToStore
 D2 search.CampaignService.tryPreFinishAutoSynthesize -> Wait
 D2 search.CampaignService.tryPreFinishBestQuickPromote -> Wait
@@ -185,9 +170,6 @@ D2 search.optimizeRun.evalConfirm -> SetSubmissionPrunedSource
 D2 search.optimizeRun.isolateFailure -> withDevice
 D2 search.optimizeRun.loadBaselineProfile -> WriteFile
 D2 search.optimizeRun.loadBaselineProfile -> WriteFile #2
-D2 search.optimizeRun.maybeDream -> AppendRSIEvents
-D2 search.optimizeRun.maybeDream -> Dream
-D2 search.optimizeRun.maybeDream -> RunGate
 D2 search.optimizeRun.measureDraft -> measureVia
 D2 search.optimizeRun.parentBaselineFor -> measureVia
 D2 search.optimizeRun.parentBaselineFor -> writeToolDraft
@@ -204,18 +186,6 @@ D2 store.DB.VacuumAndPruneTelemetry -> ExecContext #2
 D2 store.DB.WithTx -> ExecContext
 D2 store.DB.WithTx -> ExecContext #2
 D3 adapter.residentRequest.Cases @ adapter.ResidentWorker.Measure
-D3 funnel.ScreenConfig.ArchSpec @ main.demoFunnel
-D3 funnel.ScreenConfig.CaseWeights @ main.demoFunnel
-D3 funnel.ScreenConfig.CaseWeights @ mcp.Server.toolScreen
-D3 funnel.ScreenConfig.Ctx @ mcp.Server.toolScreen
-D3 funnel.ScreenConfig.Ctx @ search.optimizeRun.screenConfig
-D3 funnel.ScreenConfig.EarlyStopLambda @ main.cmdScreen
-D3 funnel.ScreenConfig.EarlyStopLambda @ search.optimizeRun.screenConfig
-D3 funnel.ScreenConfig.EvolvedRules @ main.demoFunnel
-D3 funnel.ScreenConfig.Policy @ main.demoFunnel
-D3 funnel.ScreenConfig.T1Resident @ main.cmdScreen
-D3 funnel.ScreenConfig.T1Resident @ main.demoFunnel
-D3 funnel.ScreenConfig.T1Resident @ mcp.Server.toolScreen
 D3 kb.SearchOptions.ActiveSignals @ kb.Store.Search
 D3 kb.SearchOptions.ActiveSignals @ search.firstScreenKBIndex
 D3 kb.SearchOptions.ExcludeBackends @ kb.Store.Search
@@ -253,8 +223,6 @@ D3 profiler.RunConfig.CustomCmd @ main.demoProfiler
 D3 profiler.RunConfig.CustomCmd @ mcp.Server.toolProfileAnalyze
 D3 profiler.RunConfig.CustomCmd @ search.optimizeRun.runProfileLocked
 D3 profiler.RunConfig.MemoryStore @ main.demoProfiler
-D3 store.ActiveContextRequest.ExcludedExperienceIDs @ harness.RunFlywheelCycle
-D3 store.ActiveContextRequest.ExcludedExperienceIDs @ main.cmdRSIPlaybook
 D3 tools.CampaignSubmitArgs.EvidenceRefs @ search.CampaignService.tryPreFinishBestQuickPromote
 D3 tools.CampaignSweepArgs.WaitSeconds @ main.cmdCampaign
 D3 verify.MemoryLintConfig.KnownEpisodeIDs @ main.memoryEpisodeCmd

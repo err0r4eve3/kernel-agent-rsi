@@ -170,9 +170,14 @@ fn second_round_corpus_readback_isolation_and_strict_detection() {
         },
     );
 
-    let t0 = Instant::now();
-    let scores: Vec<common::PairScore> = rows.iter().map(common::score_pair).collect();
-    let avg_ms = t0.elapsed().as_secs_f64() * 1000.0 / (scores.len() as f64 * 2.0);
+    // Fastest of three passes: scheduling noise on a busy machine only ever adds time.
+    let mut scores: Vec<common::PairScore> = Vec::new();
+    let mut avg_ms = f64::INFINITY;
+    for _ in 0..3 {
+        let t0 = Instant::now();
+        scores = rows.iter().map(common::score_pair).collect();
+        avg_ms = avg_ms.min(t0.elapsed().as_secs_f64() * 1000.0 / (scores.len() as f64 * 2.0));
+    }
     println!(
         "second-round corpus: {} pairs from {} repos, {avg_ms:.3} ms/kernel",
         rows.len(),

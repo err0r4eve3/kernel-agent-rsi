@@ -52,7 +52,7 @@
 1. 当告警只是换了文字或位于 hunk 之外时，系统不计检出。验证：`cargo test --release -p karsi-core --test strict_scoring`。
 2. 当运行两个语料测试时，系统按全量、真修复、单文件缺陷三层输出检出与对调对照。验证：`cargo test --release -p karsi-core --test pr_corpus --test ood_corpus -- --nocapture`。
 3. 当查看旧报告、`docs/decisions.md` 与语料 README 时，系统显示更正后的口径与数字。验证：全仓搜索 `24.6%` 与 `12.5%`，每处都带更正。
-4. 当对未见样本评分时，系统输出检出率、95% 区间和对调对照。验证：`scratch/2026-12-30-verifier-recheck/heldout.py`；结果 20/82，对调 2，90% 目标未达到。
+4. 当对未见样本评分时，系统输出检出率、95% 区间和对调对照。验证：`scratch/2026-12-30-verifier-recheck/heldout.py`；结果 16→20/82，对调 2，配对 McNemar 双侧 p=0.125，统计不显著；其中 v1 `holdout` 11→11/54。90% 目标未达到，其余不利结果见 `docs/decisions.md` 同名条目。
 5. 当运行 `make test`、`make test-race`、`make check` 时，系统全部通过。验证：三条命令的退出码。
 
 ## 待决定

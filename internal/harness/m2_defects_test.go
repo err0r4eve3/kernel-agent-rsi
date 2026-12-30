@@ -161,10 +161,11 @@ func TestM2OpContractDoesNotCacheInfraErrorAsIncompatible(t *testing.T) {
 	if err := os.WriteFile(timeoutFlag, []byte("1"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	writeFile(t, swapPy, "#!/bin/sh\nif [ -f \""+timeoutFlag+"\" ]; then sleep 3; fi\nexit 0\n")
+	writeFile(t, swapPy, "#!/bin/sh\nif [ -f \""+timeoutFlag+"\" ]; then sleep 30; fi\nexit 0\n")
+	// The second run must start a shell within this timeout on a loaded machine; 800ms was too short.
 	cSwap := &OperatorContract{
 		Task:       "m2-op-n204-timeout",
-		MicroCases: []MicroCounterexampleSpec{{Name: "probe", TimeoutMillis: 800, CheckCmd: []string{swapPy, "{candidate}"}}},
+		MicroCases: []MicroCounterexampleSpec{{Name: "probe", TimeoutMillis: 3000, CheckCmd: []string{swapPy, "{candidate}"}}},
 	}
 	rep1, err := RunMicroCounterexamples(context.Background(), cSwap, ctrl, cand, dir)
 	if err != nil || rep1.Stage == "skipped_incompatible_control" {

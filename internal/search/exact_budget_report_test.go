@@ -112,9 +112,10 @@ esac
 		},
 	}
 
-	// Part A: Sweep waiting on GPU lock longer than MaxWallSeconds (2s limit, 2.15s external lock hold)
+	// Part A: Sweep waiting on GPU lock longer than MaxWallSeconds (5s limit, 5.25s external lock hold)
 	// must NOT treat lock wait as wall-budget exhaustion, and must record the lock-wait span in DB.
-	maxWall := int64(2)
+	// The 5s also have to cover the work outside the lock on a loaded machine: 2s failed next to parallel suites.
+	maxWall := int64(5)
 	maxGPU := int64(30)
 	if _, err := svc.Start(ctx, tools.CampaignStartArgs{
 		Campaign:       "c-sweep-lock",
@@ -129,7 +130,7 @@ esac
 	if err != nil {
 		t.Fatal(err)
 	}
-	sweepWaitCtx := releaseAfterWait(ctx, 2150*time.Millisecond, unlockExt)
+	sweepWaitCtx := releaseAfterWait(ctx, 5250*time.Millisecond, unlockExt)
 
 	maxTrials := 1
 	rawSweep, err := svc.Sweep(sweepWaitCtx, tools.CampaignSweepArgs{

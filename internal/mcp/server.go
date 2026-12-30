@@ -301,7 +301,14 @@ func (s *Server) serveTool(name string, argsRaw json.RawMessage) map[string]any 
 	if len(content) > 0 {
 		firstText, _ = content[0]["text"].(string)
 	}
-	if res["isError"] != true && s.Campaigns != nil {
+	var errBody struct {
+		Error string `json:"error"`
+	}
+	toolRanCleanly := res["isError"] != true
+	if !toolRanCleanly && name == "lint" && len(content) > 0 && json.Unmarshal([]byte(firstText), &errBody) == nil && errBody.Error == "" {
+		toolRanCleanly = true
+	}
+	if toolRanCleanly && s.Campaigns != nil {
 		switch name {
 		case "kb_get", "kb_search", "recall", "diag_ir", "hw_get", "hw_record",
 			"profile_analyze", "diag_resource_diff", "diag_ptxas", "diag_compiler", "lint", "lint_and_check_patch":

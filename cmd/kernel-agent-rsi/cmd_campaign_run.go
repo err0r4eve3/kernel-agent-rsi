@@ -483,11 +483,18 @@ func (l *agentLauncher) startModelSwitchProxy(ctx context.Context) (*gateway.Gat
 		DefaultUpstream: rawUp,
 		AuditLogPath:    l.gatewayAuditPath(),
 		CampaignID:      l.campaign,
-		ModelSwitch: gateway.ModelSwitchConfig{
-			StrongModel:    l.model,
-			FastModel:      l.fastModel,
-			RouteStatePath: l.gatewayRouteStatePath(),
-		},
+		ModelSwitch: func() gateway.ModelSwitchConfig {
+			// Only enable gateway-level model rewriting when a two-tier fast model is configured;
+			// single-model runs must preserve the agent CLI's resolved model ID (e.g. sonnet -> claude-sonnet-*).
+			if strings.TrimSpace(l.fastModel) == "" {
+				return gateway.ModelSwitchConfig{RouteStatePath: l.gatewayRouteStatePath()}
+			}
+			return gateway.ModelSwitchConfig{
+				StrongModel:    l.model,
+				FastModel:      l.fastModel,
+				RouteStatePath: l.gatewayRouteStatePath(),
+			}
+		}(),
 	})
 	if err != nil {
 		return nil, nil, err

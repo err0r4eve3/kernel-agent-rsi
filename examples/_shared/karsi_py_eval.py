@@ -653,6 +653,7 @@ def export_lowered_ir_artifacts(search_roots, out_cache_dir: str, max_files: int
     except Exception:
         return []
     ext_prio = (
+        (".maca_asm", 1),
         (".dlink-asm", 1),
         (".maca.s", 1),
         (".amdgcn", 2),

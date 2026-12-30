@@ -89,4 +89,22 @@ func TestToolchainPropagationMACAIRAndSweepHintsAndRecentWarnings(t *testing.T) 
 	if got := sw.ToolHints(); len(got) != 1 || got[0] != "promoted-hint" {
 		t.Fatalf("CampaignSweepReply.ToolHints did not forward promoted hints: %+v", got)
 	}
+
+	// Recursive Triton cache lookup must discover nested .amdgcn and rank machine ISA above top-level .ttgir.
+	tritonCache := t.TempDir()
+	topTTGIR := filepath.Join(tritonCache, "k.ttgir")
+	if err := os.WriteFile(topTTGIR, []byte("module { tt.func @k() {} }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	nestedDir := filepath.Join(tritonCache, "triton", "abc123")
+	if err := os.MkdirAll(nestedDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	nestedASM := filepath.Join(nestedDir, "k.amdgcn")
+	if err := os.WriteFile(nestedASM, []byte("v_fma_f32 v0, v1, v2, v3\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := findFirstIRFile(tritonCache); got != nestedASM {
+		t.Fatalf("findFirstIRFile did not prefer nested .amdgcn over .ttgir: got %q want %q", got, nestedASM)
+	}
 }

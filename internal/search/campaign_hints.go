@@ -3,6 +3,7 @@ package search
 import (
 	"encoding/json"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -532,22 +533,63 @@ func lookupParentSHA(o *openCampaign, parentID string, allSubs []store.Submissio
 	return o.contract.BaselineSHA256
 }
 
+func irArtifactPriority(name string) int {
+	low := strings.ToLower(name)
+	for _, ext := range []string{".maca_asm", ".dlink-asm", ".maca.s", ".amdgcn", ".ptx", ".sass"} {
+		if strings.HasSuffix(low, ext) {
+			return 1
+		}
+	}
+	for _, ext := range []string{".ttgir", ".llir", ".ll", ".s", ".ir"} {
+		if strings.HasSuffix(low, ext) {
+			return 2
+		}
+	}
+	return 99
+}
+
 func findFirstIRFile(cacheDir string) string {
 	if cacheDir == "" {
 		return ""
 	}
-	ents, err := os.ReadDir(cacheDir)
-	if err != nil {
+	info, err := os.Stat(cacheDir)
+	if err != nil || !info.IsDir() {
 		return ""
 	}
-	for _, ext := range []string{".maca_asm", ".dlink-asm", ".maca.s", ".ttgir", ".amdgcn", ".ptx", ".sass", ".llir", ".ll", ".s"} {
-		for _, e := range ents {
-			if !e.IsDir() && strings.HasSuffix(strings.ToLower(e.Name()), ext) {
-				return filepath.Join(cacheDir, e.Name())
-			}
+	bestPath := ""
+	bestPrio := 99
+	var bestSize int64
+	visited := 0
+	_ = filepath.WalkDir(cacheDir, func(p string, d fs.DirEntry, werr error) error {
+		if werr != nil {
+			return nil
 		}
-	}
-	return ""
+		if d.Type()&os.ModeSymlink != 0 {
+			return nil
+		}
+		visited++
+		if visited > 256 {
+			return filepath.SkipAll
+		}
+		if d.IsDir() {
+			return nil
+		}
+		prio := irArtifactPriority(d.Name())
+		if prio >= 99 {
+			return nil
+		}
+		fi, serr := d.Info()
+		if serr != nil || fi.Size() <= 0 || fi.Size() > 4*1024*1024 {
+			return nil
+		}
+		if bestPath == "" || prio < bestPrio || (prio == bestPrio && (fi.Size() > bestSize || (fi.Size() == bestSize && p < bestPath))) {
+			bestPath = p
+			bestPrio = prio
+			bestSize = fi.Size()
+		}
+		return nil
+	})
+	return bestPath
 }
 
 func findCachedIRForSHA(campaignDir, sha string) string {

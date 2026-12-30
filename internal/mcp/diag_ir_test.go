@@ -1,12 +1,26 @@
 package mcp
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/tools"
 )
+
+type lintReadSpy struct {
+	tools.CampaignOps
+	observed []string
+}
+
+func (l *lintReadSpy) ObserveContextReadWithResult(_ context.Context, tool string, _ json.RawMessage, _ string) {
+	l.observed = append(l.observed, tool)
+}
+
+func (l *lintReadSpy) ObserveToolError(_ context.Context, _, _, _ string) string { return "" }
 
 func TestDiagIRFocusedAndRootConfined(t *testing.T) {
 	root := t.TempDir()
@@ -87,5 +101,21 @@ func TestDiagIRFocusedAndRootConfined(t *testing.T) {
 	lintRes := s.callTool("lint", lintArgs)
 	if lintRes["isError"] != false || !strings.Contains(resultText(lintRes), `"passed":true`) {
 		t.Fatalf("focused lint(path) failed: %v", lintRes)
+	}
+
+	// Failing kernel lint report (passed=false, no tool error) must still register as an observed lint read.
+	spy := &lintReadSpy{}
+	s.Campaigns = spy
+	badPy := filepath.Join(root, "bad.py")
+	if err := os.WriteFile(badPy, []byte("import subprocess\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	badLintArgs, _ := json.Marshal(map[string]any{"domain": "kernel", "path": badPy})
+	badLintRes := s.serveTool("lint", badLintArgs)
+	if badLintRes["isError"] != true || !strings.Contains(resultText(badLintRes), `"passed":false`) {
+		t.Fatalf("expected bad kernel lint to report passed=false, got: %v", badLintRes)
+	}
+	if len(spy.observed) != 1 || spy.observed[0] != "lint" {
+		t.Fatalf("expected failing kernel lint to be observed, got %v", spy.observed)
 	}
 }

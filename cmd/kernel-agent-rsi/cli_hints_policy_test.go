@@ -3,6 +3,9 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -87,5 +90,49 @@ func TestBuildWorkerSessionSnapshotSurfacesIRFailedAndRegressed(t *testing.T) {
 		if !strings.Contains(snap, want) {
 			t.Fatalf("snapshot missing %q:\n%s", want, snap)
 		}
+	}
+}
+
+func TestStartModelSwitchProxySingleModelPreservesResolvedModelID(t *testing.T) {
+	var seenModel string
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var doc map[string]any
+		_ = json.Unmarshal(raw, &doc)
+		seenModel, _ = doc["model"].(string)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"msg_1","content":[{"type":"text","text":"ok"}]}`))
+	}))
+	defer up.Close()
+
+	l := &agentLauncher{
+		service:       &search.CampaignService{Root: t.TempDir()},
+		campaign:      "c1",
+		agent:         "claude",
+		model:         "sonnet",
+		fastModel:     "",
+		proxyUpstream: up.URL,
+	}
+	gw, _, err := l.startModelSwitchProxy(t.Context())
+	if err != nil {
+		t.Fatalf("startModelSwitchProxy: %v", err)
+	}
+	defer gw.Close()
+
+	req, err := http.NewRequest(http.MethodPost, gw.URL()+"/v1/messages", strings.NewReader(`{"model":"claude-sonnet-5-5","messages":[{"role":"user","content":"hi"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("POST /v1/messages: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("unexpected status %d", resp.StatusCode)
+	}
+	if seenModel != "claude-sonnet-5-5" {
+		t.Fatalf("single-model proxy clobbered resolved model ID: got %q want claude-sonnet-5-5", seenModel)
 	}
 }

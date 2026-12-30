@@ -61,6 +61,8 @@ type SubmissionReply struct {
 	AutoPromotedFrom string               `json:"auto_promoted_from,omitempty"` // quick submission ID that auto-promoted to free score
 	AutoPromoteError string               `json:"auto_promote_error,omitempty"` // explicit reason when auto_promote=true failed instead of silently dropping
 	HotspotProfile   string               `json:"hotspot_profile,omitempty"`    // captured profiler hotspot & lowered-IR diagnosis
+	IRPath           string               `json:"ir_path,omitempty"`            // lowered IR/asm artifact for this candidate (for on-demand diag_ir)
+	ParentIRPath     string               `json:"parent_ir_path,omitempty"`     // parent lowered IR/asm artifact (for contrastive diag_ir)
 	StuckBroken      bool                 `json:"stuck_broken,omitempty"`       // true: duplicate/ABAB loop intercepted at zero quota
 	EscapeParentID   string               `json:"escape_parent_id,omitempty"`   // recommended parent when StuckBreaker triggers
 	NextState        *SubmissionNextState `json:"next_state,omitempty"`
@@ -200,6 +202,14 @@ func (o *openCampaign) reply(ctx context.Context, s store.Submission) (Submissio
 		}
 		out.NextState = o.computeInlineNextState(ctx, s)
 		out.ParentDelta = parentDelta(s, allSubs)
+		if candIR := findCachedIRForSHA(o.Dir, s.SourceSHA256); candIR != "" {
+			out.IRPath = candIR
+		}
+		if parentSHA := lookupParentSHA(o, s.ParentID, allSubs); parentSHA != "" && parentSHA != s.SourceSHA256 {
+			if parentIR := findCachedIRForSHA(o.Dir, parentSHA); parentIR != "" {
+				out.ParentIRPath = parentIR
+			}
+		}
 		nSpills, nRegs, hasSpill := extractSubmissionSpillFacts(s)
 		doneSpillCheck = hasSpill
 		if hasSpill {

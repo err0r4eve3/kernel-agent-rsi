@@ -20,7 +20,7 @@ import (
 type BehavioralRubric struct {
 	ID            string   `json:"id"`
 	Behavior      string   `json:"behavior"`
-	Applicability string   `json:"applicability"`
+	Applicability string   `json:"applicability,omitempty"`
 	Boundary      string   `json:"boundary"`
 	EvidenceIDs   []string `json:"evidence_ids"`
 }

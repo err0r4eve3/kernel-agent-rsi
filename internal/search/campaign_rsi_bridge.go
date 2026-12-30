@@ -534,7 +534,9 @@ func (s *CampaignService) injectBottleneckMicroCard(ctx context.Context, o *open
 				prefix := fmt.Sprintf("[Micro-KB %s] ", h.ID)
 				suffix := fmt.Sprintf(" — kb_get(id=%q)", h.ID)
 				bodyBudget := max(96, maxBytes-len(prefix)-len(suffix))
-				line := prefix + kb.FormatBoundedIndexLine(h, bodyBudget) + suffix
+				// The prefix already names the card, so its ID is taken off the index line.
+				id := fmt.Sprintf("- [%s] ", h.ID)
+				line := prefix + strings.TrimPrefix(kb.FormatBoundedIndexLine(h, bodyBudget+len(id)), id) + suffix
 				s.recordShownCard(ctx, o.Dir, h.ID)
 				out.hints = withLastHint(out.hints, line)
 				return

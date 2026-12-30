@@ -241,7 +241,7 @@ func wrapToolResult(data any, isError bool) map[string]any {
 // wrapToolResultWithHints keeps content[0] pure JSON (safe for JSON.parse / jq) and emits
 // Just-in-Time guidance in a physically separated content[1] <hint> block when present.
 func wrapToolResultWithHints(data any, isError bool, hints []string) map[string]any {
-	b, _ := json.Marshal(data)
+	b, _ := tools.MarshalPlain(data)
 	content := []map[string]any{{"type": "text", "text": string(b)}}
 	if !isError {
 		if clamped := tools.ClampHints(hints); len(clamped) > 0 {
@@ -368,7 +368,7 @@ func (s *Server) callTool(name string, argsRaw json.RawMessage) map[string]any {
 		if !res.OK {
 			return wrapToolResult(map[string]any{"error": res.Error}, true)
 		}
-		return wrapToolResultWithHints(res.Data, false, res.Hints)
+		return wrapToolResultWithHints(json.RawMessage(res.RawJSON), false, res.Hints)
 	}
 	switch name {
 	case "lint_and_check_patch", "read_hashlines", "hw_get", "hw_record":
@@ -403,6 +403,7 @@ func (s *Server) Serve(r io.Reader, w io.Writer) error {
 	const maxLineBytes = 16 * 1024 * 1024
 	br := bufio.NewReaderSize(r, 64*1024)
 	enc := json.NewEncoder(w)
+	enc.SetEscapeHTML(false)
 
 	for {
 		line, tooLong, err := readBoundedLine(br, maxLineBytes)

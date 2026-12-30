@@ -7,6 +7,7 @@
 package tools
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -117,6 +118,21 @@ func NewRegistry() *Registry {
 	return &Registry{entries: make(map[string]entry)}
 }
 
+// AgentViewer is a reply that has a shorter form for an agent, which pays for each byte in every later turn.
+type AgentViewer interface{ AgentView() any }
+
+// MarshalPlain encodes v for a reader that is no browser: <, > and & stay as they are. Escaped, each of them
+// takes six characters, and kernel source is full of them.
+func MarshalPlain(v any) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
+}
+
 // Register adds or replaces a tool definition and its handler.
 func (r *Registry) Register(def ToolDef, h ToolHandler) {
 	if def.Name == "" || h == nil {
@@ -169,7 +185,7 @@ func (r *Registry) Dispatch(ctx context.Context, name string, args json.RawMessa
 	r.mu.RUnlock()
 	if !ok {
 		msg := fmt.Sprintf("unknown tool %q", name)
-		b, _ := json.Marshal(map[string]any{"ok": false, "error": msg})
+		b, _ := MarshalPlain(map[string]any{"ok": false, "error": msg})
 		return ToolResult{Name: name, OK: false, Error: msg, RawJSON: string(b)}
 	}
 	if len(args) == 0 {
@@ -177,7 +193,7 @@ func (r *Registry) Dispatch(ctx context.Context, name string, args json.RawMessa
 	}
 	data, err := ent.handler(ctx, args)
 	if err != nil {
-		b, _ := json.Marshal(map[string]any{"ok": false, "error": err.Error()})
+		b, _ := MarshalPlain(map[string]any{"ok": false, "error": err.Error()})
 		return ToolResult{Name: name, OK: false, Error: err.Error(), RawJSON: string(b)}
 	}
 	var hints []string
@@ -187,9 +203,13 @@ func (r *Registry) Dispatch(ctx context.Context, name string, args json.RawMessa
 	} else if hc, ok := data.(HintCarrier); ok {
 		hints = ClampHints(hc.ToolHints())
 	}
-	raw, merr := json.Marshal(data)
+	wire := data
+	if av, ok := data.(AgentViewer); ok {
+		wire = av.AgentView()
+	}
+	raw, merr := MarshalPlain(wire)
 	if merr != nil {
-		b, _ := json.Marshal(map[string]any{"ok": false, "error": merr.Error()})
+		b, _ := MarshalPlain(map[string]any{"ok": false, "error": merr.Error()})
 		return ToolResult{Name: name, OK: false, Error: merr.Error(), RawJSON: string(b)}
 	}
 	return ToolResult{Name: name, OK: true, Data: data, Hints: hints, RawJSON: string(raw)}

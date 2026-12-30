@@ -308,7 +308,7 @@ func (o *openCampaign) reply(ctx context.Context, s store.Submission) (Submissio
 	if s.Terminal() {
 		verdict := resultVerdict(s)
 		if s.State == store.SubmissionInfra || s.State == store.SubmissionVoid || (verdict != "" && verdict != "PASS_FASTER" && verdict != "GAIN" && verdict != "ABLATION_TIMED") {
-			restoreHint := "Draft preserved in place for quick refinement; to pivot directions from a clean parent, call campaign_restore_parent(path=<file>, parent=\"best\")."
+			restoreHint := "Your file is unchanged. To restart from a clean parent: campaign_restore_parent(path=<file>, parent=\"best\")."
 			out.hints = tools.ClampHints(append(out.hints, restoreHint))
 		}
 		if ask := o.observeSubmission(ctx, s); ask != "" {

@@ -65,7 +65,7 @@ type SubmissionView struct {
 	Phase             string          `json:"phase,omitempty"`
 	ElapsedSec        float64         `json:"elapsed_sec,omitempty"`
 	ParentID          string          `json:"parent_id,omitempty"`
-	SourceSHA256      string          `json:"source_sha256"`
+	SourceSHA256      string          `json:"source_sha256,omitempty"`
 	Family            string          `json:"family,omitempty"`
 	Hypothesis        string          `json:"hypothesis,omitempty"`
 	Cases             json.RawMessage `json:"cases,omitempty"`

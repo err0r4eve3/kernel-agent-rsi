@@ -27,7 +27,7 @@ type ArchivePivotSuggestion struct {
 	WinCases       []int   `json:"win_cases,omitempty"`
 	CodeDissim     float64 `json:"code_dissimilarity,omitempty"`
 	TrailingBarren int     `json:"trailing_barren"`
-	Why            string  `json:"why"`
+	Why            string  `json:"why,omitempty"`
 }
 
 func activeHintPolicyForRoot(root string) harness.HintPolicy {

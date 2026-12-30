@@ -365,8 +365,8 @@ func buildSubmissionHintsWithContext(o *openCampaign, s store.Submission, budget
 	var hints []string
 	if s.Purpose == campaign.PurposeQuick && verdict == "PASS_FASTER" {
 		hints = append(hints, fmt.Sprintf(
-			"Quick submission %s beat both parent and baseline (%d submissions used), but quick runs cannot become champion. To record an official score, submit the unchanged file now: campaign_submit(path=%s, parent=%q, purpose=\"score\", family=%q)",
-			s.ID, budget.SubmissionsUsed, file, parent, s.Family,
+			"Quick submission %s beat both parent and baseline, but a quick run cannot become champion. Score the unchanged file: campaign_submit(path=%s, parent=%q, purpose=\"score\", family=%q)",
+			s.ID, file, parent, s.Family,
 		))
 	}
 	nSpills, nRegs, hasSpill := extractSubmissionSpillFacts(s)
@@ -420,13 +420,14 @@ func buildSubmissionHintsWithContext(o *openCampaign, s store.Submission, budget
 				))
 			} else if prof == "" || (extractProfileTierBadge(prof) == "compiler_static" && hasVendorProfiler) {
 				hints = append(hints, fmt.Sprintf(
-					"Submission %s was slower (%s) without a timeline/PMU hotspot profile. To pinpoint which sub-kernel %% share or stall caused the slowdown on the bottleneck shape, submit with on-demand profiling: campaign_submit(path=%s, parent=%q, purpose=\"quick\", profile=true)",
+					"Submission %s was slower (%s) and has no timeline/PMU profile. To see which sub-kernel or stall costs the time, submit with profiling: campaign_submit(path=%s, parent=%q, purpose=\"quick\", profile=true)",
 					s.ID, verdict, file, parent,
 				))
 			}
 		}
 	}
-	if s.Purpose != campaign.PurposeAblate && submissionPassedCorrectness(s) && verdict != "GAIN" && verdict != "PASS_FASTER" && trailingBarren >= 2 && isCompiledKernelExt(filepath.Ext(o.baseline)) && !hasStageTraceArtifact(o.Dir, s.SourceSHA256) && len(hints) < 3 {
+	// Every fourth barren turn: the advice stays the same while the campaign stagnates.
+	if s.Purpose != campaign.PurposeAblate && submissionPassedCorrectness(s) && verdict != "GAIN" && verdict != "PASS_FASTER" && trailingBarren%4 == 2 && isCompiledKernelExt(filepath.Ext(o.baseline)) && !hasStageTraceArtifact(o.Dir, s.SourceSHA256) && len(hints) < 3 {
 		hint := "Stagnating without phase cycle telemetry: run a zero-correctness ceiling ablation with purpose=\"ablate\""
 		if hdr := stageTraceHeader(); hdr != "" {
 			hint += ", or copy the macros of " + hdr + " (KARSI_PHASE_TRACE_* / KARSI_STAGE_TRACE_*) into the kernel to emit phase_cycles.json/stage_trace.json"

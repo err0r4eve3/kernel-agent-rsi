@@ -13,6 +13,7 @@ import (
 
 func TestSharedCacheReusesControlAcrossScreens(t *testing.T) {
 	t.Parallel()
+	dev := nextFunnelDevice()
 	c, err := verify.NewClient("")
 	if err != nil {
 		t.Fatal(err)
@@ -62,6 +63,7 @@ func TestSharedCacheReusesControlAcrossScreens(t *testing.T) {
 			Cases:           []int{1},
 			Adapter:         ar,
 			Verifier:        c,
+			DeviceIndex:     dev,
 			CacheFile:       cacheFile,
 			OutputDir:       filepath.Join(tmp, "s"+string(rune('1'+i))),
 			SharedCacheRoot: shared,
@@ -88,6 +90,7 @@ func TestSharedCacheReusesControlAcrossScreens(t *testing.T) {
 		Cases:           []int{1},
 		Adapter:         ar,
 		Verifier:        c,
+		DeviceIndex:     dev,
 		CacheFile:       filepath.Join(tmp, "confirm-t1-cache.json"),
 		OutputDir:       filepath.Join(tmp, "confirm"),
 		SharedCacheRoot: shared,
@@ -146,6 +149,7 @@ func TestMultiCaseIsolatedT2Parity(t *testing.T) {
 		Cases:         []int{1, 2},
 		Adapter:       ar,
 		Verifier:      c,
+		DeviceIndex:   nextFunnelDevice(),
 		OutputDir:     filepath.Join(tmp, "out"),
 		SkipT0:        true,
 		TimingMode:    "warm",

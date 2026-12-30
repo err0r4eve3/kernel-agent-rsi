@@ -8,6 +8,7 @@ import (
 )
 
 func TestJSONCardDerivedFromHoldout(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	cardJSON := `{
   "store": "gpu_wiki",

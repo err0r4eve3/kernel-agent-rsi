@@ -101,6 +101,7 @@ func seedAuditTestLedger(t *testing.T, dbPath string) {
 }
 
 func TestAuditLedgerPathsDetectsAllHistoricalPatternsReadOnly(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	dbPath := filepath.Join(tmp, "campaigns.db")
 	seedAuditTestLedger(t, dbPath)
@@ -152,6 +153,7 @@ func TestAuditLedgerPathsDetectsAllHistoricalPatternsReadOnly(t *testing.T) {
 }
 
 func TestAuditSingleCaseUnacceptedCampaignSkipsFalseChampionAndSynthesis(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	dbPath := filepath.Join(tmp, "single_case.db")
 	db, err := store.Open(dbPath)
@@ -248,6 +250,7 @@ func TestAuditSingleCaseUnacceptedCampaignSkipsFalseChampionAndSynthesis(t *test
 }
 
 func TestAuditAlreadySynthesizedChampionSkipsFalseSynthesisAction(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	dbPath := filepath.Join(tmp, "synth.db")
 	db, err := store.Open(dbPath)
@@ -292,6 +295,7 @@ func TestAuditAlreadySynthesizedChampionSkipsFalseSynthesisAction(t *testing.T) 
 }
 
 func TestAuditCampaignTrajectoryCounterfactualMetrics(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	dbPath := filepath.Join(t.TempDir(), "cf.db")
 	db, err := store.Open(dbPath)
@@ -342,6 +346,7 @@ func TestAuditCampaignTrajectoryCounterfactualMetrics(t *testing.T) {
 }
 
 func TestWhiteBoxTrajectoryAuditAndHTMLRender(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	dbPath := filepath.Join(t.TempDir(), "whitebox.db")
 	db, err := store.Open(dbPath)

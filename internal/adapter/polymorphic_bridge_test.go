@@ -13,6 +13,7 @@ import (
 
 // Runs the shipped polymorphic spec through the real adapter-cmd path and real Python processes.
 func TestPolymorphicBridgeSpeaksTheAdapterProtocol(t *testing.T) {
+	t.Parallel()
 	if _, err := exec.LookPath("python3"); err != nil {
 		t.Skip("python3 not installed")
 	}

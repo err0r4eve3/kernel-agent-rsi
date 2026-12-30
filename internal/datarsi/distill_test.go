@@ -13,6 +13,7 @@ import (
 )
 
 func TestDistillCampaignDeterministicAndLLMAntiFabrication(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	db, err := store.Open(filepath.Join(t.TempDir(), "distill.sqlite"))
 	if err != nil {

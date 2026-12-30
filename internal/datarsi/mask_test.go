@@ -7,6 +7,7 @@ import (
 )
 
 func TestNeMoGymMaskSampleInfraDriftAndLineageFiltering(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	db := openTestDB(t)
 

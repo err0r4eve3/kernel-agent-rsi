@@ -11,6 +11,7 @@ import (
 )
 
 func TestN156_ExecutionFingerprintTracksStandaloneScriptsWhileFingerprintPreservesLegacy(t *testing.T) {
+	t.Parallel()
 	root := writeTree(t, map[string]string{
 		"spec.json": `{"bench_cmd":["python3","{spec_dir}/run.py"]}`,
 		"run.py":    "import os\nprint(1)\n",
@@ -46,6 +47,7 @@ func TestN156_ExecutionFingerprintTracksStandaloneScriptsWhileFingerprintPreserv
 }
 
 func TestN157_BuildFingerprintTracksCompileAndWrapperScripts(t *testing.T) {
+	t.Parallel()
 	root := writeTree(t, map[string]string{
 		"spec.json": `{
 			"sandbox_wrapper": ["{spec_dir}/wrap.sh"],
@@ -89,6 +91,7 @@ func TestN157_BuildFingerprintTracksCompileAndWrapperScripts(t *testing.T) {
 }
 
 func TestN159_GenerateReferenceRejectsEmptyCachedAndMissingOutput(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	refOut := filepath.Join(dir, "ref.bin")
 
@@ -126,6 +129,7 @@ func TestN159_GenerateReferenceRejectsEmptyCachedAndMissingOutput(t *testing.T) 
 }
 
 func TestN160_MultiRunRejectsPerCaseCompileCmd(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	src := filepath.Join(dir, "cand.c")
 	_ = os.WriteFile(src, []byte("int k(void) { return 0; }\n"), 0o644)
@@ -149,6 +153,7 @@ func TestN160_MultiRunRejectsPerCaseCompileCmd(t *testing.T) {
 }
 
 func TestN161_RecompileClearsStaleArtifactAndDiag(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	src := filepath.Join(dir, "cand.c")
 	_ = os.WriteFile(src, []byte("int k(void) { return 1; }\n"), 0o644)
@@ -203,6 +208,7 @@ cp "$1" "$2"
 }
 
 func TestN162_BatchOracleDirIsolatedAcrossModes(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	src := filepath.Join(dir, "cand.c")
 	_ = os.WriteFile(src, []byte("int k(void) { return 0; }\n"), 0o644)
@@ -256,6 +262,7 @@ done
 }
 
 func TestN163_BatchCheckEarlyExitRejectsUncachedCasesAndSkipsMeasure(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	src := filepath.Join(dir, "cand.c")
 	_ = os.WriteFile(src, []byte("int k(void) { return 0; }\n"), 0o644)
@@ -293,6 +300,7 @@ func TestN163_BatchCheckEarlyExitRejectsUncachedCasesAndSkipsMeasure(t *testing.
 }
 
 func TestN165_CheckAndReferenceStampsSeparateSingleAndMultiCommands(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	src := filepath.Join(dir, "cand.c")
 	_ = os.WriteFile(src, []byte("int k(void) { return 0; }\n"), 0o644)

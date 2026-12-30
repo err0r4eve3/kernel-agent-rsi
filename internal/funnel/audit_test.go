@@ -148,7 +148,18 @@ func TestScreenCancelStopsProcesses(t *testing.T) {
 	if !errors.Is(err, context.Canceled) || time.Since(start) > 5*time.Second {
 		t.Fatalf("err=%v after %v", err, time.Since(start))
 	}
-	if pid <= 0 || !errors.Is(syscall.Kill(pid, 0), syscall.ESRCH) {
+	if pid <= 0 {
+		t.Fatal("bench never started")
+	}
+	reaped := false
+	for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		if errors.Is(syscall.Kill(pid, 0), syscall.ESRCH) {
+			reaped = true
+			break
+		}
+	}
+	if !reaped {
+		_ = syscall.Kill(pid, syscall.SIGKILL)
 		t.Fatalf("bench %d survived", pid)
 	}
 }
@@ -156,7 +167,7 @@ func TestScreenCancelStopsProcesses(t *testing.T) {
 func TestScreensOnOneDeviceTakeTurns(t *testing.T) {
 	t.Setenv("KARSI_GPU_LOCK_DIR", t.TempDir())
 	busy := filepath.Join(t.TempDir(), "busy")
-	bench := []string{"/bin/sh", "-c", "mkdir " + busy + " || exit 1; sleep 0.3; rmdir " + busy + "; echo '[10]'"}
+	bench := []string{"/bin/sh", "-c", "mkdir " + busy + " || exit 1; sleep 0.08; rmdir " + busy + "; echo '[10]'"}
 	cfgs := []ScreenConfig{auditScreen(t, map[string]any{"bench_cmd": bench}), auditScreen(t, map[string]any{"bench_cmd": bench})}
 	var wg sync.WaitGroup
 	errs := make([]error, len(cfgs))

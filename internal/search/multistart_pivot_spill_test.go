@@ -17,6 +17,7 @@ import (
 )
 
 func TestSpillEliminationHintOnGainAndQuickReport(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	o := &openCampaign{
 		Ledger: &campaign.Ledger{ID: "camp-spill", Dir: dir},
@@ -131,6 +132,7 @@ func TestSpillEliminationHintOnGainAndQuickReport(t *testing.T) {
 }
 
 func TestThreeConsecutiveSlowerEmitsStructuralPivotHintAndNextStep(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	dir := t.TempDir()
 	db, err := store.Open(filepath.Join(dir, "campaigns.db"))
@@ -447,6 +449,7 @@ func TestMultiStartHalvingPauseExtendAbandonAndAudit(t *testing.T) {
 }
 
 func TestResolveSealedAuditPathDoesNotHijackSameNamedExternalDir(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	root := filepath.Join(tmp, "roots", "ms1-cdro")
 	campDir := filepath.Join(root, "ms1-cdro")

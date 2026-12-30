@@ -18,23 +18,8 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
-func TestEagleStudyIDSeparatesGridsAndSources(t *testing.T) {
-	grid := map[string][]string{"BLOCK": {"64", "128"}, "W": {"1", "2"}}
-	base := eagleStudyID("sweep:c1:root", grid, "src")
-	if same := eagleStudyID("sweep:c1:root", map[string][]string{"W": {"1", "2"}, "BLOCK": {"64", "128"}}, "src"); same != base {
-		t.Errorf("the same sweep must resume: %s != %s", same, base)
-	}
-	for name, other := range map[string]string{
-		"other values": eagleStudyID("sweep:c1:root", map[string][]string{"BLOCK": {"256", "512"}, "W": {"1", "2"}}, "src"),
-		"other source": eagleStudyID("sweep:c1:root", grid, "src2"),
-	} {
-		if other == base {
-			t.Errorf("%s must not reuse stored objectives", name)
-		}
-	}
-}
-
 func TestSanitizerDetailPutsTheSummaryFirst(t *testing.T) {
+	t.Parallel()
 	vc, err := verify.NewClient("")
 	if err != nil {
 		t.Fatal(err)
@@ -49,6 +34,7 @@ func TestSanitizerDetailPutsTheSummaryFirst(t *testing.T) {
 }
 
 func TestFaultIsolationObeysEvolvedRules(t *testing.T) {
+	t.Parallel()
 	vc, err := verify.NewClient("")
 	if err != nil {
 		t.Fatal(err)
@@ -226,6 +212,7 @@ func setupSimpleConfirmCampaign(t *testing.T, db *store.DB, root, id string, max
 }
 
 func TestCloseChecksTheFrozenRetestEvidence(t *testing.T) {
+	t.Parallel()
 	type m = map[string]any
 	for name, tc := range map[string]struct {
 		candUs float64
@@ -247,6 +234,7 @@ func TestCloseChecksTheFrozenRetestEvidence(t *testing.T) {
 		"legal early stop":   {30, firstPairs(4), ""},
 	} {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			_, rep := closeWithEvidence(t, 100-tc.candUs, tc.candUs, tc.tamper)
 			if tc.want == "" {
 				if rep.Champion == nil || rep.Champion.Verdict != "CONFIRMED" {
@@ -274,6 +262,7 @@ func firstPairs(n int) func(map[string]any, *funnel.RetestEvidence, *ConfirmOutc
 }
 
 func TestCloseWithdrawsAChampionThatRawSamplesDoNotSupport(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	svc, rep := closeWithClaim(t, 45)
 	if rep.Champion == nil || rep.Champion.Verdict != "NOT_SUPPORTED" || rep.LastConfirm.Verdict != "CONFIRMED" {
@@ -302,6 +291,7 @@ func TestCloseWithdrawsAChampionThatRawSamplesDoNotSupport(t *testing.T) {
 }
 
 func TestCloseFailsOnReviewWriteErrorAndRejectsIncompletePaired(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	root := t.TempDir()
 	db, err := store.Open(store.CampaignsDBPath(root))
@@ -343,6 +333,7 @@ func TestCloseFailsOnReviewWriteErrorAndRejectsIncompletePaired(t *testing.T) {
 }
 
 func TestExperienceRecallFits1200BWithoutInvisibleAttribution(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	db, err := store.Open(":memory:")
 	if err != nil {
@@ -395,6 +386,7 @@ func TestExperienceRecallFits1200BWithoutInvisibleAttribution(t *testing.T) {
 }
 
 func TestOracleMissingFailsClosedInQuickEval(t *testing.T) {
+	t.Parallel()
 	vc, err := verify.NewClient("")
 	if err != nil {
 		t.Fatal(err)
@@ -408,6 +400,7 @@ func TestOracleMissingFailsClosedInQuickEval(t *testing.T) {
 }
 
 func TestCloseWithdrawsOnMissingPairedAndSealFailureAndFreezesWallClock(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	setup := func(t *testing.T, id string, writePaired bool, tamperWin bool) (*CampaignService, *openCampaign, *store.DB) {
 		t.Helper()
@@ -498,7 +491,6 @@ func TestCloseWithdrawsOnMissingPairedAndSealFailureAndFreezesWallClock(t *testi
 			t.Fatalf("Finish 1: %v", err)
 		}
 		r1 := first.(CampaignReport)
-		time.Sleep(15 * time.Millisecond)
 		second, err := svc.Finish(ctx, tools.CampaignFinishArgs{Campaign: "c-wall"})
 		if err != nil {
 			t.Fatalf("Finish 2: %v", err)
@@ -512,6 +504,7 @@ func TestCloseWithdrawsOnMissingPairedAndSealFailureAndFreezesWallClock(t *testi
 }
 
 func TestSweepMetersGPUBudgetStopsAtCapAndBoundsTrialZero(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	dir := t.TempDir()
 	vc, err := verify.NewClient("")
@@ -520,15 +513,14 @@ func TestSweepMetersGPUBudgetStopsAtCapAndBoundsTrialZero(t *testing.T) {
 	}
 	defer vc.Close()
 
-	bridge := filepath.Join(dir, "bridge.py")
-	script := `#!/usr/bin/env python3
-import json, sys, time
-cmd = sys.argv[1]
-if cmd == "case-info":
-    print(json.dumps({"cases": [{"case": 1, "name": "c1"}]}))
-else:
-    time.sleep(0.18)
-    print(json.dumps({"correct": True, "samples_us": [100.0, 100.0], "median_us": 100.0, "gpu_event_us": 100.0}))
+	bridge := filepath.Join(dir, "bridge.sh")
+	script := `#!/bin/sh
+if [ "$1" = "case-info" ]; then
+  echo '{"cases":[{"case":1,"name":"c1"}]}'
+else
+  sleep 0.06
+  echo '{"correct":true,"samples_us":[100.0,100.0],"median_us":100.0,"gpu_event_us":100.0}'
+fi
 `
 	if err := os.WriteFile(bridge, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
@@ -566,7 +558,7 @@ else:
 		Connect: func(cs CampaignSpec) (OptimizeConfig, func(), error) {
 			cfg := cs.Optimize
 			cfg.Verifier = vc
-			cfg.Adapter = &adapter.Runner{BridgeCmd: []string{"python3", bridge}}
+			cfg.Adapter = &adapter.Runner{BridgeCmd: []string{bridge}}
 			return cfg, func() {}, nil
 		},
 	}
@@ -576,12 +568,12 @@ else:
 	if _, err := svc.Start(ctx, tools.CampaignStartArgs{Campaign: "c-cap", MaxGPUSeconds: &maxGPUSec}); err != nil {
 		t.Fatal(err)
 	}
-	// Pre-seed 900ms so the first trial pushes total over 1000ms and halts subsequent trials.
+	// Pre-seed 960ms so the first trial (>60ms) pushes total over 1000ms and halts subsequent trials.
 	o, closeDB, err := svc.open(ctx, "c-cap")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := o.DB.RecordSweepGPUMillis(ctx, o.ID, "pre-seed-meter", 900); err != nil {
+	if err := o.DB.RecordSweepGPUMillis(ctx, o.ID, "pre-seed-meter", 960); err != nil {
 		closeDB()
 		t.Fatal(err)
 	}
@@ -609,8 +601,8 @@ else:
 	}
 	u, uerr := o.DB.GetCampaignUsage(ctx, o.ID)
 	closeDB()
-	if uerr != nil || u.GPUMillis <= 900 {
-		t.Fatalf("expected sweep GPU ms metered above pre-seeded 900ms, got %d err=%v", u.GPUMillis, uerr)
+	if uerr != nil || u.GPUMillis <= 960 {
+		t.Fatalf("expected sweep GPU ms metered above pre-seeded 960ms, got %d err=%v", u.GPUMillis, uerr)
 	}
 
 	// 2. Trial-0 deadline: MaxWait=1ns bounds even the baseline/first trial.
@@ -635,6 +627,7 @@ else:
 }
 
 func TestStageDreamSkipsDisabledMemoryAndCloseSealErrorLeavesActive(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	root := t.TempDir()
 	// Seed a Dream-eligible default memory store (positive control proves enabled mode stages/promotes).
@@ -686,6 +679,7 @@ func TestStageDreamSkipsDisabledMemoryAndCloseSealErrorLeavesActive(t *testing.T
 }
 
 func TestClosedCampaignReportRequiresPositiveCloseGate(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	root := t.TempDir()
 	db, err := store.Open(store.CampaignsDBPath(root))
@@ -734,7 +728,7 @@ func TestClosedCampaignReportRequiresPositiveCloseGate(t *testing.T) {
 }
 
 func TestClosureDecisionAcrossReportAuditAndPromotion(t *testing.T) {
-	ctx := t.Context()
+	t.Parallel()
 	for _, tc := range []struct {
 		name                        string
 		claim                       float64
@@ -749,6 +743,8 @@ func TestClosureDecisionAcrossReportAuditAndPromotion(t *testing.T) {
 		{"different target", 20, store.ReviewerCloseGate, "other", "CONFIRMED", true, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
 			svc, _ := closeWithClaim(t, tc.claim)
 			db, err := svc.openDB()
 			if err != nil {

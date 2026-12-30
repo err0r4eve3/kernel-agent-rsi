@@ -87,12 +87,12 @@ func (f fixture) runner(t *testing.T) *Runner {
 }
 
 func readPID(path string) int {
-	for i := 0; i < 200; i++ {
+	for i := 0; i < 600; i++ {
 		b, _ := os.ReadFile(path)
 		if pid, err := strconv.Atoi(strings.TrimSpace(string(b))); err == nil && pid > 0 {
 			return pid
 		}
-		time.Sleep(20 * time.Millisecond)
+		time.Sleep(5 * time.Millisecond)
 	}
 	return 0
 }
@@ -102,7 +102,7 @@ func requireDead(t *testing.T, pid int, within time.Duration) {
 	if pid <= 0 {
 		t.Fatal("step never started")
 	}
-	for end := time.Now().Add(within); time.Now().Before(end); time.Sleep(50 * time.Millisecond) {
+	for end := time.Now().Add(within); time.Now().Before(end); time.Sleep(10 * time.Millisecond) {
 		if errors.Is(syscall.Kill(pid, 0), syscall.ESRCH) {
 			return
 		}
@@ -119,7 +119,7 @@ func sleeper(pidFile string) []string {
 func TestOuterTimeoutKillsStepGroup(t *testing.T) {
 	pf := filepath.Join(t.TempDir(), "pid")
 	f := newFixture(t, map[string]any{"bench_cmd": sleeper(pf), "timeout_sec": 60})
-	_, err := f.runner(t).Measure(MeasureRequest{SourcePath: f.src, Samples: 1, TimingMode: "warm", Mode: "public", Monitor: "noop", Timeout: 2 * time.Second})
+	_, err := f.runner(t).Measure(MeasureRequest{SourcePath: f.src, Samples: 1, TimingMode: "warm", Mode: "public", Monitor: "noop", Timeout: 400 * time.Millisecond})
 	if err == nil {
 		t.Fatal("want timeout error")
 	}
@@ -140,11 +140,12 @@ func testBridgeSignal(t *testing.T, sig syscall.Signal) {
 	requireDead(t, pid, 3*time.Second)
 }
 
-func TestBridgeSIGTERMKillsStep(t *testing.T) { testBridgeSignal(t, syscall.SIGTERM) }
-func TestBridgeSIGINTKillsStep(t *testing.T)  { testBridgeSignal(t, syscall.SIGINT) }
-func TestBridgeSIGKILLKillsStep(t *testing.T) { testBridgeSignal(t, syscall.SIGKILL) }
+func TestBridgeSIGTERMKillsStep(t *testing.T) { t.Parallel(); testBridgeSignal(t, syscall.SIGTERM) }
+func TestBridgeSIGINTKillsStep(t *testing.T)  { t.Parallel(); testBridgeSignal(t, syscall.SIGINT) }
+func TestBridgeSIGKILLKillsStep(t *testing.T) { t.Parallel(); testBridgeSignal(t, syscall.SIGKILL) }
 
 func TestFailedReferenceIsNotReused(t *testing.T) {
+	t.Parallel()
 	flagFile := filepath.Join(t.TempDir(), "once")
 	f := newFixture(t, map[string]any{
 		"reference_cmd": []string{"/bin/sh", "-c", "if [ ! -f " + flagFile + " ]; then touch " + flagFile + "; printf PART > {ref_out}; exit 1; fi; printf FULL > {ref_out}"},
@@ -160,6 +161,7 @@ func TestFailedReferenceIsNotReused(t *testing.T) {
 }
 
 func TestFailedMultiReferenceIsNotReused(t *testing.T) {
+	t.Parallel()
 	flagFile := filepath.Join(t.TempDir(), "once")
 	f := newFixture(t, map[string]any{
 		"reference_cmd": []string{"/bin/sh", "-c", "if [ ! -f " + flagFile + " ]; then touch " + flagFile + "; printf PART > {ref_out}; exit 1; fi; printf FULL > {ref_out}"},
@@ -175,6 +177,7 @@ func TestFailedMultiReferenceIsNotReused(t *testing.T) {
 }
 
 func TestMissingExecutablesAreInfra(t *testing.T) {
+	t.Parallel()
 	missing := []string{"/nonexistent/tool"}
 	for _, key := range []string{"compile_cmd", "reference_cmd", "check_cmd", "sanitizer_cmd", "bench_cmd"} {
 		f := newFixture(t, map[string]any{key: missing, "structured_errors": true})
@@ -198,19 +201,24 @@ func TestInfraCrossesBridgeProcess(t *testing.T) {
 }
 
 func TestCheckTimeoutAndCrashStayCandidateFailures(t *testing.T) {
-	for name, cmd := range map[string]string{"timed out": "sleep 5", "": "kill -SEGV $$", "x127": "exit 127"} {
-		f := newFixture(t, map[string]any{"check_cmd": []string{"/bin/sh", "-c", cmd}, "timeout_sec": 1})
-		res, err := f.single(t, "preflight")
-		if err != nil || res.Correct {
-			t.Fatalf("%q: want candidate failure, correct=%v err=%v", cmd, res.Correct, err)
-		}
-		if name == "timed out" && !strings.Contains(res.CheckStderr, name) {
-			t.Errorf("diagnostic must say timed out: %q", res.CheckStderr)
-		}
+	t.Parallel()
+	for name, cmd := range map[string]string{"timed out": "sleep 5", "segv": "kill -SEGV $$", "x127": "exit 127"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := newFixture(t, map[string]any{"check_cmd": []string{"/bin/sh", "-c", cmd}, "timeout_sec": 1})
+			res, err := f.single(t, "preflight")
+			if err != nil || res.Correct {
+				t.Fatalf("%q: want candidate failure, correct=%v err=%v", cmd, res.Correct, err)
+			}
+			if name == "timed out" && !strings.Contains(res.CheckStderr, name) {
+				t.Errorf("diagnostic must say timed out: %q", res.CheckStderr)
+			}
+		})
 	}
 }
 
 func TestCompileTimeoutIsReported(t *testing.T) {
+	t.Parallel()
 	spec := map[string]any{"compile_cmd": []string{"/bin/sh", "-c", "sleep 20"}, "structured_errors": true, "timeout_sec": 15, "compile_timeout_sec": 1}
 	check := func(res MeasureResult, err error) {
 		t.Helper()
@@ -234,11 +242,12 @@ func TestCompileTimeoutIsReported(t *testing.T) {
 }
 
 func TestResidentDiscardsStaleReply(t *testing.T) {
+	t.Parallel()
 	sh := filepath.Join(t.TempDir(), "w.sh")
 	reply := func(id, us int) string {
 		return fmt.Sprintf(`echo '{"id":%d,"ok":true,"result":{"median_us":%d,"correct":true}}'`, id, us)
 	}
-	script := "#!/bin/sh\nread l\n" + reply(1, 111) + "\n" + reply(1, 111) + "\nread l\n" + reply(2, 222) + "\nread l\n" + reply(9, 999) + "\nsleep 3\n"
+	script := "#!/bin/sh\nread l\n" + reply(1, 111) + "\n" + reply(1, 111) + "\nread l\n" + reply(2, 222) + "\nread l\n" + reply(9, 999) + "\nread l\n"
 	if err := os.WriteFile(sh, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -261,6 +270,7 @@ func lines(path string) int {
 }
 
 func TestCacheKeysCoverHarnessAndCommands(t *testing.T) {
+	t.Parallel()
 	d := t.TempDir()
 	count := func(n string) string { return filepath.Join(d, n) }
 	spec := map[string]any{
@@ -300,6 +310,7 @@ func TestCacheKeysCoverHarnessAndCommands(t *testing.T) {
 }
 
 func TestMultiCaseRunsConfiguredGuards(t *testing.T) {
+	t.Parallel()
 	d := t.TempDir()
 	mark := func(n string) []string { return []string{"/bin/sh", "-c", "echo x >> " + filepath.Join(d, n)} }
 	f := newFixture(t, map[string]any{
@@ -331,6 +342,7 @@ func TestMultiCaseRunsConfiguredGuards(t *testing.T) {
 }
 
 func TestMultiWithoutBenchMultiCmdDoesNotPanic(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t, map[string]any{"check_multi_cmd": []string{"true"}})
 	raw, err := f.cli("measure-multi", "--cases", "1,2", "--timing-mode", "warm")
 	if err != nil || !strings.Contains(string(raw), `"samples_us":[10]`) {
@@ -339,6 +351,7 @@ func TestMultiWithoutBenchMultiCmdDoesNotPanic(t *testing.T) {
 }
 
 func TestMissingOracleOutputDoesNotPass(t *testing.T) {
+	t.Parallel()
 	for _, cmd := range []string{"true {oracle_out}", ": > {oracle_out}"} {
 		f := newFixture(t, map[string]any{"check_cmd": []string{"/bin/sh", "-c", cmd}})
 		if res, err := f.single(t, "preflight"); !errors.Is(err, ErrInfra) {
@@ -355,6 +368,7 @@ func TestMissingOracleOutputDoesNotPass(t *testing.T) {
 }
 
 func TestMultiCasePublishesOraclePath(t *testing.T) {
+	t.Parallel()
 	checkLog := filepath.Join(t.TempDir(), "checks.log")
 	f := newFixture(t, map[string]any{"check_cmd": []string{"/bin/sh", "-c", "echo x >> " + checkLog + "; echo {case} > {oracle_out}"}})
 	var firstA, firstB string
@@ -390,6 +404,7 @@ func TestMultiCasePublishesOraclePath(t *testing.T) {
 }
 
 func TestMultiCaseColdPerCaseFlushesEachCase(t *testing.T) {
+	t.Parallel()
 	d := t.TempDir()
 	flushLog := filepath.Join(d, "flushes")
 	f := newFixture(t, map[string]any{
@@ -417,6 +432,7 @@ func TestMultiCaseColdPerCaseFlushesEachCase(t *testing.T) {
 }
 
 func TestMultiCaseColdBatchedRequiresPerCaseFlushProof(t *testing.T) {
+	t.Parallel()
 	d := t.TempDir()
 	flushLog := filepath.Join(d, "flushes")
 	f := newFixture(t, map[string]any{

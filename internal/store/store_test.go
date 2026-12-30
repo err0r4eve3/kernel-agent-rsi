@@ -22,6 +22,7 @@ func openTestDB(t *testing.T) *DB {
 }
 
 func TestOpenSchemaStrictAndFK(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	db := openTestDB(t)
 
@@ -60,6 +61,7 @@ func TestOpenSchemaStrictAndFK(t *testing.T) {
 }
 
 func TestSearchNodesRoundTrip(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	db := openTestDB(t)
 	if err := db.EnsureCampaign(ctx, "camp-1", "MLA Decode"); err != nil {
@@ -93,6 +95,7 @@ func TestSearchNodesRoundTrip(t *testing.T) {
 }
 
 func TestFireflyPoolPersistence(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	db := openTestDB(t)
 
@@ -113,6 +116,7 @@ func TestFireflyPoolPersistence(t *testing.T) {
 }
 
 func TestSealedManifestTamperDetection(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	db := openTestDB(t)
 	if err := db.EnsureCampaign(ctx, "camp-seal", "Seal Test"); err != nil {
@@ -150,6 +154,7 @@ func TestSealedManifestTamperDetection(t *testing.T) {
 }
 
 func TestExperienceFTS5Recall(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	db := openTestDB(t)
 
@@ -179,6 +184,7 @@ func TestExperienceFTS5Recall(t *testing.T) {
 }
 
 func TestConcurrentWithTx(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	db := openTestDB(t)
 	if err := db.EnsureCampaign(ctx, "camp-race", "Concurrency"); err != nil {
@@ -268,6 +274,7 @@ func TestUnifiedPathsRedactAndExperienceActiveContext(t *testing.T) {
 }
 
 func TestOpenRejectsNewerSchemaVersionAndRedactQuotedFlags(t *testing.T) {
+	t.Parallel()
 	// DA268: refuse to open/downgrade a DB with user_version > SchemaVersion.
 	dbPath := filepath.Join(t.TempDir(), "newer.sqlite")
 	db, err := Open(dbPath)

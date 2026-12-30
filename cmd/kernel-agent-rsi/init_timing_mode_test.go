@@ -48,8 +48,10 @@ runpy.run_path(sys.argv[0], run_name="__main__")
 
 // The bench command that init writes must flush exactly when the timing mode is cold.
 func TestInitScaffoldFlushesOnlyWhenCold(t *testing.T) {
+	t.Parallel()
 	for _, backend := range []string{"triton", "cuda", "maca", "c"} {
 		t.Run(backend, func(t *testing.T) {
+			t.Parallel()
 			dir := t.TempDir()
 			if err := cmdInit([]string{"--dir", dir, "--backend", backend}); err != nil {
 				t.Fatal(err)

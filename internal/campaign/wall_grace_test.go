@@ -12,6 +12,7 @@ import (
 )
 
 func TestPromotedScoreSurvivesWallAndGPUBudgetExpiry(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	dir := t.TempDir()
 	db, err := store.Open(filepath.Join(dir, "grace.sqlite"))
@@ -150,6 +151,7 @@ func TestPromotedScoreSurvivesWallAndGPUBudgetExpiry(t *testing.T) {
 // TestPromotedScoreSurvivesWallOnlyBudgetExpiry isolates the wall-clock grace branch while
 // keeping GPU budget plentiful so GPU expiry cannot mask wall-clock enforcement.
 func TestPromotedScoreSurvivesWallOnlyBudgetExpiry(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	dir := t.TempDir()
 	db, err := store.Open(filepath.Join(dir, "wall-only.sqlite"))

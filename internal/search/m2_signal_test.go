@@ -147,6 +147,7 @@ func TestM2CampaignQuickAndScorePureGPUEventGeomeanMetadataSOLAndCorners(t *test
 		PairedProcs:      3,
 		PairedSamples:    2,
 		Monitor:          "noop",
+		DeviceIndices:    []int{4850 + int(lifecycleDevice.Add(1))},
 	}
 	cfg := campaignRunConfig(baseCfg, l, hashContent("# CONTROL_KERNEL\nx = 1\n"))
 	if cfg.ObjectiveMode != "geomean" {

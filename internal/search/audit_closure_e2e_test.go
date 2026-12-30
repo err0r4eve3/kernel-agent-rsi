@@ -121,12 +121,7 @@ elif cmd == "bench-multi":
 		t.Fatalf("SealedFiles: files=%v missing=%v err=%v", sealedFiles, missing, err)
 	}
 
-	bridgeCmd := []string{"go", "run", "../../cmd/kernel-agent-rsi", "adapter-cmd", "--spec", specPath}
-	if binAbs, berr := filepath.Abs("../../bin/kernel-agent-rsi"); berr == nil {
-		if _, stErr := os.Stat(binAbs); stErr == nil {
-			bridgeCmd = []string{binAbs, "adapter-cmd", "--spec", specPath}
-		}
-	}
+	bridgeCmd := []string{buildCLIForSearch(t), "adapter-cmd", "--spec", specPath}
 
 	var svc *CampaignService
 	svc = &CampaignService{
@@ -142,6 +137,7 @@ elif cmd == "bench-multi":
 					PairedSamples: 4,
 					AdaptiveT2:    false,
 					ObjectiveMode: "geomean",
+					DeviceIndices: []int{4800 + int(lifecycleDevice.Add(1))},
 					ArchSpec:      &verify.ArchSpec{Name: "xcore1500"},
 					MemoryRoot:    store.MemoryDir(root),
 				},

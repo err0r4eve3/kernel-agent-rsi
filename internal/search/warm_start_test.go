@@ -19,6 +19,7 @@ import (
 )
 
 func TestFindBestPriorConfirmedChampionStrictIdentity(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	db, err := store.Open(filepath.Join(t.TempDir(), "campaigns.db"))
 	if err != nil {
@@ -215,11 +216,7 @@ func TestFindBestPriorConfirmedChampionStrictIdentity(t *testing.T) {
 }
 
 func TestCampaignServiceWarmStartEndToEnd(t *testing.T) {
-	if os.Getenv("KARSI_VERIFY_BIN") == "" {
-		if absV, err := filepath.Abs("../../target/release/karsi-verify"); err == nil {
-			t.Setenv("KARSI_VERIFY_BIN", absV)
-		}
-	}
+	t.Parallel()
 	ctx := context.Background()
 	dir := t.TempDir()
 	root := filepath.Join(dir, "karsi-root")
@@ -367,6 +364,7 @@ func TestCampaignServiceWarmStartEndToEnd(t *testing.T) {
 }
 
 func TestMAPElitesHoldWindowAndC600LoweringHint(t *testing.T) {
+	t.Parallel()
 	// 1. MAP-Elites hold window keeps exploiting a freshly discovered champion while Visits <= 2.
 	arch := NewArchive(StrategyMAPElites, 3, 2, 4)
 	if !arch.Record(Candidate{ID: "root", Valid: true, SpeedupPct: 0, FeatureX: 0, FeatureY: 0, Island: 0}, "root") {

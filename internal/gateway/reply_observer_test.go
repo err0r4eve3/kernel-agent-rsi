@@ -17,13 +17,18 @@ import (
 // startMeteredGateway serves handler behind a gateway and returns the gateway with its audit log path.
 func startMeteredGateway(t *testing.T, deadline time.Time, handler http.HandlerFunc) (*Gateway, string) {
 	t.Helper()
+	return startMeteredGatewayWithConfig(t, Config{Deadline: deadline}, handler)
+}
+
+func startMeteredGatewayWithConfig(t *testing.T, cfg Config, handler http.HandlerFunc) (*Gateway, string) {
+	t.Helper()
 	up := httptest.NewServer(handler)
 	t.Cleanup(up.Close)
 	log := filepath.Join(t.TempDir(), "audit.jsonl")
-	gw, err := Start(Config{
-		Rules:           []EgressRule{{Hostnames: []string{"llm.karsi.internal"}, Upstream: up.URL, AllowHTTP: true}},
-		DefaultUpstream: up.URL, AuditLogPath: log, Deadline: deadline,
-	})
+	cfg.Rules = []EgressRule{{Hostnames: []string{"llm.karsi.internal"}, Upstream: up.URL, AllowHTTP: true}}
+	cfg.DefaultUpstream = up.URL
+	cfg.AuditLogPath = log
+	gw, err := Start(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}

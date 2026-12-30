@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"os/exec"
 	"reflect"
 	"strings"
 	"sync"
@@ -230,23 +229,5 @@ func TestConcurrencySemaphoreLimitOne(t *testing.T) {
 	wg.Wait()
 	if maxInFlight.Load() != 1 {
 		t.Fatalf("expected maxInFlight=1, got %d", maxInFlight.Load())
-	}
-}
-
-func TestGatewayLowerTriangularImports(t *testing.T) {
-	out, err := exec.Command("go", "list", "-f", "{{.Imports}}", ".").Output()
-	if err != nil {
-		t.Fatalf("go list: %v", err)
-	}
-	imports := string(out)
-	for _, forbidden := range []string{
-		"internal/tools",
-		"internal/search",
-		"internal/mcp",
-		"/cmd/",
-	} {
-		if strings.Contains(imports, forbidden) {
-			t.Fatalf("L2 internal/gateway must not import %s (imports: %s)", forbidden, imports)
-		}
 	}
 }

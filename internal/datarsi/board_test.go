@@ -10,6 +10,7 @@ import (
 )
 
 func TestBoardRenderAlignmentAndRollup(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	dbPath := filepath.Join(dir, "campaigns.db")
 	db, err := store.Open(dbPath)

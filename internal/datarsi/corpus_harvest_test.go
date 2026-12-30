@@ -47,6 +47,7 @@ func writeTarGzFixture(t *testing.T, dst string, entries map[string]string) {
 }
 
 func TestHarvestCorpusMultiSourceBackfillAndPrivacySplit(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	tmp := t.TempDir()
 	scanRoot := filepath.Join(tmp, "scratch")
@@ -321,6 +322,7 @@ func TestHarvestCorpusMultiSourceBackfillAndPrivacySplit(t *testing.T) {
 
 // rsi harvest --root <dir> must read the ledgers under <dir>, not the .karsi of the working directory.
 func TestHarvestScansTheGivenRuntimeRoot(t *testing.T) {
+	t.Parallel()
 	ws, root := t.TempDir(), filepath.Join(t.TempDir(), "runtime")
 	for dir, op := range map[string]string{root: "wanted_op", filepath.Join(ws, ".karsi"): "foreign_op"} {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -344,6 +346,7 @@ func TestHarvestScansTheGivenRuntimeRoot(t *testing.T) {
 }
 
 func TestHarvestDoesNotSkipScanRootUnderHomeSegment(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	scanIn := filepath.Join(tmp, "home", "alice", "runs")
 	nestedSandboxHome := filepath.Join(scanIn, "scratch", "home")
@@ -372,6 +375,7 @@ func TestHarvestDoesNotSkipScanRootUnderHomeSegment(t *testing.T) {
 }
 
 func TestParseCampaignConfigHintsAndN260OperatorInference(t *testing.T) {
+	t.Parallel()
 	cfg := `{"control_path":"/opt/llm/karsi-n260/ops_corpus/block_scaled_mm/baseline.cu","_model":"glm-5.3","kb_holdout_same_task":true,"arch_spec":{"name":"xcore1020"}}`
 	arch, op, model, holdout := parseCampaignConfigHints(cfg)
 	if arch != "xcore1020" || op != "block_scaled_mm" || model != "glm-5.3" || !holdout {

@@ -22,6 +22,7 @@ func openTestStore(t *testing.T) *store.DB {
 }
 
 func TestWeightedGeomeanDecisionsAndGuardrails(t *testing.T) {
+	t.Parallel()
 	maxReg := 2.0
 	proto := store.Protocol{
 		Direction:            "minimize",
@@ -73,6 +74,7 @@ func TestWeightedGeomeanDecisionsAndGuardrails(t *testing.T) {
 }
 
 func TestCampaignSealingVerification(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	db := openTestStore(t)
 
@@ -100,6 +102,7 @@ func TestCampaignSealingVerification(t *testing.T) {
 }
 
 func TestDynamicRooflineHeadroom(t *testing.T) {
+	t.Parallel()
 	rep, err := ComputeHeadroom([]RegimeInput{
 		{
 			Name:   "decode-bs8",
@@ -153,6 +156,7 @@ func writeArtifact(t *testing.T, dir, name string, cells map[string][]float64) s
 }
 
 func TestCriticalReviewClaimAndStop(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	db := openTestStore(t)
 	root := t.TempDir()
@@ -240,6 +244,7 @@ func TestCriticalReviewClaimAndStop(t *testing.T) {
 }
 
 func TestReviewClaimUseMedianAndTotalTime(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	db := openTestStore(t)
 	root := t.TempDir()

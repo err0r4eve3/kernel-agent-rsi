@@ -6,6 +6,7 @@ import (
 )
 
 func TestSplitConfirmedGainMultipliesToTheRetest(t *testing.T) {
+	t.Parallel()
 	speedup := func(gains []float64) float64 {
 		p := 1.0
 		for _, g := range gains {
@@ -36,6 +37,7 @@ func TestSplitConfirmedGainMultipliesToTheRetest(t *testing.T) {
 }
 
 func TestMonotoneNeedsAMeasurementOfEveryCase(t *testing.T) {
+	t.Parallel()
 	yes, no := true, false
 	for name, tc := range map[string]struct {
 		verdicts []string

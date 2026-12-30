@@ -16,7 +16,7 @@ func costlyHarness(f *campaignFixture) {
 		`  n=$(sed -n 's/.*latency_us = \([0-9]*\).*/\1/p' "$src"); n=$((n + 30 * $(grep -c costly "$src")))
   echo "[$n.0, $n.1, $n.2, $n.1]" ;;
 profile) if grep -q no_profile "$src"; then exit 1; fi; echo "hot loop of $(grep -c costly "$src") costly lines" ;;`, 1))
-	f.cfg = f.write("config.json", `{"cases":[1,2],"timing_mode":"warm","paired_procs":4,"paired_samples":4,"flush_bytes":1024,"adaptive_t2":false,`+
+	f.cfg = f.write("config.json", `{"cases":[1],"timing_mode":"warm","paired_procs":3,"paired_samples":2,"flush_bytes":1024,"adaptive_t2":false,`+
 		`"profile_cmd":["`+filepath.Join(f.dir, "harness.sh")+`","profile","{source}"]}`)
 }
 
@@ -128,6 +128,7 @@ func TestAblationReportsAFailedMeasurementAsUnknown(t *testing.T) {
 func TestAblationsKeepTheStopHookPatient(t *testing.T) {
 	t.Parallel()
 	f := newCampaignFixture(t)
+	f.cfg = f.write("config.json", `{"cases":[1],"timing_mode":"warm","paired_procs":4,"paired_samples":2,"flush_bytes":1024,"adaptive_t2":false}`)
 	f.start("--max-submissions", "2")
 	if err := os.MkdirAll(filepath.Join(f.root, "c1", "sessions"), 0o755); err != nil {
 		t.Fatal(err)

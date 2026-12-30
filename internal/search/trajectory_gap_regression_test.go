@@ -24,6 +24,7 @@ import (
 // even though the child is strictly faster than the parent at the current operating point (42us vs 50us).
 // Direct parent-vs-candidate ABBA recheck must rescue the faster child while still rejecting a truly slower child.
 func TestAdditiveQueueDriftRecheckDirectParentABBA(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	vc, err := verify.NewClient("")
 	if err != nil {
@@ -145,6 +146,7 @@ for line in sys.stdin:
 		PairedProcs:      3,
 		PairedSamples:    2,
 		Monitor:          "noop",
+		DeviceIndices:    []int{4600 + int(lifecycleDevice.Add(1))},
 		ArchSpec: &verify.ArchSpec{
 			Name:              "gfx1100",
 			CopyBandwidthGBPS: &bw960,

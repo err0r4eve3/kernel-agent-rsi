@@ -117,6 +117,7 @@ func checkOptimizeConfigFieldsConsumed(dir string, cliOnly map[string]bool) ([]s
 
 // TestOptimizeConfigFieldsConsumedInSearch guards against dead OptimizeConfig fields.
 func TestOptimizeConfigFieldsConsumedInSearch(t *testing.T) {
+	t.Parallel()
 	cliOnly := map[string]bool{
 		"MemoryRoot":  true,
 		"ResidentCmd": true,
@@ -199,6 +200,7 @@ func checkNoBareVerdictGainCalls(dir string) ([]string, error) {
 
 // TestObjectiveModePropagatedToAllScoringSites prevents autotune/dropout from dropping ObjectiveMode.
 func TestObjectiveModePropagatedToAllScoringSites(t *testing.T) {
+	t.Parallel()
 	if issues, err := checkNoBareVerdictGainCalls("."); err != nil {
 		t.Fatal(err)
 	} else if len(issues) > 0 {
@@ -330,6 +332,7 @@ func checkNoDeadUnexportedFuncs(dir string) ([]string, error) {
 
 // TestZeroDeadUnexportedFuncsInSearch prevents unused helper accumulation.
 func TestZeroDeadUnexportedFuncsInSearch(t *testing.T) {
+	t.Parallel()
 	dead, err := checkNoDeadUnexportedFuncs(".")
 	if err != nil {
 		t.Fatal(err)
@@ -349,6 +352,7 @@ func TestZeroDeadUnexportedFuncsInSearch(t *testing.T) {
 }
 
 func TestLoadOptimizeConfigFilePreservesZeroAndExplicitOverrides(t *testing.T) {
+	t.Parallel()
 	tmp := filepath.Join(t.TempDir(), "cfg.json")
 	raw := `{"flush_bytes": 0, "adaptive_t2": false, "guardrail_pct": 0, "multi_start": {"starts": 3, "structures": ["sA"]}}`
 	if err := os.WriteFile(tmp, []byte(raw), 0o644); err != nil {
@@ -367,6 +371,7 @@ func TestLoadOptimizeConfigFilePreservesZeroAndExplicitOverrides(t *testing.T) {
 }
 
 func TestOptimizeConfigPublicJSONSurfaceBounded(t *testing.T) {
+	t.Parallel()
 	fset := token.NewFileSet()
 	f, err := parser.ParseFile(fset, "optimize_config.go", nil, 0)
 	if err != nil {

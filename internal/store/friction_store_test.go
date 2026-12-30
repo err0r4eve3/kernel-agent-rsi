@@ -8,6 +8,7 @@ import (
 )
 
 func TestFrictionSignatureJoinsRepeats(t *testing.T) {
+	t.Parallel()
 	a := FrictionSignature("campaign_submit", `parent "c1-s0004" is not a scored candidate; see /tmp/a/b.cu line 12`)
 	b := FrictionSignature("campaign_submit", `parent "c1-s0019" is not a scored candidate; see /srv/x/k.cu line 7`)
 	if a != b {
@@ -22,6 +23,7 @@ func TestFrictionSignatureJoinsRepeats(t *testing.T) {
 }
 
 func TestRecordFrictionCountsReopensAndResolves(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	db, err := Open(filepath.Join(t.TempDir(), "c.db"))
 	if err != nil {
@@ -80,6 +82,7 @@ func TestRecordFrictionCountsReopensAndResolves(t *testing.T) {
 }
 
 func TestRecordFrictionRemembersEverySubmission(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	db, err := Open(filepath.Join(t.TempDir(), "c.db"))
 	if err != nil {
@@ -101,6 +104,7 @@ func TestRecordFrictionRemembersEverySubmission(t *testing.T) {
 }
 
 func TestListFrictionsOnOldLedger(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	p := filepath.Join(t.TempDir(), "old.db")
 	db, err := Open(p)
@@ -130,6 +134,7 @@ func TestListFrictionsOnOldLedger(t *testing.T) {
 
 // Ledgers of schema 5 and 6 lack columns that later versions select.
 func TestOldLedgersListTheirSubmissionsReadOnly(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	for _, drop := range [][]string{{"quota_exempt"}, {"quota_exempt", "zero_gpu_t0"}} {
 		p := filepath.Join(t.TempDir(), "old.db")
@@ -164,6 +169,7 @@ func TestOldLedgersListTheirSubmissionsReadOnly(t *testing.T) {
 }
 
 func TestNormalizeKindPatternAssistAndSchema8ReadOnly(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	if k, raw := NormalizeFrictionKind("tool_bug"); k != "tool-failure" || raw != "" {
 		t.Errorf("tool_bug: got %q %q", k, raw)

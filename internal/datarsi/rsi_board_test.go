@@ -11,6 +11,7 @@ import (
 )
 
 func TestRSIConvergenceStates(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		changes []float64
 		tol     float64
@@ -106,6 +107,7 @@ func rsiCount(t *testing.T, l RSILayer, label string) float64 {
 }
 
 func TestRSIHistoryFoldsEveryLayer(t *testing.T) {
+	t.Parallel()
 	path := rsiLedger(t)
 	_, h := loadRSI(t, path, "c1")
 	b := h.Board(h.Steps())
@@ -131,6 +133,7 @@ func TestRSIHistoryFoldsEveryLayer(t *testing.T) {
 }
 
 func TestRSIHistoryOfLedgerWithoutEvents(t *testing.T) {
+	t.Parallel()
 	path := rsiLedger(t)
 	db, err := store.Open(path)
 	if err != nil {
@@ -148,6 +151,7 @@ func TestRSIHistoryOfLedgerWithoutEvents(t *testing.T) {
 }
 
 func TestRSIReplayFramesKeepWidthAndSettle(t *testing.T) {
+	t.Parallel()
 	suite, h := loadRSI(t, rsiLedger(t), "")
 	at := func(n int) BoardSuite {
 		b := h.Board(n)
@@ -213,6 +217,7 @@ func candidateLayer(t *testing.T, camps ...CampaignBoard) RSILayer {
 }
 
 func TestRSICandidateRoundsNeedAValidScore(t *testing.T) {
+	t.Parallel()
 	l := candidateLayer(t, rsiSteps("a", "active", "quick_ok", "quick_ok", "quick_ok", "quick_ok", "quick_ok", "quick_ok"))
 	if l.State != RSIStateNoHistory || rsiCount(t, l, "quick") != 6 {
 		t.Fatalf("quick screens are no rounds: %+v", l)
@@ -224,6 +229,7 @@ func TestRSICandidateRoundsNeedAValidScore(t *testing.T) {
 }
 
 func TestRSIStateShowsLeastSettledOpenCampaign(t *testing.T) {
+	t.Parallel()
 	gaining := []string{"champ", "champ", "champ", "champ", "champ", "champ"}
 	flat := []string{"champ", "neutral", "neutral", "neutral", "neutral", "neutral", "neutral"}
 	l := candidateLayer(t, rsiSteps("flat", "active", flat...), rsiSteps("up", "active", gaining...))
@@ -237,6 +243,7 @@ func TestRSIStateShowsLeastSettledOpenCampaign(t *testing.T) {
 }
 
 func TestRSIRollbackReopensLayer(t *testing.T) {
+	t.Parallel()
 	h := RSIHistory{base: map[string]float64{}}
 	for i, k := range []string{"adopt", "reject", "reject", "reject", "reject", "reject", "rollback"} {
 		d := 0.0

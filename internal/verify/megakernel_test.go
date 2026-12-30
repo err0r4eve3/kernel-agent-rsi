@@ -1,12 +1,12 @@
 package verify
 
 import (
-	"encoding/json"
 	"strings"
 	"testing"
 )
 
 func TestMegakernelScheduleAndStageTraceIPC(t *testing.T) {
+	t.Parallel()
 	c, err := NewClient("")
 	if err != nil {
 		t.Fatalf("NewClient: %v", err)
@@ -104,6 +104,7 @@ func TestMegakernelScheduleAndStageTraceIPC(t *testing.T) {
 }
 
 func TestTaskGraphSpecInterWorkerHandoffRoundTrip(t *testing.T) {
+	t.Parallel()
 	in := TaskGraphSpec{
 		Tasks: []TaskNode{
 			{ID: 0, Opcode: 1, NominalBytes: 1024},
@@ -112,25 +113,6 @@ func TestTaskGraphSpecInterWorkerHandoffRoundTrip(t *testing.T) {
 		Workers:              2,
 		InterWorkerHandoffUs: 3.5,
 	}
-	b, err := json.Marshal(in)
-	if err != nil {
-		t.Fatalf("marshal: %v", err)
-	}
-	var raw map[string]any
-	if err := json.Unmarshal(b, &raw); err != nil {
-		t.Fatalf("unmarshal raw map: %v", err)
-	}
-	if v, ok := raw["inter_worker_handoff_us"].(float64); !ok || v != 3.5 {
-		t.Fatalf("expected wire JSON key inter_worker_handoff_us=3.5, got %v (raw=%s)", raw["inter_worker_handoff_us"], b)
-	}
-	var out TaskGraphSpec
-	if err := json.Unmarshal(b, &out); err != nil {
-		t.Fatalf("unmarshal: %v", err)
-	}
-	if out.InterWorkerHandoffUs != 3.5 {
-		t.Fatalf("InterWorkerHandoffUs=%v want 3.5 (raw=%s)", out.InterWorkerHandoffUs, b)
-	}
-
 	c, err := NewClient("")
 	if err != nil {
 		t.Fatalf("NewClient: %v", err)

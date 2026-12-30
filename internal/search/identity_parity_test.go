@@ -25,6 +25,7 @@ import (
 //	(pairs, edges, bullets, experiences) under both HoldoutTask and ratchet_pool.json exclusions,
 //	while passing through unfiltered when HoldoutTask is empty and no exclusions exist.
 func TestSingleReadSnapshotAndStoreIsolation(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	// 1. Dedup key sensitivity across every deciding dimension.

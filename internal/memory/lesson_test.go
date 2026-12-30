@@ -8,6 +8,7 @@ import (
 )
 
 func TestEpisodeLesson(t *testing.T) {
+	t.Parallel()
 	hash := strings.Repeat("a1", 32)
 	for name, tc := range map[string]struct {
 		ep   Episode
@@ -30,6 +31,7 @@ func TestEpisodeLesson(t *testing.T) {
 }
 
 func TestUsageRankIgnoresExposureAndExpires(t *testing.T) {
+	t.Parallel()
 	st := &Store{Root: t.TempDir()}
 	for range 12 {
 		if err := st.RecordExposure("note:seen"); err != nil {
@@ -54,6 +56,7 @@ func TestUsageRankIgnoresExposureAndExpires(t *testing.T) {
 }
 
 func TestNoteHookSpendsNoSpaceOnTags(t *testing.T) {
+	t.Parallel()
 	for bullet, want := range map[string]string{
 		"## Verified Gains\n- [gfx1100] [opt-my6obo3u-s0002] `GAIN`: Fuse passes":                         "`GAIN`: Fuse passes",
 		"## Observations\n- [gfx1100] [opt-my6obo3u-s0002] (provisional-unconfirmed) `GAIN`: Fuse passes": "(provisional-unconfirmed) `GAIN`: Fuse passes",

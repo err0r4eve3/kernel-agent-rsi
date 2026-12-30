@@ -18,6 +18,7 @@ import (
 )
 
 func TestSettleLockedUpdatesMemoryUsageAndRatchet(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	memDir := filepath.Join(root, "memory")
 	vc, err := verify.NewClient("")
@@ -167,6 +168,7 @@ func TestSettleLockedUpdatesMemoryUsageAndRatchet(t *testing.T) {
 }
 
 func TestCampaignRunConfigPreservesTaskAndRelatedEpisodesEnforceHoldout(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	opDir := filepath.Join(dir, "chunk_delta_rule_output")
 	if err := os.MkdirAll(opDir, 0o755); err != nil {
@@ -212,6 +214,7 @@ func TestCampaignRunConfigPreservesTaskAndRelatedEpisodesEnforceHoldout(t *testi
 }
 
 func TestTeamDeltaSuppressesInternalSelfEchoAndKnobSweepDominatedPivot(t *testing.T) {
+	t.Parallel()
 	campDir := filepath.Join(t.TempDir(), "h29-cdro-r1")
 	wsDir := filepath.Join(t.TempDir(), "ws_agent")
 	if err := os.MkdirAll(filepath.Join(campDir, "sources"), 0o755); err != nil {

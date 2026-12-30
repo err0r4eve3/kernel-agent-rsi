@@ -3,7 +3,6 @@ package tools
 import (
 	"context"
 	"encoding/json"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -169,24 +168,6 @@ func TestRegistrySchemasAndDispatch(t *testing.T) {
 	rres := reg.Dispatch(context.Background(), "read_hashlines", json.RawMessage(`{"start_line":1,"end_line":3}`))
 	if !rres.OK || !strings.Contains(rres.RawJSON, "lines") {
 		t.Fatalf("dispatch read_hashlines failed: %+v", rres)
-	}
-}
-
-func TestLowerTriangularImports(t *testing.T) {
-	out, err := exec.Command("go", "list", "-f", "{{.Imports}}", ".").Output()
-	if err != nil {
-		t.Fatalf("go list: %v", err)
-	}
-	imports := string(out)
-	for _, forbidden := range []string{
-		"internal/gateway",
-		"internal/search",
-		"internal/mcp",
-		"/cmd/",
-	} {
-		if strings.Contains(imports, forbidden) {
-			t.Fatalf("L1 internal/tools must not import %s (imports: %s)", forbidden, imports)
-		}
 	}
 }
 

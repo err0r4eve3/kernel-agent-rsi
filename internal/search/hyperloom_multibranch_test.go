@@ -103,7 +103,7 @@ func newTestMBService(t *testing.T, root, basePath, specPath, scriptPath string,
 			cfg.PairedProcs = 3
 			cfg.PairedSamples = 2
 			cfg.SkipT0 = true
-			cfg.DeviceIndices = []int{0}
+			cfg.DeviceIndices = []int{1200 + int(lifecycleDevice.Add(1))}
 			cfg.MemoryRoot = "none"
 			cfg.ArchSpec = &verify.ArchSpec{Name: arch}
 			if multiStarts > 1 {
@@ -124,6 +124,7 @@ func newTestMBService(t *testing.T, root, basePath, specPath, scriptPath string,
 }
 
 func TestMultiStartSalvagesAbandonedSiblingSpecialistAndAudits(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	tmp := t.TempDir()
 	root := filepath.Join(tmp, ".karsi")
@@ -300,6 +301,7 @@ func TestMultiStartSalvagesAbandonedSiblingSpecialistAndAudits(t *testing.T) {
 }
 
 func TestCollectMultiStartSiblingSpecialistsRejectsInvalidIdentityAndTampering(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	tmp := t.TempDir()
 	root := filepath.Join(tmp, ".karsi")
@@ -433,6 +435,7 @@ func TestCollectMultiStartSiblingSpecialistsRejectsInvalidIdentityAndTampering(t
 }
 
 func TestWorkerInFlightIntentBroadcastAndExploreCap(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	tmp := t.TempDir()
 	root := filepath.Join(tmp, ".karsi")

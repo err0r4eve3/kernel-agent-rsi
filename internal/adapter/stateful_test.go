@@ -9,6 +9,7 @@ import (
 )
 
 func TestAdapterForwardsStatefulIntegrityFieldsAndFailClosedErrorStage(t *testing.T) {
+	t.Parallel()
 	f := false
 	tr := true
 	bo := benchOutput{
@@ -43,6 +44,7 @@ func TestAdapterForwardsStatefulIntegrityFieldsAndFailClosedErrorStage(t *testin
 }
 
 func TestMergeBenchStatefulStickyFalseAcrossColdFlushedRounds(t *testing.T) {
+	t.Parallel()
 	f := false
 	tr := true
 	var acc benchOutput
@@ -85,6 +87,7 @@ func TestMergeBenchStatefulStickyFalseAcrossColdFlushedRounds(t *testing.T) {
 }
 
 func TestOutputContractAndOOMAttributionClassification(t *testing.T) {
+	t.Parallel()
 	f := false
 	med := 9.5
 	resAlias := MeasureResult{Correct: true, MedianUs: &med}
@@ -126,6 +129,7 @@ func TestOutputContractAndOOMAttributionClassification(t *testing.T) {
 }
 
 func TestCmdAdapterBenchAndCompileOOMAttribution(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	tmp := t.TempDir()
 	srcPath := tmp + "/cand.py"

@@ -8,10 +8,8 @@ import (
 // Every operator derived_from on the Jiebang-migrated RDNA3 fine-grained cards must recall on gfx1100,
 // stay hidden on foreign architectures (sm_90), and hide under same-task holdout.
 func TestJiebangVerifiedRDNA3CardsIsolation(t *testing.T) {
-	store, err := Load("../../kb")
-	if err != nil {
-		t.Fatal(err)
-	}
+	t.Parallel()
+	store := loadSharedRepoKB(t)
 	cards := map[string]struct {
 		tasks []string
 		query string
@@ -37,6 +35,7 @@ func TestJiebangVerifiedRDNA3CardsIsolation(t *testing.T) {
 	for cardID, spec := range cards {
 		for _, task := range spec.tasks {
 			t.Run(cardID+"/"+task, func(t *testing.T) {
+				t.Parallel()
 				if !slices.Contains(store.SameTaskCards(task), cardID) {
 					t.Fatalf("%s missing from SameTaskCards(%q)", cardID, task)
 				}

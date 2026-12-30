@@ -32,6 +32,7 @@ func pendingStep(seq int64, ratchet float64) BoardStep {
 }
 
 func TestBoardMotionFramesKeepWidthAndSettleToStatic(t *testing.T) {
+	t.Parallel()
 	t0 := time.UnixMilli(1_800_000_000_000)
 	confirmed := motionSuite(champStep(1, 1.5), champStep(2, 2.3))
 	confirmed.Campaigns[0].ConfirmStatus, confirmed.Campaigns[0].ConfirmedSpeedup = "CONFIRMED", 2.3
@@ -69,6 +70,7 @@ func TestBoardMotionFramesKeepWidthAndSettleToStatic(t *testing.T) {
 }
 
 func TestBoardMotionEffectsFollowLedgerEvents(t *testing.T) {
+	t.Parallel()
 	opts := BoardRenderOptions{Width: 108, Color: true, RichColor: true, MaxDetail: 1}
 	t0 := time.UnixMilli(1_800_000_000_000)
 	m := NewBoardMotion()
@@ -102,6 +104,7 @@ func TestBoardMotionEffectsFollowLedgerEvents(t *testing.T) {
 }
 
 func TestBoardMotionLeavesUnchangedBarsAlone(t *testing.T) {
+	t.Parallel()
 	opts := BoardRenderOptions{Width: 108, MaxDetail: 1}
 	t0 := time.UnixMilli(1_800_000_000_000)
 	stepLine := func(frame string) string {
@@ -126,6 +129,7 @@ func TestBoardMotionLeavesUnchangedBarsAlone(t *testing.T) {
 }
 
 func TestPaintBandPreservesTextAndRestoresStyle(t *testing.T) {
+	t.Parallel()
 	line := "\x1b[1m\x1b[32mab中\x1b[0mde"
 	for head := range 12 {
 		got := paintBand(line, head, []string{"\x1b[31m", "\x1b[33m"})

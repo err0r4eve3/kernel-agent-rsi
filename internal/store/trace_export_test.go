@@ -10,6 +10,7 @@ import (
 )
 
 func TestTraceparentAndBuildCampaignTraceOTLPChrome(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	ctx, rootSpan := WithCampaignSpan(ctx, "camp-trace-1", "root")
 	tp := FormatTraceparent(rootSpan)

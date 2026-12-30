@@ -14,6 +14,7 @@ import (
 )
 
 func TestM2VerifyCorpusIntegrityRejectsMissingTablesOnZeroCounts(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	cat := CorpusCatalog{
 		Schema:         CorpusSchemaV1,
@@ -29,6 +30,7 @@ func TestM2VerifyCorpusIntegrityRejectsMissingTablesOnZeroCounts(t *testing.T) {
 }
 
 func TestM2OpReportAndOpCacheDoNotFabricatePassOrConfirmed(t *testing.T) {
+	t.Parallel()
 	col := &corpusCollector{
 		runs: make(map[string]*runBundle),
 		meas: make(map[string]CorpusMeasurement),
@@ -88,6 +90,7 @@ func TestM2OpReportAndOpCacheDoNotFabricatePassOrConfirmed(t *testing.T) {
 }
 
 func TestM2SanitizePublicTextRedactsFullSSHPassAndPrivateKeys(t *testing.T) {
+	t.Parallel()
 	sp := "ssh" + "pass -p"
 	in := "cmd: " + sp + " SuperSecretPass99 ssh root@192.0.2.1 && " + sp + " 'quoted pass!' ls"
 	out := sanitizePublicText(in)
@@ -106,6 +109,7 @@ func TestM2SanitizePublicTextRedactsFullSSHPassAndPrivateKeys(t *testing.T) {
 }
 
 func TestM2IngestMemoryStoreMultiCampaignIsolationAndClusterPruning(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	db := openTestDB(t)
 	ms, err := memory.Open(filepath.Join(t.TempDir(), "mem"), nil)
@@ -180,6 +184,7 @@ func TestM2IngestMemoryStoreMultiCampaignIsolationAndClusterPruning(t *testing.T
 }
 
 func TestM2RetroPipelineDoesNotLeaveUnlintedKBCardsOnDisk(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	tmp := t.TempDir()
 	dbPath := filepath.Join(tmp, "retro.db")

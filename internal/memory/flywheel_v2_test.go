@@ -10,6 +10,7 @@ import (
 )
 
 func TestCanonicalTaskName(t *testing.T) {
+	t.Parallel()
 	cases := map[string]string{
 		"ops/mla_paged_decode/baseline.py": "mla_paged_decode",
 		"flash_dsa/kernel.cu":              "flash_dsa",
@@ -24,6 +25,7 @@ func TestCanonicalTaskName(t *testing.T) {
 }
 
 func TestAppendAdHocNoteSecurityAndDreamOnly(t *testing.T) {
+	t.Parallel()
 	st := openTestMemoryStore(t)
 	if err := st.SetPolicy(Policy{NoteWriter: "dream"}); err != nil {
 		t.Fatal(err)
@@ -67,6 +69,7 @@ func TestAppendAdHocNoteSecurityAndDreamOnly(t *testing.T) {
 }
 
 func TestRecallWithOptionsAndReadItemIsolation(t *testing.T) {
+	t.Parallel()
 	st := openTestMemoryStore(t)
 	// gfx1100 spill episode on mla_paged_decode
 	if _, err := st.AppendEpisode(EpisodeInput{
@@ -158,6 +161,7 @@ func TestRecallWithOptionsAndReadItemIsolation(t *testing.T) {
 }
 
 func TestRoutesForScopeAndRebuildL0Hooks(t *testing.T) {
+	t.Parallel()
 	st := openTestMemoryStore(t)
 	if _, err := st.AppendEpisode(EpisodeInput{
 		ID:       "ep-1",
@@ -208,6 +212,7 @@ func TestRoutesForScopeAndRebuildL0Hooks(t *testing.T) {
 }
 
 func TestRoutesRankVerifiedGainsAndAdHocAboveBoilerplate(t *testing.T) {
+	t.Parallel()
 	st := openTestMemoryStore(t)
 	for _, id := range []string{"ep-prov", "ep-adhoc", "ep-win"} {
 		if _, err := st.AppendEpisode(EpisodeInput{
@@ -295,6 +300,7 @@ func TestRoutesRankVerifiedGainsAndAdHocAboveBoilerplate(t *testing.T) {
 }
 
 func TestRecallSourceExcerptsFilterEvictedAndHoldoutSources(t *testing.T) {
+	t.Parallel()
 	st := openTestMemoryStore(t)
 	if _, err := st.AppendEpisode(EpisodeInput{
 		ID:       "ep-ok",

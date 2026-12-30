@@ -6,6 +6,7 @@ import (
 )
 
 func TestRSIEventsReplayToPresentCounters(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	db, err := Open(":memory:")
 	if err != nil {

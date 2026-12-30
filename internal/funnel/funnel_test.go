@@ -66,6 +66,8 @@ func repoRoot(t *testing.T) string {
 }
 
 func TestTieredFunnelT0T1CacheEarlyStopAndT2(t *testing.T) {
+	t.Parallel()
+	dev := nextFunnelDevice()
 	root := repoRoot(t)
 	client, err := verify.NewClient("")
 	if err != nil {
@@ -96,6 +98,7 @@ func TestTieredFunnelT0T1CacheEarlyStopAndT2(t *testing.T) {
 		Cases:         []int{1},
 		Adapter:       ar,
 		Verifier:      client,
+		DeviceIndex:   dev,
 		OutputDir:     filepath.Join(tmp, "out0"),
 	})
 	if err != nil || r0.StageReached != "T0" || r0.AdapterCalls != 0 || r0.PromotionStats.T0Rejected != 1 {
@@ -110,6 +113,7 @@ func TestTieredFunnelT0T1CacheEarlyStopAndT2(t *testing.T) {
 		Cases:           []int{1, 2, 3},
 		Adapter:         ar,
 		Verifier:        client,
+		DeviceIndex:     dev,
 		CacheFile:       cacheFile,
 		OutputDir:       filepath.Join(tmp, "out1"),
 		ScreenSamples:   4,
@@ -134,6 +138,7 @@ func TestTieredFunnelT0T1CacheEarlyStopAndT2(t *testing.T) {
 		Cases:           []int{1, 2, 3, 4},
 		Adapter:         ar,
 		Verifier:        client,
+		DeviceIndex:     dev,
 		CacheFile:       cacheFile,
 		OutputDir:       filepath.Join(tmp, "out2"),
 		ScreenSamples:   4,
@@ -164,6 +169,7 @@ func TestTieredFunnelT0T1CacheEarlyStopAndT2(t *testing.T) {
 		Adapter:       ar,
 		Verifier:      client,
 		OutputDir:     filepath.Join(tmp, "out_compile"),
+		DeviceIndex:   dev,
 		SkipT0:        true,
 		CompileOnly:   true,
 	})
@@ -185,6 +191,7 @@ func TestTieredFunnelT0T1CacheEarlyStopAndT2(t *testing.T) {
 		Adapter:       ar,
 		Verifier:      client,
 		OutputDir:     filepath.Join(tmp, "out_allow_ident"),
+		DeviceIndex:   dev,
 		SkipT0:        true,
 		PairedProcs:   4,
 		PairedSamples: 4,
@@ -205,6 +212,7 @@ func TestTieredFunnelT0T1CacheEarlyStopAndT2(t *testing.T) {
 		Adapter:       ar,
 		Verifier:      client,
 		OutputDir:     filepath.Join(tmp, "out_bf"),
+		DeviceIndex:   dev,
 		SkipT0:        true,
 		PairedProcs:   4,
 		PairedSamples: 4,
@@ -225,6 +233,7 @@ func TestTieredFunnelT0T1CacheEarlyStopAndT2(t *testing.T) {
 		Adapter:       ar,
 		Verifier:      client,
 		OutputDir:     filepath.Join(tmp, "out_rf"),
+		DeviceIndex:   dev,
 		SkipT0:        true,
 		PairedProcs:   4,
 		PairedSamples: 4,
@@ -246,6 +255,7 @@ func TestTieredFunnelT0T1CacheEarlyStopAndT2(t *testing.T) {
 		Adapter:       ar,
 		Verifier:      client,
 		OutputDir:     filepath.Join(tmp, "out_uq"),
+		DeviceIndex:   dev,
 		UQStateFile:   uqFile,
 		AuditLosses:   []float64{0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9},
 		SkipT0:        true,
@@ -259,6 +269,7 @@ func TestTieredFunnelT0T1CacheEarlyStopAndT2(t *testing.T) {
 }
 
 func TestT1PreservesGraphCaptureErrorStage(t *testing.T) {
+	t.Parallel()
 	client := newVerifier(t)
 	defer client.Close()
 	tmp := t.TempDir()
@@ -292,6 +303,7 @@ fi
 		Cases:         []int{1},
 		Adapter:       &adapter.Runner{BridgeCmd: []string{fakeBridge}},
 		Verifier:      client,
+		DeviceIndex:   nextFunnelDevice(),
 		OutputDir:     filepath.Join(tmp, "out_gc"),
 		SkipT0:        true,
 	})

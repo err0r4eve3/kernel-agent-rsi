@@ -25,6 +25,7 @@ func timedSubmission(purpose, result string, took, lockWait time.Duration) store
 
 // The numbers are the decisions of real mla_paged_decode campaigns on one RX 7900 XTX (2026-12-28).
 func TestScoreReserveOnRecordedCampaigns(t *testing.T) {
+	t.Parallel()
 	sec := func(s float64) time.Duration { return time.Duration(s * float64(time.Second)) }
 	for _, tc := range []struct {
 		name      string
@@ -53,6 +54,7 @@ func TestScoreReserveOnRecordedCampaigns(t *testing.T) {
 }
 
 func TestMicroCardQueryNamesSpills(t *testing.T) {
+	t.Parallel()
 	const card = "karsi::amd.gfx1100.triton.dynamic-ktile-vs-static-range-spill"
 	kbs, err := kb.Load(filepath.Join("..", "..", "kb"))
 	if err != nil {
@@ -86,6 +88,7 @@ func TestMicroCardQueryNamesSpills(t *testing.T) {
 
 // The service must apply the reserve to a quick winner, to a repeated source and to an explicit score.
 func TestSubmitKeepsTimeForTheScore(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	svc, base := newLongEffTestService(t, dir, `
 def eval_latency_for_case(src, c):

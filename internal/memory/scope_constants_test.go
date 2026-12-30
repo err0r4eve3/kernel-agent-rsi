@@ -6,6 +6,7 @@ import (
 )
 
 func TestScopeConstantsAndConditionalReopen(t *testing.T) {
+	t.Parallel()
 	st := openTestMemoryStore(t)
 
 	parentSrc := `
@@ -74,6 +75,7 @@ func TestScopeConstantsAndConditionalReopen(t *testing.T) {
 }
 
 func TestClosedIndexBlobRecoveryManyConstantsAndIsolation(t *testing.T) {
+	t.Parallel()
 	st := openTestMemoryStore(t)
 
 	// Legacy episode without MetaHeldFixed must recover constants from BlobControlSrc ("control.src").

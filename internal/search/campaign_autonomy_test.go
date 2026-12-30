@@ -20,6 +20,7 @@ import (
 )
 
 func TestCloseReceiptAcceptsOnlyACompleteClose(t *testing.T) {
+	t.Parallel()
 	good := AutonomousCloseReceipt{AuditPassed: true, CloseEpochSettled: true, DatasetDir: "d", BenchmarkSuiteBuilt: true, RetroLintPassed: true}
 	if err := good.Err(); err != nil {
 		t.Fatal(err)
@@ -120,7 +121,7 @@ func TestCloseWaitsForTheDatasetWriter(t *testing.T) {
 	select {
 	case rec := <-done:
 		t.Errorf("the close read the dataset during a write: %+v", rec)
-	case <-time.After(2 * time.Second):
+	case <-time.After(200 * time.Millisecond):
 	}
 	mustWrite(t, catalog, string(good))
 	unlock()

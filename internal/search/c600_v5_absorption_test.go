@@ -16,6 +16,7 @@ import (
 )
 
 func TestEligibleForGateRetest(t *testing.T) {
+	t.Parallel()
 	// Guardrail-rejected submission should wake up under a relaxed non-guardrail gate when gain >= floor.
 	prev := store.Submission{
 		DedupKey:   "score|sha1|root|[]",
@@ -42,6 +43,7 @@ func TestEligibleForGateRetest(t *testing.T) {
 }
 
 func TestRestoreParentRestoresRootAndRejectsSymlink(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	dir := t.TempDir()
 	root := filepath.Join(dir, "karsi-root")
@@ -117,6 +119,7 @@ func TestRestoreParentRestoresRootAndRejectsSymlink(t *testing.T) {
 }
 
 func TestMACACppRedlinesAndFirstScreenKBPinning(t *testing.T) {
+	t.Parallel()
 	macaLines := buildT0Redlines(OptimizeConfig{
 		ControlPath: "soft_fp8_moe.cu",
 		ArchSpec:    &verify.ArchSpec{Name: "xcore1500"},

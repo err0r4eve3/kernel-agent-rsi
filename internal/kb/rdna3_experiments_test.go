@@ -2,18 +2,30 @@ package kb
 
 import (
 	"slices"
+	"sync"
 	"testing"
 )
 
-func assertRDNA3CardIsolation(t *testing.T, cardTasks map[string][]string) {
+var sharedRepoKB = sync.OnceValues(func() (*Store, error) {
+	return Load("../../kb")
+})
+
+func loadSharedRepoKB(t *testing.T) *Store {
 	t.Helper()
-	store, err := Load("../../kb")
+	st, err := sharedRepoKB()
 	if err != nil {
 		t.Fatal(err)
 	}
+	return st
+}
+
+func assertRDNA3CardIsolation(t *testing.T, cardTasks map[string][]string) {
+	t.Helper()
+	store := loadSharedRepoKB(t)
 	for card, tasks := range cardTasks {
 		for _, task := range tasks {
 			t.Run(task, func(t *testing.T) {
+				t.Parallel()
 				if !slices.Contains(store.SameTaskCards(task), card) {
 					t.Fatalf("%s is missing from the same-task index", card)
 				}
@@ -40,18 +52,21 @@ func assertRDNA3CardIsolation(t *testing.T, cardTasks map[string][]string) {
 
 // Every operator on a shared experiment card must independently trigger holdout.
 func TestRDNA3ExperimentCardIsolation(t *testing.T) {
+	t.Parallel()
 	assertRDNA3CardIsolation(t, map[string][]string{
-		"rdna3-attention-experiments": {"dsa_sparse_attention", "mla_paged_decode", "mla_decode_attention", "muse_swa_qknorm_gated_decode"},
-		"rdna3-rows-experiments":      {"ds_fused_add_rmsnorm_h7168", "dit_adaln_softcap_gate_residual", "moe_align_block_size"},
-		"rdna3-fp8-experiments":       {"glm53_prefill_dense"},
+		"rdna3-attention-experiments":           {"dsa_sparse_attention", "mla_paged_decode", "mla_decode_attention", "muse_swa_qknorm_gated_decode"},
+		"rdna3-rows-experiments":                {"ds_fused_add_rmsnorm_h7168", "dit_adaln_softcap_gate_residual", "moe_align_block_size"},
+		"rdna3-fp8-experiments":                 {"glm53_prefill_dense"},
+		"rdna3-streaming-quant-experiments":     {"rms_norm", "silu_and_mul", "per_token_group_quant_fp8", "reshape_and_cache"},
+		"rdna3-conv-rope-routing-experiments":   {"causal_conv1d", "fused_qkv_rope", "moe_topk_gating_softmax", "topk_filter"},
+		"rdna3-deltanet-paged-attn-experiments": {"gated_delta_rule_update", "paged_attention_decode", "unified_attention"},
+		"rdna3-gemm-moe-occupancy-experiments":  {"block_scaled_mm", "fused_moe"},
 	})
 }
 
 func TestRDNA3CuratedDistilledCardsIsolation(t *testing.T) {
-	store, err := Load("../../kb")
-	if err != nil {
-		t.Fatal(err)
-	}
+	t.Parallel()
+	store := loadSharedRepoKB(t)
 	cases := []struct {
 		id         string
 		sourceTask string

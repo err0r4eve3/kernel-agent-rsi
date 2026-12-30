@@ -75,6 +75,7 @@ func TestT2TopUpIsJudgedLikeTheFirstRound(t *testing.T) {
 			{"drift", "CHECK_MEASUREMENT"},
 		} {
 			t.Run(fmt.Sprintf("multi=%t/fault=%s", multi, tc.fault), func(t *testing.T) {
+				t.Parallel()
 				dir := t.TempDir()
 				ctrl, cand := filepath.Join(dir, "control.c"), filepath.Join(dir, "cand.c")
 				_ = os.WriteFile(ctrl, []byte("int a;\n"), 0o644)

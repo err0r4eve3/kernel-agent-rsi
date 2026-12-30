@@ -16,6 +16,7 @@ import (
 )
 
 func TestSelectHeterogeneousArchivePivotAndResidualDiagnosis(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	rootPath := filepath.Join(tmp, "root.py")
 	specPath := filepath.Join(tmp, "spec.py")
@@ -105,6 +106,7 @@ func TestSelectHeterogeneousArchivePivotAndResidualDiagnosis(t *testing.T) {
 }
 
 func TestCampaignServiceEndToEndArchivePivotAndResidualDiagnosis(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	tmp := t.TempDir()
 	rootDir := filepath.Join(tmp, ".karsi")

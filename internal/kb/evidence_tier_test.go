@@ -81,10 +81,8 @@ func validateCardEvidenceTier(card Card, evs []kbEvidenceRow) string {
 }
 
 func TestEvidenceTiersMatchLedger(t *testing.T) {
-	st, err := Load("../../kb")
-	if err != nil {
-		t.Fatal(err)
-	}
+	t.Parallel()
+	st := loadSharedRepoKB(t)
 	byCard := loadKBEvidence(t, store.KBEvidencePath("../../kb"))
 	known := make(map[string]bool, len(st.Cards))
 	counts := make(map[string]int)
@@ -115,6 +113,7 @@ func TestEvidenceTiersMatchLedger(t *testing.T) {
 }
 
 func TestReferenceTierDemotedBy085(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	write := func(name, status string) {
 		body := "---\nid: " + name + "\ntitle: " + name + "\nstatus: " + status + "\ncard_type: technique-card\narch: [gfx1100]\n---\nSplit kv shared latent cache optimization guide.\n"
@@ -139,10 +138,8 @@ func TestReferenceTierDemotedBy085(t *testing.T) {
 }
 
 func TestNineContradictionsResolved(t *testing.T) {
-	st, err := Load("../../kb")
-	if err != nil {
-		t.Fatal(err)
-	}
+	t.Parallel()
+	st := loadSharedRepoKB(t)
 	checks := []struct {
 		id       string
 		mustHave []string
@@ -173,10 +170,8 @@ func TestNineContradictionsResolved(t *testing.T) {
 }
 
 func TestNewMeasuredExperiencesRecallAndHoldout(t *testing.T) {
-	st, err := Load("../../kb")
-	if err != nil {
-		t.Fatal(err)
-	}
+	t.Parallel()
+	st := loadSharedRepoKB(t)
 	cases := []struct {
 		id     string
 		arch   string
@@ -236,6 +231,7 @@ func TestNewMeasuredExperiencesRecallAndHoldout(t *testing.T) {
 }
 
 func TestHardwareProfilesAligned(t *testing.T) {
+	t.Parallel()
 	read := func(p string) map[string]any {
 		b, err := os.ReadFile(p)
 		if err != nil {

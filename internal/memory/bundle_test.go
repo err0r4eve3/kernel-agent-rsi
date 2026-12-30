@@ -11,6 +11,7 @@ import (
 )
 
 func TestExperienceBundleExportScrubAndIdempotentImport(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	srcRoot := filepath.Join(t.TempDir(), "src-mem")
 	srcMem, err := Open(srcRoot, nil)
@@ -172,6 +173,7 @@ func openBundleDB(t *testing.T) *store.DB {
 }
 
 func TestBundlePreservesGainSourcesAndRevocations(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	src, dst := openBundleDB(t), openBundleDB(t)
 	if err := src.CreateCampaign(ctx, store.Campaign{ID: "c", State: "active"}); err != nil {
@@ -263,6 +265,7 @@ func TestBundlePreservesGainSourcesAndRevocations(t *testing.T) {
 }
 
 func TestBundleSkipsUnsourcedPositivesAndRollsBackOnError(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	db := openBundleDB(t)
 	mem, err := Open(t.TempDir(), nil)
@@ -328,6 +331,7 @@ func TestBundleSkipsUnsourcedPositivesAndRollsBackOnError(t *testing.T) {
 }
 
 func TestBundlePreservesPairedJSONForPerCaseCoverageAndMixedEffects(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	src, err := Open(t.TempDir(), nil)
 	if err != nil {

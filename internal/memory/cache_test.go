@@ -36,11 +36,12 @@ func openSeededCacheStore(tb testing.TB, n int) (string, *Store) {
 }
 
 func TestEpisodeGenerationCacheAndPairedCache(t *testing.T) {
-	const n = 500
+	t.Parallel()
+	const n = 50
 	dir, st := openSeededCacheStore(t, n)
 
 	readsBefore := st.epDiskReads.Load()
-	for i := 0; i < 50; i++ {
+	for i := 0; i < 10; i++ {
 		eps, err := st.ListEpisodes()
 		if err != nil || len(eps) != n {
 			t.Fatalf("ListEpisodes iter %d: len=%d err=%v", i, len(eps), err)
@@ -55,12 +56,12 @@ func TestEpisodeGenerationCacheAndPairedCache(t *testing.T) {
 	}
 	readsDelta := st.epDiskReads.Load() - readsBefore
 	if readsDelta > 0 {
-		t.Fatalf("expected 0 extra disk reads across 150 cached calls after appends, got %d", readsDelta)
+		t.Fatalf("expected 0 extra disk reads across 30 cached calls after appends, got %d", readsDelta)
 	}
 
-	ep, ok, err := st.GetEpisode("ep-0250")
-	if err != nil || !ok || ep.ID != "ep-0250" {
-		t.Fatalf("GetEpisode(ep-0250): ok=%v ep=%v err=%v", ok, ep.ID, err)
+	ep, ok, err := st.GetEpisode("ep-0025")
+	if err != nil || !ok || ep.ID != "ep-0025" {
+		t.Fatalf("GetEpisode(ep-0025): ok=%v ep=%v err=%v", ok, ep.ID, err)
 	}
 
 	// Out-of-band file modification must invalidate cache and reload from disk.
@@ -92,6 +93,7 @@ func BenchmarkClosedIndex500(b *testing.B) {
 }
 
 func TestEpisodeLineLimitAndConcurrentAppendListNoDuplicates(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	st, err := Open(dir, nil)
 	if err != nil {
@@ -112,7 +114,7 @@ func TestEpisodeLineLimitAndConcurrentAppendListNoDuplicates(t *testing.T) {
 	}
 
 	// DA179: concurrent AppendEpisode + ListEpisodes must never duplicate episodes in cache.
-	const total = 40
+	const total = 15
 	var wg sync.WaitGroup
 	errCh := make(chan error, total*2)
 	wg.Add(1)

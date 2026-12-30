@@ -8,6 +8,7 @@ import (
 )
 
 func TestExtendCampaignBudgetActiveMonotonicAndRejectClosed(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	dbPath := filepath.Join(t.TempDir(), "campaigns.db")
 	db, err := Open(dbPath)

@@ -30,6 +30,7 @@ var precompileCLI = sync.OnceValues(func() (string, error) {
 })
 
 func TestPrecompileFillsTheCacheOfLaterRuns(t *testing.T) {
+	t.Parallel()
 	cli, err := precompileCLI()
 	if err != nil {
 		t.Fatal(err)

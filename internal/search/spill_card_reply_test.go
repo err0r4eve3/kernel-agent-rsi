@@ -16,6 +16,7 @@ import (
 // A reply carries at most tools.MaxToolHints hints. The card must be one of them, and only a card that the agent
 // received may be credited.
 func TestSpillCardReachesTheAgent(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	svc, base := newLongEffTestService(t, dir, `
 def eval_latency_for_case(src, c):
@@ -97,6 +98,7 @@ def eval_latency_for_case(src, c):
 }
 
 func TestCreditedHintSurvivesAFullList(t *testing.T) {
+	t.Parallel()
 	got := withLastHint([]string{"a", "b", "c"}, "card")
 	if len(got) != tools.MaxToolHints || got[0] != "a" || got[len(got)-1] != "card" {
 		t.Fatalf("got %v", got)

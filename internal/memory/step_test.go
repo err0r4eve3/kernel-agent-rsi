@@ -7,6 +7,7 @@ import (
 
 // A refuted parent is no baseline: the child is measured against the nearest accepted ancestor.
 func TestStepSkipsARefutedParent(t *testing.T) {
+	t.Parallel()
 	step := func(parent, gain string) map[string]string {
 		return map[string]string{ParentEpisodeKey: parent, StepGainKey: gain}
 	}
@@ -39,6 +40,7 @@ func TestStepSkipsARefutedParent(t *testing.T) {
 }
 
 func TestSpeedupAndReductionAreInverse(t *testing.T) {
+	t.Parallel()
 	if r, ok := SpeedupFromReductionPct(50); !ok || r != 2 {
 		t.Errorf("half the latency is %vx, want 2x", r)
 	}
@@ -54,6 +56,7 @@ func TestSpeedupAndReductionAreInverse(t *testing.T) {
 }
 
 func TestIsUndecidedVerdict(t *testing.T) {
+	t.Parallel()
 	for _, v := range []string{"CONTROL_ONLY", "INCONCLUSIVE", "NOISY", "CHECK_MEASUREMENT", " noisy "} {
 		if !IsUndecidedVerdict(v) {
 			t.Errorf("IsUndecidedVerdict(%q)=false want true", v)

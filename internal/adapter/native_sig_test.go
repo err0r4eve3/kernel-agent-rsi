@@ -140,6 +140,7 @@ func writeFixture(t *testing.T, dir, name string, data []byte) string {
 }
 
 func TestNativeArtifactSignatureELF(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 
 	baseText := []byte{0x55, 0x48, 0x89, 0xe5, 0xb8, 0x2a, 0x00, 0x00, 0x00, 0x5d, 0xc3}
@@ -224,6 +225,7 @@ func TestNativeArtifactSignatureELF(t *testing.T) {
 }
 
 func TestNativeArtifactSignatureFallbackAndErrors(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	txt := writeFixture(t, dir, "kernel.ptx", []byte(".version 8.0\n.target sm_89\n"))
 	want, err := SHA256File(txt)
@@ -244,6 +246,7 @@ func TestNativeArtifactSignatureFallbackAndErrors(t *testing.T) {
 }
 
 func TestNativeArtifactSignatureRealCompilerCommentEdit(t *testing.T) {
+	t.Parallel()
 	if _, err := exec.LookPath("cc"); err != nil {
 		t.Skip("host C compiler (cc) not available")
 	}

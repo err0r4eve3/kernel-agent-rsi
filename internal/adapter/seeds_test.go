@@ -11,6 +11,7 @@ import (
 )
 
 func TestSingleCaseAdapterExpandsCasesPlaceholderInCompileCmd(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	src := filepath.Join(tmp, "cand.py")
 	_ = os.WriteFile(src, []byte("x = 1\n"), 0o644)
@@ -35,6 +36,7 @@ func TestSingleCaseAdapterExpandsCasesPlaceholderInCompileCmd(t *testing.T) {
 }
 
 func TestNamedSeedOffsetsNeverCollideBetweenSearchAndConfirmation(t *testing.T) {
+	t.Parallel()
 	base := 20260101
 	confirmBase := base + ConfirmSeedOffset
 	seenSearch := make(map[int]string)

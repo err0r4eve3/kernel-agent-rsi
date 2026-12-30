@@ -19,8 +19,6 @@ import (
 
 func newLongEffTestService(t *testing.T, dir string, latencyLogicPy string) (*CampaignService, string) {
 	t.Helper()
-	t.Setenv("KARSI_MOCK_ENV_FINGERPRINT_JSON", `{"backend":"rocm","vendor":"AMD","device_name":"RX 7900 XTX","arch":"gfx1100","device_count":1}`)
-	t.Setenv("KARSI_JOB_ENV_PASSTHROUGH", "ANTIGRAVITY_CREDENTIAL_SCOPE,ANTIGRAVITY_CSRF_TOKEN")
 	vc, err := verify.NewClient("")
 	if err != nil {
 		t.Fatal(err)
@@ -53,6 +51,7 @@ class Model(nn.Module):
 		SearchResidentT2:  true,
 		SkipT0:            true,
 		EnableLongHorizon: true,
+		DeviceIndices:     []int{4500 + int(lifecycleDevice.Add(1))},
 		ArchSpec:          &verify.ArchSpec{Name: "rx7900xtx-gfx1100"},
 	}
 	svc := &CampaignService{
@@ -76,6 +75,7 @@ class Model(nn.Module):
 }
 
 func TestQuickEvalWarmOrderAndIdenticalParentNeverRegresses(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	callLog := filepath.Join(dir, "calls.log")
 	resPy := filepath.Join(dir, "cold_first.py")
@@ -178,6 +178,7 @@ for line in sys.stdin:
 }
 
 func TestRouterSynthPrunesSubPercentNoiseThirdSpecialist(t *testing.T) {
+	t.Parallel()
 	cases := []int{1, 2, 3, 4, 5, 6}
 	baseUs := map[int]float64{
 		1: 324.0, 2: 1878.0, 3: 2000.0, 4: 10820.0, 5: 7290.0, 6: 8120.0,
@@ -214,6 +215,7 @@ func TestRouterSynthPrunesSubPercentNoiseThirdSpecialist(t *testing.T) {
 }
 
 func TestFinishAutoPromotesBestQuickWinnerWhenNoScoreChampion(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	dir := t.TempDir()
 	logic := `
@@ -270,6 +272,7 @@ def eval_latency_for_case(src: str, cid: int) -> float:
 }
 
 func TestSweepRejectsSubOneHalfPctKnobNoiseAndPromotesSynchronously(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	dir := t.TempDir()
 	logic := `

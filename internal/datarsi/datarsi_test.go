@@ -25,6 +25,7 @@ func openTestDB(t *testing.T) *store.DB {
 }
 
 func TestOnlineCurateIdempotentAndContextBudget(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	db := openTestDB(t)
 
@@ -132,6 +133,7 @@ func TestOnlineCurateIdempotentAndContextBudget(t *testing.T) {
 }
 
 func TestOfflineAuditRegradeAndFourArms(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	db := openTestDB(t)
 
@@ -276,6 +278,7 @@ func TestOfflineAuditRegradeAndFourArms(t *testing.T) {
 }
 
 func TestIngestRealOptimizeSummaryIfPresent(t *testing.T) {
+	t.Parallel()
 	realPath := filepath.Join("..", "..", "scratch", "2026-12-22-real-data", "optimize-summary.json")
 	if _, err := os.Stat(realPath); err != nil {
 		t.Skip("real optimize-summary.json not present")
@@ -322,6 +325,7 @@ func readJSONL(t *testing.T, path string) []DataSampleV2 {
 }
 
 func TestClassifyFailureDoesNotFalsePositiveWarp64MaskOnWave32Regressions(t *testing.T) {
+	t.Parallel()
 	// Historical bug from Colab L4 sm_89 campaign moe-l4-h1:
 	// REGRESSION_VS_PARENT candidate on Triton wave32 with "num_warps=2", "mask = offs < n_experts",
 	// and "int32" in its diff was falsely classified as "warp64_mask" ("32-lane warp mask on warp64 target")
@@ -351,6 +355,7 @@ func TestClassifyFailureDoesNotFalsePositiveWarp64MaskOnWave32Regressions(t *tes
 }
 
 func TestReimportKeepsTheRegradedVerdict(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	db, err := store.Open(filepath.Join(t.TempDir(), "c.db"))
 	if err != nil {
@@ -376,6 +381,7 @@ func TestReimportKeepsTheRegradedVerdict(t *testing.T) {
 }
 
 func TestIngestMemoryStorePreservesPerEpisodeArch(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	tmp := t.TempDir()
 	db, err := store.Open(store.CampaignsDBPath(tmp))
@@ -418,6 +424,7 @@ func TestIngestMemoryStorePreservesPerEpisodeArch(t *testing.T) {
 }
 
 func TestIndependentTrialsDoNotMergeByControlFilename(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	tmp := t.TempDir()
 	db, err := store.Open(store.CampaignsDBPath(tmp))

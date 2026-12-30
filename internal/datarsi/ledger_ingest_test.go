@@ -13,6 +13,7 @@ import (
 )
 
 func TestIngestCampaignLedgerVaGConfirmedVsUnconfirmedAndFrictionTraceGate(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	db, err := store.Open(filepath.Join(t.TempDir(), "campaigns.db"))
 	if err != nil {
@@ -263,6 +264,7 @@ func TestIngestCampaignLedgerVaGConfirmedVsUnconfirmedAndFrictionTraceGate(t *te
 
 // A submission that never reached the timer has no speedup, whatever its parent gained.
 func TestUntimedChildGetsNoSlowdown(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	db, err := store.Open(":memory:")
 	if err != nil {
@@ -309,6 +311,7 @@ func TestUntimedChildGetsNoSlowdown(t *testing.T) {
 
 // Along the lineage of a re-tested champion every step teaches its own share, and the shares multiply to the re-test.
 func TestLineageOfTheChampionSharesTheRetestedGain(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	dir := t.TempDir()
 	baseSHA := writeLedgerSource(t, dir, "baseline\n")
@@ -380,6 +383,7 @@ func TestLineageOfTheChampionSharesTheRetestedGain(t *testing.T) {
 
 // Memory holds the gains of campaigns that nobody confirmed. Importing it under another campaign must not teach them.
 func TestMemoryImportCannotPromoteACampaignSubmission(t *testing.T) {
+	t.Parallel()
 	ctx, tmp := t.Context(), t.TempDir()
 	db, err := store.Open(":memory:")
 	if err != nil {

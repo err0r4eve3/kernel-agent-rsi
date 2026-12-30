@@ -8,6 +8,7 @@ import (
 )
 
 func TestSealedFilesOfTheExampleAdapter(t *testing.T) {
+	t.Parallel()
 	dir, err := filepath.Abs("../../examples/c_cpu_adapter")
 	if err != nil {
 		t.Fatal(err)
@@ -24,6 +25,7 @@ func TestSealedFilesOfTheExampleAdapter(t *testing.T) {
 }
 
 func TestSealedFilesRejectsAMissingHarness(t *testing.T) {
+	t.Parallel()
 	spec := filepath.Join(t.TempDir(), "spec.json")
 	if err := os.WriteFile(spec, []byte(`{"bench_cmd":["x"],"harness_files":["gone.c"]}`), 0o644); err != nil {
 		t.Fatal(err)
@@ -34,6 +36,7 @@ func TestSealedFilesRejectsAMissingHarness(t *testing.T) {
 }
 
 func TestCommandFilesFindsScriptsInsideArguments(t *testing.T) {
+	t.Parallel()
 	dir := filepath.Join(t.TempDir(), "with space")
 	if err := os.Mkdir(dir, 0o755); err != nil {
 		t.Fatal(err)

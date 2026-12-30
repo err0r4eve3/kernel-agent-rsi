@@ -34,6 +34,7 @@ func schema13Ledger(t *testing.T) string {
 }
 
 func TestSchema14FillsThePairFamilyFromItsTrajectory(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	p := schema13Ledger(t)
 
@@ -58,6 +59,7 @@ func TestSchema14FillsThePairFamilyFromItsTrajectory(t *testing.T) {
 }
 
 func TestSchema14SurvivesConcurrentOpens(t *testing.T) {
+	t.Parallel()
 	p := schema13Ledger(t)
 	errs := make(chan error)
 	const n = 8
@@ -78,6 +80,7 @@ func TestSchema14SurvivesConcurrentOpens(t *testing.T) {
 }
 
 func TestSchema14LeavesNoHalfMigration(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	p := schema13Ledger(t)
 	raw, err := sql.Open("sqlite", p)

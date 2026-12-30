@@ -652,6 +652,10 @@ func TestCampaignKeepsTheOptionalSettings(t *testing.T) {
 	if ir, err := os.ReadFile(next.BaselineIRPath); err != nil || !strings.Contains(string(ir), "@kernel") || !strings.HasPrefix(next.BaselineIRPath, f.root) {
 		t.Fatalf("baseline IR %q must be a copy in the campaign directory: %v", next.BaselineIRPath, err)
 	}
+	var diff map[string]any
+	if msg := f.mcp("c1").call("diag_ir", map[string]any{"path": next.BaselineIRPath, "control_path": next.BaselineIRPath}, &diff); msg != "" {
+		t.Fatalf("diag_ir cannot read the baseline IR that campaign next names: %s", msg)
+	}
 	if len(next.UnsealedFiles) != 1 || filepath.Base(next.UnsealedFiles[0]) != "later.sh" {
 		t.Fatalf("unsealed files: %v", next.UnsealedFiles)
 	}

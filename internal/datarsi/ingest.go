@@ -97,7 +97,7 @@ func learningVerdict(verdict, errorStage string) string {
 // ClassifyFailure deterministically buckets failure trajectories for CAKE rule mining and KOPE edges.
 func ClassifyFailure(verdict, trace, summary, diff string) (failClass, signature string) {
 	v := learningVerdict(verdict, "")
-	if v == "GAIN" || v == "CONTROL_ONLY" || v == "INCONCLUSIVE" || v == "NOISY" || v == "" {
+	if v == "GAIN" || v == "PASS_FASTER" || v == "CONTROL_ONLY" || v == "INCONCLUSIVE" || v == "NOISY" || v == "" {
 		return "", ""
 	}
 	hay := strings.ToLower(trace + "\n" + summary + "\n" + diff)

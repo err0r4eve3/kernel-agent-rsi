@@ -107,7 +107,6 @@
         "5",
         "8",
         "10",
-        "11",
         "12"
       ]
     }
@@ -691,6 +690,7 @@
       "enforcers": [
         "scripts/defect_vocab_check.go#scanHalfVocabulary",
         "internal/search/verdict_vocabulary_test.go#TestQuickAndScoreFailuresAreTreatedAlike",
+        "internal/search/verdict_vocabulary_test.go#TestAblationHintNeedsCorrectCandidates",
         "internal/datarsi/learning_verdict_test.go#TestQuickOutcomesTeachLikeScores"
       ],
       "occurrences": [
@@ -713,6 +713,13 @@
           "finding": "2",
           "what": "quick failures entered the learning data with reward 0 and as valid candidates, and static rejections as inconclusive",
           "missed_by": "the ingest tests had no failed quick test",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-30-workflow-break-review",
+          "finding": "11",
+          "what": "the ablation hint counted drafts that never compiled or computed correctly as slow candidates",
+          "missed_by": "the check compares synonyms of one outcome, not which outcomes a rule excludes",
           "status": "fixed"
         }
       ]

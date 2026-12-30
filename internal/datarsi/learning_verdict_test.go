@@ -40,6 +40,9 @@ func TestUnmaskedQuickWinIsNoGain(t *testing.T) {
 	if r := immediateReward("PASS_FASTER", 1, 50); r != 0 {
 		t.Errorf("an unconfirmed quick win earns %v", r)
 	}
+	if cls, _ := ClassifyFailure("PASS_FASTER", "", "", ""); cls != "" {
+		t.Errorf("a quick win is filed as the failure %s", cls)
+	}
 }
 
 func TestIngestNamesQuickResultsAndConvertsTheirRatios(t *testing.T) {
@@ -60,10 +63,10 @@ func TestIngestNamesQuickResultsAndConvertsTheirRatios(t *testing.T) {
 		pct             float64
 		masked          bool
 	}{
-		"c-s0001": {`{"error_stage":"lint","errors":["KP09"]}`, "REJECTED_T0", 0, false},
+		"c-s0001": {`{"error_stage":"lint","errors":["rejected"]}`, "REJECTED_T0", 0, false},
 		"c-s0002": {`{"verdict":"FAIL_COMPILE","error_stage":"compile"}`, "COMPILE_ERROR", 0, false},
 		"c-s0003": {`{"verdict":"PASS_SLOWER","objective_speedup":0.8}`, "REGRESSION", -25, false},
-		"c-s0005": {`{"error_stage":"lint","errors":["KP09"]}`, "REJECTED_T0", 0, false},
+		"c-s0005": {`{"error_stage":"lint","errors":["rejected"]}`, "REJECTED_T0", 0, false},
 		"c-s0004": {`{"verdict":"PASS_FASTER","objective_speedup":2}`, "GAIN", 50, true}, // no score confirmed it
 	}
 	for _, id := range slices.Sorted(maps.Keys(want)) { // the store numbers submissions in insertion order

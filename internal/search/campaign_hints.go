@@ -3,7 +3,6 @@ package search
 import (
 	"encoding/json"
 	"fmt"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -13,9 +12,11 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/campaign"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/profiler"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/rsi"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/tools"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
 // RelatedEpisode points a failed submission to a verified or informative historical L2 episode on compatible hardware.
@@ -87,7 +88,7 @@ func matchRelatedEpisodes(memRoot, arch, holdout, excludeID, family, diagText st
 				continue
 			}
 		}
-		verdict := strings.ToUpper(strings.TrimSpace(ep.Verdict))
+		verdict := verify.CanonicalVerdict(ep.Verdict, "")
 		switch verdict {
 		case "INCONCLUSIVE", "NOISY", "CHECK_MEASUREMENT", "CONTROL_ONLY", "":
 			continue
@@ -354,6 +355,7 @@ func buildSubmissionHintsWithContext(o *openCampaign, s store.Submission, budget
 		return nil
 	}
 	verdict, stage, _ := parseSubmissionDiag(s)
+	failure := verify.CanonicalVerdict(verdict, stage)
 	srcPath := o.SourcePath(s.SourceSHA256, filepath.Ext(o.baseline))
 	parent := s.ParentID
 	if parent == "" {
@@ -373,7 +375,7 @@ func buildSubmissionHintsWithContext(o *openCampaign, s store.Submission, budget
 		hints = append(hints, formatSpillEliminationHint(s.ID, nSpills, nRegs, isTriton, campaignArchName(o.spec.Optimize)))
 	}
 	switch {
-	case verdict == "COMPILE_ERROR" || verdict == "REJECTED_T0" || stage == "T0" || stage == "compile":
+	case failure == "COMPILE_ERROR" || failure == "REJECTED_T0" || stage == "T0" || stage == "compile":
 		q := s.Family
 		if q == "" {
 			q = verdict
@@ -382,7 +384,7 @@ func buildSubmissionHintsWithContext(o *openCampaign, s store.Submission, budget
 			"Submission %s failed at %s (%s). Before spending another GPU evaluation, check hardware/toolchain constraints in the knowledge base: kb_search(query=%q, index_only=true)",
 			s.ID, nonEmpty(stage, "compile"), verdict, q,
 		))
-	case verdict == "INCORRECT" || stage == "post_bench_replay" || stage == "check" || stage == "T1":
+	case failure == "INCORRECT" || stage == "post_bench_replay" || stage == "check":
 		firstCase := 1
 		if len(o.spec.Optimize.Cases) > 0 {
 			firstCase = o.spec.Optimize.Cases[0]
@@ -396,7 +398,8 @@ func buildSubmissionHintsWithContext(o *openCampaign, s store.Submission, budget
 	isScheduleFam := strings.Contains(famLow, "pipeline") || strings.Contains(famLow, "prefetch") ||
 		strings.Contains(famLow, "interleave") || strings.Contains(famLow, "remat") ||
 		strings.Contains(famLow, "unroll") || strings.Contains(famLow, "recolor")
-	isSlower := verdict == "PASS_SLOWER_THAN_PARENT" || verdict == "REGRESSION_VS_PARENT" || verdict == "REGRESSION" || verdict == "NO_GAIN"
+	// A candidate that is faster overall and slower on one case can still win, so it gets no "slower" hint.
+	isSlower := verify.IsSlowerVerdict(verdict) && verdict != "PASS_SLOWER_ON_TAIL"
 	if isSlower && len(hints) < 3 {
 		parentSHA := lookupParentSHA(o, parent, allSubs)
 		candIR, parentIR := findCompiledIRPair(o.Dir, s.SourceSHA256, parentSHA)
@@ -404,11 +407,6 @@ func buildSubmissionHintsWithContext(o *openCampaign, s store.Submission, budget
 			hints = append(hints, fmt.Sprintf(
 				"Submission %s yielded %s. Before abandoning this direction, inspect lowered IR differences for compiler ir_noop or register reuse stalls: diag_ir(path=%q, control_path=%q, intended_family=%q)",
 				s.ID, verdict, candIR, parentIR, s.Family,
-			))
-		} else if isScheduleFam && (verdict == "PASS_SLOWER_THAN_PARENT" || verdict == "REGRESSION" || verdict == "NO_GAIN") {
-			hints = append(hints, fmt.Sprintf(
-				"Schedule/register edit %s (%s) yielded %s. Before abandoning this direction, check for compiler ir_noop or post-RA WAR/WAW register reuse blocking: diag_ir(path=<candidate_ir>, control_path=<parent_ir>, intended_family=%q)",
-				s.ID, s.Family, verdict, s.Family,
 			))
 		} else if verdict != "NO_GAIN" {
 			prof := submissionProfileWithDir(o.Dir, s)
@@ -425,7 +423,7 @@ func buildSubmissionHintsWithContext(o *openCampaign, s store.Submission, budget
 			}
 		}
 	}
-	if trailingBarren >= 2 && isCompiledKernelExt(filepath.Ext(o.baseline)) && !hasStageTraceArtifact(o.Dir, s.SourceSHA256) && len(hints) < 3 {
+	if s.Purpose != campaign.PurposeAblate && trailingBarren >= 2 && isCompiledKernelExt(filepath.Ext(o.baseline)) && !hasStageTraceArtifact(o.Dir, s.SourceSHA256) && len(hints) < 3 {
 		hints = append(hints, "Stagnating without phase cycle telemetry: include examples/profilers/karsi_stage_trace.h (KARSI_PHASE_TRACE_* / KARSI_STAGE_TRACE_*) to emit phase_cycles.json/stage_trace.json, or run a zero-correctness ceiling ablation with purpose=\"ablate\".")
 	}
 	if len(related) > 0 {
@@ -533,65 +531,6 @@ func lookupParentSHA(o *openCampaign, parentID string, allSubs []store.Submissio
 	return o.contract.BaselineSHA256
 }
 
-func irArtifactPriority(name string) int {
-	low := strings.ToLower(name)
-	for _, ext := range []string{".maca_asm", ".dlink-asm", ".maca.s", ".amdgcn", ".ptx", ".sass"} {
-		if strings.HasSuffix(low, ext) {
-			return 1
-		}
-	}
-	for _, ext := range []string{".ttgir", ".llir", ".ll", ".s", ".ir"} {
-		if strings.HasSuffix(low, ext) {
-			return 2
-		}
-	}
-	return 99
-}
-
-func findFirstIRFile(cacheDir string) string {
-	if cacheDir == "" {
-		return ""
-	}
-	info, err := os.Stat(cacheDir)
-	if err != nil || !info.IsDir() {
-		return ""
-	}
-	bestPath := ""
-	bestPrio := 99
-	var bestSize int64
-	visited := 0
-	_ = filepath.WalkDir(cacheDir, func(p string, d fs.DirEntry, werr error) error {
-		if werr != nil {
-			return nil
-		}
-		if d.Type()&os.ModeSymlink != 0 {
-			return nil
-		}
-		visited++
-		if visited > 256 {
-			return filepath.SkipAll
-		}
-		if d.IsDir() {
-			return nil
-		}
-		prio := irArtifactPriority(d.Name())
-		if prio >= 99 {
-			return nil
-		}
-		fi, serr := d.Info()
-		if serr != nil || fi.Size() <= 0 || fi.Size() > 4*1024*1024 {
-			return nil
-		}
-		if bestPath == "" || prio < bestPrio || (prio == bestPrio && (fi.Size() > bestSize || (fi.Size() == bestSize && p < bestPath))) {
-			bestPath = p
-			bestPrio = prio
-			bestSize = fi.Size()
-		}
-		return nil
-	})
-	return bestPath
-}
-
 func findCachedIRForSHA(campaignDir, sha string) string {
 	if campaignDir == "" || sha == "" {
 		return ""
@@ -601,11 +540,11 @@ func findCachedIRForSHA(campaignDir, sha string) string {
 	if len(short) > 16 {
 		short = short[:16]
 	}
-	if p := findFirstIRFile(filepath.Join(shared, "cache-"+short)); p != "" {
+	if p := profiler.BestIRFile(filepath.Join(shared, "cache-"+short)); p != "" {
 		return p
 	}
 	if len(sha) > 16 {
-		return findFirstIRFile(filepath.Join(shared, "cache-"+sha))
+		return profiler.BestIRFile(filepath.Join(shared, "cache-"+sha))
 	}
 	return ""
 }
@@ -663,7 +602,11 @@ func parseSubmissionDiag(s store.Submission) (verdict, stage, diag string) {
 		stage = parsed.ErrorStage
 	}
 	diag = strings.TrimSpace(parsed.Diagnostic + " " + parsed.Reason + " " + strings.Join(parsed.Errors, " ") + " " + s.Reason)
-	return strings.ToUpper(strings.TrimSpace(parsed.Verdict)), stage, diag
+	verdict = strings.ToUpper(strings.TrimSpace(parsed.Verdict))
+	if verdict == "" && (s.ZeroGPUT0 || verify.CanonicalVerdict("", stage) == "REJECTED_T0") {
+		verdict = "REJECTED_T0"
+	}
+	return verdict, stage, diag
 }
 
 func nonEmpty(a, b string) string {

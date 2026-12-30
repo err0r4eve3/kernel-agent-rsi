@@ -18,6 +18,7 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/campaign"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/patch"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
 // single-knob coordinate perturbations around the current source before multi-knob combinations.
@@ -207,7 +208,7 @@ func isCorrectMixedScoreResult(resultJSON string, numCases int) bool {
 	}
 	hasGain := false
 	for _, row := range doc.Cases {
-		v := strings.ToUpper(strings.TrimSpace(row.Verdict))
+		v := verify.CanonicalVerdict(row.Verdict, "")
 		if v == "INCORRECT" || v == "CHECK_MEASUREMENT" {
 			return false
 		}

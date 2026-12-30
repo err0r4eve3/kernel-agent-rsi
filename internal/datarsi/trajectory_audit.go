@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
 // TrajectoryAuditSuite aggregates deterministic framework-level RSI diagnostics across one or more ledgers.
@@ -485,8 +486,8 @@ func isQuickPass(r rawTrajectoryResult) bool {
 }
 
 func isScoreHardGateFailure(v string) bool {
-	switch v {
-	case "INCORRECT", "INCORRECT_ORACLE", "FAIL_CHECK", "FAIL_COMPILE", "COMPILE_ERROR", "SANITIZER_ERROR", "REJECTED_T0", "CHECK_MEASUREMENT":
+	switch verify.CanonicalVerdict(v, "") {
+	case "INCORRECT", "COMPILE_ERROR", "SANITIZER_ERROR", "REJECTED_T0", "CHECK_MEASUREMENT":
 		return true
 	}
 	return strings.HasPrefix(v, "INCORRECT") || strings.HasPrefix(v, "FAIL_")

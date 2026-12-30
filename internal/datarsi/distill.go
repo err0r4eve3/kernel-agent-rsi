@@ -362,7 +362,7 @@ func DistillCampaign(ctx context.Context, db *store.DB, cfg DistillConfig, calle
 }
 
 func buildExtractedEvidence(t Trajectory, pkt DistillEvidencePacket) rsi.ExtractedEvidence {
-	v := strings.ToUpper(strings.TrimSpace(t.Verdict))
+	v := learningVerdict(t.Verdict, "")
 	fc := strings.ToLower(strings.TrimSpace(t.FailClass))
 	isTypo := strings.Contains(fc, "syntax") || strings.Contains(fc, "typo") || strings.Contains(fc, "nameerror")
 	speedupRatio := pkt.MeasuredEvidence["speedup_median"]

@@ -161,8 +161,8 @@ func isSynthesizableSubmissionVerdict(sub store.Submission, numCases int) bool {
 			return false
 		}
 		for _, c := range doc.Cases {
-			switch strings.ToUpper(strings.TrimSpace(c.Verdict)) {
-			case "INCORRECT", "INCORRECT_ORACLE", "CHECK_MEASUREMENT", "SUSPICIOUS_TOO_FAST", "UNCHANGED_BINARY", "SANITIZER_ERROR", "NOISY":
+			switch verify.CanonicalVerdict(c.Verdict, "") {
+			case "INCORRECT", "CHECK_MEASUREMENT", "SUSPICIOUS_TOO_FAST", "UNCHANGED_BINARY", "SANITIZER_ERROR", "NOISY":
 				return false
 			}
 		}

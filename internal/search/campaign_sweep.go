@@ -21,6 +21,7 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/tools"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
 const (
@@ -689,7 +690,7 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 			}
 			var pool []ledgerSrc
 			for _, cand := range r.arch.All {
-				if cand == nil || (cand.ID == "root" && !wanted["root"]) || (cand.ID != "root" && (!cand.Valid || cand.StaleSource != "" || cand.Verdict == "INCORRECT" || cand.Verdict == "CHECK_MEASUREMENT" || cand.Verdict == "FAIL_CORNER_CHECK")) {
+				if cand == nil || (cand.ID == "root" && !wanted["root"]) || (cand.ID != "root" && (!cand.Valid || cand.StaleSource != "" || verify.CanonicalVerdict(cand.Verdict, "") == "INCORRECT" || cand.Verdict == "CHECK_MEASUREMENT")) {
 					continue
 				}
 				if len(wanted) > 0 && !wanted[cand.ID] {

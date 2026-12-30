@@ -454,12 +454,12 @@ func diagnoseLoweredIRDir(verifier *verify.Client, cacheDir string) string {
 		if werr != nil || d.IsDir() {
 			return nil
 		}
-		hint, prio, ok := classifyIRPath(path)
+		hint, prio, ok := classifyIR(path)
 		if !ok {
 			return nil
 		}
 		st, serr := d.Info()
-		if serr != nil || st.Size() == 0 || st.Size() > 4*1024*1024 {
+		if serr != nil || st.Size() == 0 || st.Size() > maxIRFileBytes {
 			return nil
 		}
 		found = append(found, irFile{path: path, hint: hint, prio: prio, size: st.Size()})
@@ -545,34 +545,6 @@ func diagnoseLoweredIRDir(verifier *verify.Client, cacheDir string) string {
 		parts = append(parts, e.line)
 	}
 	return strings.Join(parts, "\n")
-}
-
-func irKernelStem(base string) string {
-	low := strings.ToLower(base)
-	for _, suf := range []string{".maca_asm", ".dlink-asm", ".maca.s", ".amdgcn", ".ptx", ".ttgir", ".ir"} {
-		if strings.HasSuffix(low, suf) {
-			return strings.TrimSpace(base[:len(base)-len(suf)])
-		}
-	}
-	return base
-}
-
-func classifyIRPath(path string) (hint string, prio int, ok bool) {
-	base := strings.ToLower(filepath.Base(path))
-	switch {
-	case strings.HasSuffix(base, ".maca_asm") || strings.HasSuffix(base, ".dlink-asm") || strings.HasSuffix(base, ".maca.s") || strings.Contains(base, "dlink"):
-		return "maca_asm", 1, true
-	case strings.HasSuffix(base, ".amdgcn"):
-		return "amdgcn", 1, true
-	case strings.HasSuffix(base, ".ptx"):
-		return "ptx", 1, true
-	case base == "lowered.ir":
-		return "auto", 2, true
-	case strings.HasSuffix(base, ".ttgir"):
-		return "ttgir", 3, true
-	default:
-		return "", 99, false
-	}
 }
 
 func compactStr(raw string) string {

@@ -46,6 +46,9 @@ func microPassStampPath(cacheRoot string, ctrlBytes, candBytes []byte, c *harnes
 // verified pass stamp in SharedCacheRoot, while fresh champion confirmations always run uncached.
 func (s *screenRun) screenMicroT1() (bool, error) {
 	cfg, rep := &s.cfg, &s.rep
+	if cfg.OperatorContract == nil {
+		rep.ContractWarning = cfg.ContractProblem
+	}
 	if cfg.CompileOnly || cfg.OperatorContract == nil {
 		return false, nil
 	}

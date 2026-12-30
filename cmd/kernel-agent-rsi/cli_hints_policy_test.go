@@ -79,6 +79,7 @@ func TestBuildWorkerSessionSnapshotSurfacesIRFailedAndRegressed(t *testing.T) {
 		ObjectiveMode:  "geomean",
 		Parent:         search.CampaignParent{ID: "root"},
 		BaselineIRPath: "/tmp/cache/baseline_bin.maca_asm",
+		ParentIRPath:   "/tmp/cache/parent_bin.maca_asm",
 		FailedDirections: []search.FailedDirection{
 			{Family: "split_k_bad", Status: "CLOSED_REFUTED", Cases: []string{"1", "2"}},
 		},
@@ -86,7 +87,7 @@ func TestBuildWorkerSessionSnapshotSurfacesIRFailedAndRegressed(t *testing.T) {
 			{Case: 4, FasterCandidateID: "s0003", RatioToArchiveBest: 1.18},
 		},
 	}, "", 0, 1, nil, "")
-	for _, want := range []string{"baseline_bin.maca_asm", "diag_ir(path=", "split_k_bad [CLOSED_REFUTED]", "case 4 trails s0003", `campaign_sweep(mode="synthesize", promote=true)`} {
+	for _, want := range []string{"IR of the baseline: call diag_ir(path=\"/tmp/cache/baseline_bin.maca_asm", "IR of the current parent: call diag_ir(path=\"/tmp/cache/parent_bin.maca_asm", "diag_ir(path=", "split_k_bad [CLOSED_REFUTED]", "case 4 trails s0003", `campaign_sweep(mode="synthesize", promote=true)`} {
 		if !strings.Contains(snap, want) {
 			t.Fatalf("snapshot missing %q:\n%s", want, snap)
 		}

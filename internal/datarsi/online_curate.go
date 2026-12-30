@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/campaign"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/kb"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
@@ -136,12 +137,22 @@ func CurateOnline(ctx context.Context, db *store.DB, cfg OnlineCurateConfig) (On
 		}
 	}
 
+	quick := map[string]bool{}
+	if cfg.CampaignID != "" {
+		subs, serr := db.ListSubmissions(ctx, cfg.CampaignID, "")
+		if serr != nil {
+			return rep, serr
+		}
+		for _, s := range subs {
+			quick[s.ID] = s.Purpose == campaign.PurposeQuick
+		}
+	}
 	var deltas []store.PlaybookDelta
 	for _, t := range trajs {
 		if t.MaskSample {
 			continue
 		}
-		v := strings.ToUpper(strings.TrimSpace(t.Verdict))
+		v := learningVerdict(t.Verdict, "")
 		if memory.IsUndecidedVerdict(v) {
 			continue
 		}
@@ -256,7 +267,8 @@ func CurateOnline(ctx context.Context, db *store.DB, cfg OnlineCurateConfig) (On
 		}
 		isHardFault := v == "COMPILE_ERROR" || v == "SANITIZER_ERROR" || (v == "REJECTED_T0" && !strings.Contains(strings.ToLower(t.FailClass), "syntax"))
 		isClearRegression := (v == "REGRESSION" || v == "REJECTED_T1") && t.SpeedupPct <= -8.0
-		if isHardFault || isClearRegression {
+		// One failed quick draft is a slip, not evidence against its family. It stays an edge.
+		if (isHardFault || isClearRegression) && !quick[t.SubmissionID] {
 			subRef := firstNonEmpty(t.SubmissionID, t.EpisodeID)
 			effArch := firstNonEmpty(t.ArchTag, inferredArch)
 			archLabel := firstNonEmpty(effArch, "unknown-arch")

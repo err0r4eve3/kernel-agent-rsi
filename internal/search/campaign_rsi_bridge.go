@@ -491,9 +491,6 @@ func (s *CampaignService) injectBottleneckMicroCard(ctx context.Context, o *open
 		return
 	}
 	verdict, stage, diag := parseSubmissionDiag(sub)
-	if verdict == "" && (stage == "lint" || stage == "lock" || sub.ZeroGPUT0) {
-		verdict = "REJECTED_T0"
-	}
 	if verdict == "" || verdict == "GAIN" || verdict == "PASS_FASTER" || verdict == "CONFIRMED" || verdict == "ABLATION_TIMED" {
 		return
 	}
@@ -520,7 +517,7 @@ func (s *CampaignService) injectBottleneckMicroCard(ctx context.Context, o *open
 				scope.RequireArch, scope.HoldoutTask = arch, holdoutTask(o.spec.Optimize)
 			}
 			scope.Limit = 4
-			if verdict == "FAIL_CHECK" && !slices.Contains(scope.ActiveSignals, "precision_fail") {
+			if failedCheck(sub) && !slices.Contains(scope.ActiveSignals, "precision_fail") {
 				scope.ActiveSignals = append(scope.ActiveSignals, "precision_fail")
 			}
 			hits := cfg.KBStore.SearchWithOptions(query, scope)

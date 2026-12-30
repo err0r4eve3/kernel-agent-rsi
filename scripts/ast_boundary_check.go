@@ -246,7 +246,7 @@ func main() {
 	flag.BoolVar(&checkRust, "rust-parity", true, "run C17 Go <-> Rust IPC opcode and ArchSpec parity check")
 	flag.BoolVar(&checkBlobRouter, "blob-router", true, "run C19 memory Blob* constant and bucket router ExpectedGeomean parity check")
 	flag.BoolVar(&checkTopology, "topology", true, "run C21 storage & index 5-domain topology and pure-runtime .karsi isolation check")
-	flag.BoolVar(&checkClasses, "classes", false, "run only C20: the defect ledger and the defect-class checks D1-D3")
+	flag.BoolVar(&checkClasses, "classes", false, "run only C20: the defect ledger and the defect-class checks D1-D6")
 	flag.BoolVar(&classSelftest, "class-selftest", false, "check that C20 rejects past defects and accepts correct code")
 	flag.BoolVar(&pruneBaseline, "prune-baseline", false, "with --classes, delete fixed violations from the baseline")
 	flag.Parse()

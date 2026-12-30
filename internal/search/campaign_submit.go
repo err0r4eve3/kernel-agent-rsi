@@ -173,6 +173,10 @@ func (o *openCampaign) reply(ctx context.Context, s store.Submission) (Submissio
 		if o.archBestIsRoot(ctx) {
 			out.NextStep += " (No scored champion yet: promote with purpose=score now or pass auto_promote=true on quick so gains count.)"
 		}
+	case resultVerdict(s) == "ABLATION_TIMED":
+		out.NextStep = "max_gain_pct is the most that a faster version of this stage can gain. If it is large, optimize the stage in the parent source and test it with purpose=quick; if it is small or not resolved, work on another stage. The ablated file is no candidate."
+	case resultVerdict(s) == "ABLATION_FAILED":
+		out.NextStep = "The ablated file did not run, so this stage has no upper bound yet. Fix the stub so that it compiles and terminates, then submit it with purpose=ablate again."
 	case s.Purpose == campaign.PurposeScore && (resultVerdict(s) == "REGRESSION" || resultVerdict(s) == "REGRESSION_VS_PARENT"):
 		if mixedMsg := mixedEffectNextStep(s); mixedMsg != "" {
 			out.NextStep = mixedMsg
@@ -217,7 +221,6 @@ func (o *openCampaign) reply(ctx context.Context, s store.Submission) (Submissio
 		}
 		verdict, _, diag := parseSubmissionDiag(s)
 		slowerStreak := rsi.TrailingSlowerStreak(allSubs)
-		isSlowerVerdict := verdict == "PASS_SLOWER_THAN_PARENT" || verdict == "PASS_SLOWER" || verdict == "PASS_SLOWER_ON_TAIL" || verdict == "REGRESSION_VS_PARENT" || verdict == "REGRESSION" || verdict == "NO_GAIN"
 		if s.Purpose == campaign.PurposeQuick && resultVerdict(s) == "PASS_FASTER" && hasSpill {
 			out.NextStep = spillLead(nSpills) + out.NextStep
 		}
@@ -227,7 +230,7 @@ func (o *openCampaign) reply(ctx context.Context, s store.Submission) (Submissio
 				"Complementary specialist: lost overall geomean to %s, but beat best on case(s) %v (>=5%% faster, ledger synthesis headroom +%.1f%%). Merge the fast branch directly or run campaign_sweep(mode=\"synthesize\", promote=true) to combine specialists.",
 				out.NextState.ParentID, out.NextState.ComplementaryWinCases, out.NextState.SynthesisHeadroomPct,
 			)
-		} else if !budget.Exhausted && len(slowerStreak) >= 3 && isSlowerVerdict {
+		} else if !budget.Exhausted && len(slowerStreak) >= 3 && verify.IsSlowerVerdict(verdict) {
 			parent := s.ParentID
 			if out.NextState != nil && out.NextState.ParentID != "" {
 				parent = out.NextState.ParentID
@@ -305,7 +308,7 @@ func (o *openCampaign) reply(ctx context.Context, s store.Submission) (Submissio
 	}
 	if s.Terminal() {
 		verdict := resultVerdict(s)
-		if s.State == store.SubmissionInfra || s.State == store.SubmissionVoid || (verdict != "" && verdict != "PASS_FASTER" && verdict != "GAIN") {
+		if s.State == store.SubmissionInfra || s.State == store.SubmissionVoid || (verdict != "" && verdict != "PASS_FASTER" && verdict != "GAIN" && verdict != "ABLATION_TIMED") {
 			restoreHint := "Draft preserved in place for quick refinement; to pivot directions from a clean parent, call campaign_restore_parent(path=<file>, parent=\"best\")."
 			out.hints = tools.ClampHints(append(out.hints, restoreHint))
 		}
@@ -345,11 +348,7 @@ func failedCheck(s store.Submission) bool {
 		ErrorStage string `json:"error_stage"`
 	}
 	_ = json.Unmarshal([]byte(s.ResultJSON), &res)
-	switch res.Verdict {
-	case "INCORRECT", "INCORRECT_ORACLE", "FAIL_CHECK", "FAIL_CORNER_CHECK":
-		return true
-	}
-	return res.Verdict == "" && res.ErrorStage == "check"
+	return verify.CanonicalVerdict(res.Verdict, res.ErrorStage) == "INCORRECT"
 }
 
 func resultVerdict(s store.Submission) string {
@@ -647,7 +646,7 @@ func mixedEffectNextStep(s store.Submission) string {
 	}
 	var wins, regs []int
 	for _, c := range doc.Cases {
-		switch strings.ToUpper(strings.TrimSpace(c.Verdict)) {
+		switch verify.CanonicalVerdict(c.Verdict, "") {
 		case "GAIN":
 			wins = append(wins, c.Case)
 		case "REGRESSION", "NOISY":
@@ -1065,9 +1064,8 @@ func submissionPassedCorrectness(s store.Submission) bool {
 	case "T0", "T1_MICRO", "lint", "lock", "compile", "check", "corner_check", "T1", "oracle", "post_bench_replay", "sanitizer", "stateful_integrity":
 		return false
 	}
-	switch verdict {
-	case "REJECTED_T0", "REJECTED_BY_EDIT_RULES", "COMPILE_ERROR", "INCORRECT", "INCORRECT_ORACLE",
-		"FAIL_LINT", "FAIL_COMPILE", "FAIL_CHECK", "FAIL_CORNER_CHECK",
+	switch verify.CanonicalVerdict(verdict, stage) {
+	case "REJECTED_T0", "REJECTED_BY_EDIT_RULES", "COMPILE_ERROR", "INCORRECT",
 		"CHECK_MEASUREMENT", "SUSPICIOUS_TOO_FAST", "UNCHANGED_BINARY", "SANITIZER_ERROR", "EVALUATION_ERROR":
 		return false
 	}

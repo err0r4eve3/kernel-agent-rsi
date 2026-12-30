@@ -321,7 +321,7 @@ func runDefectClassGate(rt *repoTypes, prune bool) int {
 	}
 
 	scan := runClassScan(rt)
-	for _, d := range []string{"D1", "D2", "D3", "D4"} {
+	for _, d := range []string{"D1", "D2", "D3", "D4", "D5", "D6"} {
 		if scan.checked[d] == 0 {
 			failf("class-scan] %s checked nothing; the check no longer matches the code", d)
 		}
@@ -367,8 +367,8 @@ func runDefectClassGate(rt *repoTypes, prune bool) int {
 		}
 	}
 	if fails == 0 {
-		fmt.Printf("PASS [C20 defect-classes] (%d classes; checked D1=%d fields D2=%d calls D3=%d inputs D4=%d builders; %d known violations)\n",
-			len(ledger.Classes), scan.checked["D1"], scan.checked["D2"], scan.checked["D3"], scan.checked["D4"], len(scan.hits)-fresh)
+		fmt.Printf("PASS [C20 defect-classes] (%d classes; checked D1=%d fields D2=%d calls D3=%d inputs D4=%d builders D5=%d decisions D6=%d lists; %d known violations)\n",
+			len(ledger.Classes), scan.checked["D1"], scan.checked["D2"], scan.checked["D3"], scan.checked["D4"], scan.checked["D5"], scan.checked["D6"], len(scan.hits)-fresh)
 	}
 	return fails
 }
@@ -378,6 +378,8 @@ var classNames = map[string]string{
 	"D2": "D2 lost-error",
 	"D3": "D3 entry-parity",
 	"D4": "D4 canonical-builder",
+	"D5": "D5 half-vocabulary",
+	"D6": "D6 twin-lists",
 }
 
 var classAdvice = map[string]string{
@@ -385,6 +387,8 @@ var classAdvice = map[string]string{
 	"D2": "Return or record the error; if losing it is correct, put \"" + waiverPrefix + "<reason>\" on the line above",
 	"D3": "Set the field here too; if this entry must differ, add its line to " + defectBaselinePath + " in a new block under a comment with the reason",
 	"D4": "Construct the struct through its exported New<TypeName> builder instead of a composite literal or zero-value var",
+	"D5": "Normalize the name with the function that reads the synonym table, or list every name",
+	"D6": "Call one function for the rule; if the lists have different purposes, add the line to " + defectBaselinePath + " in a new block under a comment with the reason",
 }
 
 // runClassSelftest checks C20 on small copies of past defects and on their fixed forms.
@@ -436,6 +440,9 @@ func runClassSelftest() int {
 		"D3 lib.ScreenConfig.EvolvedRules @ main.cmdLate",
 		"D3 lib.ScreenConfig.EvolvedRules @ main.cmdScreen",
 		"D4 lib.QueryRequest @ main.cmdBypassBuilder",
+		"D5 lib.isWrong -> v",
+		"D5 lib.isWrong -> v #2",
+		"D6 lib.isAsm ~ lib.isLowered",
 	}
 	expect("past defects are found", slices.Equal(got, want), got)
 	got = scanOf("good", classFixture(true))
@@ -516,7 +523,7 @@ func runClassSelftest() int {
 	expect("an unknown ledger key fails", decodeLedger([]byte(`{"compelte":true}`), &defectLedger{}) != nil, "passed")
 	_ = os.MkdirAll(filepath.Join(tmp, "empty", "internal", "lib"), fs.ModePerm)
 	_ = os.WriteFile(filepath.Join(tmp, "empty", "internal", "lib", "lib.go"), []byte("package lib\n\nfunc InsertReview() {}\n"), 0o644)
-	expect("a scan that checks nothing fails", gate("empty", list()) == 4, "passed")
+	expect("a scan that checks nothing fails", gate("empty", list()) == 6, "passed")
 	if bad == 0 {
 		fmt.Println("selftest OK (C20)")
 	}
@@ -647,7 +654,50 @@ type QueryRequest struct {
 
 func NewQueryRequest(scope string) QueryRequest { return QueryRequest{Scope: scope} }
 
-func Screen(c ScreenConfig) int { saveState(); _, _ = readCounts(nil); if leaveGPU() != nil { return 0 }; return len(c.CaseSpecs) + len(c.EvolvedRules) + len(c.Path) }
+var outcomeSynonyms = map[string]string{"FAIL_A": "WRONG", "FAIL_B": "WRONG"}
+
+func canonical(v string) string {
+	if n, ok := outcomeSynonyms[v]; ok {
+		return n
+	}
+	return v
+}
+
+func isAsm(ext string) bool {
+	switch ext {
+	case ".a", ".b", ".c", ".d", ".e", ".g":
+		return true
+	}
+	return false
+}
+
+func isLowered(ext string) bool {
+` + pick(`	for _, e := range []string{".a", ".b", ".c", ".d", ".e", ".f"} {
+		if e == ext {
+			return true
+		}
+	}
+	return false
+`, `	return isAsm(ext) || ext == ".f"
+`) + `}
+
+func viaWrapper(v string) string { return canonical(v) }
+
+func isWrong(v string) bool {
+` + pick(`	switch v {
+	case "WRONG":
+		return true
+	}
+	return v == "FAIL_A" || v == "OTHER"
+`, `	n := viaWrapper(v)
+	switch canonical(v) {
+	case "WRONG":
+		return true
+	}
+	return n == "WRONG" || v == "FAIL_A" || v == "FAIL_B" || v == "WRONG" || v == "OTHER"
+`) + `}
+
+func Screen(c ScreenConfig) int { if isWrong(c.Path) || isLowered(c.Path) { return 1 }; saveState(); _, _ = readCounts(nil); if leaveGPU() != nil { return 0 }; return len(c.CaseSpecs) + len(c.EvolvedRules) + len(c.Path) }
 `,
 		"cmd/app/main.go": `package main
 

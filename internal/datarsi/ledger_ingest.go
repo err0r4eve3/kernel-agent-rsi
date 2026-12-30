@@ -15,6 +15,7 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/campaign"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
 type ledgerSubmissionResult struct {
@@ -24,6 +25,9 @@ type ledgerSubmissionResult struct {
 	ParentGainPct float64  `json:"gain_vs_parent_pct"`
 	WeightedSOL   float64  `json:"weighted_sol"`
 	Stage         string   `json:"stage"`
+	ErrorStage    string   `json:"error_stage"`
+	Speedup       float64  `json:"objective_speedup"` // quick reports ratios instead of the two gains
+	ParentSpeedup float64  `json:"parent_speedup"`
 	Reason        string   `json:"reason"`
 	Diagnostic    string   `json:"diagnostic"`
 	Evidence      string   `json:"evidence"`
@@ -146,6 +150,12 @@ func IngestCampaignLedger(ctx context.Context, db *store.DB, campaignDir string,
 		}
 		var res ledgerSubmissionResult
 		_ = json.Unmarshal([]byte(s.ResultJSON), &res)
+		if res.GainPct == 0 {
+			res.GainPct = memory.ReductionPctFromSpeedup(res.Speedup)
+		}
+		if res.ParentGainPct == 0 {
+			res.ParentGainPct = memory.ReductionPctFromSpeedup(res.ParentSpeedup)
+		}
 		results[s.ID] = res
 	}
 	readSource := ledgerSourceReader(ctx, db, opts.CampaignID, campaignDir, defaultExt)
@@ -224,18 +234,13 @@ func IngestCampaignLedger(ctx context.Context, db *store.DB, campaignDir string,
 				rawVerdict = "INFRA_ERROR"
 			case store.SubmissionVoid:
 				rawVerdict = "VOID"
-			default:
-				rawVerdict = "INCONCLUSIVE"
+			default: // a quick test that a static check stopped has only a stage
+				rawVerdict = firstNonEmpty(verify.CanonicalVerdict("", res.ErrorStage), "INCONCLUSIVE")
 			}
 		}
 
-		verdict := rawVerdict
-		isPositive := rawVerdict == "GAIN" || rawVerdict == "PASS_FASTER"
-		if rawVerdict == "PASS_FASTER" {
-			verdict = "GAIN"
-		} else if rawVerdict == "PASS_SLOWER_ON_TAIL" || rawVerdict == "PASS_SLOWER_THAN_PARENT" {
-			verdict = "REGRESSION_VS_PARENT"
-		}
+		verdict := learningVerdict(rawVerdict, "")
+		isPositive := verdict == "GAIN"
 
 		maskSample := false
 		maskReason := ""

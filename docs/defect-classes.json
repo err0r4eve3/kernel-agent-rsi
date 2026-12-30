@@ -27,7 +27,6 @@
       "complete": true,
       "one_offs": [
         "6",
-        "11",
         "14",
         "18"
       ],
@@ -94,6 +93,19 @@
       "complete": true,
       "one_offs": [
         "7"
+      ]
+    },
+    {
+      "id": "2026-12-30-workflow-break-review",
+      "date": "2026-12-30",
+      "commit": "c0e5af2",
+      "findings": 9,
+      "complete": true,
+      "one_offs": [
+        "3",
+        "4",
+        "5",
+        "8"
       ]
     }
   ],
@@ -378,13 +390,14 @@
       "id": "absence-as-pass",
       "property": "Missing, partial, or sampled evidence gives an unknown or failed result, never a pass.",
       "layer": "property-test",
-      "since": "2026-12-29",
+      "since": "2026-12-30",
       "enforcers": [
         "crates/karsi-core/src/lint/selftest.rs#selftest_lint",
         "internal/rsi/absence_gate_test.go#TestGatesRejectEmptyAndPartialEvidence",
         "internal/adapter/polymorphic_bridge_test.go#TestPolymorphicBridgeSpeaksTheAdapterProtocol",
         "internal/harness/op_contract_test.go#TestUncheckedContractIsNeverRecordedAsVerified",
-        "internal/harness/op_contract_test.go#TestShippedContractsRunEveryProbeWithItsStrides"
+        "internal/harness/op_contract_test.go#TestShippedContractsRunEveryProbeWithItsStrides",
+        "internal/search/verdict_vocabulary_test.go#TestInvalidOperatorContractIsReported"
       ],
       "occurrences": [
         {
@@ -477,6 +490,13 @@
           "what": "Tensor.clone() packed the strided views, and one driver skipped its stride probe by name, so 8 of 20 past bad kernels passed on the GPU",
           "missed_by": "no test looked at the inputs that the shipped driver gives to the candidate",
           "status": "fixed"
+        },
+        {
+          "review": "2026-12-30-workflow-break-review",
+          "finding": "9",
+          "what": "an operator contract that did not parse was dropped, so the campaign ran without its counterexamples and said nothing",
+          "missed_by": "the tests load valid contracts or none",
+          "status": "fixed"
         }
       ]
     },
@@ -484,11 +504,12 @@
       "id": "divergent-copies",
       "property": "One rule has one implementation, and all entries call it.",
       "layer": "check",
-      "since": "2026-12-29",
+      "since": "2026-12-30",
       "enforcers": [
         "scripts/defect_class_check.go#scanCanonicalBuilders",
         "internal/verify/physics_parity_test.go#TestPhysicsSpecMatchesRustAttentionRoofline",
-        "examples/_shared/test_single_definition.py"
+        "examples/_shared/test_single_definition.py",
+        "scripts/defect_twin_lists_check.go#scanTwinLists"
       ],
       "occurrences": [
         {
@@ -574,6 +595,20 @@
           "what": "the close looked for escaped bad kernels by the verdict FAIL_CHECK, but a score writes INCORRECT, so the contract never learned from them",
           "missed_by": "the test of this step used hand-written results",
           "status": "fixed"
+        },
+        {
+          "review": "2026-12-30-workflow-break-review",
+          "finding": "6",
+          "what": "three lists of lowered-code file names; diag_ir on a directory took the first file, not the one closest to the machine code",
+          "missed_by": "no test had two kinds of IR in one directory",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-30-workflow-break-review",
+          "finding": "7",
+          "what": "five copies of the rule that names a static rejection, with different conditions",
+          "missed_by": "D4 covers constructors only",
+          "status": "fixed"
         }
       ]
     },
@@ -641,6 +676,40 @@
           "finding": "3",
           "what": "search hits filled the 16 pending references and pushed out the notes that the agent opened",
           "missed_by": "no test records more than 16 references",
+          "status": "fixed"
+        }
+      ]
+    },
+    {
+      "id": "half-vocabulary",
+      "property": "A decision about an outcome that producers name differently covers every name of it.",
+      "layer": "check",
+      "since": "2026-12-30",
+      "enforcers": [
+        "scripts/defect_vocab_check.go#scanHalfVocabulary",
+        "internal/search/verdict_vocabulary_test.go#TestQuickAndScoreFailuresAreTreatedAlike",
+        "internal/datarsi/learning_verdict_test.go#TestQuickOutcomesTeachLikeScores"
+      ],
+      "occurrences": [
+        {
+          "review": "2026-12-29-chain-review",
+          "finding": "11",
+          "what": "a consumer knew the verdict names of score and missed those of quick",
+          "missed_by": "it was filed as a one-off, so no check looked for the other consumers",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-30-workflow-break-review",
+          "finding": "1",
+          "what": "hints, efficiency counts, settlement, archive, and repair routing knew only some names of a failed quick test",
+          "missed_by": "the tests of each consumer used score names only",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-30-workflow-break-review",
+          "finding": "2",
+          "what": "quick failures entered the learning data with reward 0 and as valid candidates, and static rejections as inconclusive",
+          "missed_by": "the ingest tests had no failed quick test",
           "status": "fixed"
         }
       ]

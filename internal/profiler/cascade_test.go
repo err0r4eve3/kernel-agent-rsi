@@ -142,9 +142,9 @@ func TestDiagnoseLoweredIRPrioritizesSpillingSubkernelOverLargerSpecializations(
 }
 
 func TestClassifyIRPathRecognizesMacaAsm(t *testing.T) {
-	hint, prio, ok := classifyIRPath("/tmp/cache/baseline_bin.maca_asm")
+	hint, prio, ok := classifyIR("/tmp/cache/baseline_bin.maca_asm")
 	if !ok || hint != "maca_asm" || prio != 1 {
-		t.Fatalf("classifyIRPath(.maca_asm) = (%q, %d, %v), want (maca_asm, 1, true)", hint, prio, ok)
+		t.Fatalf("classifyIR(.maca_asm) = (%q, %d, %v), want (maca_asm, 1, true)", hint, prio, ok)
 	}
 	if stem := irKernelStem("baseline_bin.maca_asm"); stem != "baseline_bin" {
 		t.Fatalf("irKernelStem(.maca_asm) = %q, want baseline_bin", stem)

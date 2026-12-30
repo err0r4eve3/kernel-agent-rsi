@@ -10,6 +10,7 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/funnel"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/tools"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
 // checkTuneParams rejects sweeps over protected settings; it returns the reason or "".
@@ -229,7 +230,8 @@ func (r *optimizeRun) scoreCandidate(ctx context.Context, c *candidateEval) {
 			r.lastOutcomeLine += " [" + strings.Join(parts, " ") + "us]"
 		}
 	}
-	if c.verdict == "REGRESSION" || c.verdict == "REGRESSION_VS_PARENT" || c.verdict == "INCORRECT" || c.verdict == "COMPILE_ERROR" {
+	switch verify.CanonicalVerdict(c.verdict, "") {
+	case "REGRESSION", "REGRESSION_VS_PARENT", "INCORRECT", "COMPILE_ERROR":
 		r.lastGuardrailLine = fmt.Sprintf("avoid %s (%s)", c.fam, c.verdict)
 		r.sum.LastGuardrail = r.lastGuardrailLine
 	}

@@ -4,6 +4,8 @@
 //   - D2: the error of a call that changes stored state reaches a handler, a log, or the caller
 //   - D3: a struct that several production entries build gets the same optional inputs from each of them
 //   - D4: an input struct with an exported New<Type> constructor is built only through that constructor
+//   - D5: a decision about an outcome that has several names lists all of them or normalizes the name first
+//   - D6: two functions do not list almost the same names, because then one rule has two copies
 //
 // docs/defect-classes.json records the classes, their occurrences, and the known violations.
 package main
@@ -85,6 +87,8 @@ func runClassScan(rt *repoTypes) *classScan {
 	s.scanLostErrors()
 	s.scanEntryParity()
 	s.scanCanonicalBuilders()
+	s.scanHalfVocabulary()
+	s.scanTwinLists()
 	sort.SliceStable(s.hits, func(i, j int) bool {
 		a, b := s.hits[i], s.hits[j]
 		if a.Check != b.Check {

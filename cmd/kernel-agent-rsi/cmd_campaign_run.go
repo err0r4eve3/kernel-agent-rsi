@@ -161,7 +161,10 @@ func buildWorkerSessionSnapshot(workspace string, st search.CampaignNextView, st
 		}
 	}
 	if strings.TrimSpace(st.BaselineIRPath) != "" {
-		fmt.Fprintf(&sb, "- Lowered IR artifact (call diag_ir(path=%q) on demand): %s\n", st.BaselineIRPath, st.BaselineIRPath)
+		fmt.Fprintf(&sb, "- Lowered IR of the baseline: call diag_ir(path=%q) on demand\n", st.BaselineIRPath)
+	}
+	if strings.TrimSpace(st.ParentIRPath) != "" {
+		fmt.Fprintf(&sb, "- Lowered IR of the current parent: call diag_ir(path=%q) on demand\n", st.ParentIRPath)
 	}
 	if len(st.Headroom) > 0 {
 		sb.WriteString("- Roofline Headroom:\n")
@@ -817,11 +820,12 @@ func (l *agentLauncher) runSingleWorker(ctx context.Context, totalWorkers int) e
 			sessNum = int(l.nextSessionSeq.Add(1))
 		}
 		rec := sessionRecord{
-			Session:   sessNum,
-			Agent:     l.agent,
-			Status:    "running",
-			StartedAt: time.Now().UTC().Format(time.RFC3339),
-			Log:       uniqueWorkerSessionLogPath(dir, l.workerID, sessNum),
+			Session:    sessNum,
+			Agent:      l.agent,
+			ToolPolicy: l.toolPolicy,
+			Status:     "running",
+			StartedAt:  time.Now().UTC().Format(time.RFC3339),
+			Log:        uniqueWorkerSessionLogPath(dir, l.workerID, sessNum),
 		}
 		activeName := "active-session.json"
 		if l.workerID > 0 {

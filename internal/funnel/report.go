@@ -53,6 +53,7 @@ type ScreenReport struct {
 	NumericalDiag       *verify.NumericalDiagReport    `json:"numerical_diag,omitempty"`
 	DiagnosticTrace     string                         `json:"diagnostic_trace,omitempty"`
 	MicroFailure        *harness.MicroEvalReport       `json:"micro_failure,omitempty"`
+	ContractWarning     string                         `json:"contract_warning,omitempty"`
 	ErrorStage          string                         `json:"error_stage,omitempty"`
 	UQResetTriggered    bool                           `json:"uq_reset_triggered,omitempty"`
 	PromotionStats      PromotionStats                 `json:"promotion_stats"`

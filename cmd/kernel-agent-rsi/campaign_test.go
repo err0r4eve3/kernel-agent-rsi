@@ -540,6 +540,9 @@ func TestLauncherContinuesAfterADeadSession(t *testing.T) {
 		}
 		recs = append(recs, r)
 	}
+	if len(recs) == 2 && recs[0].ToolPolicy != "on_demand" {
+		t.Errorf("the journal must say which tool policy the session had: %s", b)
+	}
 	if len(recs) != 2 || recs[0].ExitCode == 0 || recs[0].Submissions != 1 || recs[1].ExitCode != 0 || !strings.Contains(string(recs[1].Usage), "12") {
 		t.Fatalf("sessions: %s", b)
 	}

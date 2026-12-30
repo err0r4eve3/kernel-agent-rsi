@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"math"
 	"slices"
-	"strings"
 )
 
 // TrajectoryEvidence is what was measured about a step beyond its verdict. A nil pointer means that nobody
@@ -28,10 +27,10 @@ func MonotoneCases(verdicts []string) *bool {
 	}
 	ok, measured := true, true
 	for _, v := range verdicts {
-		switch strings.ToUpper(strings.TrimSpace(v)) {
+		switch learningVerdict(v, "") {
 		case "", "NOISY", "CONTROL_ONLY", "CHECK_MEASUREMENT":
 			measured = false
-		case "REGRESSION", "REGRESSION_VS_PARENT", "INCORRECT", "PASS_SLOWER_ON_TAIL", "PASS_SLOWER_THAN_PARENT":
+		case "REGRESSION", "REGRESSION_VS_PARENT", "INCORRECT":
 			ok = false
 		}
 	}

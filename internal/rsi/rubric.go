@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
 // BehavioralRubric captures an implementation-agnostic operational requirement for an agent
@@ -64,23 +65,23 @@ func ValidateBehavioralRubric(r BehavioralRubric) error {
 }
 
 type parsedSubOutcome struct {
-	Verdict   string  `json:"verdict"`
-	Accepted  bool    `json:"accepted"`
-	GainVsPar float64 `json:"gain_vs_parent_pct"`
-	GainVsBas float64 `json:"gain_vs_baseline_pct"`
+	Verdict    string  `json:"verdict"`
+	ErrorStage string  `json:"error_stage"`
+	Accepted   bool    `json:"accepted"`
+	GainVsPar  float64 `json:"gain_vs_parent_pct"`
+	GainVsBas  float64 `json:"gain_vs_baseline_pct"`
 }
 
 func parseSubOutcome(raw string) parsedSubOutcome {
 	var o parsedSubOutcome
 	_ = json.Unmarshal([]byte(raw), &o)
-	o.Verdict = strings.ToUpper(strings.TrimSpace(o.Verdict))
+	o.Verdict = verify.CanonicalVerdict(o.Verdict, o.ErrorStage)
 	return o
 }
 
 func isHardFailureVerdict(v string) bool {
-	switch v {
-	case "COMPILE_ERROR", "FAIL_COMPILE", "INCORRECT", "FAIL_CHECK", "FAIL_CORNER_CHECK",
-		"INCORRECT_ORACLE", "REJECTED_T0", "REJECTED_BY_EDIT_RULES", "SANITIZER_ERROR",
+	switch verify.CanonicalVerdict(v, "") {
+	case "COMPILE_ERROR", "INCORRECT", "REJECTED_T0", "REJECTED_BY_EDIT_RULES", "SANITIZER_ERROR",
 		"RUNTIME_ERROR", "TIMEOUT", "EVALUATION_ERROR":
 		return true
 	}
@@ -98,14 +99,7 @@ func isLocalArithmeticFamily(fam string) bool {
 }
 
 func isSlowerThanParentVerdict(o parsedSubOutcome) bool {
-	if o.Accepted {
-		return false
-	}
-	switch o.Verdict {
-	case "PASS_SLOWER_THAN_PARENT", "PASS_SLOWER", "PASS_SLOWER_ON_TAIL", "REGRESSION_VS_PARENT", "REGRESSION", "NO_GAIN":
-		return true
-	}
-	return false
+	return !o.Accepted && verify.IsSlowerVerdict(o.Verdict)
 }
 
 // TrailingSlowerStreak returns the IDs of consecutive trailing valid submissions that were

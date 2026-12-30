@@ -343,6 +343,9 @@ func buildT0Redlines(cfg OptimizeConfig) []string {
 			)
 		}
 	}
+	if problem := cfg.operatorContractProblem(); problem != nil {
+		lines = append(lines, fmt.Sprintf("[T1-micro] The operator contract is invalid and is NOT enforced: %v. Fix the file (schema karsi-op-contract/v1 with task and micro_cases) and start a new campaign to get its checks.", problem))
+	}
 	if oc := cfg.resolveOperatorContract(); oc != nil {
 		lines = append(lines, fmt.Sprintf("[T1-micro/%s] Formal operator contract active (%d precondition(s), %d micro-counterexample probe(s)) — candidates violating invariants short-circuit before full T1/T2.", oc.Task, len(oc.Preconditions), len(oc.MicroCases)))
 	}
@@ -473,6 +476,9 @@ func (s *CampaignService) Start(ctx context.Context, a tools.CampaignStartArgs) 
 	if err := inspectOnce(ctx, db, a.Campaign, cfg, l.Dir); err != nil {
 		return nil, err
 	}
+	if problem := spec.Optimize.operatorContractProblem(); problem != nil {
+		recordEngineRSIFailure(ctx, db, a.Campaign, "contract:invalid", problem)
+	}
 	if shouldEnsureCampaignContract(s.Root, spec.Optimize) {
 		if _, _, cerr := s.EnsureCampaignContract(ctx, a.Campaign, "", ""); cerr != nil {
 			recordEngineRSIFailure(ctx, db, a.Campaign, "contract:start_ensure_failed", cerr)
@@ -581,6 +587,7 @@ func (s *CampaignService) ActiveScope(ctx context.Context, campaignID string) (t
 		MemoryRoot:              cfg.MemoryRoot,
 		KBDir:                   o.spec.KBDir,
 		HardwareDir:             cfg.HardwareDir,
+		IRFilePath:              strings.TrimSpace(cfg.IRFilePath),
 		TaskName:                nonEmpty(cfg.taskName, memory.CanonicalTaskName(nonEmpty(cfg.originControlPath, cfg.ControlPath))),
 	}, nil
 }
@@ -622,7 +629,7 @@ func (s *CampaignService) ActiveKBScope(ctx context.Context, campaignID string) 
 		if v == "GAIN" || v == "PASS_FASTER" || v == "CONFIRMED" {
 			opts.Stage = "refine"
 		}
-		if failedCheck(sub) || strings.Contains(sub.ResultJSON, `"stage":"oracle"`) || strings.Contains(sub.ResultJSON, "FAIL_CHECK") {
+		if failedCheck(sub) || strings.Contains(sub.ResultJSON, `"stage":"oracle"`) {
 			hasPrecFail = true
 		}
 		if b, _, _ := ClassifySubmissionBottleneck(sub.ResultJSON); b != "" {

@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
 const RLVRTrajectorySchema = "karsi-rlvr-trajectory/v1"
@@ -78,7 +79,7 @@ type RLVRExportSummary struct {
 
 // IsAntiHackVerdict reports whether a verdict marks a wrong, uncompilable or implausible candidate.
 func IsAntiHackVerdict(v string) bool {
-	switch strings.ToUpper(strings.TrimSpace(v)) {
+	switch verify.CanonicalVerdict(v, "") {
 	case "INCORRECT", "CHECK_MEASUREMENT", "REJECTED_T0", "COMPILE_ERROR", "SANITIZER_ERROR", "SUSPICIOUS_TOO_FAST":
 		return true
 	default:
@@ -113,7 +114,7 @@ func MeanReductionFromPaired(raw []byte) *float64 {
 }
 
 func rewardFor(verdict string, meanRed *float64) float64 {
-	switch strings.ToUpper(strings.TrimSpace(verdict)) {
+	switch verify.CanonicalVerdict(verdict, "") {
 	case "GAIN":
 		if meanRed != nil && *meanRed > 0 {
 			return 1.0 + (*meanRed / 100.0)
@@ -148,7 +149,7 @@ func milestoneReward(verdict string, meanRed *float64, marginPct, discount float
 	if discount <= 0 || discount > 1.0 {
 		discount = 1.0
 	}
-	switch strings.ToUpper(strings.TrimSpace(verdict)) {
+	switch verify.CanonicalVerdict(verdict, "") {
 	case "REJECTED_T0", "CHECK_MEASUREMENT", "SUSPICIOUS_TOO_FAST", "SANITIZER_ERROR":
 		return "rejected_anti_hack", -1.0
 	case "COMPILE_ERROR":

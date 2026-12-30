@@ -293,8 +293,8 @@ func materializeProposal(parentSource, brokenSource string, prop ProposalRespons
 }
 
 func isStageableVerdict(verdict string) bool {
-	switch strings.ToUpper(strings.TrimSpace(verdict)) {
-	case "INCORRECT", "INCORRECT_ORACLE", "CHECK_MEASUREMENT", "COMPILE_ERROR", "REJECTED_T0", "UNCHANGED_BINARY", "SANITIZER_ERROR", "SUSPICIOUS_TOO_FAST":
+	switch verify.CanonicalVerdict(verdict, "") {
+	case "INCORRECT", "CHECK_MEASUREMENT", "COMPILE_ERROR", "REJECTED_T0", "UNCHANGED_BINARY", "SANITIZER_ERROR", "SUSPICIOUS_TOO_FAST":
 		return false
 	default:
 		return true

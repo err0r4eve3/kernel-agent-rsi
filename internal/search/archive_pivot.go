@@ -255,9 +255,6 @@ func buildOnlineResidualDiagnosis(subs []store.Submission, hasChampion bool, tra
 			continue
 		}
 		verdict, errStage, diag := parseSubmissionDiag(s)
-		if verdict == "" && (s.ZeroGPUT0 || errStage == "lint") {
-			verdict = "REJECTED_T0"
-		}
 		if s.State == store.SubmissionInfra || s.State == store.SubmissionVoid {
 			verdict = "INFRA_ERROR"
 		}

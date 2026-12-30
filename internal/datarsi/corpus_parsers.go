@@ -311,7 +311,7 @@ func classifyOriginRegime(runID, operatorID, originPath string, subCount int) st
 
 func classifyStepFailure(verdict, stage, resReason, subReason string) string {
 	v := strings.ToUpper(strings.TrimSpace(verdict))
-	combined := strings.ToLower(v + " " + stage + " " + resReason + " " + subReason)
+	combined := strings.ToLower(v + " " + verify.CanonicalVerdict(v, stage) + " " + stage + " " + resReason + " " + subReason)
 	switch {
 	case v == "GAIN" || v == "PASS_FASTER" || v == "CONFIRMED":
 		return ""

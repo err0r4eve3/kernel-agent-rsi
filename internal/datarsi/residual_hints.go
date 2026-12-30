@@ -109,7 +109,7 @@ func SynthesizeResidualDiagnosis(items []Trajectory, verifier *verify.Client) (T
 
 func mapFailureToDiagnosis(failClass, verdict, bottleneck string) (ft, hyp, nextDir, check string) {
 	fc := strings.ToLower(strings.TrimSpace(failClass))
-	vd := strings.ToUpper(strings.TrimSpace(verdict))
+	vd := verify.CanonicalVerdict(verdict, "")
 	bn := firstNonEmpty(strings.TrimSpace(bottleneck), "general")
 
 	switch {

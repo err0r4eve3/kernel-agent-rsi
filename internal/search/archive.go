@@ -12,6 +12,7 @@ import (
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/funnel"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
 // Strategy selects the candidate parent-selection topology.
@@ -200,7 +201,7 @@ func (a *Archive) updateSpecialists(node *Candidate) {
 		return
 	}
 	for _, v := range node.CaseVerdicts {
-		if v == "INCORRECT" {
+		if verify.CanonicalVerdict(v, "") == "INCORRECT" {
 			return
 		}
 	}
@@ -209,7 +210,7 @@ func (a *Archive) updateSpecialists(node *Candidate) {
 			continue
 		}
 		if v, hasV := node.CaseVerdicts[cid]; hasV {
-			if v == "INCORRECT" || v == "CHECK_MEASUREMENT" {
+			if verify.CanonicalVerdict(v, "") == "INCORRECT" || v == "CHECK_MEASUREMENT" {
 				continue
 			}
 			// Do not replace a specialist with an unverified regression; allow root/CONTROL_ONLY or GAIN.
@@ -324,7 +325,7 @@ func (a *Archive) RebuildPerCaseBest() {
 			if lat <= 0 {
 				continue
 			}
-			if v, hasV := node.CaseVerdicts[cid]; hasV && (v == "INCORRECT" || v == "CHECK_MEASUREMENT" || v == "NOISY") {
+			if v, hasV := node.CaseVerdicts[cid]; hasV && (verify.CanonicalVerdict(v, "") == "INCORRECT" || v == "CHECK_MEASUREMENT" || v == "NOISY") {
 				continue
 			}
 			prev, ok := a.PerCaseBest[cid]
@@ -397,7 +398,7 @@ func (a *Archive) BestFallbackForConfirm() *Candidate {
 		}
 		hasGain, hasBad := false, false
 		for _, cv := range c.CaseVerdicts {
-			switch cv {
+			switch verify.CanonicalVerdict(cv, "") {
 			case "GAIN":
 				hasGain = true
 			case "INCORRECT", "CHECK_MEASUREMENT", "REGRESSION":

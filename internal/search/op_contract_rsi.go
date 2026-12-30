@@ -135,15 +135,26 @@ func recordRejectedContract(campDir string, c *harness.OperatorContract) error {
 	return proc.WriteFileAtomic(filepath.Join(campDir, rejectedContractsFilename), append(b, '\n'), 0o644)
 }
 
+// contractTask names the operator whose contract the campaign looks for.
+func (c OptimizeConfig) contractTask() string {
+	if task := strings.TrimSpace(c.taskName); task != "" {
+		return task
+	}
+	if task := memory.CanonicalTaskName(c.originControlPath); strings.TrimSpace(c.originControlPath) != "" && task != "" {
+		return task
+	}
+	return memory.CanonicalTaskName(c.ControlPath)
+}
+
+// operatorContractProblem returns why the contract file that belongs to this campaign cannot be used, or nil
+// when it is usable or there is none.
+func (c OptimizeConfig) operatorContractProblem() error {
+	_, _, err := harness.DiscoverOperatorContract(c.runtimeRootDir(), nonEmpty(c.originControlPath, c.ControlPath), c.contractTask())
+	return err // it names the file
+}
+
 func (c OptimizeConfig) resolveOperatorContract() *harness.OperatorContract {
-	task := strings.TrimSpace(c.taskName)
-	if task == "" && strings.TrimSpace(c.originControlPath) != "" {
-		task = memory.CanonicalTaskName(c.originControlPath)
-	}
-	if task == "" {
-		task = memory.CanonicalTaskName(c.ControlPath)
-	}
-	root := c.runtimeRootDir()
+	task, root := c.contractTask(), c.runtimeRootDir()
 	rejected := loadRejectedContracts(c.campaignDirPath())
 	accept := func(oc *harness.OperatorContract) *harness.OperatorContract {
 		if oc == nil {

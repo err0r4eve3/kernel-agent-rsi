@@ -81,14 +81,29 @@ func clipText(s string, maxBytes int) string {
 	return s[:maxBytes]
 }
 
+// learningVerdict names an outcome for reward, failure class, and lineage. A timed quick result gets the name of
+// the score result that it predicts; the caller must mask such a GAIN, because no full score confirmed it.
+func learningVerdict(verdict, errorStage string) string {
+	switch v := verify.CanonicalVerdict(verdict, errorStage); v {
+	case "PASS_FASTER":
+		return "GAIN"
+	case "PASS_SLOWER":
+		return "REGRESSION"
+	case "PASS_SLOWER_ON_TAIL", "PASS_SLOWER_THAN_PARENT":
+		return "REGRESSION_VS_PARENT"
+	default:
+		return v
+	}
+}
+
 // ClassifyFailure deterministically buckets failure trajectories for CAKE rule mining and KOPE edges.
 func ClassifyFailure(verdict, trace, summary, diff string) (failClass, signature string) {
-	v := strings.ToUpper(strings.TrimSpace(verdict))
+	v := learningVerdict(verdict, "")
 	if v == "GAIN" || v == "CONTROL_ONLY" || v == "INCONCLUSIVE" || v == "NOISY" || v == "" {
 		return "", ""
 	}
 	hay := strings.ToLower(trace + "\n" + summary + "\n" + diff)
-	if v == "REGRESSION" || v == "REGRESSION_VS_PARENT" || v == "PASS_SLOWER_THAN_PARENT" || v == "PASS_SLOWER_ON_TAIL" || v == "REJECTED_T1" {
+	if v == "REGRESSION" || v == "REGRESSION_VS_PARENT" || v == "REJECTED_T1" {
 		return "regression", "candidate slower than baseline or parent"
 	}
 	switch {
@@ -130,7 +145,7 @@ func ComputeTemplateHash(family, diffHunk, summary string) string {
 }
 
 func difficultyBucket(verdict string, solScore, speedupPct float64) string {
-	v := strings.ToUpper(strings.TrimSpace(verdict))
+	v := learningVerdict(verdict, "")
 	if memory.IsAntiHackVerdict(v) && v != "COMPILE_ERROR" {
 		return "impossible"
 	}
@@ -151,8 +166,7 @@ func difficultyBucket(verdict string, solScore, speedupPct float64) string {
 
 // immediateReward maps a single turn's verdict and SOL delta to a scalar reward for return discounting.
 func immediateReward(verdict string, solDelta, speedupPct float64) float64 {
-	v := strings.ToUpper(strings.TrimSpace(verdict))
-	switch v {
+	switch learningVerdict(verdict, "") {
 	case "GAIN":
 		r := 0.5 + math.Max(0, solDelta)*2.0
 		if solDelta == 0 && speedupPct > 0 {

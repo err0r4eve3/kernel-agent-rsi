@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/profiler"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
@@ -64,8 +65,8 @@ func TestToolchainPropagationMACAIRAndSweepHintsAndRecentWarnings(t *testing.T) 
 	if err := os.WriteFile(asmPath, []byte("// xcore1020 dlink-asm\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if got := findFirstIRFile(cacheDir); got != asmPath {
-		t.Fatalf("findFirstIRFile missed .maca_asm: got %q want %q", got, asmPath)
+	if got := profiler.BestIRFile(cacheDir); got != asmPath {
+		t.Fatalf("BestIRFile missed .maca_asm: got %q want %q", got, asmPath)
 	}
 
 	sub := store.Submission{
@@ -104,7 +105,7 @@ func TestToolchainPropagationMACAIRAndSweepHintsAndRecentWarnings(t *testing.T) 
 	if err := os.WriteFile(nestedASM, []byte("v_fma_f32 v0, v1, v2, v3\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if got := findFirstIRFile(tritonCache); got != nestedASM {
-		t.Fatalf("findFirstIRFile did not prefer nested .amdgcn over .ttgir: got %q want %q", got, nestedASM)
+	if got := profiler.BestIRFile(tritonCache); got != nestedASM {
+		t.Fatalf("BestIRFile did not prefer nested .amdgcn over .ttgir: got %q want %q", got, nestedASM)
 	}
 }

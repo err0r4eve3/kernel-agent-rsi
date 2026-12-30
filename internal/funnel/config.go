@@ -2,6 +2,7 @@ package funnel
 
 import (
 	"context"
+	"fmt"
 	"os"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
@@ -15,13 +16,13 @@ type CasePhysicsSpec = verify.CasePhysicsSpec
 
 // NewScreenConfig is the canonical constructor for ScreenConfig across all production entries.
 func NewScreenConfig(ctx context.Context, controlPath, candidatePath string, cases []int) ScreenConfig {
-	return ScreenConfig{
-		Ctx:              ctx,
-		ControlPath:      controlPath,
-		CandidatePath:    candidatePath,
-		Cases:            cases,
-		OperatorContract: harness.DiscoverOperatorContractOrNil("", controlPath, ""),
+	cfg := ScreenConfig{Ctx: ctx, ControlPath: controlPath, CandidatePath: candidatePath, Cases: cases}
+	contract, _, err := harness.DiscoverOperatorContract("", controlPath, "")
+	if err != nil {
+		cfg.ContractProblem = fmt.Sprintf("the operator contract was not enforced: %v", err)
 	}
+	cfg.OperatorContract = contract
+	return cfg
 }
 
 type ScreenConfig struct {
@@ -99,6 +100,7 @@ type ScreenConfig struct {
 	EvolvedRules []harness.VerifierRule
 	// OperatorContract carries formal preconditions and micro-counterexample probes enforced at T1-micro.
 	OperatorContract *harness.OperatorContract
+	ContractProblem  string // why a contract file that exists is not in OperatorContract
 	// PromotionRule is RuleStrict (default) or RuleGuardrail. GuardrailPct is the slowdown that a case
 	// must exclude; GuardrailMaxPairs caps the pairs per case after top-ups.
 	PromotionRule     string

@@ -132,8 +132,9 @@ type CampaignNextView struct {
 	Workloads          []string                  `json:"workloads"`
 	WorkloadsPath      string                    `json:"workloads_path,omitempty"`
 	BaselineProfile    string                    `json:"baseline_profile,omitempty"`
-	BaselineIRPath     string                    `json:"baseline_ir_path,omitempty"`
-	BestProfile        string                    `json:"best_profile,omitempty"` // only when best_so_far is not the parent
+	BaselineIRPath     string                    `json:"baseline_ir_path,omitempty"` // lowered code of the baseline
+	ParentIRPath       string                    `json:"parent_ir_path,omitempty"`   // lowered code of the parent, when that is not the baseline
+	BestProfile        string                    `json:"best_profile,omitempty"`     // only when best_so_far is not the parent
 	PriorExperience    string                    `json:"prior_experience,omitempty"`
 	Headroom           []string                  `json:"headroom,omitempty"`
 	FailedDirections   []FailedDirection         `json:"failed_directions,omitempty"`
@@ -229,11 +230,9 @@ func (s *CampaignService) Next(ctx context.Context, a tools.CampaignNextArgs) (a
 	out.HardwareFacts = buildHardwareFacts(archSpec)
 	parent := r.arch.byID[snap.parentID]
 	out.Parent = CampaignParent{ID: parent.ID, SourcePath: parent.SourcePath, GainPct: round3(parent.SpeedupPct)}
-	if irPath := nonEmpty(
-		findCachedIRForSHA(o.Dir, hashContent(snap.parentSource)),
-		nonEmpty(findCachedIRForSHA(o.Dir, o.contract.BaselineSHA256), strings.TrimSpace(r.cfg.IRFilePath)),
-	); irPath != "" {
-		out.BaselineIRPath = irPath
+	out.BaselineIRPath = nonEmpty(findCachedIRForSHA(o.Dir, o.contract.BaselineSHA256), strings.TrimSpace(r.cfg.IRFilePath))
+	if parentSHA := hashContent(snap.parentSource); parentSHA != o.contract.BaselineSHA256 {
+		out.ParentIRPath = findCachedIRForSHA(o.Dir, parentSHA)
 	}
 	if best := r.arch.Best(); best != nil && best.ID != "root" {
 		out.Champion = &RetestedCandidate{ID: best.ID, GainPct: round3(best.SpeedupPct), Confirmed: best.Confirmed != nil && *best.Confirmed}

@@ -115,7 +115,7 @@ func (l lineage) setReturns(trajs []Trajectory, gamma float64) (recovered int) {
 	failed := make([]bool, len(trajs)) // the step or one of its ancestors did not compile
 	for _, i := range l.order {
 		before := l.parent[i] >= 0 && failed[l.parent[i]]
-		v := strings.ToUpper(strings.TrimSpace(trajs[i].Verdict))
+		v := learningVerdict(trajs[i].Verdict, "")
 		failed[i] = before || v == "COMPILE_ERROR" || v == "REJECTED_T0" || v == "SANITIZER_ERROR"
 		trajs[i].CompileRecovered = before && v == "GAIN"
 		if trajs[i].CompileRecovered {

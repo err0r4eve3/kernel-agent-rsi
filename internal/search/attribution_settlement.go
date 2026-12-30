@@ -17,6 +17,7 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/rsi"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
 // hitSuffix replaces the colon of a reference that the agent was shown but did not open: "note_hit:x". Such a
@@ -49,9 +50,6 @@ func (s *CampaignService) settleSubmissionAttribution(ctx context.Context, o *op
 		return
 	}
 	verdict, stage, _ := parseSubmissionDiag(sub)
-	if verdict == "" && (stage == "lint" || stage == "lock" || sub.ZeroGPUT0) {
-		verdict = "REJECTED_T0"
-	}
 	switch verdict {
 	case "", "NOISY", "INCONCLUSIVE", "CHECK_MEASUREMENT", "CONTROL_ONLY", "EVALUATION_ERROR":
 		return
@@ -99,7 +97,8 @@ func decideSettlement(st *sessionAttributionState, campaignID string, sub store.
 	// What the quick win of the same source adopted counts as cited here.
 	adopted := adoptedRefs(appendRefs(slices.Clone(sub.EvidenceRefs), st.QuickTentativeRefs[sub.SourceSHA256]...), sub.InjectedContext)
 	gained := verdict == "GAIN" || verdict == "PASS_FASTER"
-	compiledOK := stage != "T0" && stage != "compile" && verdict != "COMPILE_ERROR" && verdict != "FAIL_COMPILE" && verdict != "REJECTED_T0" && verdict != "REJECTED_BY_EDIT_RULES"
+	failure := verify.CanonicalVerdict(verdict, stage)
+	compiledOK := stage != "T0" && stage != "compile" && failure != "COMPILE_ERROR" && failure != "REJECTED_T0" && failure != "REJECTED_BY_EDIT_RULES"
 	d := store.AttributionSettlement{SubmissionID: sub.ID, CampaignID: campaignID, ContextRefs: seen, CompiledOK: compiledOK, Gained: gained}
 	eff := settlementEffects{SourceSHA: sub.SourceSHA256, ContextRefs: seen, Gained: gained}
 	if sub.SourceSHA256 != "" && st.CreditedSHAs[sub.SourceSHA256] {
@@ -123,7 +122,7 @@ func decideSettlement(st *sessionAttributionState, campaignID string, sub store.
 			}
 		}
 	}
-	harmful := !gained && (!compiledOK || strings.HasPrefix(verdict, "INCORRECT") || verdict == "FAIL_CHECK" || extractGainPct(sub.ResultJSON) <= -8.0)
+	harmful := !gained && (!compiledOK || failure == "INCORRECT" || extractGainPct(sub.ResultJSON) <= -8.0)
 	if !gained && !harmful {
 		return d, eff, true
 	}

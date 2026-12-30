@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/harness"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/profiler"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
@@ -173,12 +174,13 @@ func (s *Server) toolDiagIR(argsRaw json.RawMessage) map[string]any {
 	if err := json.Unmarshal(argsRaw, &args); err != nil {
 		return wrapToolResult(map[string]any{"error": err.Error()}, true)
 	}
-	if _, err := s.scope(args.Campaign); err != nil {
+	sc, err := s.scope(args.Campaign)
+	if err != nil {
 		return wrapToolResult(map[string]any{"error": err.Error()}, true)
 	}
 	candIR := args.IRText
 	if candIR == "" && args.Path != "" {
-		text, err := s.readConfinedIRFile(args.Path)
+		text, err := s.readConfinedIRFile(args.Path, sc.IRFilePath)
 		if err != nil {
 			return wrapToolResult(map[string]any{"error": err.Error()}, true)
 		}
@@ -189,7 +191,7 @@ func (s *Server) toolDiagIR(argsRaw json.RawMessage) map[string]any {
 	}
 	ctrlIR := args.ControlIR
 	if ctrlIR == "" && args.ControlPath != "" {
-		text, err := s.readConfinedIRFile(args.ControlPath)
+		text, err := s.readConfinedIRFile(args.ControlPath, sc.IRFilePath)
 		if err != nil {
 			return wrapToolResult(map[string]any{"error": err.Error()}, true)
 		}
@@ -209,94 +211,61 @@ func (s *Server) toolDiagIR(argsRaw json.RawMessage) map[string]any {
 	return wrapToolResult(rep, false)
 }
 
-func (s *Server) readConfinedIRFile(rawPath string) (string, error) {
+// readConfinedIRFile reads a lowered-code file, or the best one of a directory. A missing file is looked up by
+// name below its directory, because a compiler may put it in a subdirectory. Besides the allowed roots, the IR
+// file that the campaign was configured with is readable: campaign_next hands out its path.
+func (s *Server) readConfinedIRFile(rawPath, campaignIR string) (string, error) {
+	if campaignIR != "" && filepath.Clean(rawPath) == filepath.Clean(campaignIR) {
+		b, err := os.ReadFile(campaignIR)
+		return string(b), err
+	}
 	resolved, err := s.resolvePath(rawPath)
 	if err != nil {
 		return "", err
 	}
+	picked := resolved
 	info, statErr := os.Stat(resolved)
-	if statErr == nil && !info.IsDir() {
-		b, rerr := os.ReadFile(resolved)
-		if rerr != nil {
-			return "", rerr
+	switch {
+	case statErr == nil && info.IsDir():
+		if picked = profiler.BestIRFile(resolved); picked == "" {
+			return "", fmt.Errorf("no IR artifact found under directory %s", resolved)
 		}
-		return string(b), nil
+	case errors.Is(statErr, os.ErrNotExist):
+		dir := filepath.Dir(resolved)
+		if _, perr := s.resolvePath(dir); perr != nil {
+			return "", statErr
+		}
+		if picked = findFileNamed(dir, filepath.Base(resolved)); picked == "" {
+			if other := profiler.BestIRFile(dir); other != "" {
+				return "", fmt.Errorf("%w (available IR under %s: %s)", statErr, dir, other)
+			}
+			return "", statErr
+		}
+	case statErr != nil:
+		return "", statErr
 	}
-	wantBase := ""
-	searchRoot := resolved
-	if statErr != nil {
-		if !errors.Is(statErr, os.ErrNotExist) {
-			return "", statErr
-		}
-		wantBase = filepath.Base(resolved)
-		searchRoot = filepath.Dir(resolved)
-		if _, perr := s.resolvePath(searchRoot); perr != nil {
-			return "", statErr
-		}
-		if pinfo, perr := os.Stat(searchRoot); perr != nil || !pinfo.IsDir() {
-			return "", statErr
-		}
+	safe, err := s.resolveReadPath(picked)
+	if err != nil {
+		return "", err
 	}
-	var exactMatch, firstIR string
-	var candidates []string
-	visited := 0
-	_ = filepath.WalkDir(searchRoot, func(p string, d fs.DirEntry, werr error) error {
-		if werr != nil {
+	b, err := os.ReadFile(safe)
+	return string(b), err
+}
+
+func findFileNamed(dir, name string) string {
+	found, visited := "", 0
+	_ = filepath.WalkDir(dir, func(p string, d fs.DirEntry, werr error) error {
+		if werr != nil || d.Type()&os.ModeSymlink != 0 {
 			return nil
 		}
-		if d.Type()&os.ModeSymlink != 0 {
-			return nil
-		}
-		visited++
-		if visited > 256 {
+		if visited++; visited > 256 {
 			return filepath.SkipAll
 		}
-		if d.IsDir() {
-			return nil
-		}
-		if wantBase != "" && d.Name() == wantBase {
-			exactMatch = p
+		if !d.IsDir() && d.Name() == name {
+			found = p
 			return filepath.SkipAll
-		}
-		if isIRArtifactExt(filepath.Ext(d.Name())) {
-			if firstIR == "" {
-				firstIR = p
-			}
-			if len(candidates) < 3 {
-				candidates = append(candidates, p)
-			}
 		}
 		return nil
 	})
-	picked := exactMatch
-	if picked == "" && wantBase == "" {
-		picked = firstIR
-	}
-	if picked != "" {
-		safePicked, perr := s.resolveReadPath(picked)
-		if perr != nil {
-			return "", perr
-		}
-		b, rerr := os.ReadFile(safePicked)
-		if rerr != nil {
-			return "", rerr
-		}
-		return string(b), nil
-	}
-	if len(candidates) > 0 {
-		return "", fmt.Errorf("%w (available IR under %s: %s)", statErr, searchRoot, strings.Join(candidates, ", "))
-	}
-	if statErr != nil {
-		return "", statErr
-	}
-	return "", fmt.Errorf("no IR artifact found under directory %s", resolved)
-}
-
-func isIRArtifactExt(ext string) bool {
-	switch strings.ToLower(ext) {
-	case ".maca_asm", ".dlink-asm", ".amdgcn", ".ptx", ".sass", ".ttgir", ".llir", ".ll", ".s", ".ir":
-		return true
-	default:
-		return false
-	}
+	return found
 }

@@ -335,7 +335,7 @@ func buildConditionalSearchRules(k dreamGroupKey, eps []memory.Episode, inherite
 			anchorID = id
 		}
 		lesson := ep.Lesson(maxLessonRunes)
-		switch ep.Verdict {
+		switch verify.CanonicalVerdict(ep.Verdict, "") {
 		case "GAIN":
 			// A gain without a hypothesis proposes nothing; it stays a bullet under Verified Gains.
 			if !hasProposal && ep.NamesTechnique() && isConfirmedGainEpisode(ep) {
@@ -712,7 +712,7 @@ func synthesizeDeterministic(episodes []memory.Episode, liveNotes map[string]str
 			}
 			lesson := ep.Lesson(maxLessonRunes)
 			line := fmt.Sprintf("- %s[%s] `%s`: %s%s", prefix, oneLineField(ep.ID), v, lesson, handles)
-			switch v {
+			switch verify.CanonicalVerdict(v, "") {
 			case "GAIN":
 				if isConfirmedGainEpisode(ep) {
 					gainLines = append(gainLines, line)

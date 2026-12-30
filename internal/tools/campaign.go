@@ -258,6 +258,7 @@ type CampaignScope struct {
 	KBDir                   string
 	HardwareDir             string
 	TaskName                string
+	IRFilePath              string // lowered code of the baseline, from the campaign settings
 }
 
 // ErrNoCampaign means that the caller named no campaign and none is active, so there are no settings to use.

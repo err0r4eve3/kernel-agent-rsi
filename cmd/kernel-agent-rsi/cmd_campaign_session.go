@@ -25,6 +25,7 @@ import (
 type sessionRecord struct {
 	Session     int             `json:"session"`
 	Agent       string          `json:"agent"`
+	ToolPolicy  string          `json:"tool_policy,omitempty"` // separates the arms of an A/B study
 	Status      string          `json:"status,omitempty"`
 	StartedAt   string          `json:"started_at"`
 	Seconds     float64         `json:"seconds"`

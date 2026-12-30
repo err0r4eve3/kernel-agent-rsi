@@ -23,6 +23,8 @@ var notInReuseKey = map[string]string{
 	"Monitor":        "T2 reads it: it is in envFP when EnvFingerprint is empty",
 	"DeviceIndex":    "T2 reads it: it is in envFP when EnvFingerprint is empty",
 
+	"ContractProblem": "T1 only copies it into the report",
+
 	// T0 and T1 use the field, and each candidate runs them before the lookup.
 	"OracleVersion": "label", "OracleConfig": "T1 checks correctness before the lookup",
 	"Policy": "T0 runs before the lookup", "SkipT0": "T0 runs before the lookup", "EvolvedRules": "T0 runs before the lookup",

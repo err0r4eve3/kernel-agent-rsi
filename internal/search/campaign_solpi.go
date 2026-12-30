@@ -18,6 +18,7 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/tools"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
 func sameCleanPath(a, b string) bool {
@@ -406,9 +407,6 @@ func recordAndCollectTeamDelta(campaignDir, workerID, candPath string, sub store
 
 	if sub.Terminal() && sub.State == store.SubmissionDone {
 		verdict, _, diag := parseSubmissionDiag(sub)
-		if verdict == "" && sub.ZeroGPUT0 {
-			verdict = "REJECTED_T0"
-		}
 		if sub.Purpose == campaign.PurposeScore && verdict == "GAIN" && out.NextState != nil && out.NextState.BestID != "" {
 			if out.NextState.BestID != st.BestID || out.NextState.BestGainPct > st.BestGain+0.05 {
 				st.BestID = out.NextState.BestID
@@ -491,8 +489,8 @@ func recordAndCollectTeamDelta(campaignDir, workerID, candPath string, sub store
 }
 
 func isKernelRepairFailure(verdict, stage, diag string) bool {
-	switch verdict {
-	case "REJECTED_T0", "COMPILE_ERROR", "FAIL_COMPILE", "INCORRECT", "FAIL_CHECK", "REJECTED_BY_EDIT_RULES":
+	switch verify.CanonicalVerdict(verdict, stage) {
+	case "REJECTED_T0", "COMPILE_ERROR", "INCORRECT", "REJECTED_BY_EDIT_RULES":
 		return true
 	case "EVALUATION_ERROR":
 		sl := strings.ToLower(stage + " " + diag)
@@ -509,9 +507,6 @@ func countTrailingRepairFails(subs []store.Submission) int {
 			continue
 		}
 		verdict, stage, diag := parseSubmissionDiag(s)
-		if verdict == "" && (stage == "lint" || stage == "lock" || s.ZeroGPUT0) {
-			verdict = "REJECTED_T0"
-		}
 		if isKernelRepairFailure(verdict, stage, diag) {
 			n++
 		} else {
@@ -524,10 +519,7 @@ func countTrailingRepairFails(subs []store.Submission) int {
 func computeCampaignRouteState(campaignID string, allSubs []store.Submission, current store.Submission, pol harness.HintPolicy) gateway.RouteState {
 	trailingBarren := computeTrailingBarren(allSubs)
 	repairFails := countTrailingRepairFails(allSubs)
-	verdict, stage, _ := parseSubmissionDiag(current)
-	if verdict == "" && (stage == "lint" || stage == "lock" || current.ZeroGPUT0) {
-		verdict = "REJECTED_T0"
-	}
+	verdict, _, _ := parseSubmissionDiag(current)
 
 	maxRepairs := pol.MaxFailedRepairs
 	if maxRepairs <= 0 {
@@ -550,7 +542,7 @@ func computeCampaignRouteState(campaignID string, allSubs []store.Submission, cu
 	case trailingBarren >= pivotTurns:
 		phase = "plateau_escape"
 		tier = "strong"
-	case verdict == "PASS_FASTER" || verdict == "PASS_SLOWER_THAN_PARENT" || verdict == "PASS_SLOWER_ON_TAIL":
+	case verdict == "PASS_FASTER" || verdict == "PASS_SLOWER" || verdict == "PASS_SLOWER_THAN_PARENT" || verdict == "PASS_SLOWER_ON_TAIL":
 		phase = "routine_repair"
 		tier = "fast"
 	}

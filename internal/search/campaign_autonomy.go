@@ -216,7 +216,11 @@ func (s *CampaignService) SettleAutonomousClose(ctx context.Context, campaignID 
 	closeDB()
 
 	if task != "" && !store.IsDisabledPath(s.Root) {
-		if loaded, cp, lerr := harness.DiscoverOperatorContract(s.Root, controlPath, task); lerr == nil && loaded != nil {
+		loaded, cp, lerr := harness.DiscoverOperatorContract(s.Root, controlPath, task)
+		if lerr != nil {
+			rec.Warnings = append(rec.Warnings, fmt.Sprintf("the operator contract was not enforced: %v", lerr))
+		}
+		if lerr == nil && loaded != nil {
 			rec.ContractPath = cp
 			rec.ContractVerified = loaded.ControlVerifiedSHA != "" && loaded.ControlVerifiedSHA == controlSHA
 			if bySHA, _, serr := harness.LoadOperatorContractBySHA(s.Root, loaded.SHA256); serr == nil && bySHA != nil {

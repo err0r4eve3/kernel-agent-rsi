@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 )
 
@@ -38,8 +39,7 @@ type processAttributionSummary struct {
 
 // normalizedStateQuality maps a trajectory step to q in [-1, 1] following ProcEvo App. A.7.
 func normalizedStateQuality(verdict string, solScore, speedupPct float64) float64 {
-	v := strings.ToUpper(strings.TrimSpace(verdict))
-	switch v {
+	switch learningVerdict(verdict, "") {
 	case "CONTROL_ONLY":
 		return 0.0
 	case "COMPILE_ERROR", "REJECTED_T0":
@@ -74,7 +74,7 @@ func hasObjectiveToolEvidence(trace string) bool {
 // checklistMaturities returns (t0_legality, t1_oracle_correctness, hw_mechanism_evidence) in {0, 0.5, 1.0}.
 // Weights match ProcEvo App. B.5: t0_legality=1, t1_oracle_correctness=3, hw_mechanism_evidence=2 (max potential=6).
 func checklistMaturities(t Trajectory, seenTemplate bool) (mT0, mT1, mHW float64, suppressed bool) {
-	v := strings.ToUpper(strings.TrimSpace(t.Verdict))
+	v := learningVerdict(t.Verdict, "")
 	switch v {
 	case "COMPILE_ERROR", "REJECTED_T0":
 		return 0.0, 0.0, 0.0, seenTemplate
@@ -364,13 +364,11 @@ func summarizeSubmissionProcessCredit(subs []store.Submission, parsed []rawTraje
 			continue
 		}
 		r := parsed[i]
-		v := strings.ToUpper(strings.TrimSpace(r.Verdict))
-		if v == "PASS_FASTER" {
-			v = "GAIN"
-		} else if v == "PASS_SLOWER_ON_TAIL" || v == "PASS_SLOWER_THAN_PARENT" {
-			v = "REGRESSION_VS_PARENT"
-		}
+		v := learningVerdict(r.Verdict, r.ErrorStage)
 		spd := r.GainVsBaselinePct
+		if spd == 0 { // quick reports a ratio instead
+			spd = memory.ReductionPctFromSpeedup(r.ObjectiveSpeedup)
+		}
 		solScore, solDelta := computeSOLFromSpeedup(spd, defaultSOLFloorFactor, v == "GAIN" || strings.HasPrefix(v, "PASS_"))
 		cid := resolveRootChain(s.ID)
 		mask := s.State == store.SubmissionInfra || s.State == store.SubmissionVoid

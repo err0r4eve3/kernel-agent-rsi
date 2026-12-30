@@ -376,10 +376,13 @@ func findParent(arch *Archive, baselinePath, id string) (string, string, error) 
 	var known []string
 	if arch != nil {
 		if c := arch.byID[id]; c != nil && c.StaleSource == "" {
+			if verify.IsBrokenSource(c.Verdict, "") {
+				return "", "", fmt.Errorf("parent %q does not compile or gives wrong results (%s), so nothing can be measured against it; use its own parent %q", id, c.Verdict, nonEmpty(c.ParentID, "root"))
+			}
 			return c.ID, c.SourcePath, nil
 		}
 		for _, c := range arch.All {
-			if c.ID != "root" && c.StaleSource == "" {
+			if c.ID != "root" && c.StaleSource == "" && !verify.IsBrokenSource(c.Verdict, "") {
 				known = append(known, c.ID)
 			}
 		}
@@ -387,7 +390,7 @@ func findParent(arch *Archive, baselinePath, id string) (string, string, error) 
 	if len(known) > 8 {
 		known = known[len(known)-8:]
 	}
-	return "", "", fmt.Errorf("parent %q is not a scored candidate; use \"root\" or one of %v", id, known)
+	return "", "", fmt.Errorf("parent %q is not a scored candidate; use one of %q", id, append([]string{"root"}, known...))
 }
 
 func outcomeJSON(state string, retryable bool, start time.Time, v any) (store.SubmissionOutcome, error) {

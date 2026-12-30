@@ -113,8 +113,11 @@ func ComputeCampaignEfficiency(campaignDir string, subs []store.Submission) *Cam
 }
 
 func isRejectedSubmissionVerdict(verdict, errStage string) bool {
+	if verify.IsBrokenSource(verdict, errStage) {
+		return true
+	}
 	switch verify.CanonicalVerdict(verdict, errStage) {
-	case "REJECTED_T0", "REJECTED_BY_EDIT_RULES", "COMPILE_ERROR", "SANITIZER_ERROR", "INCORRECT", "SUSPICIOUS_TOO_FAST", "CHECK_MEASUREMENT":
+	case "SUSPICIOUS_TOO_FAST", "CHECK_MEASUREMENT":
 		return true
 	}
 	switch strings.ToLower(strings.TrimSpace(errStage)) {

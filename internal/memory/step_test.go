@@ -68,3 +68,25 @@ func TestIsUndecidedVerdict(t *testing.T) {
 		}
 	}
 }
+
+func TestIsSourceSlip(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		verdict, diag string
+		want          bool
+	}{
+		{"COMPILE_ERROR", "k.c:3:5: error: use of undeclared identifier 'tmp'\n    tmp = 1;\n1 error generated.", true},
+		{"COMPILE_ERROR", "k.cu(4): error: identifier \"tmp\" is undefined", true},
+		{"COMPILE_ERROR", "k.c:1:1: error: expected ';' after expression", true},
+		{"REJECTED_T0", "  File \"k.py\", line 3\nSyntaxError: invalid syntax", true},
+		{"COMPILE_ERROR", "NameError: name 'blk' is not defined", true},
+		{"COMPILE_ERROR", "ld.lld: error: ran out of registers during register allocation", false},
+		{"COMPILE_ERROR", "k.c:3:5: error: use of undeclared identifier 'tmp'\nk.c:9:1: error: stack frame size exceeds limit", false},
+		{"COMPILE_ERROR", "", false},
+		{"INCORRECT", "error: expected 1.0, got 2.0", false},
+	} {
+		if got := IsSourceSlip(c.verdict, c.diag); got != c.want {
+			t.Errorf("IsSourceSlip(%s, %q)=%v, want %v", c.verdict, c.diag, got, c.want)
+		}
+	}
+}

@@ -255,6 +255,9 @@ func buildOnlineResidualDiagnosis(subs []store.Submission, hasChampion bool, tra
 			continue
 		}
 		verdict, errStage, diag := parseSubmissionDiag(s)
+		if len(trajs) == 0 && (verdict == "GAIN" || verdict == "PASS_FASTER") {
+			return nil // the latest draft is faster: it needs a score, not a diagnosis
+		}
 		if s.State == store.SubmissionInfra || s.State == store.SubmissionVoid {
 			verdict = "INFRA_ERROR"
 		}

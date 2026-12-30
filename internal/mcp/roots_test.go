@@ -160,6 +160,10 @@ func TestEveryPathArgumentIsConfinedToRoots(t *testing.T) {
 			checked++
 			for _, p := range bad {
 				args := map[string]any{}
+				required, _ := def["inputSchema"].(map[string]any)["required"].([]string)
+				for _, k := range required {
+					args[k] = "x"
+				}
 				if !strings.HasPrefix(name, "campaign_") {
 					for k, v := range map[string]any{
 						"cases":     []any{},

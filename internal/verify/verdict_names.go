@@ -34,6 +34,16 @@ func CanonicalVerdict(verdict, errorStage string) string {
 	return v
 }
 
+// IsBrokenSource reports whether the verdict says that the source itself is unusable: it was refused, does not
+// build, or computes wrong results. A faulty measurement or evaluation is no such verdict.
+func IsBrokenSource(verdict, errStage string) bool {
+	switch CanonicalVerdict(verdict, errStage) {
+	case "REJECTED_T0", "REJECTED_BY_EDIT_RULES", "COMPILE_ERROR", "SANITIZER_ERROR", "INCORRECT":
+		return true
+	}
+	return false
+}
+
 // IsSlowerVerdict reports that a correct kernel was measured and did not beat its parent or the baseline.
 func IsSlowerVerdict(verdict string) bool {
 	switch strings.ToUpper(strings.TrimSpace(verdict)) {

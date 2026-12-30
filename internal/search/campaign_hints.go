@@ -354,9 +354,9 @@ func buildSubmissionHintsWithContext(o *openCampaign, s store.Submission, budget
 	if !s.Terminal() {
 		return nil
 	}
-	verdict, stage, _ := parseSubmissionDiag(s)
+	verdict, stage, diag := parseSubmissionDiag(s)
 	failure := verify.CanonicalVerdict(verdict, stage)
-	srcPath := o.SourcePath(s.SourceSHA256, filepath.Ext(o.baseline))
+	file := o.fileArg()
 	parent := s.ParentID
 	if parent == "" {
 		parent = "root"
@@ -365,8 +365,8 @@ func buildSubmissionHintsWithContext(o *openCampaign, s store.Submission, budget
 	var hints []string
 	if s.Purpose == campaign.PurposeQuick && verdict == "PASS_FASTER" {
 		hints = append(hints, fmt.Sprintf(
-			"Quick submission %s beat both parent and baseline (%d submissions used), but quick runs cannot become champion. To record an official score, submit the unchanged file now: campaign_submit(path=%q, parent=%q, purpose=\"score\", family=%q)",
-			s.ID, budget.SubmissionsUsed, srcPath, parent, s.Family,
+			"Quick submission %s beat both parent and baseline (%d submissions used), but quick runs cannot become champion. To record an official score, submit the unchanged file now: campaign_submit(path=%s, parent=%q, purpose=\"score\", family=%q)",
+			s.ID, budget.SubmissionsUsed, file, parent, s.Family,
 		))
 	}
 	nSpills, nRegs, hasSpill := extractSubmissionSpillFacts(s)
@@ -375,6 +375,9 @@ func buildSubmissionHintsWithContext(o *openCampaign, s store.Submission, budget
 		hints = append(hints, formatSpillEliminationHint(s.ID, nSpills, nRegs, isTriton, campaignArchName(o.spec.Optimize)))
 	}
 	switch {
+	case memory.IsSourceSlip(failure, diag):
+		// The diagnostic names the line. History and the knowledge base have nothing to add to a typo.
+		return append(hints, fmt.Sprintf("Submission %s did not build for a typo; fix the line that the diagnostic names and keep the strategy.", s.ID))
 	case failure == "COMPILE_ERROR" || failure == "REJECTED_T0" || stage == "T0" || stage == "compile":
 		q := s.Family
 		if q == "" {
@@ -390,8 +393,8 @@ func buildSubmissionHintsWithContext(o *openCampaign, s store.Submission, budget
 			firstCase = o.spec.Optimize.Cases[0]
 		}
 		hints = append(hints, fmt.Sprintf(
-			"Submission %s failed correctness check (%s). To isolate the broken hunk fast without full paired cost, test on a single case in quick mode: campaign_submit(path=%q, parent=%q, purpose=\"quick\", cases=[%d])",
-			s.ID, nonEmpty(stage, "T1"), srcPath, parent, firstCase,
+			"Submission %s failed correctness check (%s). To isolate the broken hunk fast without full paired cost, test on a single case in quick mode: campaign_submit(path=%s, parent=%q, purpose=\"quick\", cases=[%d])",
+			s.ID, nonEmpty(stage, "T1"), file, parent, firstCase,
 		))
 	}
 	famLow := strings.ToLower(s.Family)
@@ -412,19 +415,23 @@ func buildSubmissionHintsWithContext(o *openCampaign, s store.Submission, budget
 			prof := submissionProfileWithDir(o.Dir, s)
 			if npKernel, npKind, ok := extractNonPatchableHotspot(prof); ok {
 				hints = append(hints, fmt.Sprintf(
-					"[Patchability] Submission %s hotspot %s is a precompiled non-patchable library kernel [%s] with Amdahl ceiling 1.0x. Fuse or replace the host dispatch site rather than tuning launch flags: campaign_submit(path=%q, parent=%q, purpose=\"quick\")",
-					s.ID, npKernel, npKind, srcPath, parent,
+					"[Patchability] Submission %s hotspot %s is a precompiled non-patchable library kernel [%s] with Amdahl ceiling 1.0x. Fuse or replace the host dispatch site rather than tuning launch flags: campaign_submit(path=%s, parent=%q, purpose=\"quick\")",
+					s.ID, npKernel, npKind, file, parent,
 				))
 			} else if prof == "" || (extractProfileTierBadge(prof) == "compiler_static" && hasVendorProfiler) {
 				hints = append(hints, fmt.Sprintf(
-					"Submission %s was slower (%s) without a timeline/PMU hotspot profile. To pinpoint which sub-kernel %% share or stall caused the slowdown on the bottleneck shape, submit with on-demand profiling: campaign_submit(path=%q, parent=%q, purpose=\"quick\", profile=true)",
-					s.ID, verdict, srcPath, parent,
+					"Submission %s was slower (%s) without a timeline/PMU hotspot profile. To pinpoint which sub-kernel %% share or stall caused the slowdown on the bottleneck shape, submit with on-demand profiling: campaign_submit(path=%s, parent=%q, purpose=\"quick\", profile=true)",
+					s.ID, verdict, file, parent,
 				))
 			}
 		}
 	}
-	if s.Purpose != campaign.PurposeAblate && trailingBarren >= 2 && isCompiledKernelExt(filepath.Ext(o.baseline)) && !hasStageTraceArtifact(o.Dir, s.SourceSHA256) && len(hints) < 3 {
-		hints = append(hints, "Stagnating without phase cycle telemetry: include examples/profilers/karsi_stage_trace.h (KARSI_PHASE_TRACE_* / KARSI_STAGE_TRACE_*) to emit phase_cycles.json/stage_trace.json, or run a zero-correctness ceiling ablation with purpose=\"ablate\".")
+	if s.Purpose != campaign.PurposeAblate && submissionPassedCorrectness(s) && verdict != "GAIN" && verdict != "PASS_FASTER" && trailingBarren >= 2 && isCompiledKernelExt(filepath.Ext(o.baseline)) && !hasStageTraceArtifact(o.Dir, s.SourceSHA256) && len(hints) < 3 {
+		hint := "Stagnating without phase cycle telemetry: run a zero-correctness ceiling ablation with purpose=\"ablate\""
+		if hdr := stageTraceHeader(); hdr != "" {
+			hint += ", or copy the macros of " + hdr + " (KARSI_PHASE_TRACE_* / KARSI_STAGE_TRACE_*) into the kernel to emit phase_cycles.json/stage_trace.json"
+		}
+		hints = append(hints, hint+".")
 	}
 	if len(related) > 0 {
 		top := related[0]
@@ -456,19 +463,16 @@ func isImmutableCampaignSourcePath(campaignDir, targetPath string) bool {
 	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
-func throttleSubmitRubricHints(dir, srcPath, parent string, rubrics []rsi.BehavioralRubric) []string {
+func throttleSubmitRubricHints(dir, file, parent string, rubrics []rsi.BehavioralRubric) []string {
 	if len(rubrics) == 0 {
 		return nil
-	}
-	restoreArg := "<file>"
-	if strings.TrimSpace(srcPath) != "" && !isImmutableCampaignSourcePath(dir, srcPath) {
-		restoreArg = fmt.Sprintf("%q", srcPath)
 	}
 	wmPath := filepath.Join(dir, "hint_watermarks.json")
 	wm := make(map[string]watermarkEntry)
 	if b, err := os.ReadFile(wmPath); err == nil {
 		_ = json.Unmarshal(b, &wm)
 	}
+	file = hintPath(dir, file)
 	dirty := false
 	var hints []string
 	for _, r := range rubrics {
@@ -494,18 +498,18 @@ func throttleSubmitRubricHints(dir, srcPath, parent string, rubrics []rsi.Behavi
 		switch r.ID {
 		case "ablate-stage-ceiling-before-rewrite":
 			hints = append(hints, fmt.Sprintf(
-				"Submissions [%s] yielded no speedup and 0 stage ablations have been run. Before rewriting or adding a stage/pass, measure its true latency ceiling by bypassing/stubbing one stage (correctness check is skipped): campaign_submit(path=%q, parent=%q, edits=[...], purpose=\"ablate\", wait_seconds=90)",
-				ev, srcPath, parent,
+				"Submissions [%s] yielded no speedup and 0 stage ablations have been run. Before rewriting or adding a stage/pass, measure its true latency ceiling by bypassing/stubbing one stage (correctness check is skipped): campaign_submit(path=%s, parent=%q, edits=[...], purpose=\"ablate\", wait_seconds=90)",
+				ev, file, parent,
 			))
 		case "pivot-after-three-failed-repairs":
 			hints = append(hints, fmt.Sprintf(
 				"Consecutive submissions [%s] failed compilation or correctness. Pivot from a clean parent instead of patching the broken draft: campaign_restore_parent(path=%s, parent=%q)",
-				ev, restoreArg, parent,
+				ev, file, parent,
 			))
 		case "pivot-structure-after-three-slower":
 			hints = append(hints, fmt.Sprintf(
 				"Consecutive valid submissions [%s] were all slower than parent %s. Stop micro-tuning BLOCK/warps/knobs on this structure: restore clean parent via campaign_restore_parent(path=%s, parent=%q) and switch parallelization axis (grid/chunk/head/split-K), loop reduction tiling structure, or kernel split/fusion decomposition.",
-				ev, parent, restoreArg, parent,
+				ev, parent, file, parent,
 			))
 		}
 	}
@@ -562,12 +566,29 @@ func findCompiledIRPair(campaignDir, candSHA, parentSHA string) (candIR, parentI
 }
 
 func isCompiledKernelExt(ext string) bool {
-	switch strings.ToLower(ext) {
+	switch strings.ToLower(strings.TrimSpace(ext)) {
 	case ".cu", ".hip", ".maca", ".cpp", ".cc", ".c":
 		return true
 	default:
 		return false
 	}
+}
+
+// stageTraceHeader finds the tracing header next to the running program, or gives "" where only the program is
+// installed. A hint must not name a file that the agent cannot open.
+func stageTraceHeader() string {
+	exe, err := os.Executable()
+	if err != nil {
+		return ""
+	}
+	if r, rerr := filepath.EvalSymlinks(exe); rerr == nil {
+		exe = r
+	}
+	hdr := filepath.Join(filepath.Dir(exe), "..", "examples", "profilers", "karsi_stage_trace.h")
+	if _, err := os.Stat(hdr); err != nil {
+		return ""
+	}
+	return hdr
 }
 
 func hasStageTraceArtifact(campaignDir, candSHA string) bool {

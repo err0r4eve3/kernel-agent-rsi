@@ -131,7 +131,7 @@ func evaluationToolDefs() []map[string]any {
 					"cases":          map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 					"campaign":       campaignArg(),
 				},
-				"required": []string{"backend", "parse_file"},
+				"required": []string{"parse_file"},
 			},
 		},
 	}

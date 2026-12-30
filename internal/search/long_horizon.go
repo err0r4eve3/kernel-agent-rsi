@@ -195,6 +195,7 @@ func (lh *longHorizonEngine) Observe(
 	ctx context.Context,
 	cand Candidate,
 	failClass string,
+	slip bool, // the source did not build for a typo, which decides nothing about its family
 	sum *OptimizeSummary,
 ) {
 	if lh == nil {
@@ -206,7 +207,7 @@ func (lh *longHorizonEngine) Observe(
 		sum.Telemetry.PlateauEscapes++
 	}
 
-	open := undecided(cand)
+	open := slip || undecided(cand)
 	if open {
 		lh.lastEscapeArm = ""
 	}

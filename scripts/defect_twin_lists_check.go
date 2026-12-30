@@ -21,8 +21,8 @@ type nameList struct {
 	names []string
 }
 
-// scanTwinLists is D6. Two functions that list almost the same names, and not exactly the same, state one rule
-// twice, and one of them was not updated. The rule belongs in one function that both call.
+// scanTwinLists is D6. Two functions that list the same or almost the same names state one rule twice. An exact
+// copy is only a copy that nobody has updated yet. The rule belongs in one function that both call.
 func (s *classScan) scanTwinLists() {
 	var lists []nameList
 	s.eachFile(func(pi *pkgInfo, f *ast.File) {
@@ -71,12 +71,12 @@ func (s *classScan) scanTwinLists() {
 				}
 			}
 			short := min(len(a.names), len(b.names))
-			if shared < twinListMin || float64(shared) < twinListShare*float64(short) || shared == max(len(a.names), len(b.names)) {
+			if shared < twinListMin || float64(shared) < twinListShare*float64(short) {
 				continue
 			}
 			pair := []string{a.where, b.where}
 			slices.Sort(pair)
-			s.add("D6", strings.Join(pair, " ~ "), b.pos, fmt.Sprintf("the lists share %d of %d names and differ in the rest", shared, short))
+			s.add("D6", strings.Join(pair, " ~ "), b.pos, fmt.Sprintf("the lists share %d of %d names", shared, short))
 		}
 	}
 }

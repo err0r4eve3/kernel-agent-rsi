@@ -109,6 +109,17 @@
         "10",
         "12"
       ]
+    },
+    {
+      "id": "2026-12-31-agent-toolchain-review",
+      "date": "2026-12-31",
+      "commit": "3c8c878",
+      "findings": 9,
+      "complete": true,
+      "one_offs": [
+        "4",
+        "5"
+      ]
     }
   ],
   "classes": [
@@ -392,14 +403,15 @@
       "id": "absence-as-pass",
       "property": "Missing, partial, or sampled evidence gives an unknown or failed result, never a pass.",
       "layer": "property-test",
-      "since": "2026-12-30",
+      "since": "2026-12-31",
       "enforcers": [
         "crates/karsi-core/src/lint/selftest.rs#selftest_lint",
         "internal/rsi/absence_gate_test.go#TestGatesRejectEmptyAndPartialEvidence",
         "internal/adapter/polymorphic_bridge_test.go#TestPolymorphicBridgeSpeaksTheAdapterProtocol",
         "internal/harness/op_contract_test.go#TestUncheckedContractIsNeverRecordedAsVerified",
         "internal/harness/op_contract_test.go#TestShippedContractsRunEveryProbeWithItsStrides",
-        "internal/search/verdict_vocabulary_test.go#TestInvalidOperatorContractIsReported"
+        "internal/search/verdict_vocabulary_test.go#TestInvalidOperatorContractIsReported",
+        "cmd/kernel-agent-rsi/agent_breaks_test.go#TestAToolNamesItsMissingArguments"
       ],
       "occurrences": [
         {
@@ -499,6 +511,13 @@
           "what": "an operator contract that did not parse was dropped, so the campaign ran without its counterexamples and said nothing",
           "missed_by": "the tests load valid contracts or none",
           "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-agent-toolchain-review",
+          "finding": "7",
+          "what": "diag_resource_diff without its two logs returned zero differences as a success",
+          "missed_by": "the schema marked the arguments as required, and no test left them out",
+          "status": "fixed"
         }
       ]
     },
@@ -506,12 +525,13 @@
       "id": "divergent-copies",
       "property": "One rule has one implementation, and all entries call it.",
       "layer": "check",
-      "since": "2026-12-30",
+      "since": "2026-12-31",
       "enforcers": [
         "scripts/defect_class_check.go#scanCanonicalBuilders",
         "internal/verify/physics_parity_test.go#TestPhysicsSpecMatchesRustAttentionRoofline",
         "examples/_shared/test_single_definition.py",
-        "scripts/defect_twin_lists_check.go#scanTwinLists"
+        "scripts/defect_twin_lists_check.go#scanTwinLists",
+        "cmd/kernel-agent-rsi/agent_breaks_test.go#TestABuildSlipTeachesNothingAndIsNoParent"
       ],
       "occurrences": [
         {
@@ -610,6 +630,20 @@
           "finding": "7",
           "what": "five copies of the rule that names a static rejection, with different conditions",
           "missed_by": "D4 covers constructors only",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-agent-toolchain-review",
+          "finding": "6",
+          "what": "kb.TaskName and verify.CanonicalTaskName had their own lists of generic file names, so control.c matched unrelated cards",
+          "missed_by": "the lists were short and in different packages",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-agent-toolchain-review",
+          "finding": "8",
+          "what": "only the distillation gate kept a typo from closing a strategy; the search state, the online curation and the scoring of advice did not",
+          "missed_by": "tests of the learners used measured failures",
           "status": "fixed"
         }
       ]
@@ -720,6 +754,56 @@
           "finding": "11",
           "what": "the ablation hint counted drafts that never compiled or computed correctly as slow candidates",
           "missed_by": "the check compares synonyms of one outcome, not which outcomes a rule excludes",
+          "status": "fixed"
+        }
+      ]
+    },
+    {
+      "id": "unguarded-write",
+      "property": "A refused call changes no file, and no call that an agent makes writes a file that the engine sealed.",
+      "layer": "property-test",
+      "since": "2026-12-31",
+      "enforcers": [
+        "cmd/kernel-agent-rsi/agent_breaks_test.go#TestRefusedWritesLeaveTheSealedSourcesAlone"
+      ],
+      "occurrences": [
+        {
+          "review": "2026-12-31-agent-toolchain-review",
+          "finding": "1",
+          "what": "campaign_submit with edits and campaign_sweep out_path wrote into sealed sources or the baseline, and the campaign could then only be abandoned",
+          "missed_by": "only campaign_restore_parent had the guard, and its test covered that entry alone",
+          "status": "fixed"
+        }
+      ]
+    },
+    {
+      "id": "dead-advice",
+      "property": "Every call, path and option that a hint names works for the agent that reads it.",
+      "layer": "property-test",
+      "since": "2026-12-31",
+      "enforcers": [
+        "cmd/kernel-agent-rsi/agent_breaks_test.go#TestHintsNameCallsThatWork"
+      ],
+      "occurrences": [
+        {
+          "review": "2026-12-31-agent-toolchain-review",
+          "finding": "2",
+          "what": "hints suggested edits on the sealed snapshot of the last submission",
+          "missed_by": "tests looked for the text of a hint and never made the suggested call",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-agent-toolchain-review",
+          "finding": "3",
+          "what": "profile=true gave no profile and no reason, and the next hint advised it again",
+          "missed_by": "no test asked for a profile without a profiler",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-agent-toolchain-review",
+          "finding": "9",
+          "what": "a hint named a header by a repository path that an agent workspace does not have, and the stuck-loop message forbade the resubmission that another hint advised",
+          "missed_by": "tests read each hint alone",
           "status": "fixed"
         }
       ]

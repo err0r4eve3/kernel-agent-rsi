@@ -1,6 +1,7 @@
 package memory
 
 import (
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -75,6 +76,28 @@ func IsUndecidedVerdict(verdict string) bool {
 	default:
 		return false
 	}
+}
+
+var (
+	errorLineRe = regexp.MustCompile(`(?i)error\s*:`)
+	slipLineRe  = regexp.MustCompile(`(?i)undeclared|was not declared|unknown type name|identifier "[^"]*" is undefined|error\s*:\s*expected\b|(syntax|name|indentation|tab)error\s*:|syntax error`)
+)
+
+// IsSourceSlip reports whether a build failed only for a misspelled name or broken syntax. Such a failure says
+// nothing about the strategy that the source was meant to try, nor about the advice that it followed.
+func IsSourceSlip(verdict, diag string) bool {
+	if v := verify.CanonicalVerdict(verdict, ""); v != "COMPILE_ERROR" && v != "REJECTED_T0" {
+		return false
+	}
+	slip := false
+	for line := range strings.Lines(diag) {
+		if slipLineRe.MatchString(line) {
+			slip = true
+		} else if errorLineRe.MatchString(line) {
+			return false
+		}
+	}
+	return slip
 }
 
 // SpeedupFromReductionPct turns a latency reduction in percent (speedup_pct, gain_*_pct) into a speedup

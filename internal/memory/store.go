@@ -178,8 +178,7 @@ func Open(root string, verifier *verify.Client) (*Store, error) {
 	if strings.TrimSpace(root) == "" {
 		return nil, errors.New("memory store root must be nonempty")
 	}
-	switch strings.ToLower(strings.TrimSpace(root)) {
-	case "none", "off", "false", "disabled", "/dev/null":
+	if store.IsDisabledPath(root) {
 		return nil, fmt.Errorf("memory store is disabled (%q)", root)
 	}
 	if verifier == nil {

@@ -24,7 +24,7 @@ func CanonicalTaskName(pathOrName string) string {
 	base := strings.ToLower(filepath.Base(raw))
 	stem := strings.TrimSuffix(base, filepath.Ext(base))
 	switch stem {
-	case "", "baseline", "reference", "kernel", "solution", "model":
+	case "", "baseline", "reference", "kernel", "solution", "model", "control", "candidate":
 		if dir := strings.ToLower(filepath.Base(filepath.Dir(raw))); dir != "" && dir != "." && dir != "/" {
 			return dir
 		}

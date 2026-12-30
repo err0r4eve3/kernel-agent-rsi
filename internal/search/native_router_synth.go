@@ -76,17 +76,8 @@ func fallbackNativeWorkloadCases(cases []int, attn []verify.AttentionWorkloadSpe
 	return nil
 }
 
-func isNativeSynthesizableExt(ext string) bool {
-	switch strings.ToLower(strings.TrimSpace(ext)) {
-	case ".c", ".cu", ".hip", ".maca", ".cpp", ".cc":
-		return true
-	default:
-		return false
-	}
-}
-
 func isSynthesizableExt(ext string) bool {
-	return strings.EqualFold(strings.TrimSpace(ext), ".py") || isNativeSynthesizableExt(ext)
+	return strings.EqualFold(strings.TrimSpace(ext), ".py") || isCompiledKernelExt(ext)
 }
 
 var (
@@ -432,7 +423,7 @@ func synthesizeNativeBucketRouter(
 	workloads []adapter.WorkloadCase,
 	specialists []PythonSpecialist,
 ) (PythonRouterResult, bool, error) {
-	if !isNativeSynthesizableExt(ext) || len(cases) < 2 || len(specialists) < 2 {
+	if !isCompiledKernelExt(ext) || len(cases) < 2 || len(specialists) < 2 {
 		return PythonRouterResult{}, false, nil
 	}
 

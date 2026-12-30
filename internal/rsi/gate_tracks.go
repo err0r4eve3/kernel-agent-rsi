@@ -305,7 +305,8 @@ func ReconcileToolchainLineage(card CandidateCard, env RuntimeEnv) string {
 	return card.Status
 }
 
-var knownBenchmarkProblemIDs = []string{
+// KnownBenchmarkProblemIDs are names that a portable rule must not contain, because it would fit one problem.
+var KnownBenchmarkProblemIDs = []string{
 	"fused_qkv_rope",
 	"moe_topk_gating_softmax",
 	"silu_and_mul",
@@ -335,7 +336,7 @@ var nonPortableConditionPhrases = []string{
 func findHardcodedBenchmarkID(fields ...string) string {
 	for _, f := range fields {
 		low := strings.ToLower(f)
-		for _, id := range knownBenchmarkProblemIDs {
+		for _, id := range KnownBenchmarkProblemIDs {
 			if strings.Contains(low, id) {
 				return id
 			}

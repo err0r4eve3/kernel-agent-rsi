@@ -403,7 +403,7 @@ func (s *CampaignService) Audit(ctx context.Context, campaignID string) (Campaig
 				continue
 			}
 			v := resultVerdict(sub)
-			if slices.Contains([]string{"", "NOISY", "INCONCLUSIVE", "CHECK_MEASUREMENT", "CONTROL_ONLY", "EVALUATION_ERROR"}, v) {
+			if !settles(v) {
 				continue
 			}
 			if sub.SettledAt == "" {

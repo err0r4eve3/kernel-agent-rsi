@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -81,7 +82,26 @@ type openCampaign struct {
 	baseline string
 	// launcherFinishes is CampaignService.LauncherFinishes.
 	launcherFinishes bool
+	// workFile is the file that the agent submitted, or "" when this call named none.
+	workFile string
 }
+
+// hintPath renders path as the argument of a suggested call. It never names a sealed snapshot of the campaign in dir:
+// an agent copies the call, adds edits, and the edits would go to the snapshot.
+func hintPath(dir, path string) string {
+	if strings.TrimSpace(path) == "" || isImmutableCampaignSourcePath(dir, path) {
+		return "<file>"
+	}
+	if wd, err := os.Getwd(); err == nil {
+		if rel, rerr := filepath.Rel(canonicalTargetPath(wd), canonicalTargetPath(path)); rerr == nil && filepath.IsLocal(rel) {
+			path = rel
+		}
+	}
+	return strconv.Quote(path)
+}
+
+// fileArg is the working file of the agent as a hint shows it.
+func (o *openCampaign) fileArg() string { return hintPath(o.Dir, o.workFile) }
 
 // budgetSpentStep tells the agent what to do when the budget is used up.
 func (o *openCampaign) budgetSpentStep() string { return "The budget is used up. " + o.finishStep() }
@@ -768,10 +788,15 @@ func canonicalTargetPath(p string) string {
 	return clean
 }
 
-func (s *CampaignService) refuseImmutableRestoreTarget(ctx context.Context, o *openCampaign, targetPath string) error {
+// refuseSealedWrite rejects a write target that an agent named when the engine owns the file. Every operation
+// that writes to such a path calls it before the write: a changed snapshot ends the campaign for good.
+func (s *CampaignService) refuseSealedWrite(ctx context.Context, o *openCampaign, targetPath string) error {
 	canonTarget := canonicalTargetPath(targetPath)
 	if isImmutableCampaignSourcePath(o.Dir, canonTarget) {
 		return fmt.Errorf("refusing to overwrite immutable campaign snapshot under sources/: %q", targetPath)
+	}
+	if got, want := filepath.Ext(targetPath), filepath.Ext(o.baseline); got != want {
+		return fmt.Errorf("the target file must be a %q file like the baseline, not %q", want, got)
 	}
 	for _, prot := range []string{o.baseline, o.spec.Optimize.ControlPath} {
 		if strings.TrimSpace(prot) != "" && canonicalTargetPath(prot) == canonTarget {
@@ -780,7 +805,7 @@ func (s *CampaignService) refuseImmutableRestoreTarget(ctx context.Context, o *o
 	}
 	sealed, lerr := o.DB.ListSealedManifests(ctx, o.ID)
 	if lerr != nil {
-		return fmt.Errorf("verify sealed manifests before restore: %w", lerr)
+		return fmt.Errorf("verify sealed manifests before the write: %w", lerr)
 	}
 	for _, sm := range sealed {
 		resolved, _ := resolveSealedAuditPath(s.Root, o.Dir, o.ID, sm.RelPath)
@@ -819,11 +844,8 @@ func (s *CampaignService) RestoreParent(ctx context.Context, a tools.CampaignRes
 	if err := o.VerifySealed(ctx); err != nil {
 		return nil, err
 	}
-	if err := s.refuseImmutableRestoreTarget(ctx, o, a.Path); err != nil {
+	if err := s.refuseSealedWrite(ctx, o, a.Path); err != nil {
 		return nil, err
-	}
-	if got, want := filepath.Ext(a.Path), filepath.Ext(o.baseline); got != want {
-		return nil, fmt.Errorf("the target file must be a %q file like the baseline, not %q", want, got)
 	}
 	arch, err := loadLedgerSanitizedArchive(ctx, o)
 	if err != nil {

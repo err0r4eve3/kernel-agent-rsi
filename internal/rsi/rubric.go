@@ -80,9 +80,11 @@ func parseSubOutcome(raw string) parsedSubOutcome {
 }
 
 func isHardFailureVerdict(v string) bool {
+	if verify.IsBrokenSource(v, "") {
+		return true
+	}
 	switch verify.CanonicalVerdict(v, "") {
-	case "COMPILE_ERROR", "INCORRECT", "REJECTED_T0", "REJECTED_BY_EDIT_RULES", "SANITIZER_ERROR",
-		"RUNTIME_ERROR", "TIMEOUT", "EVALUATION_ERROR":
+	case "RUNTIME_ERROR", "TIMEOUT", "EVALUATION_ERROR":
 		return true
 	}
 	return false

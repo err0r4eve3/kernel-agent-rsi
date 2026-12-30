@@ -207,7 +207,7 @@ func TestPlateauSurvivesANewProcess(t *testing.T) {
 	for i := range 6 {
 		cand := Candidate{ID: fmt.Sprint("s", i), ParentID: "root", Family: "tiling", Valid: i == 0, SpeedupPct: 10 - 5*float64(i), Verdict: "REGRESSION"}
 		arch.Record(cand, cand.ID)
-		one.Observe(ctx, cand, "", &sum)
+		one.Observe(ctx, cand, "", false, &sum)
 		if err := arch.Save(path); err != nil {
 			t.Fatal(err)
 		}

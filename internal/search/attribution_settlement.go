@@ -50,8 +50,7 @@ func (s *CampaignService) settleSubmissionAttribution(ctx context.Context, o *op
 		return
 	}
 	verdict, stage, _ := parseSubmissionDiag(sub)
-	switch verdict {
-	case "", "NOISY", "INCONCLUSIVE", "CHECK_MEASUREMENT", "CONTROL_ONLY", "EVALUATION_ERROR":
+	if !settles(verdict) {
 		return
 	}
 	// The lock keeps the decision and the state that it reads together: the evaluation worker and a client that
@@ -91,6 +90,11 @@ func (s *CampaignService) settleSubmissionAttribution(ctx context.Context, o *op
 	}
 }
 
+// settles reports whether a verdict decides anything about the advice that a submission followed.
+func settles(verdict string) bool {
+	return verdict != "" && verdict != "EVALUATION_ERROR" && !memory.IsUndecidedVerdict(verdict)
+}
+
 // decideSettlement judges one submission. It is not final for a quick win, which waits for the full score.
 func decideSettlement(st *sessionAttributionState, campaignID string, sub store.Submission, verdict, stage string) (store.AttributionSettlement, settlementEffects, bool) {
 	seen := appendRefs(appendRefs(nil, sub.EvidenceRefs...), sub.InjectedContext...)
@@ -122,7 +126,8 @@ func decideSettlement(st *sessionAttributionState, campaignID string, sub store.
 			}
 		}
 	}
-	harmful := !gained && (!compiledOK || failure == "INCORRECT" || extractGainPct(sub.ResultJSON) <= -8.0)
+	_, _, diag := parseSubmissionDiag(sub)
+	harmful := !gained && !memory.IsSourceSlip(failure, diag) && (!compiledOK || failure == "INCORRECT" || extractGainPct(sub.ResultJSON) <= -8.0)
 	if !gained && !harmful {
 		return d, eff, true
 	}

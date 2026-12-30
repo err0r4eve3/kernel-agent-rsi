@@ -285,7 +285,6 @@ func (o *openCampaign) reply(ctx context.Context, s store.Submission) (Submissio
 				adapter.LoadWorkloadTags(filepath.Join(o.Dir, "workloads.json")),
 				maxRepairs,
 			)
-			srcPath := o.SourcePath(s.SourceSHA256, filepath.Ext(o.baseline))
 			parent := s.ParentID
 			if parent == "" {
 				parent = "root"
@@ -293,10 +292,7 @@ func (o *openCampaign) reply(ctx context.Context, s store.Submission) (Submissio
 			if out.NextState != nil && out.NextState.ParentID != "" {
 				parent = out.NextState.ParentID
 			}
-			if out.NextState != nil && out.NextState.ParentPath != "" && !submissionPassedCorrectness(s) {
-				srcPath = out.NextState.ParentPath // an ablation of a broken source measures nothing
-			}
-			if rHints := throttleSubmitRubricHints(o.Dir, srcPath, parent, rubs); len(rHints) > 0 {
+			if rHints := throttleSubmitRubricHints(o.Dir, o.workFile, parent, rubs); len(rHints) > 0 {
 				out.hints = tools.ClampHints(append(rHints, out.hints...))
 			}
 		}
@@ -689,6 +685,7 @@ func (s *CampaignService) submitWithOpts(ctx context.Context, a tools.CampaignSu
 	if err := o.Pump(ctx); err != nil {
 		return nil, err
 	}
+	o.workFile = cmp.Or(iopts.workspacePath, a.Path)
 	if a.Purpose == "" {
 		a.Purpose = campaign.PurposeScore
 	}
@@ -757,6 +754,11 @@ func (s *CampaignService) submitWithOpts(ctx context.Context, a tools.CampaignSu
 			ext = filepath.Ext(parentPath)
 		}
 		submitPath = filepath.Join(draftDir, fmt.Sprintf("ablate-%d%s", time.Now().UTC().UnixNano(), ext))
+	}
+	if submitPath == a.Path && (len(a.Edits) > 0 || strings.TrimSpace(a.Patch) != "") {
+		if werr := s.refuseSealedWrite(ctx, o, submitPath); werr != nil {
+			return nil, fmt.Errorf("%w; pass your working file as path and keep parent=%q", werr, a.Parent)
+		}
 	}
 	fusedCount, fusedFrom, parsedMethod, parsedHyp, economyHint, fuseErr := applyFusedSubmitEdits(submitPath, parentID, parentPath, string(parentSrc), a.Edits, a.Patch, o.baseline, o.spec.Optimize.ControlPath)
 	if fuseErr != nil {
@@ -1067,9 +1069,11 @@ func submissionPassedCorrectness(s store.Submission) bool {
 	case "T0", "T1_MICRO", "lint", "lock", "compile", "check", "corner_check", "T1", "oracle", "post_bench_replay", "sanitizer", "stateful_integrity":
 		return false
 	}
+	if verify.IsBrokenSource(verdict, stage) {
+		return false
+	}
 	switch verify.CanonicalVerdict(verdict, stage) {
-	case "REJECTED_T0", "REJECTED_BY_EDIT_RULES", "COMPILE_ERROR", "INCORRECT",
-		"CHECK_MEASUREMENT", "SUSPICIOUS_TOO_FAST", "UNCHANGED_BINARY", "SANITIZER_ERROR", "EVALUATION_ERROR":
+	case "CHECK_MEASUREMENT", "SUSPICIOUS_TOO_FAST", "UNCHANGED_BINARY", "EVALUATION_ERROR":
 		return false
 	}
 	var qdoc struct {
@@ -1128,7 +1132,7 @@ func (s *CampaignService) captureHotspotIfNeeded(ctx context.Context, o *openCam
 		return
 	}
 	defer closeAll()
-	if !r.canProfile() && strings.TrimSpace(backendOverride) == "" {
+	if !r.canProfile() && !explicit {
 		return
 	}
 	srcPath := o.SourcePath(sub.SourceSHA256, nonEmpty(sub.SourceExt, filepath.Ext(o.baseline)))
@@ -1158,8 +1162,18 @@ func (s *CampaignService) captureHotspotIfNeeded(ctx context.Context, o *openCam
 	} else {
 		effBackend, gateNote = gateAutoProfilerBackend(reqBackend, platformHint, sub, countPriorVendorProfiles(o.Dir), isStagnationPivot)
 	}
-	usedBackend, prof, _ := r.runProfile(ctx, srcPath, cases, effBackend)
+	usedBackend, prof, reason := r.runProfile(ctx, srcPath, cases, effBackend)
 	if strings.TrimSpace(prof) == "" {
+		if explicit {
+			// The agent asked for this profile. Without an answer it asks again, and so does the hint.
+			out.HotspotProfile = clipMiddle("not available: "+nonEmpty(reason, "no profiler works for this adapter and device")+"; go on without profile=true", 400)
+			if existing := submissionProfileWithDir(o.Dir, sub); existing == "" {
+				if werr := writeCachedSourceProfile(o.Dir, sub.SourceSHA256, out.HotspotProfile); werr != nil {
+					recordEngineRSIFailure(ctx, o.DB, o.ID, "profile:cache_write_failed", werr)
+				}
+			}
+			out.hints = slices.DeleteFunc(out.hints, func(h string) bool { return strings.Contains(h, "profile=true") })
+		}
 		return
 	}
 	if gateNote != "" {

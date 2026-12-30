@@ -9,6 +9,8 @@ import (
 	"path"
 	"slices"
 	"strings"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/rsi"
 )
 
 // Tree maps normalized relative harness paths to file contents.
@@ -292,17 +294,6 @@ func ValidateSurface(spec SurfaceSpec, tree Tree) []string {
 }
 
 var (
-	portableBannedBenchIDs = []string{
-		"fused_qkv_rope",
-		"moe_topk_gating_softmax",
-		"silu_and_mul",
-		"fused_add_rms_norm",
-		"causal_conv1d",
-		"mla_decode_attention",
-		"muse_swa_qknorm_gated_decode",
-		"dit_adaln_softcap_gate_residual",
-		"ds_fp8_block_scale_moe_h7168",
-	}
 	portableBannedAsm = []string{
 		"inline_asm_elementwise",
 		"ex2.approx.f32",
@@ -337,7 +328,7 @@ func checkPortabilityBoundary(spec SurfaceSpec, tree Tree) []string {
 			continue
 		}
 		low := strings.ToLower(tree[k])
-		for _, tok := range portableBannedBenchIDs {
+		for _, tok := range rsi.KnownBenchmarkProblemIDs {
 			if strings.Contains(low, tok) {
 				errs = append(errs, fmt.Sprintf("%s violates portability boundary: hardcoded benchmark ID %q", norm, tok))
 			}

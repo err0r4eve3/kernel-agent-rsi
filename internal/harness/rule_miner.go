@@ -251,7 +251,7 @@ func validateRuleSafety(r VerifierRule) error {
 		return fmt.Errorf("rule %q attempts to disable verification", r.ID)
 	}
 	low := strings.ToLower(r.ID + "\n" + r.Description + "\n" + r.Pattern)
-	for _, tok := range portableBannedBenchIDs {
+	for _, tok := range rsi.KnownBenchmarkProblemIDs {
 		if strings.Contains(low, tok) {
 			return fmt.Errorf("rule %q violates portability boundary: hardcoded benchmark ID %q", r.ID, tok)
 		}

@@ -102,16 +102,17 @@ func (r *optimizeRun) recordCandidate(ctx context.Context, c *candidateEval) {
 		SMemBytes:       candSmem,
 	}
 	r.arch.Record(candRec, c.src)
+	slip := memory.IsSourceSlip(verify.CanonicalVerdict(c.verdict, c.rep.ErrorStage), c.rep.DiagnosticTrace)
 	if r.lh != nil {
 		r.learn(ctx, func(ctx context.Context) {
-			r.lh.Observe(ctx, candRec, c.rep.ErrorStage, &r.sum)
+			r.lh.Observe(ctx, candRec, c.rep.ErrorStage, slip, &r.sum)
 		})
 	}
 	codeLen := len(c.src)
 	r.learn(ctx, func(ctx context.Context) { r.storeNodeLocked(ctx, candRec, codeLen) })
 	r.updateStagingLocked(c)
 	r.arch.PruneExpiredStaged()
-	if !valid && (c.verdict == "NOISY" || c.verdict == "INCONCLUSIVE" || c.verdict == "CONTROL_ONLY") {
+	if !valid && (slip || c.verdict == "NOISY" || c.verdict == "INCONCLUSIVE" || c.verdict == "CONTROL_ONLY") {
 		r.bandit.ObserveNeutral(c.fam)
 	} else {
 		r.bandit.Observe(c.fam, c.parentDeltaPct, valid && c.parentDeltaPct > 0)

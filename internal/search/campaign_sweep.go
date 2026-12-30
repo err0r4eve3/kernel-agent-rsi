@@ -115,6 +115,11 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 	if err := o.VerifySealed(ctx); err != nil {
 		return nil, err
 	}
+	if strings.TrimSpace(a.OutPath) != "" {
+		if err := s.refuseSealedWrite(ctx, o, a.OutPath); err != nil {
+			return nil, fmt.Errorf("out_path: %w", err)
+		}
+	}
 	if !internalPreFinish && o.isGPUOrWallExhausted(ctx, nil) {
 		return nil, fmt.Errorf("%w: GPU or wall-clock budget exhausted before sweep", store.ErrBudgetExhausted)
 	}

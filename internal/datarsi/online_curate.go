@@ -154,7 +154,7 @@ func CurateOnline(ctx context.Context, db *store.DB, cfg OnlineCurateConfig) (On
 			continue
 		}
 		v := learningVerdict(t.Verdict, "")
-		if memory.IsUndecidedVerdict(v) {
+		if memory.IsUndecidedVerdict(v) || memory.IsSourceSlip(v, t.TraceExcerpt) {
 			continue
 		}
 

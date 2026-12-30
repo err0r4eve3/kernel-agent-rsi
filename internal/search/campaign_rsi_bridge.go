@@ -424,6 +424,9 @@ func (s *CampaignService) checkStuckBreaker(
 	if b, berr := o.scoreReserve(ctx); berr == nil && b.tooLate() && !rep.Budget.Exhausted {
 		pivotMsg = fmt.Sprintf("[StuckBreaker] Intercepted %s without charging quota (reusing %s). %s", sig, matched.ID, o.tooLateStep(b))
 	}
+	if slices.ContainsFunc(rep.hints, func(h string) bool { return strings.Contains(h, "profile=true") }) {
+		pivotMsg += " Only profile=true on this source still tells you something new."
+	}
 	rep.NextStep = pivotMsg
 	rep.hints = tools.ClampHints(append([]string{pivotMsg}, rep.hints...))
 	return &rep, true

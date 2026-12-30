@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
@@ -257,13 +258,11 @@ func wrapToolResultWithHints(data any, isError bool, hints []string) map[string]
 }
 
 func (s *Server) validateToolArgs(name string, argsRaw json.RawMessage) error {
-	trimmed := bytes.TrimSpace(argsRaw)
-	if len(trimmed) == 0 || string(trimmed) == "null" {
-		return nil
-	}
 	var obj map[string]json.RawMessage
-	if err := json.Unmarshal(trimmed, &obj); err != nil {
-		return fmt.Errorf("tool %s arguments must be a JSON object: %w", name, err)
+	if trimmed := bytes.TrimSpace(argsRaw); len(trimmed) > 0 {
+		if err := json.Unmarshal(trimmed, &obj); err != nil {
+			return fmt.Errorf("tool %s arguments must be a JSON object: %w", name, err)
+		}
 	}
 	for _, d := range s.toolDefs() {
 		dName, _ := d["name"].(string)
@@ -280,8 +279,19 @@ func (s *Server) validateToolArgs(name string, argsRaw json.RawMessage) error {
 		}
 		for k := range obj {
 			if _, declared := props[k]; !declared {
-				return fmt.Errorf("unknown argument %q for tool %s (not declared in inputSchema)", k, name)
+				return fmt.Errorf("unknown argument %q for tool %s (not declared in inputSchema); it takes: %s",
+					k, name, strings.Join(slices.Sorted(maps.Keys(props)), ", "))
 			}
+		}
+		required, _ := schema["required"].([]string)
+		var missing []string
+		for _, k := range required {
+			if raw, given := obj[k]; !given || string(raw) == "null" {
+				missing = append(missing, k)
+			}
+		}
+		if len(missing) > 0 {
+			return fmt.Errorf("tool %s needs %s", name, strings.Join(missing, ", "))
 		}
 		return nil
 	}
@@ -309,9 +319,7 @@ func (s *Server) serveTool(name string, argsRaw json.RawMessage) map[string]any 
 		toolRanCleanly = true
 	}
 	if toolRanCleanly && s.Campaigns != nil {
-		switch name {
-		case "kb_get", "kb_search", "recall", "diag_ir", "hw_get", "hw_record",
-			"profile_analyze", "diag_resource_diff", "diag_ptxas", "diag_compiler", "lint", "lint_and_check_patch":
+		if slices.Contains(focusedTools, name) {
 			if robs, ok := s.Campaigns.(contextReadResultObserver); ok {
 				robs.ObserveContextReadWithResult(context.Background(), name, argsRaw, firstText)
 			} else if obs, ok := s.Campaigns.(tools.ContextReadObserver); ok && (name == "kb_get" || name == "recall") {

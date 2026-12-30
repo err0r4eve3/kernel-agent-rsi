@@ -75,17 +75,7 @@ func RatchetOnlyOptions(rsiDir string) SearchOptions {
 
 // TaskName returns the operator that a baseline file implements: its file name, or its directory when
 // the file has a generic name.
-func TaskName(controlPath string) string {
-	base := strings.ToLower(filepath.Base(controlPath))
-	stem := strings.TrimSuffix(base, filepath.Ext(base))
-	switch stem {
-	case "", "baseline", "reference", "kernel", "solution", "model":
-		if dir := strings.ToLower(filepath.Base(filepath.Dir(controlPath))); dir != "" && dir != "." && dir != "/" {
-			return dir
-		}
-	}
-	return stem
-}
+func TaskName(controlPath string) string { return verify.CanonicalTaskName(controlPath) }
 
 var taskWord = regexp.MustCompile(`[a-z0-9]+`)
 

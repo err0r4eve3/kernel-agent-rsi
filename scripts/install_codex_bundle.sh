@@ -53,7 +53,7 @@ Options:
   --in-place           Use the unpacked/repo directory directly without copying
   --no-mcp             Skip MCP server registration
   --no-skill           Skip skill installation
-  --require-profiler   Fail if no hardware PMU profiler (ncu, mcProfiler, mxprof, rocprofv3) is found
+  --require-profiler   Fail if no hardware PMU profiler (ncu, mcProfiler, rocprofv3) is found
   --skip-verify        Skip post-install selftest and KB/hardware auto-discovery check
   -h, --help           Show this help
 EOF
@@ -304,12 +304,18 @@ for bin_name in kernel-agent-rsi karsi-verify; do
   fi
 done
 
-# Auto-discover vendor profilers installed outside PATH (e.g. /opt/maca/tools/mcProfiler,
-# /usr/local/cuda/bin/ncu, /opt/rocm/bin/rocprofv3) and symlink them into BIN_DIR.
+# Auto-discover vendor profilers installed outside PATH (e.g. /opt/linux-perf-kit/mcProfiler*,
+# /opt/maca/tools/mcProfiler, /usr/local/cuda/bin/ncu, /opt/rocm/bin/rocprofv3) and symlink them into BIN_DIR.
 PROFILER_PMU_FOUND=""
 PROFILER_TRACER_FOUND=""
-VENDOR_PROF_DIRS="${MACA_PATH:-/opt/maca}/tools/mcProfiler ${MACA_PATH:-/opt/maca}/tools/mcProfiler/bin ${MACA_PATH:-/opt/maca}/tools/mcTracer ${MACA_PATH:-/opt/maca}/tools/mcTracer/bin ${MACA_PATH:-/opt/maca}/bin ${CUDA_HOME:-/usr/local/cuda}/bin ${ROCM_PATH:-/opt/rocm}/bin"
-for ptool in ncu mcProfiler mxprof rocprofv3 nsys mcTracer rocprof; do
+PERF_KIT_DIRS=""
+for pkd in /opt/linux-perf-kit/mcProfiler* /opt/linux-perf-kit; do
+  if [ -d "$pkd" ]; then
+    PERF_KIT_DIRS="${PERF_KIT_DIRS} ${pkd}"
+  fi
+done
+VENDOR_PROF_DIRS="${PERF_KIT_DIRS} ${MACA_PATH:-/opt/maca}/tools/mcProfiler ${MACA_PATH:-/opt/maca}/tools/mcProfiler/bin ${MACA_PATH:-/opt/maca}/tools/mcTracer ${MACA_PATH:-/opt/maca}/tools/mcTracer/bin ${MACA_PATH:-/opt/maca}/bin ${CUDA_HOME:-/usr/local/cuda}/bin ${ROCM_PATH:-/opt/rocm}/bin"
+for ptool in ncu mcProfiler rocprofv3 nsys mcTracer rocprof; do
   found_p=""
   if command -v "$ptool" >/dev/null 2>&1; then
     found_p=$(command -v "$ptool")
@@ -327,13 +333,13 @@ for ptool in ncu mcProfiler mxprof rocprofv3 nsys mcTracer rocprof; do
   fi
   if [ -n "$found_p" ]; then
     case "$ptool" in
-      ncu|mcProfiler|mxprof|rocprofv3) PROFILER_PMU_FOUND="${PROFILER_PMU_FOUND} ${ptool}" ;;
+      ncu|mcProfiler|rocprofv3) PROFILER_PMU_FOUND="${PROFILER_PMU_FOUND} ${ptool}" ;;
       *) PROFILER_TRACER_FOUND="${PROFILER_TRACER_FOUND} ${ptool}" ;;
     esac
   fi
 done
 if [ "$REQUIRE_PROFILER" -eq 1 ] && [ -z "$PROFILER_PMU_FOUND" ]; then
-  echo "error: --require-profiler set, but no hardware PMU profiler (ncu, mcProfiler, mxprof, rocprofv3) was found on PATH or vendor SDK roots" >&2
+  echo "error: --require-profiler set, but no hardware PMU profiler (ncu, mcProfiler, rocprofv3) was found on PATH or vendor SDK roots" >&2
   exit 1
 fi
 

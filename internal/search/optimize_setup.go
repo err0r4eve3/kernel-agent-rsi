@@ -568,16 +568,9 @@ func (r *optimizeRun) runProfile(ctx context.Context, srcPath string, cases []in
 }
 
 func (r *optimizeRun) runProfileLocked(lctx context.Context, srcPath string, cases []int, eff, cacheDir string) (usedBackend, text, reason string) {
-	tmpl := r.effectiveProfileCmd()
-	if eff != "" && eff != "auto" && eff != "resident" && len(tmpl) > 0 && strings.Contains(strings.Join(tmpl, " "), "{backend}") {
-		expanded := make([]string, len(tmpl))
-		for i, a := range tmpl {
-			expanded[i] = strings.ReplaceAll(a, "{backend}", eff)
-		}
-		if p := runProfileCases(lctx, expanded, srcPath, cases, cacheDir, r.defaultDev); p != "" {
-			return eff, p, ""
-		}
-		return "none", "", "profile_cmd failed or printed nothing"
+	var extraEnv []string
+	if r.cfg.Adapter != nil {
+		extraEnv = r.cfg.Adapter.ResolveIsolateEnv()
 	}
 
 	var readinessOverride *probe.ProfilerReadiness
@@ -586,11 +579,62 @@ func (r *optimizeRun) runProfileLocked(lctx context.Context, srcPath string, cas
 		empty := probe.ProfilerReadiness{Tier: "none"}
 		readinessOverride = &empty
 	}
+	activeReadiness := probe.ProfilerReadiness{}
+	if readinessOverride != nil {
+		activeReadiness = *readinessOverride
+	} else {
+		activeReadiness = probe.DetectProfilerReadiness("", nil)
+	}
+	platformHint := strings.TrimSpace(campaignArchName(r.cfg) + " " + r.cfg.Monitor)
+	hasVendorProfiler := profiler.HasMatchingVendorProfiler(activeReadiness, platformHint, eff)
+
+	tmpl := r.effectiveProfileCmd()
+	explicitProfCmd := len(r.cfg.ProfileCmd) > 0 ||
+		(r.cfg.Adapter == nil && len(tmpl) > 0) ||
+		(r.cfg.Adapter != nil && r.cfg.Adapter.HasExplicitProfileCmd())
+
+	if r.cfg.Adapter != nil && r.cfg.Adapter.CanPrecompile() && (explicitProfCmd || hasVendorProfiler) &&
+		len(cases) > 0 && strings.TrimSpace(cacheDir) != "" {
+		var missingCases []int
+		for _, cid := range cases {
+			art := r.cfg.Adapter.ExpectedArtifactPath(cacheDir, cid)
+			if art == "" {
+				continue
+			}
+			if _, serr := os.Stat(art); serr != nil {
+				missingCases = append(missingCases, cid)
+			}
+		}
+		if len(missingCases) > 0 {
+			if perr := r.cfg.Adapter.Precompile(adapter.MultiMeasureRequest{
+				Ctx:         lctx,
+				SourcePath:  srcPath,
+				Cases:       missingCases,
+				Mode:        "public",
+				Seed:        r.cfg.EffectiveSeed(),
+				CacheRoot:   r.sharedCache,
+				DeviceIndex: r.defaultDev,
+			}); perr != nil {
+				return "none", "", "precompile for profile failed: " + trimMax(perr.Error(), 400)
+			}
+		}
+	}
+
+	if eff != "" && eff != "auto" && eff != "resident" && explicitProfCmd && len(tmpl) > 0 && strings.Contains(strings.Join(tmpl, " "), "{backend}") {
+		expanded := make([]string, len(tmpl))
+		for i, a := range tmpl {
+			expanded[i] = strings.ReplaceAll(a, "{backend}", eff)
+		}
+		if p := runProfileCases(lctx, expanded, srcPath, cases, cacheDir, r.defaultDev, extraEnv...); p != "" {
+			return eff, p, ""
+		}
+		return "none", "", "profile_cmd failed or printed nothing"
+	}
 
 	var primaryCmd []string
 	var primaryCases []string
-	if len(tmpl) > 0 && len(cases) > 0 {
-		primaryCmd = expandProfileCmd(tmpl, srcPath, cases[0], cacheDir)
+	if len(tmpl) > 0 && len(cases) > 0 && (explicitProfCmd || hasVendorProfiler) {
+		primaryCmd = expandProfileCmd(tmpl, srcPath, cases[0], cacheDir, r.defaultDev)
 		primaryCases = []string{strconv.Itoa(cases[0])}
 	}
 
@@ -607,8 +651,8 @@ func (r *optimizeRun) runProfileLocked(lctx context.Context, srcPath string, cas
 		} else {
 			reasons = append(reasons, "no resident worker is configured (resident_cmd in the campaign config)")
 		}
-		if len(tmpl) > 0 {
-			if p := runProfileCases(lctx, tmpl, srcPath, cases, cacheDir, r.defaultDev); strings.TrimSpace(p) != "" {
+		if explicitProfCmd && len(tmpl) > 0 {
+			if p := runProfileCases(lctx, tmpl, srcPath, cases, cacheDir, r.defaultDev, extraEnv...); strings.TrimSpace(p) != "" {
 				return "profile_cmd", p, ""
 			}
 			reasons = append(reasons, "profile_cmd failed or printed nothing")
@@ -618,11 +662,12 @@ func (r *optimizeRun) runProfileLocked(lctx context.Context, srcPath string, cas
 		return "none", "", strings.Join(reasons, "; ")
 	}
 
-	platformHint := strings.TrimSpace(campaignArchName(r.cfg) + " " + r.cfg.Monitor)
+	profEnv := append([]string{}, extraEnv...)
+	profEnv = append(profEnv, adapter.HeldEnv(lctx)...)
 	res := profiler.RunCascade(profiler.CascadeConfig{
 		Base: profiler.RunConfig{
 			Ctx:         lctx,
-			Env:         adapter.HeldEnv(lctx),
+			Env:         profEnv,
 			Command:     primaryCmd,
 			Verifier:    r.cfg.Verifier,
 			ArchSpec:    r.cfg.ArchSpec,
@@ -632,7 +677,7 @@ func (r *optimizeRun) runProfileLocked(lctx context.Context, srcPath string, cas
 		ExplicitBackend:  eff,
 		PlatformHint:     platformHint,
 		CacheDir:         cacheDir,
-		Readiness:        readinessOverride,
+		Readiness:        &activeReadiness,
 		ProbeRegistry:    r.probeReg,
 		SearchRoots:      r.profileSearchRoots(srcPath),
 		AdapterProfileFn: adapterFn,

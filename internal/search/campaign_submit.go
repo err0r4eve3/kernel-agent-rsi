@@ -1138,7 +1138,14 @@ func (s *CampaignService) captureHotspotIfNeeded(ctx context.Context, o *openCam
 		reqBackend = strings.TrimSpace(r.cfg.ProfilerBackend)
 	}
 	platformHint := strings.TrimSpace(campaignArchName(r.cfg) + " " + r.cfg.Monitor)
-	effBackend, gateNote := gateAutoProfilerBackend(reqBackend, platformHint, sub, countPriorVendorProfiles(o.Dir), isStagnationPivot)
+	effBackend, gateNote := reqBackend, ""
+	if explicit {
+		if effBackend == "" {
+			effBackend = "auto"
+		}
+	} else {
+		effBackend, gateNote = gateAutoProfilerBackend(reqBackend, platformHint, sub, countPriorVendorProfiles(o.Dir), isStagnationPivot)
+	}
 	usedBackend, prof, _ := r.runProfile(ctx, srcPath, cases, effBackend)
 	if strings.TrimSpace(prof) == "" {
 		return

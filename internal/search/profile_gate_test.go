@@ -1,6 +1,7 @@
 package search
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -9,6 +10,7 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/probe"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
 func TestGateAutoProfilerBackend(t *testing.T) {
@@ -133,5 +135,110 @@ func TestResidentWorkerPGIDWiredIntoGPUProbe(t *testing.T) {
 	}
 	if got := gp.Config.ExcludePGIDFn(); got != 0 {
 		t.Fatalf("expected wired ExcludePGIDFn()=0 before worker start, got %d", got)
+	}
+}
+
+func TestCompiledAdapterWithoutProfileCmdRunsVendorProfilerAfterPrecompile(t *testing.T) {
+	tmp := t.TempDir()
+	srcPath := filepath.Join(tmp, "baseline.cu")
+	if err := os.WriteFile(srcPath, []byte("int main() { return 0; }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	compileScript := filepath.Join(tmp, "compile.sh")
+	compileBody := "#!/bin/sh\nset -e\nout=\"$2\"\ncat > \"$out\" <<'EOF'\n#!/bin/sh\nprintf '{\"samples_us\":[10.0,10.2]}\\n'\nEOF\nchmod +x \"$out\"\n"
+	if err := os.WriteFile(compileScript, []byte(compileBody), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	specPath := filepath.Join(tmp, "adapter-spec.json")
+	specJSON := `{
+  "compile_cmd": ["` + compileScript + `", "{source}", "{artifact}"],
+  "bench_cmd": ["{artifact}", "--mode", "bench", "--case", "{case}", "--samples", "{samples}", "--flush-bytes", "{flush_bytes}", "--timing-mode", "{timing_mode}"],
+  "isolate_env": ["KARSI_CUSTOM_ISO_ENV=active_123"]
+}`
+	if err := os.WriteFile(specPath, []byte(specJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	kitDir := filepath.Join(tmp, "perf-kit", "mcProfiler-ubuntu18")
+	if err := os.MkdirAll(filepath.Join(kitDir, "config"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fakeMcProf := filepath.Join(kitDir, "mcProfiler")
+	mcBody := `#!/bin/sh
+set -e
+if [ "$KARSI_CUSTOM_ISO_ENV" != "active_123" ]; then
+  echo "missing isolate_env KARSI_CUSTOM_ISO_ENV" >&2
+  exit 3
+fi
+out=""
+cmdline=""
+casename=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --output) out="$2"; shift 2 ;;
+    --cmdline) cmdline="$2"; shift 2 ;;
+    --casename) casename="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+if [ -z "$casename" ]; then
+  echo "ERROR: --casename is empty" >&2
+  exit 255
+fi
+sh -c "$cmdline" >/dev/null
+cat > "$out/report_dumped_result.json" <<'EOF'
+{
+  "Summary": [
+    {"name": "Compute Instructions busy Duty", "data": 91.5, "isError": false},
+    {"name": "RoofLine", "processed_data": {"all_ops": 1000000000.0, "all_memacs": 4096000.0}, "isError": false}
+  ],
+  "Memory Statistics": [
+    {"name": "L2C Hit Rate", "data": 94.2, "isError": false}
+  ],
+  "ISU Statistics": [
+    {"name": "ISU stall cycles layout", "data": {"vls_wdata_stall": 800.0, "wsm_stall": 200.0}, "isError": false}
+  ]
+}
+EOF
+`
+	if err := os.WriteFile(fakeMcProf, []byte(mcBody), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	linkDir := filepath.Join(tmp, "linked-bin")
+	if err := os.MkdirAll(linkDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(fakeMcProf, filepath.Join(linkDir, "mcProfiler")); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", linkDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	vc, err := verify.NewClient("")
+	if err != nil {
+		t.Fatalf("verify.NewClient: %v", err)
+	}
+	defer vc.Close()
+
+	cliBin := buildCLIForSearch(t)
+	r := &optimizeRun{
+		cfg: OptimizeConfig{
+			ControlPath: srcPath,
+			Cases:       []int{1},
+			Monitor:     "noop",
+			ArchSpec:    &verify.ArchSpec{Name: "xcore1020"},
+			Verifier:    vc,
+			Adapter:     &adapter.Runner{BridgeCmd: []string{cliBin, "adapter-cmd", "--spec", specPath}},
+		},
+		sharedCache: filepath.Join(tmp, "shared-cache"),
+		defaultDev:  3901,
+	}
+	r.initProbes()
+
+	usedBackend, text, reason := r.runProfile(context.Background(), srcPath, []int{1}, "auto")
+	if usedBackend != "mcprofiler" || strings.TrimSpace(text) == "" {
+		t.Fatalf("expected mcprofiler backend with non-empty summary, got backend=%q reason=%q text=%q", usedBackend, reason, text)
+	}
+	if !strings.Contains(text, "compute=91.5%") || !strings.Contains(text, "l2_hit=94.2%") || !strings.Contains(text, "vls_wdata") {
+		t.Fatalf("expected parsed official report_dumped_result metrics in summary, got: %s", text)
 	}
 }

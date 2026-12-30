@@ -96,8 +96,9 @@ func (r *Runner) InspectWorkloads(ctx context.Context, cases []int, timeout time
 }
 
 // ResolveProfileCmd returns the expanded profile_cmd template declared in the adapter spec
-// (expanding {spec_dir} to the spec directory), or synthesizes a lightweight 2-sample bench_cmd
-// fallback when no separate compile_cmd/{artifact} step is required.
+// (expanding {spec_dir} to the spec directory), or synthesizes a lightweight 2-sample warm
+// bench_cmd fallback (resolving {artifact} into {cache_dir}/kernel_shared or kernel_case_{case}
+// when compile_cmd is configured).
 func (r *Runner) ResolveProfileCmd() []string {
 	if r == nil {
 		return nil
@@ -113,19 +114,80 @@ func (r *Runner) ResolveProfileCmd() []string {
 	if len(spec.ProfileCmd) > 0 {
 		return expandArgs(spec.ProfileCmd, map[string]string{"spec_dir": dir})
 	}
-	if len(spec.CompileCmd) == 0 && len(spec.BenchCmd) > 0 && !usesVar(spec.BenchCmd, "artifact") {
-		out := make([]string, len(spec.BenchCmd))
-		for i, tok := range spec.BenchCmd {
-			s := strings.ReplaceAll(tok, "{spec_dir}", dir)
-			s = strings.ReplaceAll(s, "{samples}", "2")
-			s = strings.ReplaceAll(s, "{seed}", "0")
-			s = strings.ReplaceAll(s, "{flush_bytes}", "0")
-			s = strings.ReplaceAll(s, "{mode}", "public")
-			out[i] = s
-		}
-		return out
+	if len(spec.BenchCmd) == 0 || usesVar(spec.BenchCmd, "ref_out") || usesVar(spec.BenchCmd, "oracle_out") {
+		return nil
 	}
-	return nil
+	artifactTpl := ""
+	if len(spec.CompileCmd) > 0 {
+		ext := resolvedArtifactExt(spec)
+		if usesVar(spec.CompileCmd, "case") {
+			artifactTpl = filepath.Join("{cache_dir}", "kernel_case_{case}"+ext)
+		} else {
+			artifactTpl = filepath.Join("{cache_dir}", "kernel_shared"+ext)
+		}
+	} else if usesVar(spec.BenchCmd, "artifact") {
+		return nil
+	}
+	out := make([]string, len(spec.BenchCmd))
+	for i, tok := range spec.BenchCmd {
+		s := strings.ReplaceAll(tok, "{spec_dir}", dir)
+		if artifactTpl != "" {
+			s = strings.ReplaceAll(s, "{artifact}", artifactTpl)
+		}
+		s = strings.ReplaceAll(s, "{samples}", "2")
+		s = strings.ReplaceAll(s, "{seed}", "0")
+		s = strings.ReplaceAll(s, "{flush_bytes}", "0")
+		s = strings.ReplaceAll(s, "{timing_mode}", "warm")
+		s = strings.ReplaceAll(s, "{mode}", "public")
+		s = strings.ReplaceAll(s, "{alloc_offset_bytes}", "0")
+		s = strings.ReplaceAll(s, "{cases}", "{case}")
+		out[i] = s
+	}
+	return out
+}
+
+// HasExplicitProfileCmd reports whether the adapter spec explicitly defines profile_cmd
+// (as opposed to synthesizing a vendor-profiler target command from bench_cmd).
+func (r *Runner) HasExplicitProfileCmd() bool {
+	if r == nil {
+		return false
+	}
+	_, _, spec, ok := r.bridgeSpec()
+	return ok && len(spec.ProfileCmd) > 0
+}
+
+// ResolveIsolateEnv returns the spec's isolate_env entries (expanding {spec_dir}) so external
+// vendor profilers wrapping a compiled artifact inherit required runtime library paths.
+func (r *Runner) ResolveIsolateEnv() []string {
+	if r == nil {
+		return nil
+	}
+	specPath, _, spec, ok := r.bridgeSpec()
+	if !ok || len(spec.IsolateEnv) == 0 {
+		return nil
+	}
+	dir, err := filepath.Abs(filepath.Dir(specPath))
+	if err != nil {
+		dir = filepath.Dir(specPath)
+	}
+	return expandArgs(spec.IsolateEnv, map[string]string{"spec_dir": dir})
+}
+
+// ExpectedArtifactPath returns the deterministic compiled artifact path in cacheDir for caseID
+// when the adapter spec defines compile_cmd, or "" when no separate compile step exists.
+func (r *Runner) ExpectedArtifactPath(cacheDir string, caseID int) string {
+	if r == nil || strings.TrimSpace(cacheDir) == "" {
+		return ""
+	}
+	_, _, spec, ok := r.bridgeSpec()
+	if !ok || len(spec.CompileCmd) == 0 {
+		return ""
+	}
+	ext := resolvedArtifactExt(spec)
+	if usesVar(spec.CompileCmd, "case") {
+		return filepath.Join(cacheDir, "kernel_case_"+strconv.Itoa(caseID)+ext)
+	}
+	return filepath.Join(cacheDir, "kernel_shared"+ext)
 }
 
 // DeriveWorkloadTags summarizes a WorkloadReport into canonical applicability tags

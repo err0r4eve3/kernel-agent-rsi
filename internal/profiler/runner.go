@@ -5,10 +5,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -18,9 +20,13 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
-// DefaultLiveProfileTimeout bounds live vendor profiler captures so hung RPC/PMU subprocesses
-// (e.g., mcTracer inside isolated containers) cannot stall a campaign.
+// DefaultLiveProfileTimeout bounds single-pass live vendor profiler captures so hung RPC/PMU
+// subprocesses (e.g., mcTracer inside isolated containers) cannot stall a campaign.
 const DefaultLiveProfileTimeout = 45 * time.Second
+
+// DefaultMcProfilerLiveTimeout bounds official multi-pass mcProfiler PMU captures (typically
+// 4–9 replay batches + report generation, ~60–110s on XCORE hardware).
+const DefaultMcProfilerLiveTimeout = 180 * time.Second
 
 func formatCmdFailure(prefix string, err error, stdout, stderr []byte) error {
 	errStr := strings.TrimSpace(string(stderr))
@@ -114,7 +120,11 @@ func captureLive(cfg RunConfig) (RawProfile, error) {
 	}
 	timeout := time.Duration(cfg.TimeoutSec) * time.Second
 	if timeout <= 0 {
-		timeout = DefaultLiveProfileTimeout
+		if strings.EqualFold(strings.TrimSpace(cfg.Backend), BackendMcProfiler) {
+			timeout = DefaultMcProfilerLiveTimeout
+		} else {
+			timeout = DefaultLiveProfileTimeout
+		}
 	}
 	outDir, err := os.MkdirTemp("", "karsi-prof-*")
 	if err != nil {
@@ -178,31 +188,53 @@ func captureLive(cfg RunConfig) (RawProfile, error) {
 		return prof, serr
 
 	case BackendMcProfiler:
-		argv := BuildMcProfilerCommand(cfg, outDir)
-		workDir := cfg.WorkDir
-		if workDir == "" && cfg.ProfilerBin != "" {
-			dir := filepath.Dir(cfg.ProfilerBin)
-			if dir != "." && dir != "" {
-				if info, serr := os.Stat(dir); serr == nil && info.IsDir() {
-					workDir = dir
-				}
-			}
+		resolvedBin, installDir := resolveMcProfilerInstallDir(cfg.ProfilerBin)
+		runCfg := cfg
+		if resolvedBin != "" {
+			runCfg.ProfilerBin = resolvedBin
 		}
-		stdout, stderr, err := cfg.runIsolated(ctx, workDir, argv)
+		workDir := cfg.WorkDir
+		if workDir == "" && installDir != "" {
+			workDir = installDir
+		}
+		serverPort, stopServer := maybeStartEphemeralMcProfilerServer(ctx, workDir, runCfg.Env)
+		defer stopServer()
+
+		argv := buildMcProfilerCommandWithPort(runCfg, outDir, serverPort)
+		stdout, stderr, err := runCfg.runIsolated(ctx, workDir, argv)
 		if err != nil {
 			return RawProfile{}, formatCmdFailure("mcprofiler failed", err, stdout, stderr)
 		}
+		applyTargetName := func(prof RawProfile) RawProfile {
+			if cfg.KernelName != "" && len(prof.Kernels) == 1 &&
+				(prof.Kernels[0].Name == "" || prof.Kernels[0].Name == "mcprof_kernel") {
+				prof.Kernels[0].Name = cfg.KernelName
+			}
+			return prof
+		}
 		if prof, perr := ParseMcProfilerPath(outDir); perr == nil {
-			return prof, nil
+			return applyTargetName(prof), nil
 		} else if trimmed := bytes.TrimSpace(stdout); len(trimmed) > 0 && trimmed[0] == '{' {
-			return ParseMcProfilerJSON(trimmed)
+			prof, jerr := ParseMcProfilerJSON(trimmed)
+			if jerr != nil {
+				return RawProfile{}, jerr
+			}
+			return applyTargetName(prof), nil
 		} else {
 			return RawProfile{}, perr
 		}
 
 	case BackendMcTracer:
-		argv := BuildMcTracerCommand(cfg, outDir)
-		if stdout, stderr, err := cfg.runIsolated(ctx, cfg.WorkDir, argv); err != nil {
+		traceWorkDir := cfg.WorkDir
+		odArg := "trace"
+		if traceWorkDir == "" {
+			traceWorkDir = outDir
+		} else if rel, rerr := filepath.Rel(traceWorkDir, outDir); rerr == nil && !strings.HasPrefix(rel, "/") {
+			odArg = filepath.Join(rel, "trace")
+		}
+		_ = os.MkdirAll(filepath.Join(traceWorkDir, filepath.Dir(odArg)), 0o755)
+		argv := BuildMcTracerCommand(cfg, odArg)
+		if stdout, stderr, err := cfg.runIsolated(ctx, traceWorkDir, argv); err != nil {
 			return RawProfile{}, formatCmdFailure("mctracer failed", err, stdout, stderr)
 		}
 		return ParseMcProfilerPath(outDir)
@@ -295,6 +327,7 @@ func runWithRaw(cfg RunConfig) (verify.ProfileAnalysisReport, RawProfile, error)
 	if err != nil {
 		return verify.ProfileAnalysisReport{}, RawProfile{}, err
 	}
+	stripHarnessScaffoldKernels(&rawProf)
 
 	archName := ""
 	if arch != nil {
@@ -376,10 +409,17 @@ func NewProfilerProbe(id string, cfg RunConfig) probe.Probe {
 			"backend":          rep.Backend,
 			"kernels_analyzed": rep.Coverage.KernelsAnalyzed,
 			"overall_coverage": rep.Coverage.Overall,
+			"has_hardware_pmu": hasHardwarePMUCounters(rawProf.Kernels),
 			"summary":          summarizeReportWithRaw(rep, rawProf.Kernels),
 		}
 		if ranked := rankKernels(rep, rawProf.Kernels); len(ranked) > 0 {
 			primary := ranked[0]
+			for _, cand := range ranked {
+				if cand.diag.Patchable == nil || *cand.diag.Patchable {
+					primary = cand
+					break
+				}
+			}
 			metrics["primary_kernel"] = primary.diag.Name
 			metrics["primary_bottleneck"] = primary.diag.Bottleneck
 			metrics["kernel_count"] = len(ranked)
@@ -517,6 +557,20 @@ func summarizeReportWithRaw(rep verify.ProfileAnalysisReport, rawKernels []verif
 		if k.Occupancy.OccupancyPct != nil {
 			line += fmt.Sprintf(", occupancy=%.0f%% (limit: %s)", *k.Occupancy.OccupancyPct, k.Occupancy.LimitingFactor)
 		}
+		if raw := findRawKernelForDiag(k.Name, i, rawKernels); raw != nil {
+			if raw.ComputePct != nil {
+				line += fmt.Sprintf(", compute=%.1f%%", *raw.ComputePct)
+			}
+			if raw.MemoryPct != nil {
+				line += fmt.Sprintf(", memory=%.1f%%", *raw.MemoryPct)
+			}
+			if raw.L2HitPct != nil {
+				line += fmt.Sprintf(", l2_hit=%.1f%%", *raw.L2HitPct)
+			}
+			if len(raw.StallTop) > 0 && raw.StallTop[0].Reason != "" {
+				line += fmt.Sprintf(", top_stall=%s(%.1f%%)", raw.StallTop[0].Reason, raw.StallTop[0].Pct)
+			}
+		}
 		if len(k.RecommendedLevers) > 0 {
 			line += "; levers: " + strings.Join(k.RecommendedLevers, ", ")
 		}
@@ -536,4 +590,156 @@ func deviceUs(k verify.KernelDiagnosis) float64 {
 		return 0
 	}
 	return *k.DeviceTimeUs
+}
+
+func findRawKernelForDiag(name string, idx int, rawKernels []verify.ProfileKernelInput) *verify.ProfileKernelInput {
+	if idx >= 0 && idx < len(rawKernels) && rawKernels[idx].Name == name {
+		return &rawKernels[idx]
+	}
+	for i := range rawKernels {
+		if rawKernels[i].Name == name {
+			return &rawKernels[i]
+		}
+	}
+	return nil
+}
+
+func hasHardwarePMUCounters(kernels []verify.ProfileKernelInput) bool {
+	for _, k := range kernels {
+		if k.ComputePct != nil || k.MemoryPct != nil || k.L2HitPct != nil || k.WaveLifeCycles != nil || len(k.StallTop) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func stripHarnessScaffoldKernels(prof *RawProfile) {
+	if prof == nil || len(prof.Kernels) <= 1 {
+		return
+	}
+	kept := make([]verify.ProfileKernelInput, 0, len(prof.Kernels))
+	var keptHints []kernelTraceHint
+	hasHints := len(prof.traceHints) == len(prof.Kernels)
+	for i, k := range prof.Kernels {
+		if isHarnessScaffoldKernelName(k.Name) {
+			continue
+		}
+		kept = append(kept, k)
+		if hasHints {
+			keptHints = append(keptHints, prof.traceHints[i])
+		}
+	}
+	if len(kept) > 0 && len(kept) < len(prof.Kernels) {
+		prof.Kernels = kept
+		if hasHints {
+			prof.traceHints = keptHints
+		}
+	}
+}
+
+// resolveMcProfilerInstallDir resolves symlinks (such as /opt/maca/bin/mcProfiler ->
+// /opt/linux-perf-kit/mcProfiler-ubuntu18/mcProfiler) so CWD points to the real directory
+// containing relative `config/*.pcd` and `profiler_server`.
+func resolveMcProfilerInstallDir(bin string) (resolvedBin, installDir string) {
+	cand := strings.TrimSpace(bin)
+	if cand == "" {
+		cand = "mcProfiler"
+	}
+	if !filepath.IsAbs(cand) && !strings.ContainsRune(cand, filepath.Separator) {
+		if lp, err := proc.LookPath(cand); err == nil && lp != "" {
+			cand = lp
+		}
+	}
+	if realPath, err := filepath.EvalSymlinks(cand); err == nil && realPath != "" {
+		cand = realPath
+	}
+	if absPath, err := filepath.Abs(cand); err == nil && absPath != "" {
+		if info, serr := os.Stat(absPath); serr == nil && !info.IsDir() {
+			dir := filepath.Dir(absPath)
+			return absPath, dir
+		}
+	}
+	if bin != "" {
+		dir := filepath.Dir(bin)
+		if dir != "." && dir != "" {
+			if info, serr := os.Stat(dir); serr == nil && info.IsDir() {
+				return bin, dir
+			}
+		}
+	}
+	return bin, ""
+}
+
+// maybeStartEphemeralMcProfilerServer launches `./profiler_server --host 127.0.0.1 --port <ephemeral>`
+// inside its own isolated process group when present alongside `mcProfiler`. Official mcProfiler 3.10.x
+// has a non-daemon Flask thread race when self-spawning its server and defaults to 0.0.0.0:50123;
+// pre-starting an ephemeral loopback server guarantees synchronous CLI exit and zero residual processes.
+func maybeStartEphemeralMcProfilerServer(parentCtx context.Context, workDir string, env []string) (int, func()) {
+	noop := func() {}
+	if workDir == "" {
+		return 0, noop
+	}
+	srvBin := filepath.Join(workDir, "profiler_server")
+	info, err := os.Stat(srvBin)
+	if err != nil || info.IsDir() || (runtime.GOOS != "windows" && info.Mode()&0o111 == 0) {
+		return 0, noop
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return 0, noop
+	}
+	tcpAddr, ok := ln.Addr().(*net.TCPAddr)
+	_ = ln.Close()
+	if !ok || tcpAddr.Port <= 0 {
+		return 0, noop
+	}
+	port := tcpAddr.Port
+
+	srvCtx, cancel := context.WithCancel(parentCtx)
+	errCh := make(chan error, 1)
+	go func() {
+		// best-effort: ephemeral loopback daemon exits via srvCtx cancellation; TCP dial below gates readiness
+		_, runErr := proc.RunIsolated(srvCtx, proc.RunOptions{
+			Command:      []string{srvBin, "--host", "127.0.0.1", "--port", strconv.Itoa(port)},
+			Dir:          workDir,
+			Env:          env,
+			GuardOrphans: true,
+		})
+		errCh <- runErr
+	}()
+
+	stop := func() {
+		cancel()
+		select {
+		case <-errCh:
+		case <-time.After(3 * time.Second):
+		}
+	}
+
+	addr := fmt.Sprintf("127.0.0.1:%d", port)
+	deadline := time.Now().Add(20 * time.Second)
+	for time.Now().Before(deadline) {
+		if parentCtx.Err() != nil {
+			stop()
+			return 0, noop
+		}
+		select {
+		case serr := <-errCh:
+			if serr != nil {
+				cancel()
+				return 0, noop
+			}
+			cancel()
+			return 0, noop
+		default:
+		}
+		conn, derr := net.DialTimeout("tcp", addr, 200*time.Millisecond)
+		if derr == nil {
+			_ = conn.Close()
+			return port, stop
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
+	stop()
+	return 0, noop
 }

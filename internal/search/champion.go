@@ -326,13 +326,13 @@ func selectProfileCases(cases []int, caseLats map[int]float64) []int {
 }
 
 // runProfileCases runs runProfileCmd on each selected representative case and joins the outputs.
-func runProfileCases(ctx context.Context, tmpl []string, source string, cases []int, cacheDir string, device int) string {
+func runProfileCases(ctx context.Context, tmpl []string, source string, cases []int, cacheDir string, device int, extraEnv ...string) string {
 	if len(tmpl) == 0 || len(cases) == 0 {
 		return ""
 	}
 	var parts []string
 	for _, cid := range cases {
-		s := runProfileCmd(ctx, tmpl, source, cid, cacheDir, device)
+		s := runProfileCmd(ctx, tmpl, source, cid, cacheDir, device, extraEnv...)
 		if s == "" {
 			continue
 		}
@@ -345,12 +345,17 @@ func runProfileCases(ctx context.Context, tmpl []string, source string, cases []
 	return joined
 }
 
-// expandProfileCmd fills the {source}, {case} and {cache_dir} placeholders.
-func expandProfileCmd(tmpl []string, source string, caseID int, cacheDir string) []string {
+// expandProfileCmd fills the {source}, {case}, {cache_dir} and {device_index} placeholders.
+func expandProfileCmd(tmpl []string, source string, caseID int, cacheDir string, device ...int) []string {
+	devStr := "0"
+	if len(device) > 0 {
+		devStr = strconv.Itoa(device[0])
+	}
 	args := make([]string, len(tmpl))
 	for i, a := range tmpl {
 		a = strings.ReplaceAll(a, "{source}", source)
 		a = strings.ReplaceAll(a, "{case}", strconv.Itoa(caseID))
+		a = strings.ReplaceAll(a, "{device_index}", devStr)
 		if cacheDir != "" {
 			a = strings.ReplaceAll(a, "{cache_dir}", cacheDir)
 		}
@@ -361,19 +366,21 @@ func expandProfileCmd(tmpl []string, source string, caseID int, cacheDir string)
 
 // runProfileCmd runs the optional per-candidate profiler and returns a bounded summary. It holds the
 // GPU, because a profiler would disturb the measurements of another run on the same device.
-func runProfileCmd(ctx context.Context, tmpl []string, source string, caseID int, cacheDir string, device int) string {
+func runProfileCmd(ctx context.Context, tmpl []string, source string, caseID int, cacheDir string, device int, extraEnv ...string) string {
 	if len(tmpl) == 0 {
 		return ""
 	}
-	args := expandProfileCmd(tmpl, source, caseID, cacheDir)
+	args := expandProfileCmd(tmpl, source, caseID, cacheDir, device)
 	ctx, unlock, err := adapter.LockDevice(ctx, device)
 	if err != nil {
 		return ""
 	}
 	defer unlock()
+	env := append([]string{}, extraEnv...)
+	env = append(env, adapter.HeldEnv(ctx)...)
 	res, err := proc.RunIsolated(ctx, proc.RunOptions{
 		Command:      args,
-		Env:          adapter.HeldEnv(ctx),
+		Env:          env,
 		Timeout:      300 * time.Second,
 		GuardOrphans: true,
 	})

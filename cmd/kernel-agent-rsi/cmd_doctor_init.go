@@ -41,7 +41,7 @@ func cmdDoctor(args []string) error {
 	adapterSpec := fs.String("adapter-spec", "", "optional evaluation adapter-spec.json to validate sealed files")
 	kbDir := fs.String("kb-dir", "", "optional KB directory override")
 	hwDir := fs.String("hw-dir", "", "optional public hardware profiles directory override")
-	requireProfiler := fs.Bool("require-profiler", false, "require a hardware PMU profiler (ncu, mcProfiler, mxprof, or rocprofv3)")
+	requireProfiler := fs.Bool("require-profiler", false, "require a hardware PMU profiler (ncu, mcProfiler, or rocprofv3)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -216,7 +216,7 @@ func cmdDoctor(args []string) error {
 		add(doctorCheck{
 			Name:   "profiler_readiness",
 			Status: "fail",
-			Detail: "missing required hardware PMU profiler (ncu, mcProfiler, mxprof, or rocprofv3); " + profReady.Summary,
+			Detail: "missing required hardware PMU profiler (ncu, mcProfiler, or rocprofv3); " + profReady.Summary,
 		})
 	case profReady.Tier == "none":
 		add(doctorCheck{Name: "profiler_readiness", Status: "warn", Detail: profReady.Summary})

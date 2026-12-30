@@ -85,21 +85,31 @@ func RunCascade(cfg CascadeConfig) CascadeResult {
 	vendorComplete := false
 
 	if eff == "resident" {
+		var adapterBackend, adapterTxt string
 		if cfg.AdapterProfileFn != nil {
 			b, txt, rsn := cfg.AdapterProfileFn()
 			if strings.TrimSpace(txt) != "" {
-				var extras []string
-				if ir := diagnoseLoweredIRDir(cfg.Base.Verifier, cfg.CacheDir); ir != "" {
-					extras = append(extras, ir)
-				}
-				if cyc := diagnoseCycleTraceDir(cfg.Base.Verifier, cfg.CacheDir); cyc != "" {
-					extras = append(extras, cyc)
-				}
-				return composeCascadeResult("compiler_static", nonEmptyStr(b, "resident"), "", txt, strings.Join(extras, "\n"), nil)
-			}
-			if rsn != "" {
+				adapterBackend = nonEmptyStr(b, "resident")
+				adapterTxt = strings.TrimSpace(txt)
+			} else if rsn != "" {
 				fallbacks = append(fallbacks, rsn)
 			}
+		}
+		var extras []string
+		if ir := diagnoseLoweredIRDir(cfg.Base.Verifier, cfg.CacheDir); ir != "" {
+			extras = append(extras, ir)
+		}
+		if cyc := diagnoseCycleTraceDir(cfg.Base.Verifier, cfg.CacheDir); cyc != "" {
+			extras = append(extras, cyc)
+		}
+		if adapterTxt != "" || len(extras) > 0 {
+			used := adapterBackend
+			if used == "" {
+				used = "ir"
+			} else if len(extras) > 0 {
+				used += "+ir"
+			}
+			return composeCascadeResult("compiler_static", used, "", adapterTxt, strings.Join(extras, "\n"), nil)
 		}
 		return CascadeResult{TierUsed: "none", BackendUsed: "none", Reason: strings.Join(fallbacks, "; ")}
 	}
@@ -172,18 +182,23 @@ func RunCascade(cfg CascadeConfig) CascadeResult {
 					vendorSummary = scoutSum + "\nzoom_in: skipped multi-pass PMU (launch_bound early exit)"
 				} else {
 					filter := ""
-					if kCount >= 2 && topShare >= 40.0 {
+					if (kCount >= 2 && topShare >= 40.0) || (kCount == 1 && pmuCand.Backend == BackendMcProfiler) {
 						filter = sanitizeKernelFilter(primaryK)
 					}
 					pmuPrep, pmuSum, pmuComplete := runProbe(pmuCand, filter)
+					if pmuSum == "" && filter != "" && pmuCand.Backend == BackendMcProfiler {
+						// Fallback without kernel filter if mangled PMU symbol did not match demangled stem.
+						pmuPrep, pmuSum, pmuComplete = runProbe(pmuCand, "")
+					}
 					if pmuSum != "" {
+						hasPMU, _ := pmuPrep.Metrics["has_hardware_pmu"].(bool)
 						vendorComplete = pmuComplete
 						vendorTier = pmuCand.Tier
-						if !vendorComplete && vendorTier == "hardware_pmu" {
+						if !vendorComplete && !hasPMU && vendorTier == "hardware_pmu" {
 							vendorTier = "timeline_tracer"
 						}
 						vendorBackend = pmuCand.Backend + "+" + tracerCand.Backend
-						if metricInt(pmuPrep.Metrics, "kernel_count") < kCount && kCount >= 2 {
+						if pmuCand.Backend == BackendMcProfiler || (metricInt(pmuPrep.Metrics, "kernel_count") < kCount && kCount >= 2) {
 							vendorSummary = scoutSum + "\n" + pmuSum
 						} else {
 							vendorSummary = pmuSum
@@ -204,13 +219,14 @@ func RunCascade(cfg CascadeConfig) CascadeResult {
 				if i == skipIdx {
 					continue
 				}
-				_, sum, complete := runProbe(cand, "")
+				pmuPrep, sum, complete := runProbe(cand, "")
 				if sum == "" {
 					continue
 				}
+				hasPMU, _ := pmuPrep.Metrics["has_hardware_pmu"].(bool)
 				vendorComplete = complete
 				vendorTier = cand.Tier
-				if !vendorComplete && vendorTier == "hardware_pmu" {
+				if !vendorComplete && !hasPMU && vendorTier == "hardware_pmu" {
 					// Partial dispatch-only output (e.g. rocprofv3 --stats without counter config) is timeline tier.
 					vendorTier = "timeline_tracer"
 				}
@@ -286,6 +302,16 @@ func RunCascade(cfg CascadeConfig) CascadeResult {
 		backends = append(backends, "ir")
 	}
 	return composeCascadeResult(tier, strings.Join(backends, "+"), vendorSummary, adapterText, irSummary, fallbacks)
+}
+
+// HasMatchingVendorProfiler reports whether readiness (or an explicit vendor backend override)
+// provides at least one external vendor profiler candidate for platformHint.
+func HasMatchingVendorProfiler(pr probe.ProfilerReadiness, platformHint, explicit string) bool {
+	eff := strings.ToLower(strings.TrimSpace(explicit))
+	if eff == "resident" || eff == "none" {
+		return false
+	}
+	return len(selectCascadeCandidates(pr, platformHint, eff)) > 0
 }
 
 func selectCascadeCandidates(pr probe.ProfilerReadiness, platformHint, explicit string) []probe.ProfilerCandidate {

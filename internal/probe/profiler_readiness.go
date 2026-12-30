@@ -12,7 +12,7 @@ import (
 )
 
 // ProfilerReadiness summarizes available profiling capabilities across the three tiers:
-//  1. "hardware_pmu"    — vendor hardware counter profiler (ncu, mcProfiler, mxprof, rocprofv3)
+//  1. "hardware_pmu"    — vendor hardware counter profiler (ncu, mcProfiler, rocprofv3)
 //  2. "timeline_tracer" — kernel/host launch timeline tracer (nsys, mcTracer, rocprof)
 //  3. "compiler_static" — offline compiler register/spill/shared-mem & cycle-timer fallback
 //  4. "none"            — no profiler or compiler diagnostic binary detected
@@ -82,7 +82,7 @@ func classifyProfilerBinary(base string) (backend, platform string, ok bool) {
 		return "ncu", "cuda", true
 	case "nsys":
 		return "nsys", "cuda", true
-	case "mcprofiler", "mxprof":
+	case "mcprofiler":
 		return "mcprofiler", "maca", true
 	case "mctracer":
 		return "mctracer", "maca", true
@@ -155,7 +155,7 @@ func detectProfilerReadinessWithVendorDirs(pathEnv string, vendorDirs []string) 
 		return found, unlinked
 	}
 
-	pmu, unlinkedPMU := findTool([]string{"ncu", "mcProfiler", "mxprof", "rocprofv3"}, true)
+	pmu, unlinkedPMU := findTool([]string{"ncu", "mcProfiler", "rocprofv3"}, true)
 	tracers, unlinkedTracers := findTool([]string{"nsys", "mcTracer", "rocprof"}, true)
 	compilers, _ := findTool([]string{"nvcc", "ptxas", "mxcc", "hipcc", "python3", "cc"}, false)
 
@@ -206,6 +206,14 @@ func detectProfilerReadinessWithVendorDirs(pathEnv string, vendorDirs []string) 
 
 func defaultVendorProfilerDirs() []string {
 	var raw []string
+	for _, envKey := range []string{"MCPROFILER_HOME", "LINUX_PERF_KIT_HOME"} {
+		if v := strings.TrimSpace(os.Getenv(envKey)); v != "" {
+			raw = append(raw, v, filepath.Join(v, "bin"))
+			if matches, err := filepath.Glob(filepath.Join(v, "mcProfiler*")); err == nil {
+				raw = append(raw, matches...)
+			}
+		}
+	}
 	for _, envKey := range []string{"MACA_PATH", "MACA_HOME"} {
 		if v := strings.TrimSpace(os.Getenv(envKey)); v != "" {
 			raw = append(raw,
@@ -217,7 +225,11 @@ func defaultVendorProfilerDirs() []string {
 			)
 		}
 	}
+	if matches, err := filepath.Glob("/opt/linux-perf-kit/mcProfiler*"); err == nil {
+		raw = append(raw, matches...)
+	}
 	raw = append(raw,
+		"/opt/linux-perf-kit",
 		"/opt/maca/tools/mcProfiler",
 		"/opt/maca/tools/mcProfiler/bin",
 		"/opt/maca/tools/mcTracer",

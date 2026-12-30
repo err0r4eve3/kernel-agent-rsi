@@ -70,4 +70,28 @@ func TestSealedFilesAndResolveProfileCmd(t *testing.T) {
 	if len(got) < 3 || got[1] != profScript {
 		t.Fatalf("expected expanded profile_cmd with %q, got %v", profScript, got)
 	}
+
+	// Compiled C++/CUDA/MACA adapter without explicit profile_cmd must synthesize an {artifact}-resolved
+	// 2-sample warm bench_cmd template and expose isolate_env + deterministic artifact path.
+	compiledSpecPath := filepath.Join(dir, "compiled-spec.json")
+	compiledJSON := `{
+  "compile_cmd": ["/bin/sh", "-c", "true", "{source}", "-o", "{artifact}"],
+  "bench_cmd": ["{artifact}", "--mode", "bench", "--case", "{case}", "--samples", "{samples}", "--flush-bytes", "{flush_bytes}", "--timing-mode", "{timing_mode}"],
+  "isolate_env": ["MACA_PATH=/opt/maca", "LD_LIBRARY_PATH={spec_dir}/lib"]
+}`
+	if err := os.WriteFile(compiledSpecPath, []byte(compiledJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cRunner := &Runner{BridgeCmd: []string{"karsi", "adapter-cmd", "--spec", compiledSpecPath}}
+	cCmd := cRunner.ResolveProfileCmd()
+	if len(cCmd) == 0 || cCmd[0] != filepath.Join("{cache_dir}", "kernel_shared") {
+		t.Fatalf("expected compiled ResolveProfileCmd to target {cache_dir}/kernel_shared, got %v", cCmd)
+	}
+	if art := cRunner.ExpectedArtifactPath("/tmp/cache-abc", 1); art != filepath.Join("/tmp/cache-abc", "kernel_shared") {
+		t.Fatalf("unexpected ExpectedArtifactPath: %q", art)
+	}
+	isoEnv := cRunner.ResolveIsolateEnv()
+	if len(isoEnv) != 2 || isoEnv[1] != "LD_LIBRARY_PATH="+filepath.Join(dir, "lib") {
+		t.Fatalf("unexpected ResolveIsolateEnv: %v", isoEnv)
+	}
 }

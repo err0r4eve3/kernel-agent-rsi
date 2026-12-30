@@ -243,6 +243,25 @@ func appendUniqueStrings(dst []string, src []string, limit int) []string {
 	return dst
 }
 
+// isHarnessScaffoldKernelName identifies framework-injected timing preload, stream-delay,
+// and L2-flush helper kernels so vendor profilers focus strictly on candidate kernels.
+func isHarnessScaffoldKernelName(name string) bool {
+	low := strings.ToLower(strings.TrimSpace(name))
+	for _, marker := range []string{
+		"karsi_preload_burn",
+		"karsi_stream_delay_spin",
+		"karsi_sum_finite",
+		"karsi_l2_flush",
+		"karsi_flush_l2",
+		"karsi_cache_flush",
+	} {
+		if strings.Contains(low, marker) {
+			return true
+		}
+	}
+	return false
+}
+
 // parseChromeTraceTimeline parses Chrome Trace / mcTracer (including 3.10.x nanosecond schema)
 // / Kineto JSON into per-subkernel hotspot records enriched with correlation-based launch gaps,
 // multi-stream comm overlap, framework implicit glue attribution, launch resources, and source hints.
@@ -482,6 +501,15 @@ func parseChromeTraceTimeline(raw []byte, backend string) (RawProfile, error) {
 
 	if len(devSpans) == 0 {
 		return prof, fmt.Errorf("no GPU kernel traceEvents found in mctracer JSON")
+	}
+	var nonScaffold []timelineSpan
+	for _, sp := range devSpans {
+		if !isHarnessScaffoldKernelName(sp.name) {
+			nonScaffold = append(nonScaffold, sp)
+		}
+	}
+	if len(nonScaffold) > 0 {
+		devSpans = nonScaffold
 	}
 
 	launchByCorr := make(map[string]launchRec, len(runtimeLaunches))

@@ -256,7 +256,7 @@ func TestMcProfilerDirectoryAndCustomTemplate(t *testing.T) {
 func TestMcProfilerAndMcTracerCLIAndDutyGuard(t *testing.T) {
 	argv := BuildMcProfilerCommand(RunConfig{
 		ProfilerBin: "/opt/linux-perf-kit/mcProfiler",
-		ConfigPath:  "config/default.json",
+		EpisodeID:   "ep-mla-decode",
 		KernelName:  "flash_mla_decode",
 		LaunchCount: 1,
 		Command:     []string{"./bench", "--arg", "hello world"},
@@ -268,16 +268,68 @@ func TestMcProfilerAndMcTracerCLIAndDutyGuard(t *testing.T) {
 	if strings.Contains(joined, "--single-pass") {
 		t.Fatalf("must not emit --single-pass by default: %v", argv)
 	}
-	for _, want := range []string{"--config", "--kernelnames", "flash_mla_decode", "--counts", "1", "--output", "/tmp/out", "--cmdline", "./bench --arg 'hello world'"} {
+	for _, want := range []string{"--casename", "ep-mla-decode", "--kernelnames", "flash_mla_decode", "--counts", "1", "--output", "/tmp/out", "--cmdline", "./bench --arg 'hello world'"} {
 		if !slices.Contains(argv, want) {
 			t.Fatalf("missing %q in mcProfiler argv: %v", want, argv)
 		}
 	}
 
+	// Official linux-perf-kit `report_dumped_result.json` + `report.txt.csv` parsing.
+	officialDumped := []byte(`{
+  "Summary": [
+    {"name": "Total Instructions", "data": 14107170468, "isError": false},
+    {"name": "Total Cycles", "data": 1772257.623, "isError": false},
+    {"name": "Compute Instructions busy Duty", "data": 96.17, "isError": false},
+    {"name": "RoofLine", "processed_data": {"all_ops": 1196827512704.0, "all_memacs": 3132960672.0}, "isError": false}
+  ],
+  "CE Statistics": [
+    {"name": "WORKGROUPS", "data": 4622130.0, "isError": false},
+    {"name": "Average Wave life cycles", "data": 4094.03, "isError": false}
+  ],
+  "ISU Statistics": [
+    {"name": "DPC Computing cycles comparison", "data": {"0": 6500000.0, "1": 4000000.0, "2": 4000000.0, "3": 4000000.0}, "isError": false},
+    {"name": "ISU stall cycles layout", "data": {"wsm_stall": 100000.0, "vls_wdata_stall": 900000.0}, "isError": false}
+  ],
+  "Memory Statistics": [
+    {"name": "L2C Hit Rate", "data": 95.31, "isError": false},
+    {"name": "Global Memory Read bytes", "data": 596322656.0, "isError": false},
+    {"name": "Global Memory Write bytes", "data": 2536638016.0, "isError": false}
+  ],
+  "Workgroup Memory": [
+    {"name": "total instructions", "data": 82944.0, "isError": false}
+  ],
+  "GPU Throughput Statistics": [
+    {"name": "L2C Duty ratio", "data": 0.15, "isError": false}
+  ]
+}`)
+	offProf, err := ParseMcProfilerJSON(officialDumped)
+	if err != nil || len(offProf.Kernels) != 1 {
+		t.Fatalf("ParseMcProfilerJSON official dumped report failed: %+v err=%v", offProf, err)
+	}
+	ok0 := offProf.Kernels[0]
+	if ok0.ComputePct == nil || *ok0.ComputePct < 96.0 || ok0.L2HitPct == nil || *ok0.L2HitPct < 95.0 {
+		t.Fatalf("expected ComputePct~96.17 and L2HitPct~95.31, got compute=%v l2=%v", ok0.ComputePct, ok0.L2HitPct)
+	}
+	if ok0.FLOPs == nil || *ok0.FLOPs != 1196827512704.0 || ok0.DRAMBytes == nil || *ok0.DRAMBytes != 3132960672.0 {
+		t.Fatalf("expected FLOPs and DRAMBytes from official report, got flops=%v dram=%v", ok0.FLOPs, ok0.DRAMBytes)
+	}
+	if len(ok0.StallTop) == 0 || ok0.StallTop[0].Reason != "vls_wdata" {
+		t.Fatalf("expected top stall vls_wdata, got %+v", ok0.StallTop)
+	}
+	if ok0.RawMetrics["dpc_computing_cycles_imbalance"] <= 1.35 || ok0.RawMetrics["bsm_workgroup_memory_instructions"] != 82944.0 {
+		t.Fatalf("expected DPC imbalance and WSM instructions in RawMetrics, got %+v", ok0.RawMetrics)
+	}
+
+	officialCSV := []byte("Name,Description,Value\nCompute Instructions busy Duty,duty,88.5%\nL2C Hit Rate,hit,91.2%\nTotal Cycles,cycles,\"1,772,257.62(Kcycles)\"\n")
+	csvProf, err := ParseMcProfilerCSV(officialCSV)
+	if err != nil || len(csvProf.Kernels) != 1 || csvProf.Kernels[0].ComputePct == nil || *csvProf.Kernels[0].ComputePct != 88.5 {
+		t.Fatalf("ParseMcProfilerCSV vertical report.txt.csv failed: %+v err=%v", csvProf, err)
+	}
+
 	targv := BuildMcTracerCommand(RunConfig{Command: []string{"./prog"}}, "/tmp/trace")
 	tjoined := strings.Join(targv, " ")
-	if !strings.Contains(tjoined, "--ip 127.0.0.1") || !strings.Contains(tjoined, "--odname /tmp/trace") {
-		t.Fatalf("expected --ip 127.0.0.1 and --odname in mcTracer argv: %v", targv)
+	if !strings.Contains(tjoined, "-t api,stream") || !strings.Contains(tjoined, "--odname /tmp/trace") {
+		t.Fatalf("expected -t api,stream and --odname in mcTracer argv: %v", targv)
 	}
 
 	// Fake mcProfiler verifies automatic CWD resolution into its install dir for relative config/.

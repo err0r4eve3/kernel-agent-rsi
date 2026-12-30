@@ -349,6 +349,36 @@ func extractNonPatchableHotspot(profileText string) (kernelName, kind string, ok
 	return strings.TrimSpace(m[1]), strings.TrimSpace(m[2]), true
 }
 
+const stageAdviceEvery = 4
+
+// stageAdviceDue is true for the first correct submission without a win in a stagnation, and for every fourth
+// one after it: the advice does not change while the campaign stagnates. It reads only the ledger up to s, so
+// a second read of the same submission gives the same answer.
+func stageAdviceDue(s store.Submission, allSubs []store.Submission) bool {
+	noWin := func(x store.Submission) bool {
+		v := resultVerdict(x)
+		return countsAsTurn(x) && submissionPassedCorrectness(x) && v != "GAIN" && v != "PASS_FASTER"
+	}
+	if i := slices.IndexFunc(allSubs, func(x store.Submission) bool { return x.ID == s.ID }); i >= 0 {
+		allSubs = allSubs[:i+1]
+	}
+	turn := computeTrailingBarren(allSubs)
+	if turn < 2 || !noWin(s) {
+		return false
+	}
+	earlier := 0
+	for i := len(allSubs) - 1; i >= 0 && turn >= 2; i-- {
+		if !countsAsTurn(allSubs[i]) {
+			continue
+		}
+		if allSubs[i].ID != s.ID && noWin(allSubs[i]) {
+			earlier++
+		}
+		turn--
+	}
+	return earlier%stageAdviceEvery == 0
+}
+
 // buildSubmissionHintsWithContext produces up to 3 four-part Just-in-Time <hint> items for a terminal submission.
 func buildSubmissionHintsWithContext(o *openCampaign, s store.Submission, budget CampaignBudget, related []RelatedEpisode, allSubs []store.Submission, hasVendorProfiler bool) []string {
 	if !s.Terminal() {
@@ -426,8 +456,7 @@ func buildSubmissionHintsWithContext(o *openCampaign, s store.Submission, budget
 			}
 		}
 	}
-	// Every fourth barren turn: the advice stays the same while the campaign stagnates.
-	if s.Purpose != campaign.PurposeAblate && submissionPassedCorrectness(s) && verdict != "GAIN" && verdict != "PASS_FASTER" && trailingBarren%4 == 2 && isCompiledKernelExt(filepath.Ext(o.baseline)) && !hasStageTraceArtifact(o.Dir, s.SourceSHA256) && len(hints) < 3 {
+	if stageAdviceDue(s, allSubs) && isCompiledKernelExt(filepath.Ext(o.baseline)) && !hasStageTraceArtifact(o.Dir, s.SourceSHA256) && len(hints) < 3 {
 		hint := "Stagnating without phase cycle telemetry: run a zero-correctness ceiling ablation with purpose=\"ablate\""
 		if hdr := stageTraceHeader(); hdr != "" {
 			hint += ", or copy the macros of " + hdr + " (KARSI_PHASE_TRACE_* / KARSI_STAGE_TRACE_*) into the kernel to emit phase_cycles.json/stage_trace.json"

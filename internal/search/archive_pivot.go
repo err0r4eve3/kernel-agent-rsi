@@ -46,10 +46,7 @@ func computeTrailingBarren(subs []store.Submission) int {
 	bestGain := -math.MaxFloat64
 	barren := 0
 	for _, s := range subs {
-		if !s.Terminal() || s.State == store.SubmissionInfra || s.State == store.SubmissionVoid {
-			continue
-		}
-		if s.Purpose == store.PurposeConfirm || s.Purpose == campaign.PurposeAblate {
+		if !countsAsTurn(s) {
 			continue
 		}
 		if s.Purpose == campaign.PurposeScore {
@@ -70,6 +67,12 @@ func computeTrailingBarren(subs []store.Submission) int {
 		barren++
 	}
 	return barren
+}
+
+// countsAsTurn is false for a submission that says nothing about the search: not judged, a re-test, or an ablation.
+func countsAsTurn(s store.Submission) bool {
+	return s.Terminal() && s.State != store.SubmissionInfra && s.State != store.SubmissionVoid &&
+		s.Purpose != store.PurposeConfirm && s.Purpose != campaign.PurposeAblate
 }
 
 // token5GramDissimilarity computes 1 - Jaccard(5-grams(a), 5-grams(b)) on stripped code tokens.

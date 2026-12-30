@@ -534,6 +534,8 @@ EOF_BAD_BRIDGE
   printf 'package mcp\n\nvar focusedTools = []string{"kb_search", "hw_get", "recall"}\n\nfunc FocusedCount() int { return len(focusedTools) }\n' > "$good_root/internal/mcp/server.go"
   printf 'package search\n\nfunc HintSample() string { return "query memory: recall(query=\\"tile\\", limit=3)" }\n' > "$good_root/internal/search/campaign_hints.go"
   printf 'package main\n\nimport (\n\t"demo/internal/funnel"\n\t"demo/internal/mcp"\n\t"demo/internal/search"\n)\n\nfunc main() {\n\tfunnel.Run(nil)\n\t_ = mcp.FocusedCount()\n\t_ = search.HintSample()\n}\n' > "$good_root/cmd/app/main.go"
+  # A generic type that is used must pass C9: its uses name an instance, not the declaration.
+  printf 'package main\n\ntype memo[T any] struct{ val T }\n\nfunc (m *memo[T]) get() T { return m.val }\n\nvar shared = memo[int]{val: 1}\n\nfunc init() { println(shared.get()) }\n' > "$good_root/cmd/app/generic.go"
   if command -v gofmt >/dev/null 2>&1; then
     gofmt -w "$good_root/internal" "$good_root/cmd"
   fi

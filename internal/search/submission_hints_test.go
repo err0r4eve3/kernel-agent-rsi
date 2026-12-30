@@ -2,8 +2,10 @@ package search
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -179,5 +181,31 @@ func TestDescribeTensorIncludesNonSyntheticRangeAndRule(t *testing.T) {
 	})
 	if strings.Contains(syn, "range=") || !strings.Contains(syn, "(random values)") {
 		t.Fatalf("synthetic tensor should keep compact random values tag, got %q", syn)
+	}
+}
+
+// The advice waits for the first correct submission, however many failures come first, and then keeps its interval.
+func TestStageAdviceInterval(t *testing.T) {
+	t.Parallel()
+	const slower, broken = `{"verdict":"PASS_SLOWER"}`, `{"verdict":"COMPILE_ERROR"}`
+	var subs []store.Submission
+	var due []int
+	for i, res := range []string{slower, broken, broken, slower, slower, broken, slower, slower, slower, broken, slower} {
+		s := store.Submission{ID: fmt.Sprintf("s%04d", i), Purpose: campaign.PurposeQuick, State: store.SubmissionDone, ResultJSON: res}
+		subs = append(subs, s)
+		if stageAdviceDue(s, subs) {
+			due = append(due, i)
+		}
+	}
+	if want := []int{3, 8}; !slices.Equal(due, want) {
+		t.Fatalf("due at %v, want %v", due, want)
+	}
+	if !stageAdviceDue(subs[3], subs) || stageAdviceDue(subs[4], subs) {
+		t.Fatal("a second read of a submission gives another answer")
+	}
+	gain := store.Submission{ID: "s0098", Purpose: campaign.PurposeScore, State: store.SubmissionDone, ResultJSON: `{"verdict":"GAIN","gain_vs_baseline_pct":5}`}
+	first := store.Submission{ID: "s0099", Purpose: campaign.PurposeQuick, State: store.SubmissionDone, ResultJSON: slower}
+	if stageAdviceDue(first, append(subs, gain, first)) {
+		t.Fatal("one turn after a gain is no stagnation")
 	}
 }

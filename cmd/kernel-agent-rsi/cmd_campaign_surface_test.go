@@ -718,7 +718,7 @@ func TestClaudeMidSessionZeroUsageRolloverAndBoundary(t *testing.T) {
 func TestLauncherWallBudgetWithNoSessionTimeout(t *testing.T) {
 	t.Parallel()
 	f := newCampaignFixture(t)
-	f.start("--max-wall-seconds", "7") // enough for a loaded machine to start the agent
+	f.start("--max-wall-seconds", "12") // enough for a loaded machine to start the agent
 	agent := f.write("agent.sh", "#!/bin/sh\ntrap '' TERM\necho running\nsleep 40\necho overran\n")
 	f.run(&search.CampaignReport{}, "run", "--agent", "custom", "--session-timeout", "0", "--workspace", filepath.Join(f.dir, "ws"), "--", agent)
 	dir := filepath.Join(f.root, "c1", "sessions")

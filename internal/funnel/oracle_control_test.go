@@ -127,10 +127,13 @@ if mode == "ref":
     pathlib.Path(out_p).write_text("ok")
 elif mode == "check":
     out = BAD if "mode = 2" in src else CTRL
+    # Mirror karsi_write_oracle_json in standalone C/CUDA/MACA harnesses, which echoes EXP into control_output.
     doc = {
         "expected": EXP,
+        "control_output": EXP,
+        "control_max_err": 5e-3,
         "output": out,
-        "config": {"median_atol": 5e-3, "p99_atol": 1e-2, "max_atol": 5e-2, "max_signed_ulp_bias": 0.25, "ulp_dtype": "fp32"},
+        "config": {"median_atol": 5e-3, "p99_atol": 1e-2, "max_atol": 5e-2, "max_error_ratio": 1.0, "max_signed_ulp_bias": 0.25, "ulp_dtype": "fp32"},
     }
     pathlib.Path(out_p).write_text(json.dumps(doc))
 elif mode == "bench":

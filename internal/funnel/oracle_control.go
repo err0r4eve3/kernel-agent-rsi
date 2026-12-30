@@ -25,35 +25,34 @@ func OracleSliceDigest(vals []float64) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-// OracleExpectedDigest reads an oracle sample JSON and hashes its Expected reference vector.
-func OracleExpectedDigest(path string) string {
+func readOracleSample(path string) (oracleSample, bool) {
 	if strings.TrimSpace(path) == "" {
-		return ""
+		return oracleSample{}, false
 	}
 	b, err := os.ReadFile(path)
 	if err != nil {
-		return ""
+		return oracleSample{}, false
 	}
 	var s oracleSample
-	if err := json.Unmarshal(b, &s); err != nil || len(s.Expected) == 0 {
+	err = json.Unmarshal(b, &s)
+	return s, err == nil && len(s.Expected) > 0
+}
+
+// OracleExpectedDigest reads an oracle sample JSON and hashes its Expected reference vector.
+func OracleExpectedDigest(path string) string {
+	s, ok := readOracleSample(path)
+	if !ok {
 		return ""
 	}
 	return OracleSliceDigest(s.Expected)
 }
 
 // ExtractOracleControl extracts the Expected vector digest and finite sampled Output from a control
-// check oracle dump so standalone C++/CUDA/HIP/MACA adapter-cmd candidate checks that omit
-// control_output still measure signed_ulp_bias against the GPU baseline.
+// check oracle dump so standalone C++/CUDA/HIP/MACA adapter-cmd candidate checks measure
+// signed_ulp_bias against the real GPU baseline rather than a placeholder reference echo.
 func ExtractOracleControl(path string) (expectedDigest string, controlOut []float64) {
-	if strings.TrimSpace(path) == "" {
-		return "", nil
-	}
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return "", nil
-	}
-	var s oracleSample
-	if err := json.Unmarshal(b, &s); err != nil || len(s.Expected) == 0 || len(s.Output) != len(s.Expected) {
+	s, ok := readOracleSample(path)
+	if !ok || len(s.Output) != len(s.Expected) {
 		return "", nil
 	}
 	out, bad := validateFiniteOutput(s.Output)
@@ -69,14 +68,19 @@ func resolveOracleControl(s oracleSample, cfg map[string]any, fallbackControlOut
 		fallback = fallbackControlOut[0]
 	}
 	var ctrlMaxErr *float64
-	if s.ControlMaxErr != nil && !math.IsNaN(*s.ControlMaxErr) && !math.IsInf(*s.ControlMaxErr, 0) && *s.ControlMaxErr > 0 {
+	if s.ControlMaxErr != nil && !math.IsInf(*s.ControlMaxErr, 0) && *s.ControlMaxErr > 0 {
 		v := *s.ControlMaxErr
 		ctrlMaxErr = &v
 	}
 	if len(s.ControlOutput) == len(s.Expected) {
-		return resolveEmbeddedControl(s.Expected, s.ControlOutput, ctrlMaxErr)
+		embeddedErr, embeddedCtrl := resolveEmbeddedControl(s.Expected, s.ControlOutput, ctrlMaxErr)
+		// Standalone C/CUDA/MACA harnesses (karsi_write_oracle_json) echo expected into control_output.
+		// Prefer the real GPU control output captured by T1 when embeddedCtrl merely echoes expected.
+		if len(embeddedCtrl) > 0 && maxSliceDiff(embeddedCtrl, s.Expected) > 0 {
+			return embeddedErr, embeddedCtrl
+		}
 	}
-	if len(s.ControlOutput) == 0 && len(fallback) == len(s.Expected) {
+	if len(fallback) == len(s.Expected) {
 		return resolveFallbackControl(s.Expected, fallback, cfg, ctrlMaxErr)
 	}
 	return ctrlMaxErr, nil
@@ -125,11 +129,7 @@ func (s *screenRun) auditCandidateOracle(caseID int, oraclePath string) {
 	if oraclePath == "" || cfg.Verifier == nil {
 		return
 	}
-	var fallbackCtrl []float64
-	if s.ctrlOracleOut != nil {
-		fallbackCtrl = s.ctrlOracleOut[caseID]
-	}
-	oa, oerr := AuditOracleSample(cfg.Verifier, oraclePath, cfg.OracleConfig, fallbackCtrl)
+	oa, oerr := AuditOracleSample(cfg.Verifier, oraclePath, cfg.OracleConfig, s.ctrlOracleOut[caseID])
 	if oerr != nil {
 		oa = OracleAuditResult{Reasons: []string{"oracle sample unreadable: " + oerr.Error()}}
 	}

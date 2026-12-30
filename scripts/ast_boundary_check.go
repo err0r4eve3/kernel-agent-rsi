@@ -178,6 +178,15 @@ func loadRepoTypes(root string) *repoTypes {
 		}
 		pkgName := pi.files[0].Name.Name
 		tp, _ := cfg.Check(pi.importPath, rt.fset, pi.files, info)
+		// A use of a generic method or field names its instance; the checks compare it with the declaration.
+		for id, obj := range info.Uses {
+			switch o := obj.(type) {
+			case *types.Func:
+				info.Uses[id] = o.Origin()
+			case *types.Var:
+				info.Uses[id] = o.Origin()
+			}
+		}
 		if tp != nil {
 			tp.SetName(pkgName)
 			imp.pkgs[pi.importPath] = tp

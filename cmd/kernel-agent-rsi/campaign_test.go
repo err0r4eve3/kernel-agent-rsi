@@ -29,7 +29,7 @@ compile) echo "$src" >> "$(dirname "$0")/compiles.log"
   if grep -q SYNTAX_ERROR "$src"; then echo "k.c:1:1: error: expected ';'" >&2; exit 1; fi
   cp "$src" "$3" ;;
 check) if grep -q wrong_result "$src"; then echo "mismatch at index 3: got 1 want 2" >&2; exit 1; fi ;;
-bench) if grep -q slow_bench "$src" || [ -e "$(dirname "$0")/hold_bench" ]; then sleep 0.25; fi
+bench) if grep -q slow_bench "$src"; then sleep 1; elif [ -e "$(dirname "$0")/hold_bench" ]; then sleep 0.25; fi
   sed -n 's/.*latency_us = \([0-9]*\).*/[\1.0, \1.1, \1.2, \1.1]/p' "$src" ;;
 inspect) echo '{"available":true,"cases":[{"case":1,"tensors":[{"name":"kv","shape":[508,576],"dtype":"float16","stride":[576,1],"numel":292608,"valid_fraction":0.5,"row_length":{"max":508}}]},{"case":2,"tensors":[{"name":"kv","shape":[1],"dtype":"int32","numel":1}]}]}' ;;
 esac

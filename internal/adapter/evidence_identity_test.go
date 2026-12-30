@@ -207,7 +207,7 @@ func TestConcurrentBatchReferenceGeneratesOnce(t *testing.T) {
 	t.Parallel()
 	f := newIdentityFixture(t)
 	f.write(f.refMulti, `echo "$2" >> "`+f.refLog+`"
-sleep 0.08
+sleep 0.2
 for c in $(echo "$2" | tr , ' '); do echo "$1" > "$5/ref_case_${c}_$3_seed_$(($4 + c)).bin"; done
 `)
 	spec := f.spec("v1", "pass")

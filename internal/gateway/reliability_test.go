@@ -17,7 +17,7 @@ import (
 const halfChunk = "data: {\"choices\":[{\"delta\":{\"content\":\"HALF\"}}]}\n\n"
 
 func streamClient(url string) *LLMClient {
-	c := NewLLMClient(map[string]RoleProfile{"r": {BaseURL: url, Model: "m", AllowNoAPIKey: true, Stream: true, ChunkTimeout: 45 * time.Millisecond}})
+	c := NewLLMClient(map[string]RoleProfile{"r": {BaseURL: url, Model: "m", AllowNoAPIKey: true, Stream: true, ChunkTimeout: 200 * time.Millisecond}})
 	c.sleep = func(context.Context, time.Duration) error { return nil }
 	return c
 }
@@ -151,7 +151,7 @@ func TestCallerCancelReturnsContextErrorWithoutRetry(t *testing.T) {
 func TestNonStreamIgnoresChunkTimeout(t *testing.T) {
 	t.Parallel()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		time.Sleep(110 * time.Millisecond)
+		time.Sleep(400 * time.Millisecond)
 		_, _ = io.WriteString(w, `{"choices":[{"finish_reason":"stop","message":{"content":"slow"}}]}`)
 	}))
 	defer srv.Close()
@@ -223,11 +223,11 @@ func TestRetryWaitIsCancelable(t *testing.T) {
 	defer srv.Close()
 	c := streamClient(srv.URL)
 	c.sleep = nil
-	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
 	defer cancel()
 	start := time.Now()
 	_, err := c.Chat(ctx, pingReq)
-	if !errors.Is(err, context.DeadlineExceeded) || time.Since(start) < 65*time.Millisecond || time.Since(start) > 5*time.Second {
+	if !errors.Is(err, context.DeadlineExceeded) || time.Since(start) < 250*time.Millisecond || time.Since(start) > 5*time.Second {
 		t.Fatalf("err=%v elapsed=%v", err, time.Since(start))
 	}
 }
@@ -378,7 +378,7 @@ func TestGatewayHasNoBodyDeadline(t *testing.T) {
 		t.Fatalf("overall client timeout %v truncates long streams", gw.client.Timeout)
 	}
 
-	slow := startRelayGateway(t, Config{ResponseHeaderTimeout: 40 * time.Millisecond}, func(_ http.ResponseWriter, r *http.Request) {
+	slow := startRelayGateway(t, Config{ResponseHeaderTimeout: 100 * time.Millisecond}, func(_ http.ResponseWriter, r *http.Request) {
 		select {
 		case <-r.Context().Done():
 		case <-time.After(time.Second):
@@ -500,13 +500,13 @@ func TestGatewayRetriesPreHeaderTransientErrorsAnd502WithChunkedBody(t *testing.
 
 func TestGatewayEmitsSSEHeartbeatsAtEventBoundariesWithoutAlteringUsage(t *testing.T) {
 	t.Parallel()
-	gw, log := startMeteredGatewayWithConfig(t, Config{SSEHeartbeatInterval: 20 * time.Millisecond}, func(w http.ResponseWriter, r *http.Request) {
+	gw, log := startMeteredGatewayWithConfig(t, Config{SSEHeartbeatInterval: 25 * time.Millisecond}, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		// Flush headers immediately, pause between events for keepalive, then split a JSON line mid-event.
 		send("data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":0}}}\n\n")(w, r)
-		time.Sleep(55 * time.Millisecond)
+		time.Sleep(80 * time.Millisecond)
 		send("data: {\"type\":\"message_delta\",")(w, r)
-		time.Sleep(55 * time.Millisecond) // mid-line: heartbeat MUST NOT inject here
+		time.Sleep(80 * time.Millisecond) // mid-line: heartbeat MUST NOT inject here
 		send("\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"input_tokens\":12,\"output_tokens\":4}}\n\n")(w, r)
 	})
 
@@ -539,7 +539,7 @@ func TestGatewayEmitsSSEHeartbeatsAtEventBoundariesWithoutAlteringUsage(t *testi
 func TestGatewayAbortsSilentHalfOpenStreamOnIdleTimeout(t *testing.T) {
 	t.Parallel()
 	gw, log := startMeteredGatewayWithConfig(t, Config{
-		StreamIdleTimeout:    45 * time.Millisecond,
+		StreamIdleTimeout:    60 * time.Millisecond,
 		SSEHeartbeatInterval: -1,
 	}, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")

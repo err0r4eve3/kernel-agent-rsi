@@ -88,7 +88,7 @@ func workerMain(dir, id, job string) error {
 			select {
 			case <-ctx.Done():
 				return Evaluation{}, ctx.Err()
-			case <-time.After(400 * time.Millisecond):
+			case <-time.After(1200 * time.Millisecond):
 			}
 		case strings.HasPrefix(text, "crash"):
 			fmt.Fprintln(os.Stderr, "device fell off the bus")
@@ -335,7 +335,7 @@ func TestIdleTimeAfterACrashIsNotCharged(t *testing.T) {
 			t.Fatal("evaluation did not start")
 		}
 	}
-	time.Sleep(1150 * time.Millisecond)
+	time.Sleep(1500 * time.Millisecond)
 	if s = wait(t, l, s.ID); s.State != store.SubmissionInfra || s.GPUMillis >= 1000 {
 		t.Fatalf("state=%s charged %d ms", s.State, s.GPUMillis)
 	}

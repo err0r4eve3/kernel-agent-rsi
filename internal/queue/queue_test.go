@@ -160,7 +160,7 @@ func TestQueueSSHWritesPIDInRemoteDirAndRunsSequentially(t *testing.T) {
 	for _, spec := range []struct{ id, dir string }{{"a", remA}, {"b", remB}} {
 		if _, err := q.Enqueue(EnqueueRequest{
 			ID:        spec.id,
-			Command:   []string{"sh", "-c", "touch active && sleep 0.45 && rm -f active"},
+			Command:   []string{"sh", "-c", "touch active && sleep 1 && rm -f active"},
 			Transport: "ssh",
 			SSHHost:   "dummy",
 			RemoteDir: spec.dir,

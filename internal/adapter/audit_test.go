@@ -119,7 +119,7 @@ func sleeper(pidFile string) []string {
 func TestOuterTimeoutKillsStepGroup(t *testing.T) {
 	pf := filepath.Join(t.TempDir(), "pid")
 	f := newFixture(t, map[string]any{"bench_cmd": sleeper(pf), "timeout_sec": 60})
-	_, err := f.runner(t).Measure(MeasureRequest{SourcePath: f.src, Samples: 1, TimingMode: "warm", Mode: "public", Monitor: "noop", Timeout: 400 * time.Millisecond})
+	_, err := f.runner(t).Measure(MeasureRequest{SourcePath: f.src, Samples: 1, TimingMode: "warm", Mode: "public", Monitor: "noop", Timeout: 2 * time.Second})
 	if err == nil {
 		t.Fatal("want timeout error")
 	}

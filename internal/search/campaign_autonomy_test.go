@@ -121,7 +121,7 @@ func TestCloseWaitsForTheDatasetWriter(t *testing.T) {
 	select {
 	case rec := <-done:
 		t.Errorf("the close read the dataset during a write: %+v", rec)
-	case <-time.After(200 * time.Millisecond):
+	case <-time.After(2 * time.Second):
 	}
 	mustWrite(t, catalog, string(good))
 	unlock()

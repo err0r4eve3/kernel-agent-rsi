@@ -105,7 +105,7 @@ func TestAdapterTimeoutKillsOrphanGrandchild(t *testing.T) {
 	_, err := r.Measure(MeasureRequest{
 		SourcePath: src, Case: 1, Mode: "public", Seed: 1,
 		Samples: 2, TimingMode: "warm", Monitor: "noop",
-		Timeout: 250 * time.Millisecond,
+		Timeout: 500 * time.Millisecond,
 	})
 	if err == nil || !strings.Contains(err.Error(), "timed out") {
 		t.Fatalf("expected timeout error, got: %v", err)

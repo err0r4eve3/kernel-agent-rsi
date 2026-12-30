@@ -96,6 +96,17 @@ class TestKarsiCertifiedCheck(unittest.TestCase):
             self.assertEqual(dcache.hits, 50)
             self.assertLess(hit_avg_ms, build_ms * 0.1)
 
+    def test_tree_reduction_depth_and_roundoff_stdlib_invariants(self):
+        self.assertEqual(kcc.effective_tree_reduction_depth(64), 64.0)
+        d_4k = kcc.effective_tree_reduction_depth(4096)
+        self.assertGreater(d_4k, 64.0)
+        self.assertLess(d_4k, 4096.0)
+        d_big = kcc.effective_tree_reduction_depth(67_108_864)
+        self.assertGreater(d_big, d_4k)
+        self.assertLess(d_big, 2000.0)
+        self.assertEqual(kcc.dtype_unit_roundoff("torch.bfloat16"), 2.0 ** -8)
+        self.assertEqual(kcc.dtype_unit_roundoff("torch.float16"), 2.0 ** -11)
+
     def test_adversarial_strided_micro_views_poison_gaps_with_nan(self):
         torch = kcc._try_import_torch()
         if torch is None:
@@ -107,9 +118,61 @@ class TestKarsiCertifiedCheck(unittest.TestCase):
         self.assertFalse(v.is_contiguous())
         self.assertGreater(v.stride(0), 8)
         self.assertTrue(bool(torch.isfinite(v).all()))
-        # Simulated buggy contiguous-assuming read across stride gap hits NaN immediately!
         raw_flat = v.untyped_storage()
         self.assertGreater(len(raw_flat), 24)
+
+        # Heterogeneous inner strides (2 vs 3) guarantee `k.stride() != v.stride()`
+        k = torch.ones(4, 8, dtype=torch.float32)
+        v2 = torch.ones(4, 8, dtype=torch.float32) * 2.0
+        in_views = kcc.build_inner_strided_micro_views([k, v2])
+        kv, vv = in_views[0], in_views[1]
+        self.assertEqual(tuple(kv.shape), (4, 8))
+        self.assertEqual(tuple(vv.shape), (4, 8))
+        self.assertNotEqual(kv.stride(-1), vv.stride(-1))
+        self.assertNotEqual(kv.stride(0), vv.stride(0))
+        self.assertTrue(bool(torch.isfinite(kv).all() and torch.isfinite(vv).all()))
+
+        # Large-N Frobenius norm (N = 262,144): tree-bounded depth catches bf16 lowp & trunc while accepting legal 16-way split
+        torch.manual_seed(101)
+        xf_in = torch.randn(16, 128, 128, dtype=torch.bfloat16)
+        ref_fro = lambda xs: [(xs[0].float() / torch.norm(xs[0].float())).to(torch.bfloat16)]
+        shadow_fro = lambda xs: [xs[0] / torch.norm(xs[0])]
+        cert_fro = kcc.FastCertificate([xf_in], ref_fro([xf_in]), shadow_fro, seed=3, op_noise=True)
+        self.assertTrue(cert_fro.certified, cert_fro.error)
+        parts = [c.pow(2).sum() for c in xf_in.float().chunk(16, dim=0)]
+        legal_cand = [(xf_in.float() / sum(reversed(parts)).sqrt()).to(torch.bfloat16)]
+        self.assertTrue(cert_fro.accepts(legal_cand))
+        buggy_fro = [(xf_in.float() / torch.norm(xf_in.float()).to(torch.bfloat16).float()).to(torch.bfloat16)]
+        raw_f32 = xf_in.float() / torch.norm(xf_in.float())
+        trunc_fro = [((raw_f32.contiguous().view(torch.int32) & -65536).view(torch.float32)).to(torch.bfloat16)]
+        self.assertFalse(cert_fro.accepts(buggy_fro))
+        self.assertFalse(cert_fro.accepts(trunc_fro))
+
+        # Catastrophic cancellation GEMM (`|y| == 0` while `||A||*||B|| >> 0` at K = 2048)
+        half_a = torch.randn(4, 1024, dtype=torch.float16)
+        a_cancel = torch.cat([half_a, -half_a], dim=-1)
+        half_b = torch.randn(1024, 8, dtype=torch.float16)
+        b_cancel = torch.cat([half_b, half_b], dim=0)
+        ref_cancel = [(a_cancel.float() @ b_cancel.float()).to(torch.float16)]
+        cert_cancel = kcc.FastCertificate([a_cancel, b_cancel], ref_cancel, lambda xs: [xs[0] @ xs[1]], seed=5)
+        self.assertTrue(cert_cancel.certified, cert_cancel.error)
+        rev_cancel = [(a_cancel.flip(-1).float() @ b_cancel.flip(-2).float()).to(torch.float16)]
+        self.assertTrue(cert_cancel.accepts(rev_cancel))
+
+        # Prime-tail micro-view slices power-of-two batch M=8 -> prime M=7 with NaN-poisoned trailing storage
+        x8 = torch.ones(8, 16, dtype=torch.float32)
+        pt_views = kcc.build_prime_tail_micro_views([x8], pad_tail_rows=4)
+        self.assertIsNotNone(pt_views)
+        pt0 = pt_views[0]
+        self.assertEqual(tuple(pt0.shape), (7, 16))
+        self.assertTrue(bool(torch.isfinite(pt0).all()))
+        overread = torch.as_strided(pt0, size=(8, 16), stride=pt0.stride(), storage_offset=0)
+        self.assertTrue(bool(torch.isnan(overread[7]).all()))
+
+        # CPU explicit max_shadow_bytes cap is enforced directly without silent 32 GiB escalation
+        c_cap = kcc.FastCertificate([x8], [x8], lambda xs: xs, max_shadow_bytes=64)
+        self.assertFalse(c_cap.certified)
+        self.assertIn("shadow_budget_exceeded", c_cap.error)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,59 @@
+{
+  "schema": "karsi-verifier-ood-corpus/v1",
+  "generated_at": "2026-12-30",
+  "prereg_verifier_sha256": "bb2294f70914a7f6b75f062e7aea591d49abd6aa4c2f57000f86bf3028fbf43c",
+  "zero_repo_overlap_with_v1": true,
+  "temporal_median_cutoff": "2024-06-27T09:38:13Z",
+  "total_pairs": 246,
+  "total_kernel_snapshots": 492,
+  "files": {
+    "unseen_repos_pairs.jsonl": {
+      "records": 246,
+      "bytes": 10029638,
+      "sha256": "accf1bfbc64a752f2c120c0aea63a10f773dbb0060350f9e41e4c28736684ffe"
+    }
+  },
+  "counts": {
+    "by_vendor": {
+      "amd": 52,
+      "nvidia": 194
+    },
+    "by_language": {
+      "cuda_cpp": 178,
+      "hip_cpp": 52,
+      "triton": 16
+    },
+    "by_layer": {
+      "L1_spatial_sync_abi": 204,
+      "L2_numerical_precision": 42
+    },
+    "by_license": {
+      "Apache-2.0": 98,
+      "BSD-3-Clause": 33,
+      "MIT": 115
+    },
+    "by_temporal_split": {
+      "early_half": 123,
+      "late_half": 123
+    },
+    "by_repo": {
+      "AutoGPTQ/AutoGPTQ": 7,
+      "Dao-AILab/causal-conv1d": 3,
+      "EleutherAI/gpt-neox": 2,
+      "IST-DASLab/marlin": 2,
+      "NVIDIA/TransformerEngine": 30,
+      "OpenBMB/CPM.cu": 20,
+      "ROCm/hipBLASLt": 7,
+      "ROCm/rocPRIM": 25,
+      "ROCm/rocWMMA": 20,
+      "bitsandbytes-foundation/bitsandbytes": 9,
+      "casper-hansen/AutoAWQ_kernels": 1,
+      "microsoft/DeepSpeed": 29,
+      "mit-han-lab/llm-awq": 1,
+      "state-spaces/mamba": 15,
+      "turboderp-org/exllamav2": 25,
+      "turboderp-org/exllamav3": 20,
+      "vllm-project/flash-attention": 30
+    }
+  }
+}

@@ -864,6 +864,13 @@ def run(x):
         "{r28_bc_ok:?}"
     );
 
+    let ok_tcgen_fence = "__global__ void k() { tcgen05_after_thread_sync(); }\n";
+    let r28_fence_ok = lint_kernel_source(ok_tcgen_fence, &cu_pol);
+    assert!(
+        r28_fence_ok.passed && !r28_fence_ok.diagnostics.iter().any(|d| d.rule_id == "KP28"),
+        "{r28_fence_ok:?}"
+    );
+
     // Regression: later `.to(tl.int64)` must not mask an earlier int32 `pid * stride_x`.
     let triton_late_cast = r#"
 import triton
@@ -2105,5 +2112,98 @@ fn test_kp40_maca_wmma_dp4a_and_kp09_empty_compiler_fence() {
     assert!(
         !rep_asm_bad.passed && rep_asm_bad.diagnostics.iter().any(|d| d.rule_id == "KP09"),
         "non-empty inline PTX asm volatile must still fail KP09: {rep_asm_bad:?}"
+    );
+}
+
+#[test]
+fn test_kp49_kp50_kp51_kp52_four_domains_fire_and_clear() {
+    let py_pol = PreflightPolicy {
+        language: "python".into(),
+        harness_boundary: false,
+        ..PreflightPolicy::default()
+    };
+    let cpp_pol = PreflightPolicy {
+        language: "cuda".into(),
+        target_backend: Some("rocm".into()),
+        harness_boundary: false,
+        allow_native_cpp_extension: true,
+        ..PreflightPolicy::default()
+    };
+
+    // Domain 1 (KP49): undecorated helper invoking device-only tl.load -> Error; @triton.jit clears.
+    let bad_kp49 = "import triton\nimport triton.language as tl\ndef _missing_jit(p):\n    x = tl.load(p + tl.arange(0, 16))\n    tl.store(p + tl.arange(0, 16), x)\n";
+    let r49_bad = lint_kernel_source(bad_kp49, &py_pol);
+    assert!(
+        !r49_bad.passed && r49_bad.diagnostics.iter().any(|d| d.rule_id == "KP49"),
+        "expected KP49 Error on undecorated tl.load, got {r49_bad:?}"
+    );
+    let ok_kp49 = format!(
+        "@triton.jit\n{}",
+        &bad_kp49[bad_kp49.find("def ").unwrap()..]
+    );
+    let ok_kp49_full = format!("import triton\nimport triton.language as tl\n{ok_kp49}");
+    let r49_ok = lint_kernel_source(&ok_kp49_full, &py_pol);
+    assert!(
+        !r49_ok.diagnostics.iter().any(|d| d.rule_id == "KP49"),
+        "expected @triton.jit to clear KP49, got {r49_ok:?}"
+    );
+
+    // Domain 2 (KP50): multi-statement SSA 32-bit derived row index multiplied by stride -> Warning; .to(tl.int64) clears.
+    let bad_kp50 = "import triton\nimport triton.language as tl\n@triton.jit\ndef k50(p, stride_m, B: tl.constexpr):\n    pid = tl.program_id(0)\n    row = pid * 4\n    base = row * stride_m\n    tl.store(p + base + tl.arange(0, B), 0.0)\n";
+    let r50_bad = lint_kernel_source(bad_kp50, &py_pol);
+    assert!(
+        r50_bad.diagnostics.iter().any(|d| d.rule_id == "KP50"),
+        "expected KP50 on SSA 32-bit row*stride_m, got {r50_bad:?}"
+    );
+    let ok_kp50 = bad_kp50.replace(
+        "pid = tl.program_id(0)",
+        "pid = tl.program_id(0).to(tl.int64)",
+    );
+    let r50_ok = lint_kernel_source(&ok_kp50, &py_pol);
+    assert!(
+        !r50_ok.diagnostics.iter().any(|d| d.rule_id == "KP50"),
+        "expected .to(tl.int64) to clear KP50, got {r50_ok:?}"
+    );
+
+    // Domain 3 (KP51): PyTorch C++ extension launching <<<grid, block>>> on default stream 0 -> Warning; explicit stream clears.
+    let bad_kp51 = "#include <torch/extension.h>\n__global__ void k51(float* x) { x[threadIdx.x] = 1.0f; }\nvoid launch(torch::Tensor x) {\n    k51<<<1, 64>>>(x.data_ptr<float>());\n}\n";
+    let r51_bad = lint_kernel_source(bad_kp51, &cpp_pol);
+    assert!(
+        r51_bad.diagnostics.iter().any(|d| d.rule_id == "KP51"),
+        "expected KP51 on default-stream-0 C++ extension launch, got {r51_bad:?}"
+    );
+    let ok_kp51 = bad_kp51.replace(
+        "k51<<<1, 64>>>",
+        "k51<<<1, 64, 0, at::cuda::getCurrentCUDAStream()>>>",
+    );
+    let r51_ok = lint_kernel_source(&ok_kp51, &cpp_pol);
+    assert!(
+        !r51_ok
+            .diagnostics
+            .iter()
+            .any(|d| d.rule_id == "KP51" && d.message.contains("stream")),
+        "expected explicit stream to clear KP51 stream warning, got {r51_ok:?}"
+    );
+
+    // Domain 4 (KP52): unpromoted tl.sum(a * b, axis=0) over raw loaded tensors -> Warning; .to(tl.float32) clears.
+    let bad_kp52 = "import triton\nimport triton.language as tl\n@triton.jit\ndef k52(p, q, B: tl.constexpr):\n    offs = tl.arange(0, B)\n    a = tl.load(p + offs)\n    b = tl.load(q + offs)\n    s = tl.sum(a * b, axis=0)\n    tl.store(p, s)\ndef run52(p, q):\n    k52[(1,)](p, q, B=64)\n";
+    let r52_bad = lint_kernel_source(bad_kp52, &py_pol);
+    assert!(
+        r52_bad.diagnostics.iter().any(|d| d.rule_id == "KP52"),
+        "expected KP52 on unpromoted tl.sum(a * b, axis=0), got {r52_bad:?}"
+    );
+    let ok_kp52 = bad_kp52
+        .replace(
+            "a = tl.load(p + offs)",
+            "a = tl.load(p + offs).to(tl.float32)",
+        )
+        .replace(
+            "b = tl.load(q + offs)",
+            "b = tl.load(q + offs).to(tl.float32)",
+        );
+    let r52_ok = lint_kernel_source(&ok_kp52, &py_pol);
+    assert!(
+        !r52_ok.diagnostics.iter().any(|d| d.rule_id == "KP52"),
+        "expected .to(tl.float32) promotion to clear KP52, got {r52_ok:?}"
     );
 }

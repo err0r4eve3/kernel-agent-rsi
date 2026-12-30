@@ -34,6 +34,7 @@ pub fn verify_native_cpp_kernel(
     check_divergent_barriers(code_lines, raw_lines, wave_size, &mut diags);
     check_wave64_mma_and_reductions(code_lines, raw_lines, wave_size, policy, &mut diags);
     check_cpp_int32_pointer_overflow(code_lines, raw_lines, &mut diags);
+    super::abstract_domains::verify_cpp_abstract_domains(code_lines, raw_lines, &mut diags);
 
     diags
 }
@@ -48,6 +49,10 @@ fn infer_wave_size(code_lines: &[(usize, String)], policy: &PreflightPolicy) -> 
         .as_deref()
         .unwrap_or("")
         .to_ascii_lowercase();
+    let is_rdna_wave32 = backend.contains("gfx10")
+        || backend.contains("gfx11")
+        || backend.contains("gfx12")
+        || backend.contains("rdna");
     if lang == "maca"
         || backend.contains("maca")
         || backend.contains("metax")
@@ -60,6 +65,7 @@ fn infer_wave_size(code_lines: &[(usize, String)], policy: &PreflightPolicy) -> 
         || backend.contains("gfx90a")
         || backend.contains("gfx94")
         || backend.contains("gfx95")
+        || (!is_rdna_wave32 && (backend.contains("rocm") || backend == "hip" || lang == "hip"))
     {
         return 64;
     }

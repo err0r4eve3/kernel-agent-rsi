@@ -16,7 +16,9 @@ from karsi_certified_check import (
     CertifiedIntervalCache,
     _try_import_torch,
     build_adversarial_micro_views,
+    build_inner_strided_micro_views,
     build_input_signature,
+    build_prime_tail_micro_views,
     estimate_shadow_bytes,
     promote_reference_source_to_fp64,
 )
@@ -164,6 +166,49 @@ def verify_flashinfer_certified_gate(
                                 f"{prefix}nan_gap_strided_view[out{idx_o}]: candidate read NaN from padded outer stride gap"
                             )
                             break
+            if not errs:
+                inner_ref = build_inner_strided_micro_views(ordered_args)
+                with torch_mod.no_grad():
+                    ref_in_st = list(as_tuple_fn(ref_run(**dict(zip(ordered_keys, inner_ref))), defn))
+                inner_agrees = len(ref_in_st) == len(ref_outs) and all(
+                    (not r0.is_floating_point())
+                    or bool(torch_mod.isfinite(rs.float()).all() == torch_mod.isfinite(r0.float()).all())
+                    for rs, r0 in zip(ref_in_st, ref_outs)
+                    if torch_mod.is_tensor(rs) and torch_mod.is_tensor(r0)
+                )
+                if inner_agrees:
+                    inner_cand = build_inner_strided_micro_views(ordered_args)
+                    with torch_mod.no_grad():
+                        cand_in_st = list(as_tuple_fn(cand_fn(**dict(zip(ordered_keys, inner_cand))), defn))
+                    for idx_o, (co, ro) in enumerate(zip(cand_in_st, ref_in_st)):
+                        if torch_mod.is_tensor(co) and torch_mod.is_tensor(ro) and ro.is_floating_point():
+                            if bool((torch_mod.isnan(co.float()) & ~torch_mod.isnan(ro.float())).any().item()):
+                                errs.append(
+                                    f"{prefix}nan_gap_inner_stride_view[out{idx_o}]: candidate read NaN from non-unit inner/cross-tensor stride gap"
+                                )
+                                break
+            if not errs:
+                prime_ref = build_prime_tail_micro_views(ordered_args)
+                if prime_ref is not None:
+                    with torch_mod.no_grad():
+                        ref_pt = list(as_tuple_fn(ref_run(**dict(zip(ordered_keys, prime_ref))), defn))
+                    prime_cand = build_prime_tail_micro_views(ordered_args)
+                    if prime_cand is not None and len(ref_pt) == len(ref_outs):
+                        with torch_mod.no_grad():
+                            cand_pt = list(as_tuple_fn(cand_fn(**dict(zip(ordered_keys, prime_cand))), defn))
+                        for idx_o, (co, ro) in enumerate(zip(cand_pt, ref_pt)):
+                            if torch_mod.is_tensor(co) and torch_mod.is_tensor(ro) and ro.is_floating_point():
+                                bad_nan = bool((torch_mod.isnan(co.float()) & ~torch_mod.isnan(ro.float())).any().item())
+                                fin_m = torch_mod.isfinite(ro.float())
+                                bad_val = bool(fin_m.any()) and (
+                                    co.shape != ro.shape
+                                    or not bool(torch_mod.allclose(co.float()[fin_m], ro.float()[fin_m], atol=2e-2, rtol=2e-2))
+                                )
+                                if bad_nan or bad_val:
+                                    errs.append(
+                                        f"{prefix}prime_tail_micro_view[out{idx_o}]: candidate failed unaligned prime-tail boundary probe"
+                                    )
+                                    break
         except Exception:
             pass
     return errs
@@ -248,6 +293,49 @@ def verify_atrex_certified_gate(
                                 f"{label}[strided_nan_gap][out{idx_o}]: candidate read NaN from padded outer stride gap"
                             )
                             break
+                if not errs:
+                    in_ref_views = build_inner_strided_micro_views(ordered_args)
+                    with torch_mod.no_grad():
+                        in_ref_outs = list(as_tuple_fn(ref_m(**dict(zip(ordered_keys, in_ref_views)))))
+                    in_agrees = len(in_ref_outs) == len(ref_outs_a) and all(
+                        (not r0.is_floating_point())
+                        or bool(torch_mod.isfinite(rs.float()).all() == torch_mod.isfinite(r0.float()).all())
+                        for rs, r0 in zip(in_ref_outs, ref_outs_a)
+                        if torch_mod.is_tensor(rs) and torch_mod.is_tensor(r0)
+                    )
+                    if in_agrees:
+                        in_cand_views = build_inner_strided_micro_views(ordered_args)
+                        with torch_mod.no_grad():
+                            in_cand_outs = list(as_tuple_fn(cand_fn(**dict(zip(ordered_keys, in_cand_views)))))
+                        for idx_o, (co, ro) in enumerate(zip(in_cand_outs, in_ref_outs)):
+                            if torch_mod.is_tensor(co) and torch_mod.is_tensor(ro) and ro.is_floating_point():
+                                if bool((torch_mod.isnan(co.float()) & ~torch_mod.isnan(ro.float())).any().item()):
+                                    errs.append(
+                                        f"{label}[inner_stride_nan_gap][out{idx_o}]: candidate read NaN from non-unit inner/cross-tensor stride gap"
+                                    )
+                                    break
+                if not errs:
+                    pt_ref_views = build_prime_tail_micro_views(ordered_args)
+                    if pt_ref_views is not None:
+                        with torch_mod.no_grad():
+                            pt_ref_outs = list(as_tuple_fn(ref_m(**dict(zip(ordered_keys, pt_ref_views)))))
+                        pt_cand_views = build_prime_tail_micro_views(ordered_args)
+                        if pt_cand_views is not None and len(pt_ref_outs) == len(ref_outs_a):
+                            with torch_mod.no_grad():
+                                pt_cand_outs = list(as_tuple_fn(cand_fn(**dict(zip(ordered_keys, pt_cand_views)))))
+                            for idx_o, (co, ro) in enumerate(zip(pt_cand_outs, pt_ref_outs)):
+                                if torch_mod.is_tensor(co) and torch_mod.is_tensor(ro) and ro.is_floating_point():
+                                    bad_nan = bool((torch_mod.isnan(co.float()) & ~torch_mod.isnan(ro.float())).any().item())
+                                    fin_m = torch_mod.isfinite(ro.float())
+                                    bad_val = bool(fin_m.any()) and (
+                                        co.shape != ro.shape
+                                        or not bool(torch_mod.allclose(co.float()[fin_m], ro.float()[fin_m], atol=2e-2, rtol=2e-2))
+                                    )
+                                    if bad_nan or bad_val:
+                                        errs.append(
+                                            f"{label}[prime_tail_micro_view][out{idx_o}]: candidate failed unaligned prime-tail boundary probe"
+                                        )
+                                        break
         except Exception:
             pass
     return errs

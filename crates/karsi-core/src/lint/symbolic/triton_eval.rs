@@ -288,17 +288,24 @@ pub fn verify_triton_python_kernel(
     sig_opt: Option<&OperatorSig>,
 ) -> Vec<LintDiagnostic> {
     let module = parse_python_module(source);
-    if module.jit_funcs.is_empty() {
-        return Vec::new();
-    }
-
     let mut diags = Vec::new();
     let mut dedup: BTreeSet<(String, usize, String)> = BTreeSet::new();
 
-    // 1. Check `@triton.jit` bodies for all-masked row softmax `-inf - (-inf) = NaN` hazard (KP47)
-    //    and masked `tl.load` missing `other=` / sub-16 `tl.dot` tile hazards (KP48).
+    if module.jit_funcs.is_empty() {
+        super::abstract_domains::verify_python_abstract_domains(
+            source, &module, raw_lines, policy, &mut diags, &mut dedup,
+        );
+        return diags;
+    }
+
+    // 1. Check `@triton.jit` bodies for all-masked row softmax `-inf - (-inf) = NaN` hazard (KP47),
+    //    masked `tl.load` missing `other=` / sub-16 `tl.dot` tile hazards (KP48), and 4-domain
+    //    abstract interpretation (`KP49`–`KP52`).
     check_all_masked_softmax_nan(&module, raw_lines, &mut diags, &mut dedup);
     check_triton_pr_mined_hazards(source, &module, raw_lines, &mut diags, &mut dedup);
+    super::abstract_domains::verify_python_abstract_domains(
+        source, &module, raw_lines, policy, &mut diags, &mut dedup,
+    );
 
     // 2. Determine host entrypoints (`run`, `BucketVariant*.forward`, `Model.forward`, or top-level wrappers).
     let entries = collect_host_entries(&module);
@@ -403,10 +410,13 @@ fn collect_host_entries(module: &PyModule) -> Vec<(Option<String>, PyFunc)> {
         out.push((Some("Model".into()), mf.clone()));
         return out;
     }
-    // Upstream library fallback: `autograd.Function` `.forward` or top-level host functions launching JIT kernels.
+    // Upstream library fallback: `autograd.Function` `.forward` / `.backward` or top-level host functions launching JIT kernels.
     for cls in &module.classes {
         if let Some(mf) = module.methods.get(&format!("{cls}.forward")) {
             out.push((Some(cls.clone()), mf.clone()));
+        }
+        if let Some(mb) = module.methods.get(&format!("{cls}.backward")) {
+            out.push((Some(cls.clone()), mb.clone()));
         }
     }
     for f in module.funcs.values() {
@@ -621,7 +631,7 @@ fn scan_expr_rank_hints(expr: &PyExpr, min_rk: &mut BTreeMap<String, usize>) {
             if matches!(attr.as_str(), "ndim" | "dtype" | "device" | "shape") {
                 if let PyExpr::Name(nm) = base.as_ref() {
                     let e = min_rk.entry(nm.clone()).or_insert(0);
-                    *e = (*e).max(if attr == "ndim" { 1 } else { 2 });
+                    *e = (*e).max(if attr == "shape" { 2 } else { 1 });
                 }
             }
             scan_expr_rank_hints(base, min_rk);
@@ -761,16 +771,23 @@ impl<'a> EvalCtx<'a> {
             let is_float = !dt.contains("int") && !dt.contains("bool");
 
             let mut strides = vec![DualInt::constant(1); r];
-            let strided_1d_index = !self.strict_schema && r == 1 && nm.contains("index");
+            let strided_1d_index =
+                !self.strict_schema && r == 1 && (nm.contains("index") || nm.contains("idx"));
             if strided_1d_index {
                 let s_val = if strided_world { 2 } else { 1 };
                 let sid = (tid as u16) << 8;
                 strides[0] = DualInt::stride_var(sid, s_val, 1);
+            } else if !self.strict_schema && r >= 2 {
+                // Forward-mode dual tangent `1 + 1*eps_{r-1}`: zero concrete buffer inflation (`s_val=1`),
+                // exact derivative tracking `d(offset)/d(stride_{r-1})` for non-unit-strided last axes (`.T`).
+                let sid_last = ((tid as u16) << 8) | ((r - 1) as u16 & 0xff);
+                strides[r - 1] = DualInt::stride_var(sid_last, 1, 1);
             }
+            let track_outer_strides = is_float || (!self.strict_schema && r >= 2);
             for m in (0..r.saturating_sub(1)).rev() {
                 let min_pitch = raw_shp[m + 1].saturating_mul(strides[m + 1].val);
                 let c_pitch = c_st[m];
-                if is_float && (m == 0 || !axis0_only_strided) {
+                if track_outer_strides && (m == 0 || !axis0_only_strided) {
                     let mult = if self.world == 3 { 3 } else { 2 };
                     let pad = 7 * (tid as i64) + 3 * (m as i64 + 1);
                     let s_val = if strided_world {
@@ -809,7 +826,7 @@ impl<'a> EvalCtx<'a> {
                 is_input: true,
                 is_compact_alloc: false,
                 is_contiguous_normalized: entry.has_input_guard
-                    || (!strided_1d_index && (r <= 1 || !is_float)),
+                    || (!strided_1d_index && (r <= 1 || !track_outer_strides)),
                 value_bound: vb,
             }));
         }
@@ -1757,6 +1774,7 @@ impl<'a> EvalCtx<'a> {
                 .iter()
                 .map(|(k, v)| (k.clone(), Val::Int(DualInt::constant(*v))))
                 .collect();
+            populate_unbound_constexpr_defaults(kfn, &mut meta_dict);
             let mut tmp_kenv = EnvMap::new();
             bind_params(
                 kfn,
@@ -1839,6 +1857,7 @@ impl<'a> EvalCtx<'a> {
                 base_kenv.insert(k.clone(), v.clone());
             }
         }
+        populate_unbound_constexpr_defaults(kfn, &mut base_kenv);
 
         let (grid_dims, has_exact_grid) = extract_grid_dims(grid_val);
         for corner in CORNERS {
@@ -2105,7 +2124,7 @@ impl<'a> EvalCtx<'a> {
                         );
                     }
                     if let PyExpr::Name(mod_nm) = base.as_ref() {
-                        if mod_nm == "tl" {
+                        if mod_nm == "tl" || mod_nm == "ext" {
                             return self.eval_tl_call(
                                 attr,
                                 args,
@@ -2362,8 +2381,8 @@ impl<'a> EvalCtx<'a> {
 
         // 2. Universal Outer Stride-Invariance & Cross-Tensor Stride Mixup Check (`KP43`)
         let stride_guard = active_guard && mask_bool.unwrap_or(true);
-        let check_axes = if !self.strict_schema && tensor.shape.len() == 1 {
-            1
+        let check_axes = if !self.strict_schema {
+            tensor.shape.len()
         } else {
             tensor.shape.len().saturating_sub(1)
         };
@@ -2786,6 +2805,30 @@ fn stmt_max_line(st: &PyStmt) -> usize {
             .max()
             .unwrap_or(*line)
             .max(*line),
+    }
+}
+
+fn populate_unbound_constexpr_defaults(kfn: &PyFunc, env: &mut EnvMap) {
+    for cp in &kfn.constexpr_params {
+        if env.contains_key(cp) {
+            continue;
+        }
+        let up = cp.to_ascii_uppercase();
+        if up.starts_with("BLOCK")
+            || up.starts_with("TILE")
+            || matches!(
+                up.as_str(),
+                "BM" | "BN" | "BK" | "BV" | "BT" | "BS" | "BC" | "BD"
+            )
+        {
+            env.insert(cp.clone(), Val::Int(DualInt::constant(32)));
+        } else if up.starts_with("EVEN_")
+            || up.starts_with("IS_")
+            || up.starts_with("USE_")
+            || up.starts_with("HAS_")
+        {
+            env.insert(cp.clone(), Val::Bool(false));
+        }
     }
 }
 

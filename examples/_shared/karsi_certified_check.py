@@ -1,25 +1,31 @@
-"""Pre-cached certified output intervals & micro-shape fail-fast dynamic checker.
+"""Pre-cached certified output intervals (v4: tree-bounded OpNoise L2 + antithetic shadow)
+& multi-axis NaN-gap / prime-tail adversarial micro-view dynamic checker.
 
-Tool-grade 100x optimization of `certified_check` for `kernel-agent-rsi` evaluation adapters:
-1. Campaign-level certificate caching (memory + optional `.karsi/` disk blob keyed by
-   operator SHA-256, input shape/stride/dtype signature, and seed): computes the `float64`
-   shadow reference and antithetic +/- sensitivity bounds ONCE per workload instead of
-   re-running 4x `float64` shadow executions on every candidate submission.
-2. Vectorized single-pass interval widening & native-dtype boundary comparison:
-   - Eliminates the O(N log N) full-tensor `float64` `torch.unique` sort from the hot path
-     (sampling at most 4,096 strided elements when diversity diagnostics are requested).
-   - Eliminates the multi-iteration `while k <= K_MAX` GPU->CPU `.all()` sync loop and
-     4x `float64` upcast allocations during candidate `accepts()`, checking `(c >= lo) & (c <= hi)`
-     directly in native output dtype (or `float32` for 8-bit `fp8` tensors).
-3. Accumulation-depth (`sqrt(K) * u_dtype`) & micro-shape OOM guard:
-   - Incorporates reduction-length `accum_k` into the dtype rounding floor so long-accumulation
-     `fp16`/`bf16` GEMMs (`K in [2048, 16384]`) certify cleanly without falling back to `1e-2`,
-     while still rejecting premature `bf16` truncation and `trunc`-for-round defects.
-   - Caps `float64` shadow working-set size (`max_shadow_bytes`, default 256 MiB) so huge batch
-     tensors never trigger 4 GiB VRAM OOM during shadow certification.
+Upgrades over v1-v3:
+1. Campaign-level certificate caching (`CertifiedIntervalCache`, memory + optional `.karsi/` disk blob
+   keyed by operator SHA-256, input shape/stride/dtype signature, and seed): computes the `float64`
+   shadow reference and sensitivity bounds ONCE per workload and verifies candidates in native dtype
+   in ~0.2-0.6 ms with zero `float64` allocations on `accepts()`.
+2. `_TreeBoundedOpNoise` (`TorchFunctionMode`) step-wise rounding propagation:
+   - Contractions (`matmul`, `mm`, `bmm`, `mv`, `dot`, `einsum`, `F.linear`, `conv*`): propagates
+     non-cancelling Cauchy/Higham root-sum-square condition bounds
+     `u_f32 * sqrt(K) * (0.58 * |y| + 0.7 * sqrt(sum_k a_k^2 b_k^2))` (cached across draws),
+     preventing interval collapse under catastrophic cancellation (`|y| << ||a|| ||b||`).
+   - Parallel composite reductions (`norm`, `layer_norm`, `group_norm`, `batch_norm`, `softmax`,
+     `mean`, `var`, `std`, `pool`): bounds sequential random-walk depth by pairwise/tree block reduction
+     depth `n_eff = n if n <= 64 else 64 + 32 * log2(1 + (n - 64) / 64)` instead of unbounded `sqrt(N)` over
+     6.7e7 elements, recovering subtle 1-ULP `lowp`/`trunc`/`drop` defects on normalization layers
+     while preserving 0 false positives on legal associative rewrites (`split`/`rev`/`c16`).
+   - Sequential prefix scans (`cumsum`, `cumprod`, `prod`) retain full `sqrt(n)` depth.
+3. GPU OOM & budget fallback to CPU `float64` shadow (`on_cpu=True`) for 100% operator certification.
+4. Heterogeneous-stride NaN-gap views:
+   - `build_adversarial_micro_views`: distinct outer pitches per tensor (`pad_pitch + idx * 3`) + NaN gaps.
+   - `build_inner_strided_micro_views`: distinct non-unit inner strides (`2 + (idx % 2)`) + NaN gaps,
+     catching both missing `stride(-1)` and cross-tensor stride mixups (`v_ptr` indexed with `k.stride()`).
 
 Pure Python stdlib at import time (`torch` is imported lazily) so CI unit tests run anywhere.
 """
+
 from __future__ import annotations
 
 import ast
@@ -31,12 +37,31 @@ import pickle
 from collections import OrderedDict
 from typing import Any, Callable
 
-DEFAULT_DRAWS = 1  # 1 antithetic (+/- noise) pair = 2 centered shadow evaluations
-DEFAULT_K_MIN = 8.0
+DEFAULT_DRAWS = 2  # 2 antithetic (+/- noise) pairs = 4 noisy shadow evaluations (+ 1 exact base)
+DEFAULT_K_MIN = 4.0
+DEFAULT_K_MIN_INPUT_ONLY = 8.0
 DEFAULT_K_MAX = 64.0
 DEFAULT_NOISE_F32 = 2.0 ** -23
+DEFAULT_U_F32 = 2.0 ** -24
 DEFAULT_MAX_SHADOW_BYTES = 256 * 1024 * 1024
+DEFAULT_CPU_FALLBACK_MAX_BYTES = 32 * 1024 * 1024 * 1024
 DEFAULT_DIVERSITY_SAMPLE = 4096
+DEFAULT_JOINT_Z2_MAX = 0.25
+DEFAULT_JOINT_RADIAL_BIAS_MIN = -0.16
+DEFAULT_JOINT_TRUNC_SHARE_MIN = 0.90
+_JOINT_SAMPLE_CAP = 4096
+_CHUNK_ELEMS = 1 << 24
+
+_EXACT_TORCH_OPS = frozenset(
+    """__get__ __set__ __setitem__ __getitem__ view reshape permute transpose flatten unsqueeze squeeze
+    expand expand_as chunk split contiguous clone to float double t size dim detach zeros ones empty full
+    zeros_like ones_like empty_like full_like randn rand tensor arange cat stack repeat repeat_interleave
+    tile flip roll pad gather index_select scatter scatter_ scatter_add_ masked_fill masked_fill_ where
+    max min amax amin maximum minimum clamp clamp_ clamp_min clamp_max relu relu_ relu6 hardtanh hardtanh_
+    abs neg __neg__ sign tril triu one_hot dropout max_pool1d max_pool2d max_pool3d sort topk argmax argmin
+    copy_ type type_as view_as narrow select unbind movedim swapaxes as_strided unfold broadcast_to round
+    floor ceil fill_ zero_ item tolist new_zeros new_full cuda cpu masked_select diagonal diag_embed meshgrid""".split()
+)
 
 
 def _try_import_torch():
@@ -69,6 +94,18 @@ def dtype_unit_roundoff(dt: Any) -> float:
     return 2.0 ** -24
 
 
+def effective_tree_reduction_depth(n: int | float) -> float:
+    """Effective sequential rounding walk depth for parallel GPU/ATen block-tree reductions.
+
+    ATen/CUDA/ROCm reductions accumulate sequentially within warp/vector tiles (~64 elements)
+    and combine partial sums across warps/blocks in a logarithmic tree.
+    """
+    nf = float(max(1, int(n)))
+    if nf <= 64.0:
+        return nf
+    return 64.0 + 32.0 * math.log2(1.0 + (nf - 64.0) / 64.0)
+
+
 class _Fp64AstPromoter(ast.NodeTransformer):
     """Promotes explicit fp16/bf16/fp32 dtype attributes in reference AST to float64,
     preserving bit-reinterpret `.view(torch.bfloat16)` calls verbatim.
@@ -93,7 +130,6 @@ class _Fp64AstPromoter(ast.NodeTransformer):
 
     def visit_Call(self, node: ast.Call) -> ast.AST:
         if isinstance(node.func, ast.Attribute):
-            # Bit-cast `.view(dtype)` must keep original byte width
             if node.func.attr == "view":
                 node.func.value = self.visit(node.func.value)
                 return node
@@ -149,7 +185,6 @@ def estimate_shadow_bytes(args: list[Any] | tuple[Any, ...]) -> int:
     for a in args:
         if torch_mod.is_tensor(a) and a.is_floating_point():
             total_elems += int(a.numel())
-    # Input lift + output + move accumulator ~ 4x float64 (32 bytes/elem)
     return total_elems * 32
 
 
@@ -158,22 +193,27 @@ def infer_accumulation_depth(args: list[Any] | tuple[Any, ...], ref_out: list[An
     torch_mod = _try_import_torch()
     if torch_mod is None:
         return 1
-    in_shapes = [tuple(int(d) for d in a.shape) for a in args if torch_mod.is_tensor(a) and a.is_floating_point() and a.ndim >= 2]
-    out_shapes = [tuple(int(d) for d in r.shape) for r in ref_out if torch_mod.is_tensor(r) and r.is_floating_point()]
+    in_shapes = [
+        tuple(int(d) for d in a.shape)
+        for a in args
+        if torch_mod.is_tensor(a) and a.is_floating_point() and a.ndim >= 2
+    ]
+    out_shapes = [
+        tuple(int(d) for d in r.shape)
+        for r in ref_out
+        if torch_mod.is_tensor(r) and r.is_floating_point()
+    ]
     if not in_shapes or not out_shapes:
         return 1
     out_dims: set[int] = set()
     for shp in out_shapes:
         out_dims.update(shp)
-    # Any shared dimension across >=2 inputs absent from output (e.g. GEMM [M, K] x [K, N] -> [M, N])
-    # or largest contracted axis on single-tensor reduction.
     max_contracted = 1
     for shp in in_shapes:
         for d in shp:
             if d > max_contracted and d not in out_dims:
                 max_contracted = d
     if max_contracted == 1 and len(in_shapes) >= 2:
-        # Square GEMM [N, N] x [N, N] -> [N, N]: K equals N!
         a0, a1 = in_shapes[0], in_shapes[1]
         if len(a0) >= 2 and len(a1) >= 2 and a0[-1] == a1[-2]:
             max_contracted = max(max_contracted, a0[-1])
@@ -182,40 +222,204 @@ def infer_accumulation_depth(args: list[Any] | tuple[Any, ...], ref_out: list[An
     return max(1, int(max_contracted))
 
 
-def _lift_antithetic(
+def _dim_product(x: Any, d: Any) -> int:
+    if d is None:
+        return int(x.numel())
+    axes = (d,) if isinstance(d, int) else tuple(d)
+    return int(math.prod(int(x.shape[i]) for i in axes))
+
+
+def _make_tree_bounded_op_noise_ctx(torch_mod: Any, gen: Any, cache: dict[int, Any], sign: float = 1.0):
+    """Construct a `TorchFunctionMode` context injecting step-wise float32 rounding noise
+    with exact contraction L2 conditioning and tree-bounded composite reduction depth.
+
+    When `sign == -1.0`, reuses cached `z` draws negated if stored, or draws fresh antithetic noise.
+    """
+    from torch.overrides import TorchFunctionMode
+    import torch.nn.functional as F
+
+    T = torch_mod.Tensor
+    mm_ops = {
+        torch_mod.matmul,
+        torch_mod.mm,
+        torch_mod.bmm,
+        T.matmul,
+        T.mm,
+        T.bmm,
+        T.__matmul__,
+        torch_mod.mv,
+        T.mv,
+        torch_mod.dot,
+        T.dot,
+    }
+    conv_ops = {F.conv1d, F.conv2d, F.conv3d, torch_mod.conv1d, torch_mod.conv2d, torch_mod.conv3d}
+    convt_ops = {F.conv_transpose1d, F.conv_transpose2d, F.conv_transpose3d}
+
+    class _TreeBoundedOpNoise(TorchFunctionMode):
+        def __init__(self) -> None:
+            super().__init__()
+            self.step = 0
+
+        def _contraction_or_l2(self, f: Any, a: tuple[Any, ...], kw: dict[str, Any]):
+            sq = lambda t: t * t
+            if f in mm_ops:
+                return float(a[0].shape[-1]), lambda: f(sq(a[0]), sq(a[1]))
+            if f is torch_mod.einsum and isinstance(a[0], str) and len(a) == 3:
+                lhs, rhs = a[0].replace(" ", "").split("->") if "->" in a[0] else (a[0], "")
+                parts = lhs.split(",")
+                n = math.prod([int(a[1].shape[parts[0].index(c)]) for c in set(parts[0]) - set(rhs) if c.isalpha()] or [1])
+                return float(n), lambda: f(a[0], sq(a[1]), sq(a[2]))
+            if f is F.linear:
+                return float(a[0].shape[-1]), lambda: F.linear(sq(a[0]), sq(a[1]))
+            if f in conv_ops or f in convt_ops:
+                names = ("input", "weight", "bias", "stride", "padding") + (
+                    ("dilation", "groups") if f in conv_ops else ("output_padding", "groups", "dilation")
+                )
+                p = {**dict(zip(names, a)), **kw}
+                w = p["weight"]
+                p.update(input=sq(p["input"]), weight=sq(w), bias=None)
+                k_len = max(1, int(w.numel()) // int(w.shape[0 if f in conv_ops else 1]))
+                return float(k_len), lambda: f(**p)
+            nm = getattr(f, "__name__", "")
+            if nm in ("sum", "mean"):
+                x = a[0]
+                d = kw.get("dim", a[1] if len(a) > 1 else None)
+                keep = kw.get("keepdim", a[2] if len(a) > 2 else False)
+                if d is not None and not isinstance(d, (int, tuple, list)):
+                    return None
+                n_raw = _dim_product(x, d)
+                dd = tuple(range(x.ndim)) if d is None else d
+                denom = float(n_raw * n_raw) if nm == "mean" else 1.0
+                # Tree-bounded walk depth with exact L2 cancellation conditioning!
+                return effective_tree_reduction_depth(n_raw), lambda: sq(x).sum(dd, keepdim=keep) / denom
+            return None
+
+        def _composite_depth(self, f: Any, a: tuple[Any, ...], kw: dict[str, Any], out: Any) -> float:
+            nm = getattr(f, "__name__", "")
+            x = a[0]
+            if nm in ("cumsum", "cumprod", "prod"):
+                d = kw.get(
+                    "dim",
+                    next((v for v in a[1:] if isinstance(v, (int, tuple, list)) and not isinstance(v, bool)), None),
+                )
+                return float(max(1, _dim_product(x, d)))
+            if nm in (
+                "softmax",
+                "log_softmax",
+                "logsumexp",
+                "var",
+                "std",
+                "norm",
+                "vector_norm",
+                "normalize",
+                "cosine_similarity",
+            ):
+                d = kw.get(
+                    "dim",
+                    next((v for v in a[1:] if isinstance(v, (int, tuple, list)) and not isinstance(v, bool)), None),
+                )
+                return effective_tree_reduction_depth(_dim_product(x, d))
+            if nm == "scaled_dot_product_attention":
+                return float(max(1, int(x.shape[-1])))
+            if nm == "layer_norm":
+                n_raw = math.prod(a[1] if len(a) > 1 else kw["normalized_shape"])
+                return effective_tree_reduction_depth(n_raw)
+            if nm == "group_norm":
+                n_raw = int(x[0].numel()) // int(a[1] if len(a) > 1 else kw["num_groups"])
+                return effective_tree_reduction_depth(n_raw)
+            if nm == "instance_norm":
+                return effective_tree_reduction_depth(int(x[0, 0].numel()))
+            if nm == "batch_norm":
+                is_train = kw.get("training", a[5] if len(a) > 5 else False)
+                return effective_tree_reduction_depth(int(x.numel()) // int(x.shape[1])) if is_train else 1.0
+            if "pool" in nm or "loss" in nm:
+                return effective_tree_reduction_depth(max(1, int(x.numel()) // max(1, int(out.numel()))))
+            return 1.0
+
+        def __torch_function__(self, f: Any, types: Any, args: tuple[Any, ...] = (), kwargs: dict[str, Any] | None = None):
+            kw = kwargs or {}
+            out = f(*args, **kw)
+            nm = getattr(f, "__name__", "")
+            if (
+                nm in _EXACT_TORCH_OPS
+                or not torch_mod.is_tensor(out)
+                or out.dtype != torch_mod.float64
+                or not args
+                or out.numel() == 0
+            ):
+                return out
+            idx = self.step
+            self.step += 1
+            if idx in cache:
+                scale = cache[idx]
+            else:
+                try:
+                    r = self._contraction_or_l2(f, args, kw)
+                except Exception:
+                    r = None
+                if r is not None and r[0] > 1.0:
+                    l2 = r[1]().clamp_min(0.0).sqrt().float()
+                    scale = DEFAULT_U_F32 * math.sqrt(r[0]) * (0.58 * out.abs().float() + 0.7 * l2)
+                else:
+                    try:
+                        n_eff = self._composite_depth(f, args, kw, out)
+                    except Exception:
+                        n_eff = 1.0
+                    scale = DEFAULT_U_F32 * math.sqrt(max(1.0, n_eff))
+                cache[idx] = scale
+
+            gen_use = gen if (gen is not None and out.device == gen.device) else None
+            z = torch_mod.randn(out.shape, generator=gen_use, device=out.device, dtype=torch_mod.float32)
+            if int(out.numel()) <= 64:
+                # Prevent single-scalar reduction denominators (e.g. `torch.norm(x)`) from drawing `|z| << 1`
+                z_sign = torch_mod.where(z >= 0, torch_mod.ones_like(z), -torch_mod.ones_like(z))
+                z = z_sign * z.abs().clamp_min(1.0)
+            if sign < 0.0:
+                z.neg_()
+            if torch_mod.is_tensor(scale) and scale.shape == out.shape:
+                z = z * scale.to(out.device)
+            else:
+                scalar_s = float(scale) if not torch_mod.is_tensor(scale) else DEFAULT_U_F32
+                z = z.mul_(scalar_s).mul(out)
+            z = torch_mod.nan_to_num(z, nan=0.0, posinf=0.0, neginf=0.0)
+            if nm.endswith("_") and not nm.endswith("__"):
+                return out.add_(z)
+            return out + z
+
+    return _TreeBoundedOpNoise()
+
+
+def _lift_single_arm(
     args: list[Any] | tuple[Any, ...],
     gen: Any | None,
     noise_scale: float,
+    sign: float,
     torch_mod: Any,
-) -> tuple[list[Any], list[Any]]:
-    """Build paired (+noise, -noise) float64 input lists from a single random draw.
-
-    Antithetic +/- perturbations cancel even-order bias and cut RNG allocations in half.
-    """
-    pos_out: list[Any] = []
-    neg_out: list[Any] = []
+) -> list[Any]:
+    """Lift one (+noise or -noise) float64 input list at a time to halve peak shadow VRAM."""
+    out: list[Any] = []
+    signed_scale = sign * noise_scale
     for a in args:
         if torch_mod.is_tensor(a) and a.is_floating_point():
-            x = _wide_f64(a)
-            if gen is None:
-                pos_out.append(x)
-                neg_out.append(x)
-            else:
-                eps = noise_scale * torch_mod.randn(x.shape, generator=gen, device=x.device, dtype=torch_mod.float32).double()
-                pos_out.append(x * (1.0 + eps))
-                neg_out.append(x * (1.0 - eps))
+            x = _wide_f64(a).clone() if gen is not None else _wide_f64(a)
+            if gen is not None:
+                xf = x.reshape(-1)
+                gen_use = gen if x.device == gen.device else None
+                for i in range(0, int(xf.numel()), _CHUNK_ELEMS):
+                    sl = slice(i, i + _CHUNK_ELEMS)
+                    eps = signed_scale * torch_mod.randn(
+                        xf[sl].shape, generator=gen_use, device=x.device, dtype=torch_mod.float32
+                    ).double()
+                    xf[sl].mul_(1.0 + eps)
+            out.append(x)
         elif torch_mod.is_tensor(a):
-            c = a.clone()
-            pos_out.append(c)
-            neg_out.append(c)
+            out.append(a.clone())
         elif isinstance(a, float) and gen is not None:
-            z = noise_scale * float(torch_mod.randn((), generator=gen, device="cpu").item())
-            pos_out.append(a * (1.0 + z))
-            neg_out.append(a * (1.0 - z))
+            z = signed_scale * float(torch_mod.randn((), generator=gen, device=gen.device).item())
+            out.append(a * (1.0 + z))
         else:
-            pos_out.append(a)
-            neg_out.append(a)
-    return pos_out, neg_out
+            out.append(a)
+    return out
 
 
 def _sampled_distinct_count(t: Any, max_samples: int = DEFAULT_DIVERSITY_SAMPLE) -> int:
@@ -234,7 +438,7 @@ def _sampled_distinct_count(t: Any, max_samples: int = DEFAULT_DIVERSITY_SAMPLE)
 
 
 class FastCertificate:
-    """Precomputed native-dtype `[lo, hi]` interval certificate for one input tuple.
+    """Precomputed native-dtype `[lo, hi]` interval certificate for one input tuple (v4).
 
     Hot-path `accepts()` performs zero `float64` allocations and zero `float64` shadow calls.
     """
@@ -247,6 +451,9 @@ class FastCertificate:
         "exact_fraction",
         "distinct_estimate",
         "accum_k",
+        "used_k",
+        "on_cpu",
+        "joint_z2",
         "error",
     )
 
@@ -258,112 +465,212 @@ class FastCertificate:
         *,
         seed: int = 0,
         draws: int = DEFAULT_DRAWS,
-        k_min: float = DEFAULT_K_MIN,
+        k_min: float | None = None,
         k_max: float = DEFAULT_K_MAX,
         noise: float = DEFAULT_NOISE_F32,
+        op_noise: bool = True,
+        joint_z2: bool = True,
         accum_k: int | None = None,
         max_shadow_bytes: int = DEFAULT_MAX_SHADOW_BYTES,
+        allow_cpu_fallback: bool = True,
         compute_metrics: bool = False,
     ) -> None:
         torch_mod = _try_import_torch()
         if torch_mod is None:
             raise RuntimeError("PyTorch is required to construct FastCertificate")
 
+        effective_k_min = float(k_min) if k_min is not None else (DEFAULT_K_MIN if op_noise else DEFAULT_K_MIN_INPUT_ONLY)
         ref_list = list(ref_out) if isinstance(ref_out, (tuple, list)) else [ref_out]
         self.ref_shapes = [tuple(int(d) for d in r.shape) for r in ref_list]
         self.ref_dtypes = [r.dtype for r in ref_list]
         self.items: list[tuple[Any, Any, Any, Any] | None] = []
+        self.used_k: list[float | None] = []
+        self.on_cpu = False
+        self.joint_z2 = bool(joint_z2)
         self.error = ""
         self.accum_k = accum_k if accum_k is not None else infer_accumulation_depth(args, ref_list)
 
         est_bytes = estimate_shadow_bytes(args)
+        orig_dev = next((a.device for a in args if torch_mod.is_tensor(a)), torch_mod.device("cpu"))
         y_list: list[Any] | None = None
         move: list[Any] = []
 
+        def _update_move(mv_bufs: list[Any], y_base: list[Any], y_pert: Any) -> None:
+            yp_l = list(y_pert) if isinstance(y_pert, (tuple, list)) else [y_pert]
+            for m_buf, y0, yp in zip(mv_bufs, y_base, yp_l):
+                mf = m_buf.reshape(-1)
+                y0f = y0.reshape(-1)
+                ypf = yp.reshape(-1)
+                if ypf.device != y0f.device:
+                    ypf = ypf.to(y0f.device)
+                for start in range(0, int(mf.numel()), _CHUNK_ELEMS):
+                    sl = slice(start, start + _CHUNK_ELEMS)
+                    d_abs = (y0f[sl].double() - ypf[sl].double()).abs().float()
+                    mf[sl] = torch_mod.maximum(
+                        mf[sl],
+                        torch_mod.nan_to_num(d_abs, nan=0.0, posinf=float("inf")),
+                    )
+
+        def _run_shadow_sampling(sample_args: list[Any] | tuple[Any, ...]) -> tuple[list[Any], list[Any]]:
+            dev = next((a.device for a in sample_args if torch_mod.is_tensor(a)), torch_mod.device("cpu"))
+            with torch_mod.no_grad(), _default_fp64_ctx(torch_mod):
+                base_in = _lift_single_arm(sample_args, None, noise, 1.0, torch_mod)
+                y_raw = shadow_fn(base_in)
+                del base_in
+                yl = [
+                    t.double() if (torch_mod.is_tensor(t) and t.is_floating_point()) else t
+                    for t in (list(y_raw) if isinstance(y_raw, (tuple, list)) else [y_raw])
+                ]
+                del y_raw
+                if len(yl) != len(ref_list) or any(a.shape != b.shape for a, b in zip(yl, ref_list)):
+                    raise ValueError("shadow output arity or shape mismatch")
+                gen = torch_mod.Generator(device=dev)
+                gen.manual_seed(int(seed))
+                mv = [torch_mod.zeros(t.shape, dtype=torch_mod.float32, device=t.device) for t in yl]
+                op_cache: dict[int, Any] = {}
+                for _ in range(max(1, int(draws))):
+                    in_rng_state = gen.get_state()
+                    pos_in = _lift_single_arm(sample_args, gen, noise, 1.0, torch_mod)
+                    after_in_state = gen.get_state()
+                    if op_noise:
+                        with _make_tree_bounded_op_noise_ctx(torch_mod, gen, op_cache, sign=1.0):
+                            y_pos = shadow_fn(pos_in)
+                    else:
+                        y_pos = shadow_fn(pos_in)
+                    after_pos_state = gen.get_state()
+                    del pos_in
+                    _update_move(mv, yl, y_pos)
+                    del y_pos
+
+                    gen.set_state(in_rng_state)
+                    neg_in = _lift_single_arm(sample_args, gen, noise, -1.0, torch_mod)
+                    gen.set_state(after_pos_state if op_noise else after_in_state)
+                    if op_noise:
+                        with _make_tree_bounded_op_noise_ctx(torch_mod, gen, op_cache, sign=-1.0):
+                            y_neg = shadow_fn(neg_in)
+                    else:
+                        y_neg = shadow_fn(neg_in)
+                    del neg_in
+                    _update_move(mv, yl, y_neg)
+                    del y_neg
+                return yl, mv
+
+        need_cpu_first = max_shadow_bytes > 0 and est_bytes > max_shadow_bytes and orig_dev.type != "cpu"
         if max_shadow_bytes > 0 and est_bytes > max_shadow_bytes:
+            if orig_dev.type == "cpu":
+                budget_hard_exceeded = True
+            else:
+                budget_hard_exceeded = (not allow_cpu_fallback) or (
+                    est_bytes > max(max_shadow_bytes, DEFAULT_CPU_FALLBACK_MAX_BYTES)
+                )
+        else:
+            budget_hard_exceeded = False
+
+        if budget_hard_exceeded:
             self.error = f"shadow_budget_exceeded: {est_bytes}B > {max_shadow_bytes}B"
         else:
-            try:
-                dev = next((a.device for a in args if torch_mod.is_tensor(a)), torch_mod.device("cpu"))
-                with torch_mod.no_grad(), _default_fp64_ctx(torch_mod):
-                    base_in, _ = _lift_antithetic(args, None, noise, torch_mod)
-                    y_raw = shadow_fn(base_in)
-                    y_list = list(y_raw) if isinstance(y_raw, (tuple, list)) else [y_raw]
-                    if len(y_list) != len(ref_list) or any(a.shape != b.shape for a, b in zip(y_list, ref_list)):
-                        raise ValueError("shadow output arity or shape mismatch")
-                    gen = torch_mod.Generator(device=dev)
-                    gen.manual_seed(int(seed))
-                    move = [torch_mod.zeros_like(t, dtype=torch_mod.float64) for t in y_list]
-                    for _ in range(max(1, int(draws))):
-                        pos_in, neg_in = _lift_antithetic(args, gen, noise, torch_mod)
-                        y_pos = shadow_fn(pos_in)
-                        y_neg = shadow_fn(neg_in)
-                        yp_l = list(y_pos) if isinstance(y_pos, (tuple, list)) else [y_pos]
-                        yn_l = list(y_neg) if isinstance(y_neg, (tuple, list)) else [y_neg]
-                        for m, y0, yp, yn in zip(move, y_list, yp_l, yn_l):
-                            d_pos = (y0.double() - yp.double()).abs()
-                            d_neg = (y0.double() - yn.double()).abs()
-                            d_max = torch_mod.maximum(d_pos, d_neg)
-                            torch_mod.maximum(
-                                m,
-                                torch_mod.nan_to_num(d_max, nan=0.0, posinf=float("inf")),
-                                out=m,
-                            )
-            except Exception as exc:
-                self.error = f"{type(exc).__name__}: {str(exc)[:160]}"
-                y_list = None
+            retry_on_cpu = need_cpu_first
+            if not need_cpu_first:
+                try:
+                    y_list, move = _run_shadow_sampling(args)
+                except Exception as exc:
+                    oom_cls = getattr(getattr(torch_mod, "cuda", None), "OutOfMemoryError", None)
+                    msg_low = str(exc).lower()
+                    is_oom = (
+                        (oom_cls is not None and isinstance(exc, oom_cls))
+                        or "out of memory" in msg_low
+                        or "alloc failed" in msg_low
+                        or "two devices" in msg_low
+                    )
+                    if is_oom and allow_cpu_fallback and orig_dev.type != "cpu":
+                        retry_on_cpu = True
+                    else:
+                        self.error = f"{type(exc).__name__}: {str(exc)[:160]}"
+                        y_list = None
+            if retry_on_cpu:
+                if hasattr(torch_mod, "cuda") and torch_mod.cuda.is_available():
+                    torch_mod.cuda.empty_cache()
+                try:
+                    cpu_args = [a.cpu() if torch_mod.is_tensor(a) else a for a in args]
+                    y_list, move = _run_shadow_sampling(cpu_args)
+                    self.on_cpu = True
+                except Exception as exc:
+                    self.error = f"{type(exc).__name__}: {str(exc)[:160]}"
+                    y_list = None
 
         for i, r in enumerate(ref_list):
             if y_list is None:
                 self.items.append(None)
+                self.used_k.append(None)
                 continue
-            s = y_list[i].to(r.device)
-            m = move[i].to(r.device)
+            s = y_list[i]
+            m = move[i]
             if not r.is_floating_point():
-                # Exact match required on finite integer slots
-                self.items.append((None, None, m == 0, r))
+                self.items.append((None, None, (m == 0).to(r.device), r))
+                self.used_k.append(0.0)
                 continue
 
-            s_f64 = s.double()
-            fin = torch_mod.isfinite(s_f64) & torch_mod.isfinite(m)
-            rms = float(m[fin].pow(2).mean().sqrt().item()) if bool(fin.any()) else 0.0
+            # Chunk-safe interval construction so 6.7e7-element outputs never OOM GPU VRAM
+            rf = r.reshape(-1)
+            sf = s.reshape(-1)
+            mf = m.reshape(-1)
+            sq_sum = 0.0
+            fin_cnt = 0
+            for start in range(0, int(rf.numel()), _CHUNK_ELEMS):
+                sl = slice(start, start + _CHUNK_ELEMS)
+                sc, mc = sf[sl].double(), mf[sl].double()
+                fc = torch_mod.isfinite(sc) & torch_mod.isfinite(mc)
+                if bool(fc.any()):
+                    vals = mc[fc]
+                    sq_sum += float(vals.pow(2).sum().item())
+                    fin_cnt += int(vals.numel())
+            rms_floor = 0.5 * math.sqrt(sq_sum / fin_cnt) if fin_cnt > 0 else 0.0
 
-            # Analytical accumulation-aware rounding floor:
-            # - Single-step fp32 shadow floor: 2^-24 * |s|
-            # - Long-accumulation low-precision (fp16/bf16 GEMM K >= 64) floor:
-            #   scales gently with sqrt(K) * u_acc_f32 (2^-24) plus 0.25 * u_out * |s| when K >= 256,
-            #   staying well below 1-ULP premature downcast / truncation errors on normal reductions
-            #   while covering legitimate ROCm/CUDA/MACA tiled TensorCore/MatrixCore accumulation orderings.
-            u_f32 = 2.0 ** -24
+            u_f32 = DEFAULT_U_F32
             u_out = dtype_unit_roundoff(r.dtype)
-            accum_factor = math.sqrt(float(self.accum_k)) * u_f32
-            if self.accum_k >= 512 and u_out >= 2.0 ** -11:
-                # For long-K fp16/bf16 GEMMs (K >= 512), input/tile accumulation can drift by
-                # O(log2(K) * u_out / 8) relative to sequential fp64 matmul while staying << 1e-2.
-                accum_factor = max(accum_factor, 0.125 * math.log2(float(self.accum_k)) * (u_out / 16.0))
+            # When `op_noise=False` (or custom pure-Python shadow_fn didn't trigger TorchFunctionMode),
+            # retain analytical accumulation floor fallback.
+            accum_factor = u_f32
+            if not op_noise:
+                accum_factor = math.sqrt(float(self.accum_k)) * u_f32
+                if self.accum_k >= 512 and u_out >= 2.0 ** -11:
+                    accum_factor = max(accum_factor, 0.125 * math.log2(float(self.accum_k)) * (u_out / 16.0))
 
-            floor_term = max(u_f32, accum_factor) * s_f64.abs()
-            base = torch_mod.maximum(
-                torch_mod.maximum(m, 0.5 * rms * torch_mod.ones_like(m)),
-                floor_term,
-            )
-            base = torch_mod.where(fin, base, torch_mod.zeros_like(base))
-
-            # Widening loop in native output dtype (typically succeeds on k = k_min = 8.0 on pass 1;
-            # Note: comparing r_f64 against s_f64 before rounding to r.dtype would falsely measure
-            # output bf16/fp16 quantization half-ULP against fp32 base noise).
-            k = float(k_min)
+            k = effective_k_min
             cert_tuple: tuple[Any, Any, Any, Any] | None = None
+            chosen_k: float | None = None
+
             while k <= k_max:
-                lo_t = _round_to_dtype(s_f64 - k * base, r.dtype)
-                hi_t = _round_to_dtype(s_f64 + k * base, r.dtype)
-                cand_item = (lo_t, hi_t, fin, r)
-                if self._inside_native(r, cand_item, torch_mod):
-                    cert_tuple = cand_item
+                lo_flat = torch_mod.empty_like(rf)
+                hi_flat = torch_mod.empty_like(rf)
+                fin_flat = torch_mod.empty(rf.shape, dtype=torch_mod.bool, device=r.device)
+                all_ok = True
+                for start in range(0, int(rf.numel()), _CHUNK_ELEMS):
+                    sl = slice(start, start + _CHUNK_ELEMS)
+                    sc = sf[sl].to(r.device, dtype=torch_mod.float64)
+                    mc = mf[sl].to(r.device, dtype=torch_mod.float64)
+                    fc = torch_mod.isfinite(sc) & torch_mod.isfinite(mc)
+                    fin_flat[sl] = fc
+                    base_c = torch_mod.where(
+                        fc,
+                        torch_mod.maximum(mc.clamp_min(rms_floor), accum_factor * sc.abs()),
+                        torch_mod.zeros_like(mc),
+                    )
+                    lo_c = _round_to_dtype(sc - k * base_c, r.dtype)
+                    hi_c = _round_to_dtype(sc + k * base_c, r.dtype)
+                    lo_flat[sl] = lo_c
+                    hi_flat[sl] = hi_c
+                    if not self._inside_native(rf[sl], (lo_c, hi_c, fc, rf[sl]), torch_mod):
+                        all_ok = False
+                        break
+                if all_ok:
+                    cert_tuple = (lo_flat.view(r.shape), hi_flat.view(r.shape), fin_flat.view(r.shape), r)
+                    chosen_k = k
                     break
                 k *= 2.0
 
             self.items.append(cert_tuple)
+            self.used_k.append(chosen_k)
 
         self.certified = bool(self.items) and all(it is not None for it in self.items)
         self.exact_fraction = 0.0
@@ -381,8 +688,8 @@ class FastCertificate:
                     self.exact_fraction = float(fin0.float().mean().item())
 
     @staticmethod
-    def _inside_native(cand_t: Any, item: tuple[Any, Any, Any, Any], torch_mod: Any) -> bool:
-        """Zero-fp64-allocation native-dtype interval check."""
+    def _inside_native(cand_t: Any, item: tuple[Any, Any, Any, Any], torch_mod: Any, *, check_z2: bool = False) -> bool:
+        """Zero-fp64-allocation native-dtype interval + joint global Z^2 / signed truncation bias check."""
         lo, hi, fin, ref_t = item
         if lo is None:
             return bool((~fin | (cand_t == ref_t)).all())
@@ -390,34 +697,66 @@ class FastCertificate:
             cf, rf, lof, hif = cand_t.float(), ref_t.float(), lo.float(), hi.float()
             same = (cf == rf) | (torch_mod.isnan(cf) & torch_mod.isnan(rf))
             return bool(torch_mod.where(fin, (cf >= lof) & (cf <= hif), same).all())
-        # Native bf16 / fp16 / fp32 vectorized comparison — zero upcast allocation!
         same = (cand_t == ref_t) | (torch_mod.isnan(cand_t) & torch_mod.isnan(ref_t))
         in_range = (cand_t >= lo) & (cand_t <= hi)
-        return bool(torch_mod.where(fin, in_range, same).all())
+        if not bool(torch_mod.where(fin, in_range, same).all()):
+            return False
+        if not check_z2 or int(cand_t.numel()) < 256:
+            return True
+        return FastCertificate._passes_joint_z2_and_bias(cand_t, lo, hi, fin, ref_t, torch_mod)
+
+    @staticmethod
+    def _passes_joint_z2_and_bias(cand_t: Any, lo: Any, hi: Any, fin: Any, ref_t: Any, torch_mod: Any) -> bool:
+        """Global mean-square standardized residual Z^2 + signed magnitude truncation bias check."""
+        n = int(cand_t.numel())
+        step = max(1, n // _JOINT_SAMPLE_CAP)
+        cf = cand_t.reshape(-1)[::step].float()
+        lof = lo.reshape(-1)[::step].float()
+        hif = hi.reshape(-1)[::step].float()
+        rf = ref_t.reshape(-1)[::step].float()
+        fc = fin.reshape(-1)[::step]
+        span = hif - lof
+        mid = 0.5 * (hif + lof)
+        u_out = dtype_unit_roundoff(cand_t.dtype)
+        ulp_est = torch_mod.maximum((2.0 * u_out) * mid.abs(), torch_mod.full_like(mid, 1e-30))
+        wide_m = fc & (span >= 1.5 * ulp_est)
+        n_wide = int(wide_m.sum().item())
+        if n_wide < 64:
+            return True
+        u = (cf[wide_m] - mid[wide_m]) / (0.5 * span[wide_m]).clamp_min(1e-30)
+        mean_u2 = float(u.pow(2).mean().item())
+        if mean_u2 > DEFAULT_JOINT_Z2_MAX:
+            return False
+        if n_wide >= 128:
+            diff_m = fc & (cf != rf) & (span > 0)
+            n_diff = int(diff_m.sum().item())
+            if n_diff >= 128:
+                mean_bias = float((torch_mod.sign(mid[wide_m]) * u).mean().item())
+                trunc_share = int((cf[diff_m].abs() < rf[diff_m].abs()).sum().item()) / n_diff
+                if mean_bias < DEFAULT_JOINT_RADIAL_BIAS_MIN and trunc_share > DEFAULT_JOINT_TRUNC_SHARE_MIN:
+                    return False
+        return True
 
     def accepts(
         self,
         cand_out: list[Any] | tuple[Any, ...],
         fallback: Callable[[list[Any], list[Any]], bool] | None = None,
     ) -> bool:
-        """Verify candidate outputs against precomputed `[lo, hi]` bounds."""
+        """Verify candidate outputs against precomputed `[lo, hi]` bounds and joint Z^2/bias gate."""
         torch_mod = _try_import_torch()
         if torch_mod is None:
             return False
         cand_list = list(cand_out) if isinstance(cand_out, (tuple, list)) else [cand_out]
         if len(cand_list) != len(self.items):
             return False
-        for shp, dt, c, it in zip(self.ref_shapes, self.ref_dtypes, cand_list, self.items):
+        for idx, (shp, dt, c, it) in enumerate(zip(self.ref_shapes, self.ref_dtypes, cand_list, self.items)):
             if not torch_mod.is_tensor(c):
                 return False
             if tuple(int(d) for d in c.shape) != shp or c.dtype != dt:
                 return False
             if it is None:
-                if fallback is None:
-                    return False
-                # Fallback requires reference tensor; uncertified slots fail closed if no fallback
                 return False
-            if not self._inside_native(c, it, torch_mod):
+            if not self._inside_native(c, it, torch_mod, check_z2=self.joint_z2):
                 return False
         return True
 
@@ -460,13 +799,25 @@ class FastCertificate:
                     "bad_fraction": round(bad_cnt / max(1, int(c.numel())), 6),
                     "max_interval_excess": mx,
                 }
+            if (
+                self.joint_z2
+                and not is_fp8_dtype(c.dtype)
+                and int(c.numel()) >= 256
+                and not self._passes_joint_z2_and_bias(c, lo, hi, fin, ref_t, torch_mod)
+            ):
+                return {
+                    "output_index": idx,
+                    "reason": "systematic_z2_or_truncation_bias",
+                    "bad_elements": int(((c != ref_t) & fin).sum().item()),
+                    "total": int(c.numel()),
+                }
         return {"reason": "ok", "bad_elements": 0}
 
 
 def build_input_signature(op_id: str, args: list[Any] | tuple[Any, ...], seed: int = 0) -> str:
     """Deterministic SHA-256 cache key over `(op_id, seed, arg shapes/strides/dtypes)`."""
     torch_mod = _try_import_torch()
-    parts: list[str] = [str(op_id), f"seed={int(seed)}"]
+    parts: list[str] = [str(op_id), f"seed={int(seed)}:v4"]
     for a in args:
         if torch_mod is not None and torch_mod.is_tensor(a):
             parts.append(f"T:{tuple(a.shape)}:{tuple(a.stride())}:{a.dtype}:{a.device.type}")
@@ -476,12 +827,7 @@ def build_input_signature(op_id: str, args: list[Any] | tuple[Any, ...], seed: i
 
 
 class CertifiedIntervalCache:
-    """Bounded LRU in-memory + optional disk certificate cache for 100x campaign reuse.
-
-    Across a 50-candidate optimization campaign on the same workload shapes, `get_or_create`
-    builds the float64 shadow certificate once on candidate #1 and serves candidates #2..#50
-    directly from native-dtype `[lo, hi]` tensors in ~0.05-0.2 ms.
-    """
+    """Bounded LRU in-memory + optional disk certificate cache for 100x campaign reuse."""
 
     def __init__(self, max_entries: int = 64, cache_dir: str = "") -> None:
         self.max_entries = max(1, int(max_entries))
@@ -544,9 +890,8 @@ def build_adversarial_micro_views(
     pad_pitch: int = 7,
     include_extreme_row: bool = True,
 ) -> list[Any]:
-    """Construct non-contiguous strided views (with NaN-poisoned padding gaps!) + extreme tail values
-    from small micro-probe tensors to catch stride omission, OOB reads, and `-inf` / high-logit bugs
-    in <0.5 ms before running full-size shapes.
+    """Construct non-contiguous outer-strided views with distinct per-tensor pitches
+    (`pad_pitch + idx * 3`) and NaN-poisoned inter-row padding gaps.
     """
     torch_mod = _try_import_torch()
     if torch_mod is None:
@@ -557,10 +902,8 @@ def build_adversarial_micro_views(
             out.append(t.clone() if (torch_mod is not None and torch_mod.is_tensor(t)) else a_copy(t))
             continue
         shp = tuple(int(d) for d in t.shape)
-        # Keep innermost axis unit-strided (stride[-1] == 1) while padding outer pitches with distinct offsets
-        # and poisoning inter-slice gaps with NaN so any contiguous-assuming kernel immediately reads NaN!
         inner = shp[-1]
-        padded_inner = inner + pad_pitch + (idx % 3) * 2
+        padded_inner = inner + pad_pitch + idx * 3
         outer_numel = 1
         for d in shp[:-1]:
             outer_numel *= d
@@ -572,7 +915,6 @@ def build_adversarial_micro_views(
         )
         flat_src = t.reshape(outer_numel, inner).clone()
         if include_extreme_row and outer_numel >= 2 and inner >= 4:
-            # Inject high-magnitude power-of-two exact values in row 0 to expose exp() overflow without max-shift
             flat_src[0, : min(4, inner)] = torch_mod.tensor(
                 [64.0, -64.0, 32.0, -32.0][: min(4, inner)],
                 dtype=t.dtype,
@@ -586,6 +928,149 @@ def build_adversarial_micro_views(
             pitch *= shp[axis]
         view = torch_mod.as_strided(backing.view(-1), size=shp, stride=tuple(strides))
         out.append(view)
+    return out
+
+
+_PRIME_TAIL_CANDIDATES = (61, 53, 47, 43, 37, 31, 29, 23, 19, 17, 13, 11, 7, 5, 3)
+
+
+def build_prime_tail_micro_views(
+    base_tensors: list[Any],
+    *,
+    pad_tail_rows: int = 16,
+) -> list[Any] | None:
+    """Slice leading batch/token dimension `M` (`M >= 4`) to a prime `p < M` backed by `p + pad_tail_rows`
+    rows whose trailing `pad_tail_rows` rows (`p .. p + pad_tail_rows - 1`) are poisoned with `NaN`.
+
+    Any kernel that omits tail-row masking (`offs_m < M`) or assumes power-of-two tile multiples reads
+    across row `p - 1` into the `NaN`-poisoned tail region or produces out-of-tolerance tail values.
+    Returns `None` when no eligible leading batch/row dimension exists.
+    """
+    torch_mod = _try_import_torch()
+    if torch_mod is None:
+        return list(base_tensors)
+    lead_m: int | None = None
+    for t in base_tensors:
+        if torch_mod.is_tensor(t) and t.is_floating_point() and t.ndim >= 2 and int(t.shape[0]) >= 4:
+            m_cand = int(t.shape[0])
+            if m_cand not in _PRIME_TAIL_CANDIDATES:
+                lead_m = m_cand
+                break
+    if lead_m is None:
+        return None
+    prime_m = next((p for p in _PRIME_TAIL_CANDIDATES if p < lead_m), None)
+    if prime_m is None:
+        return None
+
+    out: list[Any] = []
+    for t in base_tensors:
+        if not torch_mod.is_tensor(t):
+            out.append(a_copy(t))
+            continue
+        if t.ndim >= 1 and int(t.shape[0]) == lead_m:
+            tail_shape = (prime_m + max(1, int(pad_tail_rows)),) + tuple(int(d) for d in t.shape[1:])
+            if t.is_floating_point():
+                backing = torch_mod.full(tail_shape, float("nan"), dtype=t.dtype, device=t.device)
+            else:
+                backing = torch_mod.zeros(tail_shape, dtype=t.dtype, device=t.device)
+            backing[:prime_m].copy_(t[:prime_m])
+            out.append(backing[:prime_m])
+        else:
+            out.append(t.clone())
+    return out
+
+
+def build_inner_strided_micro_views(
+    base_tensors: list[Any],
+    *,
+    pad_outer: int = 5,
+) -> list[Any]:
+    """Construct non-unit inner-strided views (`stride[-1] = 2 + (idx % 2)`) with NaN-poisoned
+    inter-element and inter-row gaps.
+
+    Assigning distinct inner strides (`2` vs `3`) across distinct input tensors deterministically
+    catches BOTH omitted column/inner strides (`stride(-1) != 1`) AND cross-tensor stride mixups
+    (`v_ptr` indexed with `k.stride()`).
+    """
+    torch_mod = _try_import_torch()
+    if torch_mod is None:
+        return list(base_tensors)
+    out: list[Any] = []
+    for idx, t in enumerate(base_tensors):
+        if not torch_mod.is_tensor(t) or not t.is_floating_point() or t.ndim < 1:
+            out.append(t.clone() if (torch_mod is not None and torch_mod.is_tensor(t)) else a_copy(t))
+            continue
+        shp = tuple(int(d) for d in t.shape)
+        inner = shp[-1]
+        inner_step = 2 + (idx % 2)
+        outer_numel = 1
+        for d in shp[:-1]:
+            outer_numel *= d
+        row_span = max(1, inner * inner_step + pad_outer + idx * 2)
+        backing = torch_mod.full(
+            (outer_numel, row_span),
+            float("nan"),
+            dtype=t.dtype,
+            device=t.device,
+        )
+        flat_src = t.reshape(outer_numel, inner)
+        backing[:, : inner * inner_step : inner_step].copy_(flat_src)
+        strides: list[int] = [inner_step] * len(shp)
+        pitch = row_span
+        for axis in range(len(shp) - 2, -1, -1):
+            strides[axis] = pitch
+            pitch *= shp[axis]
+        view = torch_mod.as_strided(backing.view(-1), size=shp, stride=tuple(strides))
+        out.append(view)
+    return out
+
+
+_PRIME_TAIL_CANDIDATES = (61, 53, 47, 43, 37, 31, 29, 23, 19, 17, 13, 11, 7, 5, 3)
+
+
+def build_prime_tail_micro_views(
+    base_tensors: list[Any],
+    *,
+    pad_tail_rows: int = 16,
+) -> list[Any] | None:
+    """Slice leading batch/token dimension `M` (`M >= 4`) to a prime `p < M` backed by `p + pad_tail_rows`
+    rows whose trailing `pad_tail_rows` rows (`p .. p + pad_tail_rows - 1`) are poisoned with `NaN`.
+
+    Any kernel that omits tail-row masking (`offs_m < M`) or assumes power-of-two tile multiples reads
+    across row `p - 1` into the `NaN`-poisoned tail region or produces out-of-tolerance tail values.
+    Returns `None` when no eligible leading batch/row dimension exists.
+    """
+    torch_mod = _try_import_torch()
+    if torch_mod is None:
+        return list(base_tensors)
+    lead_m: int | None = None
+    for t in base_tensors:
+        if torch_mod.is_tensor(t) and t.is_floating_point() and t.ndim >= 2 and int(t.shape[0]) >= 4:
+            m_cand = int(t.shape[0])
+            if m_cand not in _PRIME_TAIL_CANDIDATES:
+                lead_m = m_cand
+                break
+    if lead_m is None:
+        return None
+    prime_m = next((p for p in _PRIME_TAIL_CANDIDATES if p < lead_m), None)
+    if prime_m is None:
+        return None
+
+    out: list[Any] = []
+    for t in base_tensors:
+        if not torch_mod.is_tensor(t):
+            out.append(a_copy(t))
+            continue
+        if t.ndim >= 1 and int(t.shape[0]) == lead_m:
+            tail_shape = (prime_m + max(1, int(pad_tail_rows)),) + tuple(int(d) for d in t.shape[1:])
+            if t.is_floating_point():
+                backing = torch_mod.full(tail_shape, float("nan"), dtype=t.dtype, device=t.device)
+            else:
+                backing = torch_mod.zeros(tail_shape, dtype=t.dtype, device=t.device)
+            backing[:prime_m].copy_(t[:prime_m])
+            out.append(backing[:prime_m])
+        else:
+            out.append(t.clone())
     return out
 
 

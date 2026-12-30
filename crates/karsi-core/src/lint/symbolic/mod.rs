@@ -10,6 +10,7 @@
 //!     divergent warp/CTA barrier verification, Wave64 shuffle truncation, and 32-bit pointer
 //!     multiplication overflow analysis for CUDA / HIP / MACA C++.
 
+pub mod abstract_domains;
 pub mod cpp_verify;
 pub mod py_ast;
 pub mod triton_eval;
@@ -688,9 +689,14 @@ pub fn verify_kernel_symbolic_with_sig(
     let is_triton = !is_cuda_cpp
         && (source.contains("@triton.jit")
             || source.contains("@gluon.jit")
+            || source.contains("@triton.autotune")
             || source.contains("triton.language")
+            || source.contains("tl.arange")
+            || source.contains("tl.program_id")
             || source.contains("tl.load")
-            || source.contains("tl.store"));
+            || source.contains("tl.store")
+            || source.contains("tl.make_block_ptr")
+            || source.contains("tl.make_tensor_descriptor"));
     let cpp_code_lines;
     let code_lines_ref: &[(usize, String)] = if is_cuda_cpp {
         cpp_code_lines = strip_comments_and_strings_for_lang(source, true);
@@ -831,11 +837,61 @@ __global__ void bad_maca_k(const float* x, float* out, int row_stride) {
         .iter()
         .map(|d| d.rule_id.as_str())
         .collect();
-    for want in ["KP44", "KP45", "KP46"] {
+    for want in ["KP44", "KP45", "KP46", "KP50"] {
         check(
             &format!("symbolic_cpp_hits_{want}"),
             cids.contains(want),
             &format!("missing {want} in {cids:?}"),
+        );
+    }
+
+    let bad_4dom_py = "\
+import torch
+import triton
+import triton.language as tl
+
+def _forgot_jit_k(x_ptr):
+    pid = tl.program_id(0)
+    tl.store(x_ptr + pid, 0.0)
+
+@triton.autotune(configs=[triton.Config({'BLOCK_M': 256, 'BLOCK_N': 256, 'BLOCK_K': 64}, num_stages=3)], key=['M'])
+@triton.jit
+def _four_dom_k(a_ptr, b_ptr, hist_ptr, out_ptr, stride_am, eps, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr):
+    pid = tl.program_id(0)
+    offs_m = (
+        pid * BLOCK_M
+        + tl.arange(0, BLOCK_M)
+    )
+    a = tl.load(a_ptr + (offs_m[:, None] * stride_am).to(tl.int64))
+    b = tl.load(b_ptr + (offs_m[:, None] * stride_am).to(tl.int64))
+    tl.atomic_add(hist_ptr + pid, 1)
+    h = tl.load(hist_ptr + pid)
+    s = tl.sum(a * b, axis=0) + eps.to(tl.float32) + h
+    acc = tl.dot(a, b)
+    tl.store(out_ptr + pid, s)
+
+def host_wrap(x):
+    BK = min(triton.next_power_of_2(x.shape[-1]), 64)
+    mean = torch.empty(x.shape[0], dtype=x.dtype, device=x.device)
+    return mean, BK
+";
+    let rocm_pol = PreflightPolicy {
+        language: "python".into(),
+        target_backend: Some("rocm".into()),
+        harness_boundary: false,
+        ..Default::default()
+    };
+    let r_4d = super::lint_kernel_source(bad_4dom_py, &rocm_pol);
+    let d4_ids: BTreeSet<&str> = r_4d
+        .diagnostics
+        .iter()
+        .map(|d| d.rule_id.as_str())
+        .collect();
+    for want in ["KP49", "KP50", "KP51", "KP52"] {
+        check(
+            &format!("symbolic_4dom_hits_{want}"),
+            d4_ids.contains(want),
+            &format!("missing {want} in {d4_ids:?}"),
         );
     }
 }

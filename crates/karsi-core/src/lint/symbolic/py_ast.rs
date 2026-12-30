@@ -142,10 +142,15 @@ pub struct PyFunc {
     pub params: Vec<String>,
     pub defaults: Vec<Option<PyExpr>>,
     pub vararg: Option<String>,
+    pub decorators: Vec<String>,
     pub is_triton_jit: bool,
     pub has_input_guard: bool,
+    pub has_config_pruner: bool,
     pub tensor_params: BTreeSet<String>,
+    pub constexpr_params: BTreeSet<String>,
+    pub i64_params: BTreeSet<String>,
     pub autotune_defaults: BTreeMap<String, i64>,
+    pub autotune_configs: Vec<(BTreeMap<String, i64>, i64)>,
     pub body: Vec<PyStmt>,
 }
 
@@ -195,7 +200,11 @@ pub fn parse_python_module(source: &str) -> PyModule {
             );
             decorators.clear();
             for nf in nested {
-                module.funcs.entry(nf.name.clone()).or_insert(nf);
+                if nf.is_triton_jit {
+                    module.jit_funcs.entry(nf.name.clone()).or_insert(nf);
+                } else {
+                    module.funcs.entry(nf.name.clone()).or_insert(nf);
+                }
             }
             if fdef.is_triton_jit {
                 module.jit_funcs.insert(fdef.name.clone(), fdef);
@@ -238,7 +247,17 @@ pub fn parse_python_module(source: &str) -> PyModule {
                     );
                     m_decs.clear();
                     for nf in nested {
-                        module.funcs.entry(nf.name.clone()).or_insert(nf);
+                        if nf.is_triton_jit {
+                            module.jit_funcs.entry(nf.name.clone()).or_insert(nf);
+                        } else {
+                            module.funcs.entry(nf.name.clone()).or_insert(nf);
+                        }
+                    }
+                    if mdef.is_triton_jit {
+                        module
+                            .jit_funcs
+                            .entry(mdef.name.clone())
+                            .or_insert_with(|| mdef.clone());
                     }
                     module
                         .methods
@@ -452,6 +471,8 @@ fn parse_function_def(
     let mut params = Vec::new();
     let mut defaults = Vec::new();
     let mut tensor_params = BTreeSet::new();
+    let mut constexpr_params = BTreeSet::new();
+    let mut i64_params = BTreeSet::new();
     let mut vararg = None;
     for raw_p in split_top_level(params_str, ',') {
         let p = raw_p.trim();
@@ -477,24 +498,47 @@ fn parse_function_def(
             if ann.contains("Tensor") && !ann.contains("None") {
                 tensor_params.insert(pname.clone());
             }
+            if ann.contains("constexpr") {
+                constexpr_params.insert(pname.clone());
+            }
+            if ann.contains("int64") || ann.contains("uint64") {
+                i64_params.insert(pname.clone());
+            }
             params.push(pname);
             defaults.push(def_expr);
         }
     }
 
     let is_triton_jit = decorators.iter().any(|d| {
-        d.contains("triton.jit")
-            || d.contains("gluon.jit")
-            || d.contains("triton.autotune")
-            || d == "jit"
+        let dt = d.trim();
+        !dt.contains("torch.jit")
+            && (dt.contains("triton.jit")
+                || dt.contains("gluon.jit")
+                || dt.contains("triton.autotune")
+                || dt.contains("triton.heuristics")
+                || dt == "jit"
+                || dt.starts_with("jit(")
+                || dt.starts_with("autotune(")
+                || dt.starts_with("heuristics("))
     });
     let has_input_guard = decorators
         .iter()
         .any(|d| d.contains("input_guard") || d.contains("contiguous"));
+    let has_config_pruner = decorators.iter().any(|d| {
+        d.contains("prune_configs_by")
+            || d.contains("early_config_prune")
+            || d.contains("check_shared_mem")
+    });
     let mut autotune_defaults = BTreeMap::new();
+    let mut autotune_configs = Vec::new();
     for dec in decorators {
         if dec.contains("Config") {
-            extract_autotune_config_consts(dec, global_consts, &mut autotune_defaults);
+            extract_autotune_config_consts(
+                dec,
+                global_consts,
+                &mut autotune_defaults,
+                &mut autotune_configs,
+            );
         }
     }
 
@@ -514,10 +558,15 @@ fn parse_function_def(
                         params,
                         defaults,
                         vararg,
+                        decorators: decorators.to_vec(),
                         is_triton_jit,
                         has_input_guard,
+                        has_config_pruner,
                         tensor_params,
+                        constexpr_params,
+                        i64_params,
                         autotune_defaults,
+                        autotune_configs,
                         body,
                     },
                     idx + 1,
@@ -541,10 +590,15 @@ fn parse_function_def(
             params,
             defaults,
             vararg,
+            decorators: decorators.to_vec(),
             is_triton_jit,
             has_input_guard,
+            has_config_pruner,
             tensor_params,
+            constexpr_params,
+            i64_params,
             autotune_defaults,
+            autotune_configs,
             body: parsed_body,
         },
         next_idx,
@@ -555,28 +609,53 @@ fn extract_autotune_config_consts(
     dec: &str,
     global_consts: &BTreeMap<String, i64>,
     out: &mut BTreeMap<String, i64>,
+    all_cfgs: &mut Vec<(BTreeMap<String, i64>, i64)>,
 ) {
-    let Some(cfg_idx) = dec.find("Config") else {
-        return;
-    };
-    let tail = &dec[cfg_idx..];
-    let Some(brace_open) = tail.find('{') else {
-        return;
-    };
-    let Some(brace_close) = find_matching_delim(tail, brace_open, '{', '}') else {
-        return;
-    };
-    let dict_inner = &tail[brace_open + 1..brace_close];
-    for entry in split_top_level(dict_inner, ',') {
-        if let Some((k, v)) = split_once_top_level(entry, ':') {
-            let key = k.trim().trim_matches(['"', '\'']);
-            if !key.is_empty() && !out.contains_key(key) {
-                let expr = parse_expr(v.trim());
-                if let Some(iv) = eval_const_i64(&expr, global_consts) {
-                    out.insert(key.to_string(), iv);
+    let mut search_pos = 0usize;
+    while let Some(rel) = dec[search_pos..].find("Config") {
+        let cfg_start = search_pos + rel;
+        let tail = &dec[cfg_start..];
+        let Some(open_p) = tail.find('(') else {
+            break;
+        };
+        let Some(close_p) = find_matching_delim(tail, open_p, '(', ')') else {
+            break;
+        };
+        let call_inner = &tail[open_p + 1..close_p];
+        let mut cfg_map = BTreeMap::new();
+        let mut stages = 2i64;
+        if let Some(brace_open) = call_inner.find('{') {
+            if let Some(brace_close) = find_matching_delim(call_inner, brace_open, '{', '}') {
+                let dict_inner = &call_inner[brace_open + 1..brace_close];
+                for entry in split_top_level(dict_inner, ',') {
+                    if let Some((k, v)) = split_once_top_level(entry, ':') {
+                        let key = k.trim().trim_matches(['"', '\'']);
+                        if !key.is_empty() {
+                            let expr = parse_expr(v.trim());
+                            if let Some(iv) = eval_const_i64(&expr, global_consts) {
+                                out.entry(key.to_string()).or_insert(iv);
+                                cfg_map.insert(key.to_string(), iv);
+                            }
+                        }
+                    }
+                }
+                let after_dict = &call_inner[brace_close + 1..];
+                for kw_part in split_top_level(after_dict, ',') {
+                    if let Some((k, v)) = split_once_top_level(kw_part, '=') {
+                        if k.trim() == "num_stages" {
+                            let expr = parse_expr(v.trim());
+                            if let Some(sv) = eval_const_i64(&expr, global_consts) {
+                                stages = sv;
+                            }
+                        }
+                    }
                 }
             }
         }
+        if !cfg_map.is_empty() {
+            all_cfgs.push((cfg_map, stages));
+        }
+        search_pos = cfg_start + close_p + 1;
     }
 }
 
@@ -595,6 +674,7 @@ fn parse_stmt_block(
         }
         return (stmts, idx);
     }
+    let mut local_decs: Vec<String> = Vec::new();
     while idx < lines.len() {
         let ln = &lines[idx];
         if ln.indent <= parent_indent {
@@ -604,7 +684,13 @@ fn parse_stmt_block(
         let line_no = ln.lineno;
         let cur_indent = ln.indent;
 
-        if t.starts_with('@') || t.starts_with("class ") {
+        if let Some(dec) = t.strip_prefix('@') {
+            local_decs.push(dec.trim().to_string());
+            idx += 1;
+            continue;
+        }
+        if t.starts_with("class ") {
+            local_decs.clear();
             idx += 1;
             continue;
         }
@@ -612,15 +698,17 @@ fn parse_stmt_block(
             let (nf, next_i) = parse_function_def(
                 lines,
                 idx,
-                &[],
+                &local_decs,
                 global_consts,
                 nested_funcs,
                 block_depth + 1,
             );
+            local_decs.clear();
             nested_funcs.push(nf);
             idx = next_i;
             continue;
         }
+        local_decs.clear();
         if let Some(rest) = strip_kw_prefix(t, "if") {
             let (st, next_i) = parse_if_chain(
                 lines,

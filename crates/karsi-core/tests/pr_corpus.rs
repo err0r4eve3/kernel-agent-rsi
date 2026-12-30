@@ -111,6 +111,19 @@ fn three_vendor_pr_corpus_integrity_recall_and_throughput() {
     let mut total_diff = 0usize;
     let mut total_new_err = 0usize;
 
+    // Warm up OnceLock RegexSets once so steady-state per-kernel throughput is not conflated with one-time regex compilation.
+    let t_init = Instant::now();
+    let _ = lint_kernel_source("def run(x):\n    return x\n", &PreflightPolicy::default());
+    let _ = lint_kernel_source(
+        "__global__ void k(float* x) { x[0] = 0.0f; }\n",
+        &PreflightPolicy {
+            language: "cuda".into(),
+            harness_boundary: false,
+            ..Default::default()
+        },
+    );
+    let cold_init_ms = t_init.elapsed().as_secs_f64() * 1000.0;
+
     let t0 = Instant::now();
     for r in &all_rows {
         let vendor = r["vendor"].as_str().unwrap().to_string();
@@ -196,7 +209,7 @@ fn three_vendor_pr_corpus_integrity_recall_and_throughput() {
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let avg_ms = elapsed_ms / (all_rows.len() as f64 * 2.0);
     println!(
-        "3-vendor PR corpus (690 kernels) verified in {elapsed_ms:.2} ms ({avg_ms:.3} ms/kernel): diff_caught={total_diff}/345, new_err_after={total_new_err}/345"
+        "3-vendor PR corpus (690 kernels) verified in {elapsed_ms:.2} ms ({avg_ms:.3} ms/kernel, one-time RegexSet init {cold_init_ms:.2} ms): diff_caught={total_diff}/345, new_err_after={total_new_err}/345"
     );
     for (v, (tot, b_flag, d_hit, n_err)) in &vendor_stats {
         println!(
@@ -213,7 +226,7 @@ fn three_vendor_pr_corpus_integrity_recall_and_throughput() {
         "fixed upstream PRs must introduce 0 new Severity::Error diagnostics"
     );
     assert!(
-        total_diff >= 44,
-        "expected >= 44 differential bugfixes caught across corpus, got {total_diff}"
+        total_diff >= 85,
+        "expected >= 85 differential bugfixes caught across corpus, got {total_diff}"
     );
 }

@@ -857,7 +857,15 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
         || full_code.contains("T.mma_gemm_blockscaled");
     let is_triton = full_code.contains("@triton.jit")
         || full_code.contains("@gluon.jit")
-        || full_code.contains("tl.arange");
+        || full_code.contains("@triton.autotune")
+        || full_code.contains("triton.language")
+        || full_code.contains("tl.arange")
+        || full_code.contains("tl.program_id")
+        || full_code.contains("tl.load")
+        || full_code.contains("tl.store")
+        || full_code.contains("tl.make_block_ptr")
+        || full_code.contains("tl.make_tensor_descriptor")
+        || (source.contains("writeline") && source.contains("tl."));
 
     // KP18: TileLang T.serial reduction anti-pattern (>300x slowdown).
     if is_tilelang {
@@ -2539,9 +2547,11 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
         || kp28_full.contains("shared::cluster")
         || kp28_full.contains("barrier.cluster")
     {
-        let re_tcgen05_op = static_re!(r"\btcgen05(?:[._](?:mma|ld|st|cp)|_[A-Za-z0-9_]+)\b");
+        let re_tcgen05_op = static_re!(
+            r"\btcgen05(?:[._](?:mma|ld|st|cp|alloc|dealloc)|_(?:mma|ld|st|cp|alloc|dealloc)[A-Za-z0-9_]*)\b"
+        );
         let re_tcgen05_sync = static_re!(
-            r"\btcgen05[._](?:wait|commit)\b|\b(?:mbarrier[._](?:try_wait|test_wait|wait)|wait_group|arrive_and_wait)\b"
+            r"\btcgen05(?:[._](?:wait|commit|fence)|_(?:after|before)_thread_sync)\b|\b(?:mbarrier[._](?:try_wait|test_wait|wait)|wait_group|arrive_and_wait)\b"
         );
         let has_tcgen05_sync = kp28_lines.iter().any(|(_, c)| re_tcgen05_sync.is_match(c));
         if !has_tcgen05_sync {
@@ -2671,8 +2681,14 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
         diags.extend(triton_deductive_contract_diags(&code_lines, &raw_lines));
     }
 
-    // KP41-KP47: Pure-Rust joint host-to-kernel symbolic AD/corner-sieve & cross-vendor protocol verifier.
-    diags.extend(super::symbolic::verify_kernel_symbolic_diags(
+    // KP41-KP52: Pure-Rust joint host-to-kernel symbolic AD/corner-sieve, 4-domain abstract
+    // interpretation & cross-vendor protocol verifier.
+    let kp27_lines: BTreeSet<usize> = diags
+        .iter()
+        .filter(|d| d.rule_id == "KP27")
+        .map(|d| d.line)
+        .collect();
+    for sym_d in super::symbolic::verify_kernel_symbolic_diags(
         source,
         &code_lines,
         &raw_lines,
@@ -2680,7 +2696,12 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
         is_triton,
         policy,
         None,
-    ));
+    ) {
+        if sym_d.rule_id == "KP50" && kp27_lines.contains(&sym_d.line) {
+            continue;
+        }
+        diags.push(sym_d);
+    }
 
     // KP35 + recursive embedded C++/CUDA/HIP/MACA lint when allow_native_cpp_extension is opted in.
     if policy.allow_native_cpp_extension && !is_cuda_cpp {

@@ -348,17 +348,18 @@ func updateRatchetFiles(rsiDir, delivery string, ids []string, passed bool) ([]s
 	if err != nil {
 		return nil, err
 	}
+	// An eviction that stopped between the two files left its cards in the pool. A card that started again since
+	// then has an outcome that the evicted entry lacks.
+	pool = slices.DeleteFunc(pool, func(it rsi.RatchetItem) bool {
+		g := slices.IndexFunc(gone, func(g rsi.RatchetItem) bool { return g.ID == it.ID && g.EvictedBy != "" })
+		return g >= 0 && len(appendRefs(slices.Clone(gone[g].Deliveries), it.Deliveries...)) == len(gone[g].Deliveries)
+	})
 	now := time.Now().UTC().Format(time.RFC3339)
 	for _, id := range ids {
 		byID := func(it rsi.RatchetItem) bool { return it.ID == id }
 		i := slices.IndexFunc(pool, byID)
-		if g := slices.IndexFunc(gone, byID); g >= 0 && slices.Contains(gone[g].Deliveries, delivery) {
-			// Counted, then evicted. A pool entry with an outcome of its own is a new start of the card. One without
-			// is the entry that an interrupted eviction left, and it is evicted again below.
-			restarted := i >= 0 && slices.ContainsFunc(pool[i].Deliveries, func(d string) bool { return !slices.Contains(gone[g].Deliveries, d) })
-			if i < 0 || restarted {
-				continue
-			}
+		if slices.ContainsFunc(gone, func(g rsi.RatchetItem) bool { return byID(g) && slices.Contains(g.Deliveries, delivery) }) {
+			continue // counted, then evicted
 		}
 		if i < 0 {
 			i = len(pool)
@@ -379,12 +380,13 @@ func updateRatchetFiles(rsiDir, delivery string, ids []string, passed bool) ([]s
 	if err != nil {
 		return nil, err
 	}
-	// The evicted cards are written first. If the process stops between the two files, the pool still lacks this
-	// delivery, and repeating it evicts the same cards.
+	// The evicted cards are written first, so a stop between the two files loses no card. The next call, for any
+	// delivery, finishes the eviction above.
 	if len(evicted) > 0 {
 		for _, it := range evicted {
 			it.EvictedBy = delivery
 			if i := slices.IndexFunc(gone, func(g rsi.RatchetItem) bool { return g.ID == it.ID }); i >= 0 {
+				it.Deliveries = appendRefs(slices.Clone(gone[i].Deliveries), it.Deliveries...)
 				gone[i] = it
 			} else {
 				gone = append(gone, it)

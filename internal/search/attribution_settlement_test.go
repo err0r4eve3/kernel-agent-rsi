@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/campaign"
@@ -138,9 +139,16 @@ func TestInterruptedSettlementIsDeliveredOnce(t *testing.T) {
 			if err != nil || sub.SettledAt == "" {
 				t.Fatalf("the decision is not stored: %+v %v", sub, err)
 			}
-			for range 2 {
-				svc.settleSubmissionAttribution(ctx, o, sub)
+			if stop == "usage" { // campaign finish on the closed campaign
+				if err := svc.resumeLearning(ctx, o); err != nil {
+					t.Fatal(err)
+				}
 			}
+			var wg sync.WaitGroup
+			for range 4 { // several readers of the result at once
+				wg.Go(func() { svc.settleSubmissionAttribution(ctx, o, sub) })
+			}
+			wg.Wait()
 			if !settled() {
 				t.Error("the audit still reports an undelivered outcome")
 			}
@@ -279,5 +287,34 @@ func TestRepeatedDeliveryLeavesARestartedCardAlone(t *testing.T) {
 	pool, err := readRatchetFile(store.RatchetPoolPath(dir))
 	if err != nil || len(pool) != 1 || pool[0].Trials != 1 {
 		t.Fatalf("pool %+v err=%v", pool, err)
+	}
+}
+
+// Delivery "a" stops between the evicted file and the pool. Another delivery comes first, then "a" repeats.
+func TestInterruptedEvictionIsFinishedByAnyDelivery(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	old := rsi.RatchetItem{ID: "k", Trials: rsi.DefaultRatchetMinTrials - 1, Deliveries: []string{"old"}}
+	gone := old
+	gone.Trials, gone.Deliveries, gone.EvictedBy = old.Trials+1, []string{"old", "a"}, "a"
+	if err := errors.Join(writeRatchetFile(store.RatchetPoolPath(dir), []rsi.RatchetItem{old}),
+		writeRatchetFile(store.RatchetEvictedPath(dir), []rsi.RatchetItem{gone})); err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range []struct {
+		id     string
+		passed bool
+	}{{"b", true}, {"a", false}} {
+		if _, err := updateRatchetPool(t.Context(), dir, d.id, []string{"k", "other"}, d.passed); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pool, err := readRatchetFile(store.RatchetPoolPath(dir))
+	if err != nil || len(pool) != 2 || pool[0].Trials != 1 || pool[0].Passes != 1 || pool[1].Trials != 2 {
+		t.Errorf("pool %+v err=%v", pool, err)
+	}
+	after, err := readRatchetFile(store.RatchetEvictedPath(dir))
+	if err != nil || len(after) != 1 || after[0].Trials != rsi.DefaultRatchetMinTrials {
+		t.Errorf("evicted %+v err=%v", after, err)
 	}
 }

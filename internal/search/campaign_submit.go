@@ -821,6 +821,7 @@ func (s *CampaignService) submitWithOpts(ctx context.Context, a tools.CampaignSu
 		recordAndCollectTeamDelta(o.Dir, s.WorkerID, submitPath, store.Submission{}, s.activeHintPolicy(), stuckRep)
 		return *stuckRep, nil
 	}
+	s.deliverSettlements(ctx, o) // what an interrupted settlement has scored must not reach this submission too
 	contextRefs, cerr := contextRefsForSubmission(ctx, o.Dir, s.WorkerID, candSHA, a.EvidenceRefs)
 	if cerr != nil {
 		recordEngineRSIFailure(ctx, o.DB, o.ID, "rsi:session_attribution_failed", cerr)

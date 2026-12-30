@@ -90,7 +90,7 @@
       "id": "2026-12-30-attribution-review",
       "date": "2026-12-30",
       "commit": "cbcb646",
-      "findings": 7,
+      "findings": 9,
       "complete": true,
       "one_offs": [
         "7"
@@ -584,7 +584,9 @@
       "since": "2026-12-30",
       "enforcers": [
         "internal/search/attribution_settlement_test.go#TestInterruptedSettlementIsDeliveredOnce",
-        "internal/search/attribution_settlement_test.go#TestRepeatedDeliveryLeavesARestartedCardAlone"
+        "internal/search/attribution_settlement_test.go#TestRepeatedDeliveryLeavesARestartedCardAlone",
+        "internal/search/attribution_settlement_test.go#TestInterruptedEvictionIsFinishedByAnyDelivery",
+        "cmd/kernel-agent-rsi/attribution_resume_test.go#TestSubmitAfterAnInterruptedSettlement"
       ],
       "occurrences": [
         {
@@ -599,6 +601,20 @@
           "finding": "6",
           "what": "a repeated delivery counted twice for a card that was evicted and then scored again",
           "missed_by": "the test had one campaign, so nothing scored the card between the stop and the retry",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-30-attribution-review",
+          "finding": "8",
+          "what": "a submission after an interrupted settlement took over the references that it had already scored",
+          "missed_by": "the test did not submit between the stop and the retry",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-30-attribution-review",
+          "finding": "9",
+          "what": "another delivery between an interrupted eviction and its retry made the retry skip its outcome",
+          "missed_by": "the test let only the interrupted delivery touch the files",
           "status": "fixed"
         }
       ]

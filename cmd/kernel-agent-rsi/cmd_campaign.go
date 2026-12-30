@@ -308,7 +308,7 @@ func cmdCampaign(args []string) error {
 		fs.StringVar(&a.Purpose, "purpose", "score", "quick|score|ablate")
 		fs.StringVar(&a.Family, "family", "", "direction of the change")
 		fs.StringVar(&a.Hypothesis, "hypothesis", "", "what should get faster, and why")
-		evidenceCSV := fs.String("evidence-refs", "", "comma-separated IDs that this edit applies: kb:<id>, note:<slug>, ep:<id>")
+		evidenceCSV := fs.String("evidence-refs", "", "comma-separated IDs that this edit applies: kb:<id>, note:<slug>, ep:<id>, pb-<id>, pair:<n>, exp:<id>")
 		fs.StringVar(&a.Friction, "friction", "", "optional workflow friction note encountered while preparing this submission")
 		fs.StringVar(&a.Patch, "patch", "", "optional inline SEARCH/REPLACE patch fused into submit before evaluation")
 		patchFile := fs.String("patch-file", "", "optional SEARCH/REPLACE patch file fused into submit before evaluation")

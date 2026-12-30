@@ -430,12 +430,13 @@ func (d *DB) AssembleActiveContext(ctx context.Context, req ActiveContextRequest
 	if err != nil {
 		return out, err
 	}
+	// Every header below names its item the way evidence_refs cites it: only a cited item is scored.
 	for _, p := range pairs {
 		snippet := p.DiffHunk
 		if snippet == "" {
 			snippet = fmt.Sprintf("BEFORE:\n%s\nAFTER:\n%s", p.BeforeSlice, p.AfterSlice)
 		}
-		chunk := fmt.Sprintf("[SLOW->FAST %s sol_delta=%+.3f speedup=%+.1f%% q1=%.2f q2=%.2f]\n%s\n\n", p.BottleneckTag, p.SOLDelta, p.SpeedupPct, p.Q1Feasibility, p.Q2LatencyGain, snippet)
+		chunk := fmt.Sprintf("[SLOW->FAST pair:%d %s sol_delta=%+.3f speedup=%+.1f%% q1=%.2f q2=%.2f]\n%s\n\n", p.ID, p.BottleneckTag, p.SOLDelta, p.SpeedupPct, p.Q1Feasibility, p.Q2LatencyGain, snippet)
 		if tryAppend(chunk) {
 			out.PairsIncluded++
 			out.PairIDs = append(out.PairIDs, p.ID)
@@ -578,7 +579,7 @@ func (d *DB) AssembleActiveContext(ctx context.Context, req ActiveContextRequest
 	}
 
 	for _, bl := range bullets {
-		chunk := fmt.Sprintf("[PLAYBOOK %s +%d/-%d] %s\n", bl.Section, bl.HelpfulCount, bl.HarmfulCount, bl.Content)
+		chunk := fmt.Sprintf("[PLAYBOOK %s %s +%d/-%d] %s\n", bl.ID, bl.Section, bl.HelpfulCount, bl.HarmfulCount, bl.Content)
 		if tryAppend(chunk) {
 			out.BulletsUsed++
 			out.BulletIDs = append(out.BulletIDs, bl.ID)
@@ -609,7 +610,7 @@ func (d *DB) AssembleActiveContext(ctx context.Context, req ActiveContextRequest
 				if _, blocked := BulletApplicabilityScore(body, req.ArchTag, req.BottleneckTag, req.WorkloadTags); blocked {
 					continue
 				}
-				chunk := fmt.Sprintf("[EXPERIENCE %s] %s — %s\n", ex.ID, ex.Title, ex.Summary)
+				chunk := fmt.Sprintf("[EXPERIENCE exp:%s] %s — %s\n", ex.ID, ex.Title, ex.Summary)
 				if tryAppend(chunk) {
 					out.ExperienceIDs = append(out.ExperienceIDs, ex.ID)
 					added++

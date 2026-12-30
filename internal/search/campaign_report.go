@@ -307,11 +307,10 @@ func filterVisibleExperienceRefs(rendered string, refs []string) []string {
 	out := make([]string, 0, len(refs))
 	for _, ref := range refs {
 		if strings.HasPrefix(ref, "exp:") {
-			id := strings.TrimPrefix(ref, "exp:")
-			if id == "" || !strings.Contains(rendered, "[EXPERIENCE "+id+"]") {
+			idx := strings.Index(rendered, "[EXPERIENCE "+ref+"]")
+			if idx < 0 {
 				continue
 			}
-			idx := strings.Index(rendered, "[EXPERIENCE "+id+"]")
 			rest := rendered[idx:]
 			if strings.Contains(rest, "...[") {
 				nl := strings.IndexByte(rest, '\n')

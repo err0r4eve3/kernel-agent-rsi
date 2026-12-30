@@ -375,12 +375,12 @@ func TestExperienceRecallFits1200BWithoutInvisibleAttribution(t *testing.T) {
 	}
 	for _, ref := range refs {
 		id := strings.TrimPrefix(ref, "exp:")
-		if !strings.Contains(shown, "[EXPERIENCE "+id+"]") {
+		if !strings.Contains(shown, "[EXPERIENCE exp:"+id+"]") {
 			t.Fatalf("attributed ref %q is not visible in clipped hint:\n%s", ref, shown)
 		}
 	}
 	for _, id := range []string{"alpha", "bravo", "gamma"} {
-		isVisible := strings.Contains(shown, "[EXPERIENCE "+id+"]")
+		isVisible := strings.Contains(shown, "[EXPERIENCE exp:"+id+"]")
 		isAttributed := false
 		for _, ref := range refs {
 			if ref == "exp:"+id {

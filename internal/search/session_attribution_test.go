@@ -122,7 +122,8 @@ func TestSettlementScoresEachBulletOnce(t *testing.T) {
 	for _, tc := range []struct {
 		name            string
 		cited, recalled bool
-	}{{"cited", true, false}, {"recalled", false, true}, {"cited and recalled", true, true}} {
+		want            int
+	}{{"cited", true, false, 1}, {"only recalled", false, true, 0}, {"cited and recalled", true, true, 1}} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, dir := context.Background(), t.TempDir()
 			db, err := store.Open(filepath.Join(dir, "campaigns.db"))
@@ -167,20 +168,20 @@ func TestSettlementScoresEachBulletOnce(t *testing.T) {
 				svc.settleSubmissionAttribution(ctx, o, sub) // the client that waited for the result
 			}
 			settle("s1", "sha-1", helpful)
-			if got := bullet().HelpfulCount - before.HelpfulCount; got != 1 {
-				t.Fatalf("a new best scored %d times, want 1", got)
+			if got := bullet().HelpfulCount - before.HelpfulCount; got != tc.want {
+				t.Fatalf("a new best scored %d times, want %d", got, tc.want)
 			}
 			settle("s2", "sha-2", `{"verdict":"GAIN","gain_vs_baseline_pct":12.0}`)
-			if got := bullet().HelpfulCount - before.HelpfulCount; got != 1 {
-				t.Fatalf("a gain below the best scored too: +%d, want +1", got)
+			if got := bullet().HelpfulCount - before.HelpfulCount; got != tc.want {
+				t.Fatalf("a gain below the best scored too: +%d, want +%d", got, tc.want)
 			}
 		})
 	}
 }
 
-// A recalled pair is scored by every decided outcome: a small loss counts against it, and a gain below the
+// A cited pair is scored by every decided outcome: a small loss counts against it, and a gain below the
 // best clears the count.
-func TestEveryDecidedOutcomeScoresTheRecalledPair(t *testing.T) {
+func TestEveryDecidedOutcomeScoresTheCitedPair(t *testing.T) {
 	ctx, dir := t.Context(), t.TempDir()
 	db, err := store.Open(filepath.Join(dir, "campaigns.db"))
 	if err != nil {
@@ -206,7 +207,7 @@ func TestEveryDecidedOutcomeScoresTheRecalledPair(t *testing.T) {
 	} {
 		id := fmt.Sprintf("s%d", i)
 		svc.settleSubmissionAttribution(ctx, o, store.Submission{ID: id, CampaignID: "c", Purpose: campaign.PurposeScore, State: store.SubmissionDone,
-			SourceSHA256: id, InjectedContext: []string{fmt.Sprintf("pair:%d", res.PairID)}, ResultJSON: step.result})
+			SourceSHA256: id, EvidenceRefs: []string{fmt.Sprintf("pair:%d", res.PairID)}, ResultJSON: step.result})
 		var fails int
 		if err := db.Raw().QueryRowContext(ctx, `SELECT consecutive_fails FROM slow_fast_pairs WHERE id = ?`, res.PairID).Scan(&fails); err != nil {
 			t.Fatal(err)

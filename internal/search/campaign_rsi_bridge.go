@@ -559,7 +559,7 @@ func (s *CampaignService) injectBottleneckMicroCard(ctx context.Context, o *open
 		if perr == nil && len(pairs) > 0 {
 			p := pairs[0]
 			tok := strings.TrimSpace(strings.ReplaceAll(p.DiffHunk, "\n", " "))
-			line := fmt.Sprintf("[Micro-Pair #%d %s %+.1f%%] %s", p.ID, p.BottleneckTag, p.SpeedupPct, tok)
+			line := fmt.Sprintf("[Micro-Pair pair:%d %s %+.1f%%] %s", p.ID, p.BottleneckTag, p.SpeedupPct, tok)
 			if len(line) > maxBytes {
 				line = line[:maxBytes-3] + "..."
 			}

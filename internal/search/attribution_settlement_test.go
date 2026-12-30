@@ -318,3 +318,71 @@ func TestInterruptedEvictionIsFinishedByAnyDelivery(t *testing.T) {
 		t.Errorf("evicted %+v err=%v", after, err)
 	}
 }
+
+// The engine puts pairs, bullets and experiences into the prompt. Each one is printed with the ID that a
+// submission cites, and it is scored only when a submission cites it.
+func TestPushedExperienceIsScoredOnlyWhenCited(t *testing.T) {
+	t.Parallel()
+	for _, mode := range []string{"shown", "cited", "cited in the quick run"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			ctx, root := t.Context(), t.TempDir()
+			svc, o := settlementFixture(t, root)
+			if err := o.DB.CreateCampaign(ctx, store.Campaign{ID: "c", State: "active"}); err != nil {
+				t.Fatal(err)
+			}
+			if err := o.DB.CreateCampaignContract(ctx, store.CampaignContract{CampaignID: "c", BaselineSHA256: "b", ConfigJSON: "{}"}); err != nil {
+				t.Fatal(err)
+			}
+			pair, err := o.DB.PromoteGain(ctx, store.GainPromotion{CampaignID: "old", EvidenceID: "e", PairOnly: true, Pair: store.SlowFastPair{
+				BottleneckTag: "tiling", ArchTag: "sm_89", BeforeSlice: "a", AfterSlice: "b", Verified: true, MonotoneAllShapes: true}})
+			if err != nil || !pair.PairAdded {
+				t.Fatalf("%+v err=%v", pair, err)
+			}
+			if err := o.DB.ApplyPlaybookDeltas(ctx, []store.PlaybookDelta{{Action: "add", Scope: "global", Section: "tiling", Content: "On [sm_89] tiling, widen the tile."}}); err != nil {
+				t.Fatal(err)
+			}
+			if err := o.DB.PutExperience(ctx, store.ExperienceEntry{ID: "x", TaskID: "t", Title: "tile", Summary: "sm_89 tiling", Tags: "sm_89 tiling"}); err != nil {
+				t.Fatal(err)
+			}
+			lh := newLongHorizonEngine(ctx, o.DB, "", "sm_89", 0) // across campaigns, as when this one has nothing yet
+			text := lh.RecallForMode(ctx, "tiling", "q2")
+			refs := filterVisibleExperienceRefs(text, recalledSessionRefs(lh))
+			if len(refs) != 3 {
+				t.Fatalf("want a pair, a bullet and an experience, got %v in\n%s", refs, text)
+			}
+			for _, ref := range refs {
+				if !strings.Contains(text, " "+ref+" ") && !strings.Contains(text, " "+ref+"]") {
+					t.Errorf("the prompt does not print %s:\n%s", ref, text)
+				}
+			}
+
+			var cited []string
+			switch mode {
+			case "cited":
+				cited = refs
+			case "cited in the quick run":
+				svc.settleSubmissionAttribution(ctx, o, store.Submission{ID: "q", CampaignID: "c", Purpose: campaign.PurposeQuick, State: store.SubmissionDone,
+					SourceSHA256: "sha", EvidenceRefs: refs, ResultJSON: `{"verdict":"PASS_FASTER"}`})
+			}
+			svc.settleSubmissionAttribution(ctx, o, finishedScore(t, o, "sha", `{"verdict":"INCORRECT","stage":"check"}`, cited, refs))
+
+			want := 1
+			if mode == "shown" {
+				want = 0
+			}
+			var fails, harmful int
+			if err := o.DB.Raw().QueryRowContext(ctx, `SELECT (SELECT consecutive_fails FROM slow_fast_pairs WHERE id = ?), (SELECT harmful_count FROM playbook_bullets WHERE scope = 'global')`,
+				pair.PairID).Scan(&fails, &harmful); err != nil {
+				t.Fatal(err)
+			}
+			pool, err := readRatchetFile(store.RatchetPoolPath(store.RSIDir(root)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if fails != want || harmful != want || len(pool) != want || want == 1 && pool[0].ID != "exp:x" {
+				t.Errorf("pair failures %d, bullet harmful %d, pool %+v, want %d of each", fails, harmful, pool, want)
+			}
+		})
+	}
+}

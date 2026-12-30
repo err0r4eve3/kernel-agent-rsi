@@ -96,8 +96,8 @@ func (s *CampaignService) settleSubmissionAttribution(ctx context.Context, o *op
 // decideSettlement judges one submission. It is not final for a quick win, which waits for the full score.
 func decideSettlement(st *sessionAttributionState, campaignID string, sub store.Submission, verdict, stage string) (store.AttributionSettlement, settlementEffects, bool) {
 	seen := appendRefs(appendRefs(nil, sub.EvidenceRefs...), sub.InjectedContext...)
-	// What the quick win of the same source adopted counts as read here.
-	adopted := adoptedRefs(sub.EvidenceRefs, appendRefs(slices.Clone(sub.InjectedContext), st.QuickTentativeRefs[sub.SourceSHA256]...))
+	// What the quick win of the same source adopted counts as cited here.
+	adopted := adoptedRefs(appendRefs(slices.Clone(sub.EvidenceRefs), st.QuickTentativeRefs[sub.SourceSHA256]...), sub.InjectedContext)
 	gained := verdict == "GAIN" || verdict == "PASS_FASTER"
 	compiledOK := stage != "T0" && stage != "compile" && verdict != "COMPILE_ERROR" && verdict != "FAIL_COMPILE" && verdict != "REJECTED_T0" && verdict != "REJECTED_BY_EDIT_RULES"
 	d := store.AttributionSettlement{SubmissionID: sub.ID, CampaignID: campaignID, ContextRefs: seen, CompiledOK: compiledOK, Gained: gained}
@@ -115,7 +115,7 @@ func decideSettlement(st *sessionAttributionState, campaignID string, sub store.
 		return d, eff, false
 	}
 
-	// A recalled pair is a prediction, so every decided outcome scores it, also a small loss.
+	// A pair is a prediction, so every decided outcome scores it, also a small loss.
 	for _, ref := range adopted {
 		if id, ok := strings.CutPrefix(ref, "pair:"); ok {
 			if pid, err := strconv.ParseInt(id, 10, 64); err == nil {
@@ -164,16 +164,15 @@ func decideSettlement(st *sessionAttributionState, campaignID string, sub store.
 	return d, eff, true
 }
 
-// adoptedRefs selects what a submission is responsible for: what it cites, what the agent opened by ID, and the
-// experience that the engine itself put into the prompt. Search hits never count.
+// adoptedRefs selects what a submission is responsible for: what it cites and what the agent opened by ID. Search
+// hits and the experience that the engine puts into the prompt (pb-, pair:, exp:) count only when cited.
 func adoptedRefs(cited, shown []string) []string {
 	var out []string
 	for _, ref := range cited {
 		out = appendRefs(out, canonicalCitation(ref, shown))
 	}
 	for _, ref := range shown {
-		pushed := strings.HasPrefix(ref, "pb-") || strings.HasPrefix(ref, "pair:") || strings.HasPrefix(ref, "exp:")
-		if pushed || isKnowledgeRef(ref) {
+		if isKnowledgeRef(ref) {
 			out = appendRefs(out, canonicalCitation(ref, nil))
 		}
 	}
@@ -191,7 +190,7 @@ func canonicalCitation(ref string, shown []string) string {
 	if strings.HasPrefix(ref, "note:") || strings.HasSuffix(ref, ".md") && !isKnowledgeRef(ref) {
 		return memory.NormalizeUsageKey(ref)
 	}
-	for _, kind := range []string{"kb", "note", "ep"} {
+	for _, kind := range []string{"kb", "note", "ep", "exp", "pair"} {
 		for _, sep := range []string{":", hitSuffix, "_idx:"} {
 			if slices.Contains(shown, kind+sep+ref) {
 				return kind + ":" + ref

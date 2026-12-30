@@ -262,7 +262,7 @@ func TestUnifiedPathsRedactAndExperienceActiveContext(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AssembleActiveContext: %v", err)
 	}
-	if !strings.Contains(actx.Rendered, "[EXPERIENCE exp-sm80-mla]") {
+	if !strings.Contains(actx.Rendered, "[EXPERIENCE exp:exp-sm80-mla]") {
 		t.Fatalf("expected experience_entries surfaced in AssembleActiveContext, got:\n%s", actx.Rendered)
 	}
 }

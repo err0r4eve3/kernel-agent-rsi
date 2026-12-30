@@ -181,7 +181,7 @@ func CurateOnline(ctx context.Context, db *store.DB, cfg OnlineCurateConfig) (On
 			}
 			for _, ref := range t.Evidence.EvidenceRefs {
 				ref = strings.TrimSpace(ref)
-				if ref == "" || strings.HasPrefix(ref, "pb-") {
+				if ref == "" || strings.HasPrefix(ref, "pb-") || strings.HasPrefix(ref, "pair:") { // rows of this ledger, with counters of their own
 					continue
 				}
 				bullets = append(bullets, store.PlaybookDelta{

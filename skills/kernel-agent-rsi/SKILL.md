@@ -33,7 +33,7 @@ Use the MCP tools. Without MCP, `kernel-agent-rsi campaign start|next|submit|res
 - `REFUTED_ON_OTHER_PARENT` may still work on the current parent; `CLOSED_REFUTED` failed on this one. `NOISY`/`INCONCLUSIVE` are neither gain nor failure (`paired_procs` raises ABBA pair count `n_pairs`).
 - Measure hotspots before guessing: use `profile_analyze` / vendor counters when installed, or static compiler resource reports + local cycle-timer scratch probes (never submitted) when PMU tools are absent.
 - Respect `.stride()` (or `.contiguous()`), mask tails, guard `m == -inf` in online softmax, and cast `pid * stride` offsets to `int64`.
-- `kb_search` / `kb_get` hold hardware limits and patterns; `hw_get(arch=...)` reads device specs and `hw_record` persists measured cliffs/metrics with provenance; `recall` finds earlier results by family or submission ID (check them against the current source, and cite what you apply in `evidence_refs`: only cited or opened items are scored); `diag_resource_diff` and `diag_ptxas` read compiler logs, `diag_ir` reads lowered IR.
+- `kb_search` / `kb_get` hold hardware limits and patterns; `hw_get(arch=...)` reads device specs and `hw_record` persists measured cliffs/metrics with provenance; `recall` finds earlier results by family or submission ID (check them against the current source, and cite what you apply, also the `pb-`/`pair:`/`exp:` items of `prior_experience`, in `evidence_refs`: only cited or opened items are scored); `diag_resource_diff` and `diag_ptxas` read compiler logs, `diag_ir` reads lowered IR.
 
 ## Limits
 

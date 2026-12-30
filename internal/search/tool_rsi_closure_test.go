@@ -50,7 +50,7 @@ func TestExperienceEntriesAttributedSettledAndRatchetEvicted(t *testing.T) {
 	lh.rsiDir = rsiDir
 
 	rendered := lh.RecallForMode(ctx, "tiling", "q2")
-	if !strings.Contains(rendered, "[EXPERIENCE exp-bad-tiling]") {
+	if !strings.Contains(rendered, "[EXPERIENCE exp:exp-bad-tiling]") {
 		t.Fatalf("expected experience entry in rendered context, got:\n%s", rendered)
 	}
 	refs := recalledSessionRefs(lh)
@@ -64,7 +64,7 @@ func TestExperienceEntriesAttributedSettledAndRatchetEvicted(t *testing.T) {
 		t.Fatalf("expected exp:exp-bad-tiling in recalledSessionRefs, got %v", refs)
 	}
 
-	// Simulate 4 harmful submissions carrying exp:exp-bad-tiling until ratchet evicts it.
+	// Simulate 4 harmful submissions citing exp:exp-bad-tiling until ratchet evicts it.
 	// Also seed a non-evicted sibling experience (exp-good-tiling) as a positive control so
 	// initLongHorizon cannot pass vacuously by recalling nothing at all.
 	if err := db.PutExperience(ctx, store.ExperienceEntry{
@@ -83,13 +83,13 @@ func TestExperienceEntriesAttributedSettledAndRatchetEvicted(t *testing.T) {
 	for i := 1; i <= 4; i++ {
 		sha := strings.Repeat(string(rune('a'+i)), 64)
 		sub, _, err := db.ReserveSubmission(ctx, store.Submission{
-			CampaignID:      "c1",
-			DedupKey:        "dk-" + sha[:8],
-			Purpose:         campaign.PurposeScore,
-			SourceSHA256:    sha,
-			SourceExt:       ".cu",
-			InjectedContext: []string{"exp:exp-bad-tiling"},
-			State:           store.SubmissionQueued,
+			CampaignID:   "c1",
+			DedupKey:     "dk-" + sha[:8],
+			Purpose:      campaign.PurposeScore,
+			SourceSHA256: sha,
+			SourceExt:    ".cu",
+			EvidenceRefs: []string{"exp:exp-bad-tiling"},
+			State:        store.SubmissionQueued,
 		})
 		if err != nil {
 			t.Fatal(err)

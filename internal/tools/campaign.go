@@ -360,7 +360,7 @@ func RegisterCampaignTools(reg *Registry, ops CampaignOps, confine func(paths ..
 			"purpose":       map[string]any{"type": "string", "enum": []string{"quick", "score", "ablate"}, "description": "quick: fast check + timing (auto-scoped to owned bucket cases when sharded workers run). score (default): full paired T2 judgement. ablate: paired stage-removal ceiling check (first 12 free; wrong output allowed)."},
 			"family":        str("Change mechanism family."),
 			"hypothesis":    str("One sentence: what gets faster and why."),
-			"evidence_refs": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "The kb:<id>, note:<slug> or ep:<id> that this edit really applies (the ref field of recall). The result scores these and the items you opened by ID, never plain search hits."},
+			"evidence_refs": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "The IDs that this edit really applies, as printed: kb:<id>, note:<slug>, ep:<id>, or pb-<id>, pair:<n>, exp:<id> from prior_experience and hints. The result scores these and the items you opened by ID, never what you were only shown."},
 			"cases":         ints("Optional case ID subset (quick/ablate only)."),
 			"wait_seconds":  num("Seconds to wait (<=90; omit for server-directed wait)."),
 			"friction":      str("Optional workflow obstacle encountered."),

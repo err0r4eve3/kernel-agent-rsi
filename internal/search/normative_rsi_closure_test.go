@@ -142,7 +142,7 @@ Use 1D single-row tiles on gfx1100.
 		db.Close()
 		t.Fatalf("expected verifier_rules.json in sealed_manifests, got %+v", sealedRows)
 	}
-	// Seed a bullet in global scope for gfx1100 so Next recalls it into session attribution without explicit EvidenceRefs.
+	// Seed a bullet in global scope for gfx1100 so Next shows it with an ID that the agent can cite.
 	_ = db.ApplyPlaybookDeltas(ctx, []store.PlaybookDelta{
 		{Action: "add", Scope: "global", Section: "tiling", Content: "On [gfx1100] tiling, vectorize row load."},
 	})
@@ -235,16 +235,20 @@ Use 1D single-row tiles on gfx1100.
 		t.Fatalf("expected StuckBreaker zero-quota ABAB oscillation intercept (used=%d want=%d), got %+v", oscRep.Budget.SubmissionsUsed, usedBeforeOsc, oscRep)
 	}
 
-	// Verify AC1: Call Next + ObserveContextRead(kb_get), then submit winning score WITHOUT explicit EvidenceRefs!
-	if _, err := svc.Next(ctx, tools.CampaignNextArgs{Campaign: "camp-1"}); err != nil {
+	// Verify AC1: the submission cites the bullet that Next printed. The card counts because kb_get opened it.
+	nextRaw, err := svc.Next(ctx, tools.CampaignNextArgs{Campaign: "camp-1"})
+	if err != nil {
 		t.Fatal(err)
+	}
+	if shown, _ := json.Marshal(nextRaw); !strings.Contains(string(shown), "[PLAYBOOK "+seededBulletID+" ") {
+		t.Fatalf("campaign_next does not print the ID %s to cite: %s", seededBulletID, shown)
 	}
 	svc.ObserveContextRead(ctx, "kb_get", json.RawMessage(`{"id":"gfx1100-row-tile"}`))
 
 	winPath := writeC("win.c", 25, "/* fast single-row tile */")
 	winSub, err := svc.Submit(ctx, tools.CampaignSubmitArgs{
 		Campaign: "camp-1", Path: winPath, Parent: "root", Purpose: "score",
-		Family: "single_row_1d", Hypothesis: "4x faster single-row tile", WaitSeconds: &zero,
+		Family: "single_row_1d", Hypothesis: "4x faster single-row tile", EvidenceRefs: []string{seededBulletID}, WaitSeconds: &zero,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -273,7 +277,7 @@ Use 1D single-row tiles on gfx1100.
 		t.Fatalf("expected StuckBreaker zero-quota score duplicate intercept (used=%d want=%d), got %+v", dupScore.Budget.SubmissionsUsed, usedBeforeDupScore, dupScore)
 	}
 
-	// Check implicit attribution updated seededBulletID helpful_count and ratchet_pool.json!
+	// Check that attribution updated seededBulletID helpful_count and ratchet_pool.json!
 	db, _ = store.Open(filepath.Join(root, "campaigns.db"))
 	globalAfterWin, _ := db.ListActivePlaybookBullets(ctx, "global", 10)
 	db.Close()
@@ -284,7 +288,7 @@ Use 1D single-row tiles on gfx1100.
 		}
 	}
 	if !foundBumped {
-		t.Fatalf("expected implicit session attribution to bump helpful_count on %s, got %+v", seededBulletID, globalAfterWin)
+		t.Fatalf("expected the citation to bump helpful_count on %s, got %+v", seededBulletID, globalAfterWin)
 	}
 	poolRaw, err := os.ReadFile(filepath.Join(rsiDir, "ratchet_pool.json"))
 	if err != nil {

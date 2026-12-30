@@ -2681,7 +2681,7 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
         diags.extend(triton_deductive_contract_diags(&code_lines, &raw_lines));
     }
 
-    // KP41-KP52: Pure-Rust joint host-to-kernel symbolic AD/corner-sieve, 4-domain abstract
+    // KP41-KP59: Pure-Rust joint host-to-kernel symbolic AD/corner-sieve, 4-domain abstract
     // interpretation & cross-vendor protocol verifier.
     let kp27_lines: BTreeSet<usize> = diags
         .iter()

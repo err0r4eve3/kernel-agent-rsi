@@ -1,4 +1,6 @@
-use std::collections::{BTreeMap, BTreeSet};
+mod common;
+
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::PathBuf;
 use std::time::Instant;
@@ -106,127 +108,46 @@ fn three_vendor_pr_corpus_integrity_recall_and_throughput() {
     );
     assert_eq!(all_rows.len(), 345);
 
-    // Run full lexical + symbolic verification across all 690 before/after kernel snapshots.
-    let mut vendor_stats: BTreeMap<String, (usize, usize, usize, usize)> = BTreeMap::new();
-    let mut total_diff = 0usize;
-    let mut total_new_err = 0usize;
-
-    // Warm up OnceLock RegexSets once so steady-state per-kernel throughput is not conflated with one-time regex compilation.
-    let t_init = Instant::now();
+    // Warm the OnceLock regex sets so one-time compilation stays out of the per-kernel timing.
     let _ = lint_kernel_source("def run(x):\n    return x\n", &PreflightPolicy::default());
     let _ = lint_kernel_source(
         "__global__ void k(float* x) { x[0] = 0.0f; }\n",
-        &PreflightPolicy {
-            language: "cuda".into(),
-            harness_boundary: false,
-            ..Default::default()
-        },
+        &common::corpus_policy("cuda", "cuda_cpp"),
     );
-    let cold_init_ms = t_init.elapsed().as_secs_f64() * 1000.0;
 
     let t0 = Instant::now();
-    for r in &all_rows {
-        let vendor = r["vendor"].as_str().unwrap().to_string();
-        let backend = r["backend"].as_str().unwrap();
-        let lang_tag = r["language"].as_str().unwrap();
-        let pol_lang = match lang_tag {
-            "triton" | "tilelang" => "python",
-            "maca_cpp" => "maca",
-            "hip_cpp" => "hip",
-            _ => "cuda",
-        };
-        let pol = PreflightPolicy {
-            language: pol_lang.into(),
-            target_backend: Some(backend.into()),
-            target_warp_size: if backend == "maca" { Some(64) } else { None },
-            harness_boundary: false,
-            banned_private_attrs: false,
-            banned_imports: Vec::new(),
-            banned_dotted_attrs: Vec::new(),
-            allow_dynamic_tokens: vec![
-                "getattr".into(),
-                "importlib".into(),
-                "ctypes".into(),
-                "builtins".into(),
-                "globals()".into(),
-                "locals()".into(),
-                "contextlib.suppress".into(),
-                "from contextlib import suppress".into(),
-            ],
-            allow_cuda_tokens: vec![
-                "asm volatile".into(),
-                "macro token-pasting ##".into(),
-                "cudaStreamCreate".into(),
-                "hipStreamCreate".into(),
-                "mcStreamCreate".into(),
-            ],
-            allow_native_cpp_extension: true,
-            ..Default::default()
-        };
+    let scores: Vec<common::PairScore> = all_rows.iter().map(common::score_pair).collect();
+    let avg_ms = t0.elapsed().as_secs_f64() * 1000.0 / (scores.len() as f64 * 2.0);
+    println!("3-vendor PR corpus: {avg_ms:.3} ms/kernel");
 
-        let b_rep = lint_kernel_source(r["before_source"].as_str().unwrap(), &pol);
-        let a_rep = lint_kernel_source(r["after_source"].as_str().unwrap(), &pol);
-
-        let b_set: BTreeSet<(&str, &str, &str)> = b_rep
-            .diagnostics
+    let labels = common::load_labels();
+    for split in ["dev", "holdout"] {
+        let part: Vec<common::PairScore> = all_rows
             .iter()
-            .map(|d| {
-                (
-                    d.rule_id.as_str(),
-                    d.message.split(':').next().unwrap_or(""),
-                    d.excerpt.as_str(),
-                )
-            })
+            .zip(&scores)
+            .filter(|(r, _)| r["split"] == split)
+            .map(|(_, s)| s.clone())
             .collect();
-        let a_set: BTreeSet<(&str, &str, &str)> = a_rep
-            .diagnostics
-            .iter()
-            .map(|d| {
-                (
-                    d.rule_id.as_str(),
-                    d.message.split(':').next().unwrap_or(""),
-                    d.excerpt.as_str(),
-                )
-            })
-            .collect();
+        common::print_ladder(split, &common::tally_ladder(&part, &labels));
+    }
+    let ladder = common::tally_ladder(&scores, &labels);
+    common::print_ladder("v1", &ladder);
+    common::dump_scores("v1", &scores);
 
-        let st = vendor_stats.entry(vendor).or_insert((0, 0, 0, 0));
-        st.0 += 1;
-        if !b_rep.diagnostics.is_empty() {
-            st.1 += 1;
-        }
-        if b_set.difference(&a_set).next().is_some()
-            || b_rep.diagnostics.len() > a_rep.diagnostics.len()
-        {
-            st.2 += 1;
-            total_diff += 1;
-        }
-        if a_rep.error_count > b_rep.error_count {
-            st.3 += 1;
-            total_new_err += 1;
-        }
-    }
-    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    let avg_ms = elapsed_ms / (all_rows.len() as f64 * 2.0);
-    println!(
-        "3-vendor PR corpus (690 kernels) verified in {elapsed_ms:.2} ms ({avg_ms:.3} ms/kernel, one-time RegexSet init {cold_init_ms:.2} ms): diff_caught={total_diff}/345, new_err_after={total_new_err}/345"
-    );
-    for (v, (tot, b_flag, d_hit, n_err)) in &vendor_stats {
-        println!(
-            "  vendor={v:6} total={tot:3} before_flagged={b_flag:3} diff_caught={d_hit:2} new_err_after={n_err}"
-        );
-        assert!(*tot >= 80, "expected >= 80 pairs for vendor {v}, got {tot}");
-        assert!(
-            *d_hit >= 10,
-            "expected >= 10 differential bugfixes caught for vendor {v}, got {d_hit}"
-        );
-    }
     assert_eq!(
-        total_new_err, 0,
+        ladder[0].new_error_after, 0,
         "fixed upstream PRs must introduce 0 new Severity::Error diagnostics"
     );
     assert!(
-        total_diff >= 85,
-        "expected >= 85 differential bugfixes caught across corpus, got {total_diff}"
+        ladder[0].detected > ladder[0].reversed,
+        "strict detections ({}) must exceed the reversed control ({})",
+        ladder[0].detected,
+        ladder[0].reversed
+    );
+    // Regression floor, not a recall claim: part of this corpus was read while writing rules.
+    assert!(
+        ladder[2].detected >= 27,
+        "single-file defect detections regressed: {} < 27",
+        ladder[2].detected
     );
 }

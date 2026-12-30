@@ -35,6 +35,7 @@ pub fn verify_native_cpp_kernel(
     check_wave64_mma_and_reductions(code_lines, raw_lines, wave_size, policy, &mut diags);
     check_cpp_int32_pointer_overflow(code_lines, raw_lines, &mut diags);
     super::abstract_domains::verify_cpp_abstract_domains(code_lines, raw_lines, &mut diags);
+    super::recurring_defects::check_cpp(code_lines, raw_lines, &mut diags);
 
     diags
 }
@@ -512,7 +513,7 @@ fn check_cpp_int32_pointer_overflow(
     }
 }
 
-fn contains_word(haystack: &str, word: &str) -> bool {
+pub(super) fn contains_word(haystack: &str, word: &str) -> bool {
     if word.is_empty() || haystack.len() < word.len() {
         return false;
     }

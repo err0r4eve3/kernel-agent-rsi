@@ -24,6 +24,10 @@ Every JSONL line is one self-contained bugfix pair retaining full upstream prove
 - `defect_layer` / `defect_tags`: Defect taxonomy (`L1_spatial_sync_abi` = spatial OOB, stride/contiguity, 32-bit pointer overflow, divergent barrier, Wave64 mask/MMA layout, graph-capture host sync; `L2_numerical_precision` = online softmax `-inf`/softcap NaN, low-precision accumulation drift, formula edge cases).
 - `before_sha256` / `after_sha256` / `diff_unified` / `before_source` / `after_source`: Content-addressed SHA-256 digests, unified patch hunk, and complete pre-fix / post-fix kernel sources.
 
+## Scoring
+
+A pair is *detected* when a rule fires inside a changed hunk before the fix and fires fewer times in the same hunk after it. The reversed control swaps before and after; always report both. Labels (is it a real fix, is it decidable from the single file) live in `testdata/verifier_labels/labels.jsonl`, keyed by `id`.
+
 ## Running Integrity & Differential Regression Tests
 
 ```sh

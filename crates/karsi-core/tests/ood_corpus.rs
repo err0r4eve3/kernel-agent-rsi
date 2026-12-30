@@ -1,4 +1,6 @@
-use std::collections::{BTreeMap, BTreeSet};
+mod common;
+
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::PathBuf;
 use std::time::Instant;
@@ -24,7 +26,7 @@ fn hex_sha256(bytes: &[u8]) -> String {
 }
 
 #[test]
-fn unseen_repo_ood_corpus_readback_isolation_and_blind_recall() {
+fn second_round_corpus_readback_isolation_and_strict_detection() {
     let root = repo_root();
     let v1_dir = root.join("testdata").join("verifier_pr_corpus");
     let ood_dir = root.join("testdata").join("verifier_ood_corpus");
@@ -168,163 +170,31 @@ fn unseen_repo_ood_corpus_readback_isolation_and_blind_recall() {
         },
     );
 
-    let mut split_stats: BTreeMap<String, (usize, usize, usize)> = BTreeMap::new();
-    let mut total_diff = 0usize;
-    let mut total_new_err = 0usize;
-
     let t0 = Instant::now();
-    for r in &rows {
-        let backend = r["backend"].as_str().unwrap();
-        let lang_tag = r["language"].as_str().unwrap();
-        let t_split = r["temporal_split"].as_str().unwrap().to_string();
-        let pol_lang = match lang_tag {
-            "triton" | "tilelang" => "python",
-            "maca_cpp" => "maca",
-            "hip_cpp" => "hip",
-            _ => "cuda",
-        };
-        let pol = PreflightPolicy {
-            language: pol_lang.into(),
-            target_backend: Some(backend.into()),
-            target_warp_size: if backend == "maca" { Some(64) } else { None },
-            harness_boundary: false,
-            banned_private_attrs: false,
-            banned_imports: Vec::new(),
-            banned_dotted_attrs: Vec::new(),
-            banned_calls: Vec::new(),
-            allow_dynamic_tokens: vec![
-                "getattr".into(),
-                "importlib".into(),
-                "ctypes".into(),
-                "builtins".into(),
-                "globals()".into(),
-                "locals()".into(),
-                "contextlib.suppress".into(),
-                "from contextlib import suppress".into(),
-            ],
-            allow_cuda_tokens: vec![
-                "asm volatile".into(),
-                "macro token-pasting ##".into(),
-                "cudaStreamCreate".into(),
-                "hipStreamCreate".into(),
-                "mcStreamCreate".into(),
-            ],
-            allow_native_cpp_extension: true,
-            ..Default::default()
-        };
-
-        let b_rep = lint_kernel_source(r["before_source"].as_str().unwrap(), &pol);
-        let a_rep = lint_kernel_source(r["after_source"].as_str().unwrap(), &pol);
-
-        let is_sandbox_rule_on_cpp = |rule_id: &str| -> bool {
-            pol_lang != "python"
-                && matches!(
-                    rule_id,
-                    "KP01" | "KP02" | "KP03" | "KP04" | "KP05" | "KP06" | "KP07" | "KP08" | "KP10"
-                )
-        };
-
-        let b_diags: Vec<_> = b_rep
-            .diagnostics
-            .iter()
-            .filter(|d| !is_sandbox_rule_on_cpp(&d.rule_id))
-            .collect();
-        let a_diags: Vec<_> = a_rep
-            .diagnostics
-            .iter()
-            .filter(|d| !is_sandbox_rule_on_cpp(&d.rule_id))
-            .collect();
-
-        let b_set: BTreeSet<(&str, &str, &str)> = b_diags
-            .iter()
-            .map(|d| {
-                (
-                    d.rule_id.as_str(),
-                    d.message.split(':').next().unwrap_or(""),
-                    d.excerpt.as_str(),
-                )
-            })
-            .collect();
-        let a_set: BTreeSet<(&str, &str, &str)> = a_diags
-            .iter()
-            .map(|d| {
-                (
-                    d.rule_id.as_str(),
-                    d.message.split(':').next().unwrap_or(""),
-                    d.excerpt.as_str(),
-                )
-            })
-            .collect();
-
-        let b_err = b_diags
-            .iter()
-            .filter(|d| d.severity == karsi_core::lint::Severity::Error)
-            .count();
-        let a_err = a_diags
-            .iter()
-            .filter(|d| d.severity == karsi_core::lint::Severity::Error)
-            .count();
-        let b_all_err_rules: BTreeSet<&str> = b_rep
-            .diagnostics
-            .iter()
-            .filter(|d| d.severity == karsi_core::lint::Severity::Error)
-            .map(|d| d.rule_id.as_str())
-            .collect();
-        let a_all_err_rules: BTreeSet<&str> = a_rep
-            .diagnostics
-            .iter()
-            .filter(|d| d.severity == karsi_core::lint::Severity::Error)
-            .map(|d| d.rule_id.as_str())
-            .collect();
-
-        let st = split_stats.entry(t_split).or_insert((0, 0, 0));
-        st.0 += 1;
-        if b_set.difference(&a_set).next().is_some() || b_diags.len() > a_diags.len() {
-            st.1 += 1;
-            total_diff += 1;
-        }
-        if a_err > b_err
-            || a_all_err_rules
-                .difference(&b_all_err_rules)
-                .next()
-                .is_some()
-        {
-            st.2 += 1;
-            total_new_err += 1;
-        }
-    }
-    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    let avg_ms = elapsed_ms / (rows.len() as f64 * 2.0);
-    let new_err_rate = total_new_err as f64 / (rows.len() as f64);
-
+    let scores: Vec<common::PairScore> = rows.iter().map(common::score_pair).collect();
+    let avg_ms = t0.elapsed().as_secs_f64() * 1000.0 / (scores.len() as f64 * 2.0);
     println!(
-        "Unseen-repo OOD corpus ({} pairs / {} kernels across {} unseen repos) verified in {elapsed_ms:.2} ms ({avg_ms:.3} ms/kernel): diff_caught={total_diff}/{}, new_err_after={total_new_err}/{} ({:.2}%)",
+        "second-round corpus: {} pairs from {} repos, {avg_ms:.3} ms/kernel",
         rows.len(),
-        rows.len() * 2,
-        ood_repos.len(),
-        rows.len(),
-        rows.len(),
-        new_err_rate * 100.0
+        ood_repos.len()
     );
-    for (sp, (tot, d_hit, n_err)) in &split_stats {
-        println!(
-            "  temporal_split={sp:10} total={tot:3} diff_caught={d_hit:2} new_err_after={n_err}"
-        );
-    }
+    let ladder = common::tally_ladder(&scores, &common::load_labels());
+    common::print_ladder("ood2", &ladder);
+    common::dump_scores("ood2", &scores);
 
     #[cfg(not(debug_assertions))]
     assert!(
         avg_ms < 2.0,
-        "expected release per-kernel latency < 2.0 ms on unseen OOD corpus, got {avg_ms:.3} ms"
-    );
-    assert!(
-        new_err_rate <= 0.01,
-        "expected post-fix new Severity::Error rate <= 1.0%, got {total_new_err}/{} ({:.2}%)",
-        rows.len(),
-        new_err_rate * 100.0
+        "expected release per-kernel latency < 2.0 ms, got {avg_ms:.3} ms"
     );
     assert_eq!(
-        total_new_err, 0,
-        "fixed unseen-repo OOD PRs must introduce 0 new Severity::Error diagnostics"
+        ladder[0].new_error_after, 0,
+        "fixed files must introduce 0 new Severity::Error diagnostics"
+    );
+    // Regression floor on development data, not a recall claim.
+    assert!(
+        ladder[2].detected >= 13,
+        "single-file defect detections regressed: {} < 13",
+        ladder[2].detected
     );
 }

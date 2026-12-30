@@ -2207,3 +2207,55 @@ fn test_kp49_kp50_kp51_kp52_four_domains_fire_and_clear() {
         "expected .to(tl.float32) promotion to clear KP52, got {r52_ok:?}"
     );
 }
+
+/// Each recurring-defect rule fires on the defect and clears on the minimal repair.
+#[test]
+fn recurring_defect_rules_fire_on_defect_and_clear_on_repair() {
+    let cpp = PreflightPolicy {
+        language: "cuda".into(),
+        harness_boundary: false,
+        allow_native_cpp_extension: true,
+        ..Default::default()
+    };
+    let py = PreflightPolicy {
+        language: "python".into(),
+        harness_boundary: false,
+        ..Default::default()
+    };
+    let kernel = "@triton.jit\ndef k(x, out, n, B: tl.constexpr):\n    offs = tl.arange(0, B)\n    m = offs < n\n    v = tl.load(x + offs, mask=m, other=0)\n    tl.atomic_add(out + v, 1)\n";
+    let cases: Vec<(&str, &PreflightPolicy, String, String)> = vec![
+        ("KP53", &cpp, "__device__ void f(TL &tl, int loc) {\n  int n = tl.sizes[loc];\n}\n".into(),
+         "__device__ void f(TL &tl, int loc) {\n  int64_t n = tl.sizes[loc];\n}\n".into()),
+        ("KP53", &cpp, "__global__ void f(float* x, int row, int columns, int column) {\n  int idx = row * columns + column;\n  x[idx] = 0;\n}\n".into(),
+         "__global__ void f(float* x, int row, int columns, int column) {\n  uint64_t idx = (uint64_t)row * columns + column;\n  x[idx] = 0;\n}\n".into()),
+        ("KP54", &cpp, "__device__ float f(float v) {\n  return v + __shfl_down_sync(0x0000ffff, v, 16);\n}\n".into(),
+         "__device__ float f(float v) {\n  return v + __shfl_down_sync(0xffffffff, v, 16);\n}\n".into()),
+        ("KP55", &cpp, "void run(float* x, cudaStream_t stream) {\n  k<<<grid, block>>>(x);\n}\n".into(),
+         "void run(float* x, cudaStream_t stream) {\n  k<<<grid, block, 0, stream>>>(x);\n}\n".into()),
+        ("KP56", &cpp, "struct S {\n  bool set(bool v) { v_ = v; }\n  bool v_;\n};\n__global__ void k() {}\n".into(),
+         "struct S {\n  bool set(bool v) { v_ = v; return true; }\n  bool v_;\n};\n__global__ void k() {}\n".into()),
+        ("KP57", &cpp, "__global__ void f(half* c, int n) {\n  half sum = 0;\n  for (int i = 0; i < n; ++i) sum += c[i];\n}\n".into(),
+         "__global__ void f(half* c, int n) {\n  float sum = 0;\n  for (int i = 0; i < n; ++i) sum += c[i];\n}\n".into()),
+        ("KP56", &py, format!("{kernel}\ndef run(x):\n    out = torch.empty((4,), device=x.device)\n    k[(1,)](x, out, x.shape[0], B=16)\n"),
+         format!("{kernel}\ndef run(x):\n    out = torch.zeros((4,), device=x.device)\n    k[(1,)](x, out, x.shape[0], B=16)\n")),
+        ("KP58", &py, format!("{kernel}\ndef pick(cap):\n    if cap < 8:\n        w = 1\n    if cap < 9:\n        w = 2\n    return w\n"),
+         format!("{kernel}\ndef pick(cap):\n    if cap < 8:\n        w = 1\n    elif cap < 9:\n        w = 2\n    return w\n")),
+        ("KP59", &py, format!("{kernel}\ndef run(x):\n    out = torch.zeros(x.shape, device=\"cuda\")\n    return out\n"),
+         format!("{kernel}\ndef run(x):\n    out = torch.zeros(x.shape, device=x.device)\n    return out\n")),
+    ];
+    for (rule, pol, bad, good) in cases {
+        let hits = |src: &str| {
+            lint_kernel_source(src, pol)
+                .diagnostics
+                .iter()
+                .filter(|d| d.rule_id == rule)
+                .map(|d| d.severity)
+                .collect::<Vec<_>>()
+        };
+        assert!(
+            hits(&bad).contains(&Severity::Warning),
+            "{rule} must fire on:\n{bad}"
+        );
+        assert!(hits(&good).is_empty(), "{rule} must clear on:\n{good}");
+    }
+}

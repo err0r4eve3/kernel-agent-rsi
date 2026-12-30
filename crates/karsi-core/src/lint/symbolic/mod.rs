@@ -13,6 +13,7 @@
 pub mod abstract_domains;
 pub mod cpp_verify;
 pub mod py_ast;
+mod recurring_defects;
 pub mod triton_eval;
 
 use std::collections::BTreeMap;
@@ -744,12 +745,14 @@ pub(super) fn verify_kernel_symbolic_diags(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .and_then(|raw| OperatorSig::from_atrex_reference("policy_op", raw));
-        triton_eval::verify_triton_python_kernel(
+        let mut diags = triton_eval::verify_triton_python_kernel(
             source,
             raw_lines,
             policy,
             sig.or(def_sig.as_ref()).or(ref_sig.as_ref()),
-        )
+        );
+        recurring_defects::check_python(code_lines, raw_lines, &mut diags);
+        diags
     } else {
         Vec::new()
     }

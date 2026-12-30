@@ -75,6 +75,16 @@
         "2",
         "6"
       ]
+    },
+    {
+      "id": "2026-12-30-verifier-metric-review",
+      "date": "2026-12-30",
+      "commit": "a65e083",
+      "findings": 1,
+      "complete": true,
+      "one_offs": [
+        "1"
+      ]
     }
   ],
   "classes": [

@@ -31,6 +31,9 @@
 - **上云 GitHub 与全量透明红线**：所有硬件架构（CUDA `sm_*`、ROCm `gfx*`、MACA `C500`/`C550`/`C600`/`N260` `xcore1000`/`xcore1020`/`xcore1500` 及 CPU）的实验记录与内核源码均全量公开透明入库（无硬件保密屏蔽，仅支持显式 `nda-private` 标记隔离）；外发前剥离本机路径、密钥、IP 与个人 SSH 主机别名并通过 `VerifyCorpusIntegrity` 与原生 `leak-check`（0 命中），脱敏索引 `docs/dataset-catalog.json` 随主仓推送，`public/` 数据集与 `benchmarks/` 由 `./scripts/sync_github_dataset.sh` 增量推送至公开仓库 `github.com/err0r4eve3/karsi-dataset`。
 - **本机少留重物**：确认实验记录与源码 `blobs/` 已入库对账（`unparsed_errors = 0`）并同步至 `err0r4eve3/karsi-dataset` 后，立即清理本机 `scratch/` 下的权重缓存、二进制构建包、`.venv`/`node_modules`、第三方克隆代码树与已入库的原始 `.db`/`.tar.gz` 快照，本机仅保留代码、轻量报告与当前活跃工作态。
 
+## 实验与研究诚实门禁
+- 任何方法实验与报告（含 `scratch/`）必须事先设计并如实并列四项对照：① **更简单替代（单变量消融）**（如固定初值去控制器、同损失简单基线、随机输入+切片+普通容差），禁止把多组件总包收益挂在单一卖点名下；② **A/A 噪声自检与双侧显著性**（小样本比例算双侧 Fisher $p$ 值，计时反转扣自检噪声并取两侧 $p<0.05$，$p\ge 0.05$ 直写统计不显著）；③ **调参集与冻结留出集硬隔离**（按算子手写探针禁并入自动分母，循环定义的通过补集禁充当真值好核分母，参考输出直接翻转禁称“坏核”）；④ **同目录 JSON/日志/源码全指标透明对账**（终值质量、退化率、热态对照窗、引文原分母与 `usually small` 限定全保留），由 `PostToolUse` + `Stop` 钩子自动调用 `~/.claude/scripts/research-report-audit.py` 硬拦截。
+
 ## 交付与沟通
 - 在本仓库通过全部验证与 `leak-check` 后，本地 `git commit` 并直接 `git push origin main`（强推或改写历史除外）。
 - 汇报直接说人话：先给真实结论和证据（区分已验证/推断/未验证），不堆术语和防御性套话。

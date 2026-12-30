@@ -549,8 +549,7 @@ func (r *optimizeRun) runProfile(ctx context.Context, srcPath string, cases []in
 		tProf := time.Now()
 		usedBackend, text, reason = r.runProfileLocked(lctx, srcPath, cases, eff, cacheDir)
 		netProfMs := time.Since(tProf).Milliseconds()
-		if netProfMs > 0 && r.ledgerDB != nil && r.campaignID != "" && eff != "none" &&
-			(usedBackend != "none" || lctx.Err() != nil || len(r.effectiveProfileCmd()) > 0 || r.cfg.T1Resident != nil || !r.isSyntheticAdapter()) {
+		if r.shouldMeterOutOfBandProfile(netProfMs, eff, usedBackend, lctx.Err()) {
 			jid := fmt.Sprintf("prof-gpu-%s-%d", r.campaignID, time.Now().UTC().UnixNano())
 			if rerr := r.ledgerDB.RecordProfileGPUMillis(context.WithoutCancel(sctx), r.campaignID, jid, netProfMs); rerr != nil {
 				recordEngineRSIFailure(context.WithoutCancel(sctx), r.ledgerDB, r.campaignID, "profile:gpu_meter_failed", rerr)
@@ -798,30 +797,6 @@ func (r *optimizeRun) computeHeadroom() {
 				}
 				r.headroomLines = append(r.headroomLines, line)
 			}
-		}
-	}
-}
-
-func (r *optimizeRun) profileBaseline(ctx context.Context) {
-	if r.cfg.ProfileSummary == "" && r.canProfile() && len(r.cfg.Cases) > 0 {
-		var prof, usedBackend string
-		r.probeReg.Register(probe.NewFuncProbe("baseline-profile", probe.KindProfiler, func(pctx context.Context) probe.Report {
-			profCases := r.selectHotspotCases(r.baselineUs)
-			usedBackend, prof, _ = r.runProfile(pctx, r.cfg.ControlPath, profCases, "")
-			st := probe.StatusPass
-			if prof == "" {
-				st = probe.StatusWarn
-			}
-			return probe.Report{Status: st, Metrics: map[string]any{"bytes": len(prof), "cases": len(profCases), "backend": usedBackend}}
-		}))
-		_, _ = r.probeReg.RunOne(ctx, "baseline-profile")
-		if prof != "" {
-			header := "baseline (root)"
-			if usedBackend != "" && usedBackend != "none" {
-				header += " [" + usedBackend + "]"
-			}
-			r.cfg.ProfileSummary = header + ":\nprofile: " + prof
-			r.sum.Telemetry.ProfileRuns++
 		}
 	}
 }

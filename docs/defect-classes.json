@@ -372,7 +372,8 @@
         "internal/search/budget_accounting_prop_test.go#TestBudgetAccountingAcrossSubmitSweepAndProfile",
         "internal/adapter/precompile_unlocked_test.go#TestCanPrecompileUnlockedDistinguishesAOTArtifactFromGPUJITCompile",
         "internal/funnel/jit_compile_lock_test.go#TestJITCompileDoesNotRunWhileGPULockIsHeld",
-        "internal/search/live_phase_and_t0_lock_test.go#TestSchedulerScreenSkipsHeldGPUSlotOnT0Reject"
+        "internal/search/live_phase_and_t0_lock_test.go#TestSchedulerScreenSkipsHeldGPUSlotOnT0Reject",
+        "internal/search/inband_profile_budget_test.go#TestInBandSubmissionProfileNotDoubleChargedAndMACATightBudgetUsesMcTracer"
       ],
       "occurrences": [
         {

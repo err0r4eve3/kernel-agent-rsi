@@ -331,6 +331,8 @@ func evalSubmission(ctx context.Context, cfg OptimizeConfig, s store.Submission,
 }
 
 func (r *optimizeRun) judgeSubmission(ctx context.Context, s store.Submission, path string) (store.SubmissionOutcome, error) {
+	r.inSubmissionEval = true
+	defer func() { r.inSubmissionEval = false }()
 	r.activeSubID = s.ID
 	if r.probeReg != nil && r.campaignID != "" {
 		r.probeReg.WithCampaign(r.campaignID, s.ID)
@@ -569,41 +571,8 @@ func (r *optimizeRun) evalScore(ctx context.Context, s store.Submission, path, s
 		out.AnomalyAudit, out.LibEffPct, out.RooflineRho = cand.AnomalyAudit, cand.LibEffPct, cand.RooflineRho
 	}
 	so, err := outcomeJSON(store.SubmissionDone, retryable, start, out)
-	if isZeroGPUT0 {
-		so.ZeroGPUT0 = true
-		so.GPUMillis = 0
-	}
+	finalizeScoreGPUMillis(&so, isZeroGPUT0, c.rep.PreLockCPUMillis)
 	return so, err
-}
-
-func summarizeT0Warnings(rep *verify.LintReport, limit int) []string {
-	if rep == nil || limit <= 0 {
-		return nil
-	}
-	return summarizeLintWarningDiags(rep.Diagnostics, limit)
-}
-
-func summarizeLintWarningDiags(diags []verify.LintDiagnostic, limit int) []string {
-	if len(diags) == 0 || limit <= 0 {
-		return nil
-	}
-	seen := make(map[string]bool)
-	var out []string
-	for _, d := range diags {
-		if !strings.EqualFold(d.Severity, "warning") {
-			continue
-		}
-		key := fmt.Sprintf("%s:%d", d.RuleID, d.Line)
-		if seen[key] {
-			continue
-		}
-		seen[key] = true
-		out = append(out, fmt.Sprintf("%s line %d: %s", d.RuleID, d.Line, trimMax(strings.TrimSpace(d.Message), 160)))
-		if len(out) >= limit {
-			break
-		}
-	}
-	return out
 }
 
 func summarizeMeasurementReasons(verdicts []verify.VerdictResult) string {

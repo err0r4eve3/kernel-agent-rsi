@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"time"
 )
 
 func (s *screenRun) runStages(stages []func() (bool, error)) (bool, error) {
@@ -61,6 +62,7 @@ func RunScreenWithDevice(cfg ScreenConfig, withDevice func(context.Context, func
 		rep.RecordingError = s.rep.RecordingError
 	}()
 
+	tPreLock := time.Now()
 	preLockStages := []func() (bool, error){
 		s.readSources,
 		s.lintT0,
@@ -68,8 +70,10 @@ func RunScreenWithDevice(cfg ScreenConfig, withDevice func(context.Context, func
 		s.precompileBeforeLock,
 	}
 	if done, perr := s.runStages(preLockStages); done || perr != nil {
+		s.rep.PreLockCPUMillis = time.Since(tPreLock).Milliseconds()
 		return s.rep, perr
 	}
+	s.rep.PreLockCPUMillis = time.Since(tPreLock).Milliseconds()
 	postLockStages := []func() (bool, error){
 		s.lockDevice,
 		s.loadBaseline,

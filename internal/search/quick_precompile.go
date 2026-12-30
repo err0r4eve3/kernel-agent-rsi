@@ -303,6 +303,7 @@ func (r *optimizeRun) evalQuick(ctx context.Context, src string, cases []int) (s
 		so.GPUMillis = 0
 		return so, oerr
 	}
+	start = time.Now()
 	r.loadBaselineProfile(ctx, true)
 	var rep map[string]any
 	err = r.withDevice(ctx, func(lctx context.Context) error {

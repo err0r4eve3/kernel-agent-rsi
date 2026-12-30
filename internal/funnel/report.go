@@ -72,6 +72,7 @@ type ScreenReport struct {
 	OccupancyCliff      string                         `json:"occupancy_cliff,omitempty"`
 	RetestEvidence      *RetestEvidence                `json:"retest_evidence,omitempty"` // of a confirmation run that reached T2
 	CornerChecksPassed  *bool                          `json:"corner_checks_passed,omitempty"`
+	PreLockCPUMillis    int64                          `json:"pre_lock_cpu_ms,omitempty"`
 }
 
 type T1CaseResult struct {

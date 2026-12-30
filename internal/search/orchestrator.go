@@ -35,15 +35,16 @@ type optimizeRun struct {
 	holdLessons bool // a campaign: learn collects in lessons, and the search state stays pending
 	lessons     []func(context.Context)
 
-	probeReg     *probe.Registry
-	preflightIDs []string
-	sched        *scheduler.Scheduler
-	ledgerDB     *store.DB
-	campaignID   string
-	activeSubID  string
-	gpuJobSeq    int64
-	evolvedRules []harness.VerifierRule
-	opContract   *harness.OperatorContract
+	probeReg         *probe.Registry
+	preflightIDs     []string
+	sched            *scheduler.Scheduler
+	ledgerDB         *store.DB
+	campaignID       string
+	activeSubID      string
+	inSubmissionEval bool
+	gpuJobSeq        int64
+	evolvedRules     []harness.VerifierRule
+	opContract       *harness.OperatorContract
 
 	headroomUs         map[int]float64
 	headroomLines      []string

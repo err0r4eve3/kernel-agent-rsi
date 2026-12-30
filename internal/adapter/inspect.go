@@ -96,7 +96,7 @@ func (r *Runner) InspectWorkloads(ctx context.Context, cases []int, timeout time
 }
 
 // ResolveProfileCmd returns the expanded profile_cmd template declared in the adapter spec
-// (expanding {spec_dir} to the spec directory), or synthesizes a lightweight 2-sample warm
+// (expanding {spec_dir} to the spec directory), or synthesizes a lightweight 1-sample warm
 // bench_cmd fallback (resolving {artifact} into {cache_dir}/kernel_shared or kernel_case_{case}
 // when compile_cmd is configured).
 func (r *Runner) ResolveProfileCmd() []string {
@@ -134,7 +134,7 @@ func (r *Runner) ResolveProfileCmd() []string {
 		if artifactTpl != "" {
 			s = strings.ReplaceAll(s, "{artifact}", artifactTpl)
 		}
-		s = strings.ReplaceAll(s, "{samples}", "2")
+		s = strings.ReplaceAll(s, "{samples}", "1")
 		s = strings.ReplaceAll(s, "{seed}", "0")
 		s = strings.ReplaceAll(s, "{flush_bytes}", "0")
 		s = strings.ReplaceAll(s, "{timing_mode}", "warm")

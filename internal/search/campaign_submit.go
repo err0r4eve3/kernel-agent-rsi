@@ -10,7 +10,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
@@ -20,7 +19,6 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/funnel"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/gateway"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/kb"
-	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/rsi"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/tools"
@@ -118,6 +116,9 @@ func (o *openCampaign) liveSubmissionPhase(s store.Submission) string {
 	if s.State != store.SubmissionRunning {
 		return ""
 	}
+	if submissionWaitingForGPUSlot(context.Background(), o.DB, o.ID, s.ID) {
+		return "waiting_gpu"
+	}
 	sharedRoot := filepath.Join(o.Dir, "eval", "shared-caches")
 	case0 := 0
 	if len(o.spec.Optimize.Cases) > 0 {
@@ -159,7 +160,7 @@ func (o *openCampaign) reply(ctx context.Context, s store.Submission) (Submissio
 	}
 	switch {
 	case !s.Terminal():
-		out.NextStep = fmt.Sprintf("Still %s (phase=%s, elapsed=%.1fs; gpu_ms updates when timing completes). Call campaign_result with submission=%s to wait for the result — no need to inspect OS processes.", s.State, out.Phase, out.ElapsedSec, s.ID)
+		out.NextStep = formatLiveSubmissionNextStep(s, out.Phase, out.ElapsedSec)
 	case s.State == store.SubmissionInfra:
 		out.NextStep = "The environment failed, not your kernel, and the submission was not charged. Read reason, then submit the same file again."
 	case s.State == store.SubmissionVoid:
@@ -725,22 +726,19 @@ func (s *CampaignService) submitWithOpts(ctx context.Context, a tools.CampaignSu
 	if err != nil {
 		return nil, fmt.Errorf("campaign state is unreadable: %w", err)
 	}
-	parentID, parentPath, err := findParent(arch, o.baseline, a.Parent)
-	if err != nil && a.Purpose == campaign.PurposeQuick && len(a.Edits) == 0 && strings.TrimSpace(a.Patch) == "" {
-		// When screening a standalone workspace file in quick mode, if the agent cited an unscored quick
-		// submission ID (e.g. s0001) instead of its scored parent, walk back to that quick submission's scored parent.
-		if sub, serr := o.DB.GetSubmission(ctx, strings.TrimSpace(a.Parent)); serr == nil && sub.CampaignID == o.ID && sub.Purpose == campaign.PurposeQuick && sub.ParentID != "" {
-			if pid, ppath, perr := findParent(arch, o.baseline, sub.ParentID); perr == nil {
-				parentID, parentPath, err = pid, ppath, nil
-			}
-		}
-	}
+	parentID, parentPath, editBaseID, editBasePath, err := resolveCampaignParent(ctx, o, arch, a.Parent)
 	if err != nil {
 		return nil, err
 	}
 	parentSrc, err := os.ReadFile(parentPath)
 	if err != nil {
 		return nil, err
+	}
+	editBaseSrc := parentSrc
+	if editBasePath != "" && editBasePath != parentPath {
+		if b, rerr := os.ReadFile(editBasePath); rerr == nil {
+			editBaseSrc = b
+		}
 	}
 	submitPath := a.Path
 	if a.Purpose == campaign.PurposeAblate && (len(a.Edits) > 0 || strings.TrimSpace(a.Patch) != "") {
@@ -760,7 +758,7 @@ func (s *CampaignService) submitWithOpts(ctx context.Context, a tools.CampaignSu
 			return nil, fmt.Errorf("%w; pass your working file as path and keep parent=%q", werr, a.Parent)
 		}
 	}
-	fusedCount, fusedFrom, parsedMethod, parsedHyp, economyHint, fuseErr := applyFusedSubmitEdits(submitPath, parentID, parentPath, string(parentSrc), a.Edits, a.Patch, o.baseline, o.spec.Optimize.ControlPath)
+	fusedCount, fusedFrom, parsedMethod, parsedHyp, economyHint, fuseErr := applyFusedSubmitEdits(submitPath, editBaseID, editBasePath, string(editBaseSrc), a.Edits, a.Patch, o.baseline, o.spec.Optimize.ControlPath)
 	if fuseErr != nil {
 		return nil, fuseErr
 	}
@@ -917,6 +915,38 @@ func (s *CampaignService) submitWithOpts(ctx context.Context, a tools.CampaignSu
 		}
 		registerSubmissionIntent(o.Dir, s.WorkerID, intentPath, sub, created)
 	}
+	if wantsProfile {
+		if werr := writePendingProfileRequest(o.Dir, sub.ID, a.ProfileCases, a.ProfilerBackend); werr != nil && o.DB != nil {
+			_, _, _ = o.DB.RecordFriction(ctx, store.Friction{
+				CampaignID: o.ID,
+				Source:     store.FrictionEngine,
+				Kind:       "tool-failure",
+				Tool:       "campaign_submit",
+				Signature:  "infra:profile-cache-write",
+				Text:       werr.Error(),
+			})
+		}
+	}
+	if a.AutoPromote && a.Purpose == campaign.PurposeQuick && !internalQuotaExempt {
+		savedArgs := a
+		savedArgs.Parent = parentID
+		savedArgs.Purpose = campaign.PurposeScore
+		savedArgs.Cases = nil
+		savedArgs.AutoPromote = false
+		savedArgs.Edits = nil
+		savedArgs.Patch = ""
+		savedArgs.Friction = ""
+		if werr := writePendingAutoPromoteRequest(o.Dir, sub.ID, pendingAutoPromoteRequest{
+			SubmitArgs:            savedArgs,
+			WorkspacePath:         wsPath,
+			SkipWorkspaceRegister: iopts.skipWorkspaceRegister,
+			EconomyHint:           economyHint,
+			FusedEdits:            fusedCount,
+			FusedAppliedFrom:      fusedFrom,
+		}); werr != nil {
+			recordEngineRSIFailure(ctx, o.DB, o.ID, "submit:auto_promote_persist_failed", werr)
+		}
+	}
 	if !sub.Terminal() {
 		var waitDur time.Duration
 		switch {
@@ -935,160 +965,13 @@ func (s *CampaignService) submitWithOpts(ctx context.Context, a tools.CampaignSu
 			}
 		}
 	}
-	var autoPromoteErr string
-	if a.AutoPromote && a.Purpose == campaign.PurposeQuick && sub.State == store.SubmissionDone && quickEligibleForAutoPromote(sub) {
-		// Persist tentative quick attribution BEFORE promoting so asynchronous/timed-out score runs never drop it.
-		s.settleSubmissionAttribution(ctx, o, sub)
-		scoreArgs := a
-		scoreArgs.Path = o.SourcePath(sub.SourceSHA256, sub.SourceExt)
-		scoreArgs.Parent = parentID
-		scoreArgs.Purpose = campaign.PurposeScore
-		scoreArgs.Cases = nil
-		scoreArgs.AutoPromote = false
-		scoreArgs.Edits = nil
-		scoreArgs.Patch = ""
-		if scoreArgs.WaitSeconds == nil {
-			maxSec := int(s.wait(nil) / time.Second)
-			scoreArgs.WaitSeconds = &maxSec
-		}
-		promoted, perr := s.submitWithOpts(ctx, scoreArgs, submitInternalOpts{
-			exemptReason:          store.ExemptAutoPromoteQuick,
-			workspacePath:         wsPath,
-			skipWorkspaceRegister: iopts.skipWorkspaceRegister,
-			expectedSourceSHA:     sub.SourceSHA256,
-		})
-		if perr != nil {
-			autoPromoteErr = perr.Error()
-			if !errors.Is(perr, store.ErrBudgetExhausted) {
-				recordEngineRSIFailure(ctx, o.DB, o.ID, "submit:auto_promote_failed", perr)
-			}
-		} else if prep, ok := promoted.(SubmissionReply); ok {
-			prep.AutoPromotedFrom = sub.ID
-			prep.FusedEdits = fusedCount
-			prep.FusedAppliedFrom = fusedFrom
-			if economyHint != "" {
-				prep.PatchEconomy = economyHint
-				prep.hints = tools.ClampHints(append([]string{economyHint}, prep.hints...))
-			}
-			return prep, nil
-		}
-	}
-	out, err := o.reply(ctx, sub)
-	out.Created = &created
-	out.FusedEdits = fusedCount
-	out.FusedAppliedFrom = fusedFrom
-	if autoPromoteErr != "" {
-		out.AutoPromoteError = autoPromoteErr
-		msg := "auto_promote skipped/failed: " + autoPromoteErr
-		out.NextStep = msg + ". " + out.NextStep
-		out.hints = tools.ClampHints(append([]string{msg}, out.hints...))
-	}
-	if economyHint != "" {
-		out.PatchEconomy = economyHint
-		out.hints = tools.ClampHints(append([]string{economyHint}, out.hints...))
-	}
-	if wantsProfile {
-		if werr := writePendingProfileRequest(o.Dir, sub.ID, a.ProfileCases, a.ProfilerBackend); werr != nil && o.DB != nil {
-			_, _, _ = o.DB.RecordFriction(ctx, store.Friction{
-				CampaignID: o.ID,
-				Source:     store.FrictionEngine,
-				Kind:       "tool-failure",
-				Tool:       "campaign_submit",
-				Signature:  "infra:profile-cache-write",
-				Text:       werr.Error(),
-			})
-		}
-	}
-	s.finalizeSubmissionReply(ctx, o, sub, wsPath, &out)
-	return out, err
-}
-
-func sameRequestedCases(prevCasesJSON string, reqCases []int) bool {
-	var prev []int
-	_ = json.Unmarshal([]byte(prevCasesJSON), &prev)
-	norm := func(in []int) []int {
-		if len(in) == 0 {
-			return nil
-		}
-		cp := append([]int(nil), in...)
-		slices.Sort(cp)
-		return slices.Compact(cp)
-	}
-	return slices.Equal(norm(prev), norm(reqCases))
-}
-
-func pendingProfileRequestPath(campaignDir, subID string) string {
-	if strings.TrimSpace(campaignDir) == "" || strings.TrimSpace(subID) == "" {
-		return ""
-	}
-	return filepath.Join(campaignDir, "profiles", "pending-"+subID+".txt")
-}
-
-func writePendingProfileRequest(campaignDir, subID string, cases []int, backend string) error {
-	p := pendingProfileRequestPath(campaignDir, subID)
-	if p == "" {
-		return nil
-	}
-	var cs []string
-	for _, c := range cases {
-		cs = append(cs, strconv.Itoa(c))
-	}
-	return proc.WriteFileAtomic(p, []byte(strings.TrimSpace(backend)+"\n"+strings.Join(cs, ",")+"\n"), 0o644)
-}
-
-func consumePendingProfileRequest(campaignDir, subID string) (ok bool, cases []int, backend string) {
-	p := pendingProfileRequestPath(campaignDir, subID)
-	if p == "" {
-		return false, nil, ""
-	}
-	b, err := os.ReadFile(p)
-	if err != nil {
-		return false, nil, ""
-	}
-	_ = os.Remove(p)
-	lines := strings.Split(string(b), "\n")
-	if len(lines) > 0 {
-		backend = strings.TrimSpace(lines[0])
-	}
-	if len(lines) > 1 {
-		for _, tok := range strings.Split(strings.TrimSpace(lines[1]), ",") {
-			if cid, perr := strconv.Atoi(strings.TrimSpace(tok)); perr == nil {
-				cases = append(cases, cid)
-			}
-		}
-	}
-	return true, cases, backend
-}
-
-func submissionPassedCorrectness(s store.Submission) bool {
-	if s.ZeroGPUT0 || s.State != store.SubmissionDone {
-		return false
-	}
-	verdict, stage, _ := parseSubmissionDiag(s)
-	switch stage {
-	case "T0", "T1_MICRO", "lint", "lock", "compile", "check", "corner_check", "T1", "oracle", "post_bench_replay", "sanitizer", "stateful_integrity":
-		return false
-	}
-	if verify.IsBrokenSource(verdict, stage) {
-		return false
-	}
-	switch verify.CanonicalVerdict(verdict, stage) {
-	case "CHECK_MEASUREMENT", "SUSPICIOUS_TOO_FAST", "UNCHANGED_BINARY", "EVALUATION_ERROR":
-		return false
-	}
-	var qdoc struct {
-		Passed             *bool `json:"passed"`
-		CornerChecksPassed *bool `json:"corner_checks_passed"`
-	}
-	if json.Unmarshal([]byte(s.ResultJSON), &qdoc) == nil {
-		if qdoc.Passed != nil && !*qdoc.Passed {
-			return false
-		}
-		if qdoc.CornerChecksPassed != nil && !*qdoc.CornerChecksPassed {
-			return false
-		}
-	}
-	return true
+	return s.replyWithAutoPromote(ctx, o, sub, a.WaitSeconds, replyDecorations{
+		created:     &created,
+		fusedEdits:  fusedCount,
+		fusedFrom:   fusedFrom,
+		economyHint: economyHint,
+		candPath:    wsPath,
+	})
 }
 
 // captureHotspotIfNeeded executes Point-3 profiling (explicit on-demand profile=true or automatic
@@ -1293,25 +1176,4 @@ func (s *CampaignService) finalizeSubmissionReply(ctx context.Context, o *openCa
 			}
 		}
 	}
-}
-
-func quickEligibleForAutoPromote(s store.Submission) bool {
-	var res struct {
-		Verdict        string  `json:"verdict"`
-		AllCases       bool    `json:"all_cases"`
-		ParentSpeedup  float64 `json:"parent_speedup"`
-		GeomeanSpeedup float64 `json:"geomean_speedup"`
-	}
-	if json.Unmarshal([]byte(s.ResultJSON), &res) != nil {
-		return false
-	}
-	if res.Verdict == "PASS_FASTER" {
-		return true
-	}
-	// On full-shape 1-shot quick, single micro-shape timing jitter can report PASS_SLOWER_ON_TAIL
-	// even when geomean against parent is +2%+ faster; let free multi-pair T2 score decide cleanly.
-	if res.Verdict == "PASS_SLOWER_ON_TAIL" && res.AllCases && (res.ParentSpeedup >= 1.02 || (res.ParentSpeedup == 0 && res.GeomeanSpeedup >= 1.05)) {
-		return true
-	}
-	return false
 }

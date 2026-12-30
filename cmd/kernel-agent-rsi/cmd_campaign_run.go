@@ -131,7 +131,7 @@ func buildWorkerSessionSnapshot(workspace string, st search.CampaignNextView, st
 	}
 	if stagedPath != "" {
 		rel := filepath.Base(stagedPath)
-		fmt.Fprintf(&sb, "- PRIMARY 1-turn Action Fusion: ./%s is synced to parent %s. Prefer campaign_submit(path=%q, parent=%q, purpose=\"quick\", auto_promote=true, wait_seconds=90, edits=[{search, replace}]) (or compact SEARCH/REPLACE patch) in a single turn — do NOT split Read+Edit+submit or emit full-file Write echoes on non-root parents (0-quota rejected; mismatches return nearest_snippet; runtime int tensors have no static values in workloads.json).\n", rel, st.Parent.ID, "./"+rel, st.Parent.ID)
+		fmt.Fprintf(&sb, "- PRIMARY 1-turn Action Fusion: ./%s is synced to parent %s. Prefer campaign_submit(path=%q, parent=%q, purpose=\"quick\", auto_promote=true, wait_seconds=240, edits=[{search, replace}]) (or compact SEARCH/REPLACE patch) in a single turn — do NOT split Read+Edit+submit or emit full-file Write echoes on non-root parents (0-quota rejected; mismatches return nearest_snippet; runtime int tensors have no static values in workloads.json).\n", rel, st.Parent.ID, "./"+rel, st.Parent.ID)
 	} else {
 		fmt.Fprintf(&sb, "- Current parent: %s (source_path=%s, gain=%.1f%%)\n", st.Parent.ID, st.Parent.SourcePath, st.Parent.GainPct)
 	}
@@ -347,7 +347,8 @@ func (l *agentLauncher) command(mcpConfig string) ([]string, error) {
 			"-c", prefix + "command=" + q(l.service.WorkerCmd[0]),
 			"-c", prefix + "args=[" + strings.Join(args, ",") + "]",
 			"-c", prefix + "env_vars=[" + strings.Join(names, ",") + "]",
-			"-c", prefix + "tool_timeout_sec=120",
+			"-c", prefix + fmt.Sprintf("tool_timeout_sec=%d", managedMCPToolTimeoutSec),
+			"-c", prefix + "env." + managedMCPMaxWaitEnv + "=" + q(strconv.Itoa(managedMCPMaxWaitSec)),
 			"-c", prefix + `default_tools_approval_mode="approve"`}
 		if l.isolateAgentGPU {
 			for _, k := range gpuVisibleEnvKeys {
@@ -396,7 +397,7 @@ func (l *agentLauncher) command(mcpConfig string) ([]string, error) {
 			cmd = append(cmd,
 				"--disable-slash-commands",
 				"--tools=Read,Edit,Write",
-				"--system-prompt=You are an expert GPU kernel optimization engineer. The pre-staged kernel file in the working directory is already synced to the current parent and shown verbatim in the prompt snapshot — call campaign_submit directly on Turn 1 without calling Read first. PRIMARY 1-turn Action Fusion path: call campaign_submit(path=<kernel>, parent=<id>, edits=[{search, replace}], purpose=\"quick\", auto_promote=true, wait_seconds=90) (or compact SEARCH/REPLACE patch) directly — send only changed lines + <=2 context lines. Avoid separate Read+Edit turns and prefer surgical SEARCH/REPLACE hunks over echoing unchanged lines (mismatches return nearest_snippet). Use Edit only if inline edits cannot apply. Avoid drafting full verbatim kernel files inside thinking so output tokens stay available for tool calls — reason through bottlenecks and tile/index math as needed, then emit code directly in the tool call. Read inline case_us, t0_warnings (KP44-KP59), hints, and next_state (including team_delta). Call MCP tools on demand when signaled: lint/lint_and_check_patch, diag_compiler/diag_resource_diff/diag_ptxas/diag_ir, campaign_submit(profile=true), profile_analyze, ablate, campaign_sweep(knobs/synthesize), campaign_restore_parent, kb_search/kb_get, hw_get/hw_record, and recall (cite applied IDs in evidence_refs). Shell execution is disabled; campaign_submit compiles, checks correctness, and benchmarks on the GPU.",
+				"--system-prompt=You are an expert GPU kernel optimization engineer. The pre-staged kernel file in the working directory is already synced to the current parent and shown verbatim in the prompt snapshot — call campaign_submit directly on Turn 1 without calling Read first. PRIMARY 1-turn Action Fusion path: call campaign_submit(path=<kernel>, parent=<id>, edits=[{search, replace}], purpose=\"quick\", auto_promote=true, wait_seconds=240) (or compact SEARCH/REPLACE patch) directly — send only changed lines + <=2 context lines. Avoid separate Read+Edit turns and prefer surgical SEARCH/REPLACE hunks over echoing unchanged lines (mismatches return nearest_snippet). Use Edit only if inline edits cannot apply. Avoid drafting full verbatim kernel files inside thinking so output tokens stay available for tool calls — reason through bottlenecks and tile/index math as needed, then emit code directly in the tool call. Read inline case_us, t0_warnings (KP44-KP59), hints, and next_state (including team_delta). Call MCP tools on demand when signaled: lint/lint_and_check_patch, diag_compiler/diag_resource_diff/diag_ptxas/diag_ir, campaign_submit(profile=true), profile_analyze, ablate, campaign_sweep(knobs/synthesize), campaign_restore_parent, kb_search/kb_get, hw_get/hw_record, and recall (cite applied IDs in evidence_refs). Shell execution is disabled; campaign_submit compiles, checks correctness, and benchmarks on the GPU.",
 				"--allowedTools=mcp__"+mcpServerName+",Read,Edit,Write",
 			)
 		}
@@ -719,24 +720,8 @@ func (l *agentLauncher) runSingleWorker(ctx context.Context, totalWorkers int) e
 		defer func() { l.gateway = nil; _ = gw.Close() }()
 	}
 
-	mcpFile := "mcp.json"
-	if l.workerID > 0 {
-		mcpFile = fmt.Sprintf("mcp-w%d.json", l.workerID)
-	}
-	mcpConfig := filepath.Join(dir, mcpFile)
-	mcpEntry := map[string]any{"command": l.service.WorkerCmd[0], "args": l.mcpArgs()}
-	if l.isolateAgentGPU {
-		if gpuEnv := hostGPUEnv(); len(gpuEnv) > 0 {
-			mcpEntry["env"] = gpuEnv
-		}
-	}
-	b, err := json.MarshalIndent(map[string]any{"mcpServers": map[string]any{
-		mcpServerName: mcpEntry,
-	}}, "", "  ")
+	mcpConfig, err := l.writeWorkerMCPConfig(dir)
 	if err != nil {
-		return err
-	}
-	if err := proc.WriteFileAtomic(mcpConfig, b, 0o644); err != nil {
 		return err
 	}
 	journal := filepath.Join(dir, "sessions.jsonl")

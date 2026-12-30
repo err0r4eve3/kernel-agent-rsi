@@ -44,14 +44,7 @@ func (l *agentLauncher) sessionEnv() []string {
 	if l.agent != "claude" {
 		return nil
 	}
-	var env []string
-	if l.maxThinkingTokens > 0 && strings.TrimSpace(os.Getenv("MAX_THINKING_TOKENS")) == "" {
-		env = append(env, "MAX_THINKING_TOKENS="+strconv.Itoa(l.maxThinkingTokens))
-	}
-	if l.maxOutputTokens > 0 && strings.TrimSpace(os.Getenv("CLAUDE_CODE_MAX_OUTPUT_TOKENS")) == "" {
-		env = append(env, "CLAUDE_CODE_MAX_OUTPUT_TOKENS="+strconv.Itoa(l.maxOutputTokens))
-	}
-	return env
+	return l.claudeSessionEnv()
 }
 
 func nextSessionIndex(dir, journal string) int {

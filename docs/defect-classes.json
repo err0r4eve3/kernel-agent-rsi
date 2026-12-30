@@ -120,6 +120,16 @@
         "4",
         "5"
       ]
+    },
+    {
+      "id": "2026-12-31-live-gpu-toolchain-review",
+      "date": "2026-12-31",
+      "commit": "890035a",
+      "findings": 5,
+      "complete": true,
+      "one_offs": [
+        "5"
+      ]
     }
   ],
   "classes": [
@@ -357,9 +367,12 @@
       "id": "budget-accounting",
       "property": "GPU time and lock wait are charged once, before any decision that reads the budget.",
       "layer": "property-test",
-      "since": "2026-12-29",
+      "since": "2026-12-31",
       "enforcers": [
-        "internal/search/budget_accounting_prop_test.go#TestBudgetAccountingAcrossSubmitSweepAndProfile"
+        "internal/search/budget_accounting_prop_test.go#TestBudgetAccountingAcrossSubmitSweepAndProfile",
+        "internal/adapter/precompile_unlocked_test.go#TestCanPrecompileUnlockedDistinguishesAOTArtifactFromGPUJITCompile",
+        "internal/funnel/jit_compile_lock_test.go#TestJITCompileDoesNotRunWhileGPULockIsHeld",
+        "internal/search/live_phase_and_t0_lock_test.go#TestSchedulerScreenSkipsHeldGPUSlotOnT0Reject"
       ],
       "occurrences": [
         {
@@ -396,6 +409,13 @@
           "what": "captureHotspotIfNeeded escaped GetCampaignUsage, ZeroGPUT0 ran baseline profiling before T0 check, and Sweep truncated sub-second GPU quotas",
           "missed_by": "class stayed manual without a cross-entry millisecond budget property test",
           "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-live-gpu-toolchain-review",
+          "finding": "4",
+          "what": "CanPrecompile ran GPU-executing Python/Triton JIT compile_cmd outside the GPU lock without lock-wait deduction, while optimizeRun.screen waited on the GPU scheduler slot before CPU-only T0 lint",
+          "missed_by": "precompile tests used CPU shell compilers and CPU T0 tests ran on an idle device slot",
+          "status": "fixed"
         }
       ]
     },
@@ -411,7 +431,8 @@
         "internal/harness/op_contract_test.go#TestUncheckedContractIsNeverRecordedAsVerified",
         "internal/harness/op_contract_test.go#TestShippedContractsRunEveryProbeWithItsStrides",
         "internal/search/verdict_vocabulary_test.go#TestInvalidOperatorContractIsReported",
-        "cmd/kernel-agent-rsi/agent_breaks_test.go#TestAToolNamesItsMissingArguments"
+        "cmd/kernel-agent-rsi/agent_breaks_test.go#TestAToolNamesItsMissingArguments",
+        "internal/search/live_phase_and_t0_lock_test.go#TestLiveSubmissionPhaseReportsWaitingGPU"
       ],
       "occurrences": [
         {
@@ -518,6 +539,13 @@
           "what": "diag_resource_diff without its two logs returned zero differences as a success",
           "missed_by": "the schema marked the arguments as required, and no test left them out",
           "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-live-gpu-toolchain-review",
+          "finding": "3",
+          "what": "liveSubmissionPhase inferred compiling from the absence of a cache artifact without checking QUEUED scheduler_jobs, reporting phase=compiling while waiting on the GPU slot lock",
+          "missed_by": "phase tests had no queued scheduler job in SQLite",
+          "status": "fixed"
         }
       ]
     },
@@ -531,7 +559,8 @@
         "internal/verify/physics_parity_test.go#TestPhysicsSpecMatchesRustAttentionRoofline",
         "examples/_shared/test_single_definition.py",
         "scripts/defect_twin_lists_check.go#scanTwinLists",
-        "cmd/kernel-agent-rsi/agent_breaks_test.go#TestABuildSlipTeachesNothingAndIsNoParent"
+        "cmd/kernel-agent-rsi/agent_breaks_test.go#TestABuildSlipTeachesNothingAndIsNoParent",
+        "cmd/kernel-agent-rsi/live_gpu_breaks_test.go#TestPassingQuickDraftWorksAsParentWithEditsRestoreAndSweep"
       ],
       "occurrences": [
         {
@@ -645,6 +674,13 @@
           "what": "only the distillation gate kept a typo from closing a strategy; the search state, the online curation and the scoring of advice did not",
           "missed_by": "tests of the learners used measured failures",
           "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-live-gpu-toolchain-review",
+          "finding": "2",
+          "what": "Submit, RestoreParent and Sweep checked parent against the scored archive except for one no-edits quick fallback, rejecting correctness-passing quick parents on edits, score, restore and sweep",
+          "missed_by": "parent tests covered broken sources and scored parents, not passing quick drafts",
+          "status": "fixed"
         }
       ]
     },
@@ -652,12 +688,13 @@
       "id": "interrupted-write",
       "property": "A change that spans several stores is complete or resumable after a stop at any point, and resuming it applies each part once.",
       "layer": "property-test",
-      "since": "2026-12-30",
+      "since": "2026-12-31",
       "enforcers": [
         "internal/search/attribution_settlement_test.go#TestInterruptedSettlementIsDeliveredOnce",
         "internal/search/attribution_settlement_test.go#TestRepeatedDeliveryLeavesARestartedCardAlone",
         "internal/search/attribution_settlement_test.go#TestInterruptedEvictionIsFinishedByAnyDelivery",
-        "cmd/kernel-agent-rsi/attribution_resume_test.go#TestSubmitAfterAnInterruptedSettlement"
+        "cmd/kernel-agent-rsi/attribution_resume_test.go#TestSubmitAfterAnInterruptedSettlement",
+        "cmd/kernel-agent-rsi/live_gpu_breaks_test.go#TestAsyncAutoPromoteSurvivesWaitTimeout"
       ],
       "occurrences": [
         {
@@ -686,6 +723,13 @@
           "finding": "9",
           "what": "another delivery between an interrupted eviction and its retry made the retry skip its outcome",
           "missed_by": "the test let only the interrupted delivery touch the files",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-live-gpu-toolchain-review",
+          "finding": "1",
+          "what": "auto_promote=true lived only on Submit's stack, so any quick run that finished after Submit's synchronous wait and was read via campaign_result silently lost its score promotion",
+          "missed_by": "synthetic CPU tests finished inside Submit's synchronous wait",
           "status": "fixed"
         }
       ]

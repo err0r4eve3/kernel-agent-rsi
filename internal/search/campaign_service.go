@@ -863,11 +863,11 @@ func (s *CampaignService) RestoreParent(ctx context.Context, a tools.CampaignRes
 			target = "root"
 		}
 	}
-	parentID, parentPath, err := findParent(arch, o.baseline, target)
+	parentID, _, editBaseID, editBasePath, err := resolveCampaignParent(ctx, o, arch, target)
 	if err != nil {
 		return nil, err
 	}
-	src, err := os.ReadFile(parentPath)
+	src, err := os.ReadFile(editBasePath)
 	if err != nil {
 		return nil, err
 	}
@@ -899,7 +899,7 @@ func (s *CampaignService) RestoreParent(ctx context.Context, a tools.CampaignRes
 	return map[string]any{
 		"campaign":        o.ID,
 		"path":            a.Path,
-		"restored_parent": parentID,
+		"restored_parent": editBaseID,
 		"source_sha256":   restoredSHA,
 		"prev_sha256":     prevSHA,
 		"event_id":        eventID,
@@ -931,7 +931,5 @@ func (s *CampaignService) Result(ctx context.Context, a tools.CampaignResultArgs
 	if err != nil {
 		return nil, err
 	}
-	out, err := o.reply(ctx, sub)
-	s.finalizeSubmissionReply(ctx, o, sub, "", &out)
-	return out, err
+	return s.replyWithAutoPromote(ctx, o, sub, a.WaitSeconds, replyDecorations{})
 }

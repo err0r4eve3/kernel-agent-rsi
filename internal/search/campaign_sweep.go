@@ -148,11 +148,11 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 			parentArg = "root"
 		}
 	}
-	parentID, parentPath, err := findParent(r.arch, o.baseline, parentArg)
+	parentID, parentPath, _, seedBasePath, err := resolveCampaignParent(ctx, o, r.arch, parentArg)
 	if err != nil {
 		return nil, err
 	}
-	targetPath := parentPath
+	targetPath := seedBasePath
 	if strings.TrimSpace(a.Path) != "" {
 		targetPath = a.Path
 	}

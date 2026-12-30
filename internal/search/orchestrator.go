@@ -132,31 +132,14 @@ func hostGuardFault(err error) error {
 	return fmt.Errorf("%w: host guard blocked GPU eval: %w", adapter.ErrInfra, err)
 }
 
-// screen runs the funnel through the unified scheduler (when configured) and tries again when the infrastructure failed.
+// screen runs CPU preflight stages first and acquires the unified GPU scheduler slot only before GPU stages,
+// retrying when transient infrastructure faults occur.
 func (r *optimizeRun) screen(ctx context.Context, cfg funnel.ScreenConfig) (funnel.ScreenReport, error) {
-	cfg.Ctx = ctx
 	var rep funnel.ScreenReport
+	withDev := r.deviceSlotWrapper(cfg)
 	err := retryInfra(ctx, func() (err error) {
-		if r.sched == nil {
-			rep, err = funnel.RunScreen(cfg)
-			return err
-		}
-		_, err = r.sched.Submit(ctx, scheduler.WorkItem{
-			ID:         cfg.EpisodeID,
-			CampaignID: r.campaignID,
-			Kind:       scheduler.ResourceGPU,
-			Slot:       fmt.Sprintf("slot-%d", cfg.DeviceIndex),
-			Preflight:  r.preflightIDs,
-			Execute: func(sctx context.Context) error {
-				cfg.Ctx = sctx
-				var ferr error
-				rep, ferr = funnel.RunScreen(cfg)
-				return ferr
-			},
-		})
-		if err != nil && strings.Contains(err.Error(), "preflight probe") {
-			err = hostGuardFault(err)
-		}
+		cfg.Ctx = ctx
+		rep, err = funnel.RunScreenWithDevice(cfg, withDev)
 		return err
 	})
 	if r.probeReg != nil && r.cfg.Store != nil {

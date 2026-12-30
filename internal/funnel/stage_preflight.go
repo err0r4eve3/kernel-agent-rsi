@@ -43,7 +43,7 @@ func (s *screenRun) loadBaseline() (bool, error) {
 // and broken candidates fail fast with zero GPU lock acquisition.
 func (s *screenRun) precompileBeforeLock() (bool, error) {
 	cfg, rep := &s.cfg, &s.rep
-	if cfg.CompileOnly || cfg.T1Resident != nil || cfg.Adapter == nil || !cfg.Adapter.CanPrecompile() || len(cfg.Cases) == 0 {
+	if cfg.CompileOnly || cfg.T1Resident != nil || cfg.Adapter == nil || !cfg.Adapter.CanPrecompileUnlocked() || len(cfg.Cases) == 0 {
 		return false, nil
 	}
 	var uncachedCtrl []int

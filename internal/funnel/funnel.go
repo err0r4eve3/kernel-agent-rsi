@@ -1,11 +1,6 @@
 package funnel
 
 import (
-	"errors"
-	"fmt"
-	"os"
-	"path/filepath"
-
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
@@ -43,64 +38,5 @@ type screenRun struct {
 
 // RunScreen executes the T0 -> T1 (cached + UQ early-stop) -> T2 (fresh ABBA/BAAB) funnel.
 func RunScreen(cfg ScreenConfig) (rep ScreenReport, err error) {
-	if err := cfg.withDefaults(); err != nil {
-		return ScreenReport{}, err
-	}
-	if cfg.OutputDir != "" {
-		if err := os.MkdirAll(cfg.OutputDir, 0o755); err != nil {
-			return ScreenReport{}, err
-		}
-	}
-	cacheRoot := cfg.SharedCacheRoot
-	if cacheRoot == "" {
-		cacheRoot = filepath.Join(cfg.OutputDir, "caches")
-	}
-	if err := os.MkdirAll(cacheRoot, 0o755); err != nil {
-		return ScreenReport{}, err
-	}
-
-	s := &screenRun{
-		cfg:       cfg,
-		unlock:    func() {},
-		cacheRoot: cacheRoot,
-		rep: ScreenReport{
-			PromotionStats: PromotionStats{Screened: 1},
-		},
-	}
-	defer func() { s.unlock() }()
-	defer func() {
-		if err != nil {
-			return // the evaluation broke; there is no decision to replay
-		}
-		s.record()
-		rep.RecordingError = s.rep.RecordingError
-	}()
-	// Each stage returns done=true when the screen ends there.
-	for _, stage := range []func() (bool, error){
-		s.readSources,
-		s.lintT0,
-		s.loadBaseline,
-		s.precompileBeforeLock,
-		s.lockDevice,
-		s.loadBaseline,
-		s.compileImpact,
-		s.shortCircuitIdentical,
-		s.screenMicroT1,
-		s.screenT1,
-		s.gateT1,
-		s.reuseBinary,
-		s.benchmarkT2,
-	} {
-		if err := s.cfg.Ctx.Err(); err != nil {
-			return s.rep, fmt.Errorf("screen canceled: %w", err)
-		}
-		done, err := stage()
-		if cerr := s.cfg.Ctx.Err(); err != nil && cerr != nil && !errors.Is(err, cerr) {
-			err = fmt.Errorf("screen canceled: %w (%v)", cerr, err)
-		}
-		if done || err != nil {
-			return s.rep, err
-		}
-	}
-	return s.rep, nil
+	return RunScreenWithDevice(cfg, nil)
 }

@@ -56,6 +56,7 @@ func newCampaignService(root string, judge campaignJudge) (*search.CampaignServi
 		Connect:   connectCampaign,
 		WorkerCmd: []string{self, "campaign", "worker", "--root", root},
 		WorkerID:  strings.TrimSpace(os.Getenv(workerEnv)),
+		MaxWait:   resolveManagedMCPMaxWait(),
 	}, nil
 }
 

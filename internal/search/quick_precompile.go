@@ -188,7 +188,7 @@ func (r *optimizeRun) quickResourceCliffReport(ctx context.Context, src string, 
 }
 
 func (r *optimizeRun) precompileQuickBeforeLock(ctx context.Context, draftPath, src string, cases []int) (map[string]any, bool, error) {
-	if r.cfg.T1Resident != nil || r.cfg.Adapter == nil || !r.cfg.Adapter.CanPrecompile() || len(cases) == 0 {
+	if r.cfg.T1Resident != nil || r.cfg.Adapter == nil || !r.cfg.Adapter.CanPrecompileUnlocked() || len(cases) == 0 {
 		return nil, false, nil
 	}
 	dRes, _, derr := r.cfg.Adapter.CompileResults(adapter.MultiMeasureRequest{

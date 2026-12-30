@@ -72,15 +72,7 @@ func resolvedArtifactExt(spec CmdAdapterSpec) string {
 	if len(spec.CompileCmd) == 0 {
 		return ""
 	}
-	cmds := [][]string{
-		spec.CheckCmd,
-		spec.CheckMultiCmd,
-		spec.BenchCmd,
-		spec.BenchMultiCmd,
-		spec.BenchGraphCmd,
-		spec.BenchGraphMultiCmd,
-		spec.SanitizerCmd,
-	}
+	cmds := spec.downstreamCommands()
 	for _, cmd := range cmds {
 		if len(cmd) > 0 && strings.TrimSpace(cmd[0]) == "{artifact}" {
 			return ""

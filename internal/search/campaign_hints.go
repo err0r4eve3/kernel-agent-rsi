@@ -191,7 +191,7 @@ func throttleNextHints(dir string, v CampaignNextView) []string {
 		wm["budget:80pct"] = watermarkEntry{LastCount: int(v.Budget.SubmissionsUsed), Step: 1}
 		dirty = true
 		hints = append(hints, fmt.Sprintf(
-			"Campaign %s has consumed >=80%% of its budget (%d submissions, %ds GPU). If you have an unconfirmed gain or final high-confidence edit, prioritize full scoring now: campaign_submit(path=<kernel>, parent=%q, purpose=\"score\")",
+			"Campaign %s has consumed >=80%% of its budget (%d submissions, %ds GPU). If you have an unconfirmed gain or final high-confidence edit, prioritize full scoring now: campaign_submit(path=<kernel>, parent=%q, purpose=\"score\", wait_seconds=90)",
 			v.Campaign, v.Budget.SubmissionsUsed, v.Budget.GPUSecondsUsed, v.Parent.ID,
 		))
 	}
@@ -274,7 +274,7 @@ func formatRubricHint(v CampaignNextView, r rsi.BehavioralRubric) string {
 	ev := strings.Join(r.EvidenceIDs, ", ")
 	switch r.ID {
 	case "promote-verified-quick-winner":
-		return fmt.Sprintf("Quick submission(s) [%s] beat both parent and baseline without a matching score run. To lock in an official champion candidate before editing further, submit the unchanged source: campaign_submit(path=<winner_path>, parent=%q, purpose=\"score\")", ev, v.Parent.ID)
+		return fmt.Sprintf("Quick submission(s) [%s] beat both parent and baseline without a matching score run. To lock in an official champion candidate before editing further, submit the unchanged source: campaign_submit(path=<winner_path>, parent=%q, purpose=\"score\", wait_seconds=90)", ev, v.Parent.ID)
 	case "pivot-after-three-failed-repairs":
 		return fmt.Sprintf("Three consecutive submissions [%s] failed compilation or correctness on the same direction. If another minor tweak cannot resolve the root fault, pivot to suggested family %q on parent %q: campaign_submit(path=<copy>, parent=%q, family=%q)", ev, v.Direction.Family, v.Parent.ID, v.Parent.ID, v.Direction.Family)
 	case "pivot-structure-after-three-slower":
@@ -395,7 +395,7 @@ func buildSubmissionHintsWithContext(o *openCampaign, s store.Submission, budget
 	var hints []string
 	if s.Purpose == campaign.PurposeQuick && verdict == "PASS_FASTER" {
 		hints = append(hints, fmt.Sprintf(
-			"Quick submission %s beat both parent and baseline, but a quick run cannot become champion. Score the unchanged file: campaign_submit(path=%s, parent=%q, purpose=\"score\", family=%q)",
+			"Quick submission %s beat both parent and baseline, but a quick run cannot become champion. Score the unchanged file: campaign_submit(path=%s, parent=%q, purpose=\"score\", family=%q, wait_seconds=90)",
 			s.ID, file, parent, s.Family,
 		))
 	}

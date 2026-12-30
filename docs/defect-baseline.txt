@@ -3,7 +3,7 @@
 # When you fix a line, run: go run ./scripts --classes --prune-baseline
 # To accept a new D1 or D3 violation, add a block at the end: a comment with the reason, then the line.
 # To accept a lost error (D2), put "// best-effort: <reason>" in the code.
-# legacy: 199
+# legacy: 198
 D1 adapter.MultiMeasureRequest.Timeout
 D1 adapter.Runner.AdapterPath
 D1 bench.SWEKernelImportConfig.SourceType
@@ -158,7 +158,6 @@ D2 search.optimizeRun.screen -> RecordFriction
 D2 search.optimizeRun.storeNodeLocked -> RecordFriction
 D2 search.recordEngineRSIFailure -> RecordFriction
 D2 search.tuner.sweepEagle -> SaveToStore
-D2 search.updateRatchetFiles -> WriteFile
 D2 store.DB.VacuumAndPruneTelemetry -> ExecContext
 D2 store.DB.VacuumAndPruneTelemetry -> ExecContext #2
 D2 store.DB.WithTx -> ExecContext

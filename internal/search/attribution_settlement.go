@@ -273,11 +273,12 @@ func (s *CampaignService) deliverSettlement(ctx context.Context, o *openCampaign
 			memDir = store.MemoryDir(s.Root)
 		}
 		if memDir != "" && !store.IsDisabledPath(memDir) {
-			_, err := os.Stat(memDir)
-			if err == nil {
-				err = memory.RecordOutcomeAtRoot(memDir, p.DeliveryID, eff.MemoryKeys, eff.Gained)
-			}
-			if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			// Without a memory store there is nothing to count.
+			if _, err := os.Stat(memDir); err == nil {
+				if err := memory.RecordOutcomeAtRoot(memDir, p.DeliveryID, eff.MemoryKeys, eff.Gained); err != nil {
+					return err
+				}
+			} else if !errors.Is(err, fs.ErrNotExist) {
 				return err
 			}
 		}
@@ -355,10 +356,15 @@ func updateRatchetFiles(rsiDir, delivery string, ids []string, passed bool) ([]s
 	for _, id := range ids {
 		byID := func(it rsi.RatchetItem) bool { return it.ID == id }
 		i := slices.IndexFunc(pool, byID)
-		if i < 0 {
-			if g := slices.IndexFunc(gone, byID); g >= 0 && slices.Contains(gone[g].Deliveries, delivery) {
-				continue // counted, then evicted
+		if g := slices.IndexFunc(gone, byID); g >= 0 && slices.Contains(gone[g].Deliveries, delivery) {
+			// Counted, then evicted. A pool entry with an outcome of its own is a new start of the card. One without
+			// is the entry that an interrupted eviction left, and it is evicted again below.
+			restarted := i >= 0 && slices.ContainsFunc(pool[i].Deliveries, func(d string) bool { return !slices.Contains(gone[g].Deliveries, d) })
+			if i < 0 || restarted {
+				continue
 			}
+		}
+		if i < 0 {
 			i = len(pool)
 			pool = append(pool, rsi.RatchetItem{ID: id})
 		}

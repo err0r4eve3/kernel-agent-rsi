@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -63,8 +64,11 @@ func (d *DB) SettleAttribution(ctx context.Context, s AttributionSettlement) (bo
 			WHERE id = ?`, ts, marshalJSONArray(s.ContextRefs), s.SubmissionID); err != nil {
 			return err
 		}
-		for _, id := range s.PairIDs {
-			if err := settlePairRetrieval(ctx, conn, s.SubmissionID, id, s.CompiledOK, s.Gained); err != nil {
+		for i, id := range s.PairIDs {
+			if id <= 0 || slices.Contains(s.PairIDs[:i], id) {
+				continue
+			}
+			if err := recordPairOutcome(ctx, conn, id, s.CompiledOK, s.Gained); err != nil {
 				return err
 			}
 		}

@@ -259,3 +259,26 @@ func TestSearchHitsDoNotPushOutAnOpenedNote(t *testing.T) {
 		t.Fatalf("%v err=%v", st.PendingRefs, err)
 	}
 }
+
+// Campaign A evicts a card and stops before the confirmation. Campaign B scores the card again. When A repeats its
+// delivery, the new entry must not get the old outcome too.
+func TestRepeatedDeliveryLeavesARestartedCardAlone(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	if err := writeRatchetFile(store.RatchetPoolPath(dir), []rsi.RatchetItem{{ID: "k", Trials: rsi.DefaultRatchetMinTrials - 1}}); err != nil {
+		t.Fatal(err)
+	}
+	for _, step := range []struct {
+		delivery string
+		evicted  int
+	}{{"a", 1}, {"b", 0}, {"a", 1}} {
+		out, err := updateRatchetPool(t.Context(), dir, step.delivery, []string{"k"}, false)
+		if err != nil || len(out) != step.evicted {
+			t.Fatalf("delivery %s evicted %v, want %d, err=%v", step.delivery, out, step.evicted, err)
+		}
+	}
+	pool, err := readRatchetFile(store.RatchetPoolPath(dir))
+	if err != nil || len(pool) != 1 || pool[0].Trials != 1 {
+		t.Fatalf("pool %+v err=%v", pool, err)
+	}
+}

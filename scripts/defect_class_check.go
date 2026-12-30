@@ -9,6 +9,7 @@
 package main
 
 import (
+	"cmp"
 	"fmt"
 	"go/ast"
 	"go/token"
@@ -392,6 +393,7 @@ func (s *classScan) stateWriters() map[*types.Func]bool {
 //   - it is assigned to _, or the call is a bare, defer, or go statement
 //   - the only test of it is "err == nil", on an if that has no else and does not leave the block
 //   - "err != nil" returns a nil error and does not read err
+//   - the same happens to the error of json.Unmarshal, so damaged stored data looks like no data
 //   - an external command runs and the result with its exit code is thrown away
 //
 // It does not see calls through an interface, and errors that are read but then ignored.
@@ -482,6 +484,14 @@ func (s *classScan) lostErrorsIn(pi *pkgInfo, writers map[*types.Func]bool, wher
 				return true
 			}
 			callee := target(as.Rhs[0])
+			if c, ok := as.Rhs[0].(*ast.CallExpr); ok && callee == nil {
+				if f := calleeOf(pi.info, c); f != nil && f.FullName() == "encoding/json.Unmarshal" {
+					s.checked["D2"]++
+					if id, ok := as.Lhs[0].(*ast.Ident); ok && hidesFailure(pi.info, v, cmp.Or(pi.info.Defs[id], pi.info.Uses[id])) {
+						s.add("D2", where+" -> "+f.Name(), as.Pos(), "damaged data returns a nil error, so it looks like missing data")
+					}
+				}
+			}
 			id, isIdent := as.Lhs[len(as.Lhs)-1].(*ast.Ident)
 			if callee == nil || !isIdent {
 				return true

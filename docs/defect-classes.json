@@ -90,8 +90,11 @@
       "id": "2026-12-30-attribution-review",
       "date": "2026-12-30",
       "commit": "cbcb646",
-      "findings": 4,
-      "complete": true
+      "findings": 7,
+      "complete": true,
+      "one_offs": [
+        "7"
+      ]
     }
   ],
   "classes": [
@@ -140,7 +143,7 @@
       "id": "lost-error",
       "property": "When a call that changes stored state fails, the failure reaches the caller, a log, or the friction ledger.",
       "layer": "check",
-      "since": "2026-12-29",
+      "since": "2026-12-30",
       "enforcers": [
         "scripts/defect_class_check.go#scanLostErrors",
         "internal/search/campaign_autonomy_test.go#TestCloseReceiptAcceptsOnlyACompleteClose"
@@ -199,7 +202,14 @@
           "review": "2026-12-30-attribution-review",
           "finding": "4",
           "what": "a corrupt usage_stats.json was read as empty, and the next write replaced every count without a trace",
-          "missed_by": "the error was handled by returning an empty map, which the scan reads as handled",
+          "missed_by": "D2 did not look at the error of json.Unmarshal",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-30-attribution-review",
+          "finding": "5",
+          "what": "a failed write of the usage counters was confirmed as delivered when the error was ErrNotExist",
+          "missed_by": "the error was read, and one kind of it was dropped",
           "status": "fixed"
         }
       ]
@@ -573,7 +583,8 @@
       "layer": "property-test",
       "since": "2026-12-30",
       "enforcers": [
-        "internal/search/attribution_settlement_test.go#TestInterruptedSettlementIsDeliveredOnce"
+        "internal/search/attribution_settlement_test.go#TestInterruptedSettlementIsDeliveredOnce",
+        "internal/search/attribution_settlement_test.go#TestRepeatedDeliveryLeavesARestartedCardAlone"
       ],
       "occurrences": [
         {
@@ -581,6 +592,13 @@
           "finding": "2",
           "what": "a submission was marked as settled before its playbook, usage and ratchet counts were written, so a stop in between lost them",
           "missed_by": "the tests settle twice in one process and never stop in between",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-30-attribution-review",
+          "finding": "6",
+          "what": "a repeated delivery counted twice for a card that was evicted and then scored again",
+          "missed_by": "the test had one campaign, so nothing scored the card between the stop and the retry",
           "status": "fixed"
         }
       ]

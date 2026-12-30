@@ -507,7 +507,7 @@ func resolveCampaignTaskFromLedger(ctx context.Context, db *store.DB, cid string
 	}
 	var cSpec CampaignSpec
 	if err := json.Unmarshal([]byte(rawMeta), &cSpec); err != nil {
-		return "", nil
+		return "", fmt.Errorf("decode metadata of campaign %s: %w", cid, err)
 	}
 	if t := holdoutTask(cSpec.Optimize); t != "" {
 		return t, nil

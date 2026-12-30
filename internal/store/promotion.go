@@ -394,20 +394,3 @@ func revokeRejectedCampaign(ctx context.Context, conn *sql.Conn, campaignID stri
 	}
 	return nil
 }
-
-// settlePairRetrieval scores a recalled pair with the outcome of the submission that was shown it. Each
-// submission scores a pair once.
-func settlePairRetrieval(ctx context.Context, conn *sql.Conn, submissionID string, pairID int64, compiledOK, gained bool) error {
-	if pairID <= 0 {
-		return nil
-	}
-	res, err := conn.ExecContext(ctx, `INSERT INTO pair_settlements (submission_id, pair_id, settled_at) VALUES (?, ?, ?) ON CONFLICT DO NOTHING`,
-		submissionID, pairID, nowUTC())
-	if err != nil {
-		return err
-	}
-	if n, err := res.RowsAffected(); err != nil || n == 0 {
-		return err
-	}
-	return recordPairOutcome(ctx, conn, pairID, compiledOK, gained)
-}

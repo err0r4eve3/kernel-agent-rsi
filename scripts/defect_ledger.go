@@ -425,6 +425,7 @@ func runClassSelftest() int {
 		"D2 lib.leaveGPU -> Run",
 		"D2 lib.leaveGPU -> RunHook",
 		"D2 lib.leaveGPU -> RunHook #2",
+		"D2 lib.readCounts -> Unmarshal",
 		"D2 lib.saveState -> InsertReview",
 		"D2 lib.saveState -> InsertReview #2",
 		"D2 lib.saveState -> InsertReview #3",
@@ -581,6 +582,14 @@ func swallow() error {
 	return nil
 }
 
+func readCounts(b []byte) (map[string]int, error) {
+	var m map[string]int
+	if err := json.Unmarshal(b, &m); err != nil {
+		return nil, ` + pick("nil", "err") + `
+	}
+	return m, nil
+}
+
 // JobRow is a stored record: the caller may ignore it.
 type JobRow struct{ ExitCode int }
 
@@ -638,7 +647,7 @@ type QueryRequest struct {
 
 func NewQueryRequest(scope string) QueryRequest { return QueryRequest{Scope: scope} }
 
-func Screen(c ScreenConfig) int { saveState(); if leaveGPU() != nil { return 0 }; return len(c.CaseSpecs) + len(c.EvolvedRules) + len(c.Path) }
+func Screen(c ScreenConfig) int { saveState(); _, _ = readCounts(nil); if leaveGPU() != nil { return 0 }; return len(c.CaseSpecs) + len(c.EvolvedRules) + len(c.Path) }
 `,
 		"cmd/app/main.go": `package main
 

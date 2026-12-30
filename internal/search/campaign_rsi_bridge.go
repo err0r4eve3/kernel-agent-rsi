@@ -80,7 +80,7 @@ func (s *CampaignService) ObserveContextReadWithResult(ctx context.Context, tool
 		refs = append(refs, tool+":"+nonEmpty(strings.TrimSpace(args.ProfileID), nonEmpty(strings.TrimSpace(args.Arch), "list")))
 	case "profile_analyze":
 		refs = append(refs, "profile:"+nonEmpty(strings.TrimSpace(args.Backend), "auto"))
-	case "diag_resource_diff", "diag_ptxas", "diag_compiler", "lint_and_check_patch":
+	case "diag_resource_diff", "diag_ptxas", "diag_compiler", "lint", "lint_and_check_patch":
 		refs = append(refs, "diag:"+tool)
 	}
 	recordToDir := func(dir string) {

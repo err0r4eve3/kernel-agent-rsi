@@ -41,22 +41,36 @@ type diffHunk struct {
 }
 
 // computeDiffHunks finds contiguous differing line ranges between parent and candidate.
-// Uses a lightweight LCS-aligned line diff suitable for kernel files.
+// Trims common prefix/suffix lines first so large multi-kernel .cu files diff in O(changed^2).
 func computeDiffHunks(parentSrc, candSrc string) ([]string, []string, []diffHunk) {
 	pLines := strings.Split(parentSrc, "\n")
 	cLines := strings.Split(candSrc, "\n")
 	n, m := len(pLines), len(cLines)
-	// Guard against huge files.
 	if n > maxDropoutLines || m > maxDropoutLines {
 		return pLines, cLines, nil
 	}
-	dp := make([][]int, n+1)
-	for i := range dp {
-		dp[i] = make([]int, m+1)
+	prefix := 0
+	for prefix < n && prefix < m && pLines[prefix] == cLines[prefix] {
+		prefix++
 	}
-	for i := n - 1; i >= 0; i-- {
-		for j := m - 1; j >= 0; j-- {
-			if pLines[i] == cLines[j] {
+	pEnd, cEnd := n, m
+	for pEnd > prefix && cEnd > prefix && pLines[pEnd-1] == cLines[cEnd-1] {
+		pEnd--
+		cEnd--
+	}
+	pMid := pLines[prefix:pEnd]
+	cMid := cLines[prefix:cEnd]
+	mn, mm := len(pMid), len(cMid)
+	if mn == 0 && mm == 0 {
+		return pLines, cLines, nil
+	}
+	dp := make([][]int, mn+1)
+	for i := range dp {
+		dp[i] = make([]int, mm+1)
+	}
+	for i := mn - 1; i >= 0; i-- {
+		for j := mm - 1; j >= 0; j-- {
+			if pMid[i] == cMid[j] {
 				dp[i][j] = dp[i+1][j+1] + 1
 			} else if dp[i+1][j] >= dp[i][j+1] {
 				dp[i][j] = dp[i+1][j]
@@ -67,24 +81,24 @@ func computeDiffHunks(parentSrc, candSrc string) ([]string, []string, []diffHunk
 	}
 	var hunks []diffHunk
 	i, j := 0, 0
-	for i < n || j < m {
-		if i < n && j < m && pLines[i] == cLines[j] {
+	for i < mn || j < mm {
+		if i < mn && j < mm && pMid[i] == cMid[j] {
 			i++
 			j++
 			continue
 		}
 		ps, cs := i, j
-		for i < n || j < m {
-			if i < n && j < m && pLines[i] == cLines[j] {
+		for i < mn || j < mm {
+			if i < mn && j < mm && pMid[i] == cMid[j] {
 				break
 			}
-			if i < n && (j == m || dp[i+1][j] >= dp[i][j+1]) {
+			if i < mn && (j == mm || dp[i+1][j] >= dp[i][j+1]) {
 				i++
-			} else if j < m {
+			} else if j < mm {
 				j++
 			}
 		}
-		hunks = append(hunks, diffHunk{pStart: ps, pEnd: i, cStart: cs, cEnd: j})
+		hunks = append(hunks, diffHunk{pStart: prefix + ps, pEnd: prefix + i, cStart: prefix + cs, cEnd: prefix + j})
 	}
 	return pLines, cLines, hunks
 }
@@ -102,8 +116,8 @@ func revertHunk(pLines, cLines []string, h diffHunk) string {
 const dropoutTolerancePct = 0.5
 
 const (
-	maxDropoutLines = 800 // the line diff is quadratic
-	maxDropoutHunks = 8   // each hunk costs one T1 screen
+	maxDropoutLines = 2500 // prefix/suffix trimming keeps LCS fast even on multi-kernel .cu files
+	maxDropoutHunks = 8    // each hunk costs one T1 screen
 )
 
 // dropoutT1Gain screens a source at T1. Every variant goes through here, so their gains are comparable

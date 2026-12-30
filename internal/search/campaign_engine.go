@@ -55,6 +55,7 @@ type ScoreOutcome struct {
 	Stage               string                   `json:"stage,omitempty"`
 	Reason              string                   `json:"reason,omitempty"`
 	Diagnostic          string                   `json:"diagnostic,omitempty"`
+	T0Warnings          []string                 `json:"t0_warnings,omitempty"`
 	MicroFailure        *harness.MicroEvalReport `json:"micro_failure,omitempty"`
 	Cases               []CaseOutcome            `json:"cases,omitempty"`
 	Evidence            string                   `json:"evidence,omitempty"`
@@ -437,6 +438,7 @@ func (r *optimizeRun) evalScore(ctx context.Context, s store.Submission, path, s
 		Stage:              c.rep.StageReached,
 		Reason:             c.rep.Reason,
 		Diagnostic:         clipMiddle(c.diagTrace, 3000),
+		T0Warnings:         summarizeT0Warnings(c.rep.T0Lint, 5),
 		MicroFailure:       c.rep.MicroFailure,
 	}
 	retryable := c.verdict == "NOISY" || c.verdict == "CHECK_MEASUREMENT"
@@ -569,6 +571,36 @@ func (r *optimizeRun) evalScore(ctx context.Context, s store.Submission, path, s
 		so.GPUMillis = 0
 	}
 	return so, err
+}
+
+func summarizeT0Warnings(rep *verify.LintReport, limit int) []string {
+	if rep == nil || limit <= 0 {
+		return nil
+	}
+	return summarizeLintWarningDiags(rep.Diagnostics, limit)
+}
+
+func summarizeLintWarningDiags(diags []verify.LintDiagnostic, limit int) []string {
+	if len(diags) == 0 || limit <= 0 {
+		return nil
+	}
+	seen := make(map[string]bool)
+	var out []string
+	for _, d := range diags {
+		if !strings.EqualFold(d.Severity, "warning") {
+			continue
+		}
+		key := fmt.Sprintf("%s:%d", d.RuleID, d.Line)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, fmt.Sprintf("%s line %d: %s", d.RuleID, d.Line, trimMax(strings.TrimSpace(d.Message), 160)))
+		if len(out) >= limit {
+			break
+		}
+	}
+	return out
 }
 
 func summarizeMeasurementReasons(verdicts []verify.VerdictResult) string {

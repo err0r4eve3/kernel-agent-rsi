@@ -272,7 +272,8 @@ func matchVerifiedStaticPrecondition(preconditions []harness.PreconditionSpec, s
 // evalQuick is the short check. It leaves no trace in the archive or the memory.
 func (r *optimizeRun) evalQuick(ctx context.Context, src string, cases []int) (store.SubmissionOutcome, error) {
 	start := time.Now()
-	if rejected := r.rejectDraft(src); rejected != nil {
+	rejected, t0Warnings := r.rejectDraftWithWarnings(src, false)
+	if rejected != nil {
 		so, err := outcomeJSON(store.SubmissionDone, false, start, rejected)
 		so.ZeroGPUT0 = true
 		so.GPUMillis = 0
@@ -283,6 +284,9 @@ func (r *optimizeRun) evalQuick(ctx context.Context, src string, cases []int) (s
 		return store.SubmissionOutcome{}, err
 	}
 	if microRep, blocked := r.checkQuickMicroBeforePrecompile(ctx, draft, src); blocked {
+		if len(t0Warnings) > 0 {
+			microRep["t0_warnings"] = t0Warnings
+		}
 		so, oerr := outcomeJSON(store.SubmissionDone, false, start, microRep)
 		so.GPUMillis = 0
 		return so, oerr
@@ -292,6 +296,9 @@ func (r *optimizeRun) evalQuick(ctx context.Context, src string, cases []int) (s
 			return store.SubmissionOutcome{}, perr
 		}
 	} else if blocked {
+		if len(t0Warnings) > 0 {
+			preRep["t0_warnings"] = t0Warnings
+		}
 		so, oerr := outcomeJSON(store.SubmissionDone, false, start, preRep)
 		so.GPUMillis = 0
 		return so, oerr
@@ -306,11 +313,18 @@ func (r *optimizeRun) evalQuick(ctx context.Context, src string, cases []int) (s
 	case stopsRun(ctx, err):
 		return store.SubmissionOutcome{}, err
 	case err != nil:
-		return outcomeJSON(store.SubmissionDone, true, start, map[string]any{
+		errRep := map[string]any{
 			"passed": false, "verdict": "EVALUATION_ERROR", "errors": []string{clipMiddle(err.Error(), 2000)},
-		})
+		}
+		if len(t0Warnings) > 0 {
+			errRep["t0_warnings"] = t0Warnings
+		}
+		return outcomeJSON(store.SubmissionDone, true, start, errRep)
 	case rep["verdict"] == "PASS_UNTIMED":
 		return store.SubmissionOutcome{}, fmt.Errorf("%w: the baseline has no timing on cases %v", adapter.ErrInfra, cases)
+	}
+	if len(t0Warnings) > 0 {
+		rep["t0_warnings"] = t0Warnings
 	}
 	return outcomeJSON(store.SubmissionDone, rep["passed"] == true, start, rep)
 }

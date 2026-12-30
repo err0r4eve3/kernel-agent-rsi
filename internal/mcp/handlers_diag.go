@@ -20,10 +20,28 @@ func (s *Server) toolLint(argsRaw json.RawMessage) map[string]any {
 	var args struct {
 		Domain   string `json:"domain"`
 		Content  string `json:"content"`
+		Path     string `json:"path"`
 		Campaign string `json:"campaign"`
 	}
 	if err := json.Unmarshal(argsRaw, &args); err != nil {
 		return wrapToolResult(map[string]any{"error": err.Error()}, true)
+	}
+	content := args.Content
+	if args.Path != "" {
+		resolved, err := s.resolveReadPath(args.Path)
+		if err != nil {
+			return wrapToolResult(map[string]any{"error": err.Error()}, true)
+		}
+		if content == "" {
+			b, err := os.ReadFile(resolved)
+			if err != nil {
+				return wrapToolResult(map[string]any{"error": err.Error()}, true)
+			}
+			content = string(b)
+		}
+	}
+	if strings.TrimSpace(content) == "" {
+		return wrapToolResult(map[string]any{"error": "content or path is required"}, true)
 	}
 	var (
 		rep verify.LintReport
@@ -35,7 +53,7 @@ func (s *Server) toolLint(argsRaw json.RawMessage) map[string]any {
 		if scErr != nil {
 			return wrapToolResult(map[string]any{"error": scErr.Error()}, true)
 		}
-		rep, err = harness.LintKernelWithRules(s.Verifier, args.Content, sc.LintPolicy, sc.ArchSpec, sc.EvolvedRules)
+		rep, err = harness.LintKernelWithRules(s.Verifier, content, sc.LintPolicy, sc.ArchSpec, sc.EvolvedRules)
 	case "memory":
 		cfg := verify.MemoryLintConfig{}
 		sc, scErr := s.scope(args.Campaign)
@@ -55,9 +73,9 @@ func (s *Server) toolLint(argsRaw json.RawMessage) map[string]any {
 			cfg.CheckKnownEpisodes = true
 			cfg.KnownEpisodeIDs = ids
 		}
-		rep, err = s.Verifier.LintMemory(args.Content, cfg)
+		rep, err = s.Verifier.LintMemory(content, cfg)
 	case "ledger":
-		rep, err = s.Verifier.LintLedger(args.Content, 40, 64)
+		rep, err = s.Verifier.LintLedger(content, 40, 64)
 	default:
 		return wrapToolResult(map[string]any{"error": "unknown lint domain: " + args.Domain}, true)
 	}
@@ -276,7 +294,7 @@ func (s *Server) readConfinedIRFile(rawPath string) (string, error) {
 
 func isIRArtifactExt(ext string) bool {
 	switch strings.ToLower(ext) {
-	case ".amdgcn", ".ptx", ".sass", ".ttgir", ".llir", ".ll", ".s":
+	case ".maca_asm", ".dlink-asm", ".amdgcn", ".ptx", ".sass", ".ttgir", ".llir", ".ll", ".s", ".ir":
 		return true
 	default:
 		return false

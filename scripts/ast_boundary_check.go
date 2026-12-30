@@ -861,6 +861,7 @@ func runHintToolReachabilityCheck(root string) int {
 		filepath.Join(root, "internal", "search", "campaign_hints*.go"),
 		filepath.Join(root, "internal", "search", "tool_measure.go"),
 		filepath.Join(root, "internal", "harness", "live_surface.go"),
+		filepath.Join(root, "cmd", "kernel-agent-rsi", "cmd_campaign_run.go"),
 	}
 	bad := 0
 	checkedCalls := 0

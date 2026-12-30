@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -570,7 +571,34 @@ func cmdCampaign(args []string) error {
 	if err != nil || out == nil {
 		return err
 	}
-	return printJSON(out)
+	return printCampaignJSON(out)
+}
+
+// printCampaignJSON mirrors MCP's tools.HintCarrier delivery for CLI callers by attaching
+// clamped out-of-band hints under top-level "hints" without breaking JSON-only stdout parsers.
+func printCampaignJSON(out any) error {
+	return printCampaignJSONTo(os.Stdout, out)
+}
+
+func printCampaignJSONTo(w io.Writer, out any) error {
+	hc, ok := out.(tools.HintCarrier)
+	if !ok {
+		return printJSONTo(w, out)
+	}
+	hints := tools.ClampHints(hc.ToolHints())
+	if len(hints) == 0 {
+		return printJSONTo(w, out)
+	}
+	raw, err := json.Marshal(out)
+	if err != nil {
+		return err
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(raw, &obj); err != nil || obj == nil {
+		return printJSONTo(w, out)
+	}
+	obj["hints"] = hints
+	return printJSONTo(w, obj)
 }
 
 func isPositiveDigits(s string) bool {

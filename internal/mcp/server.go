@@ -44,9 +44,14 @@ type Server struct {
 }
 
 // focusedTools are offered next to the campaign operations when Server.Focused is set.
-// Includes read-only static resource/spill diagnostics (diag_resource_diff, diag_ptxas) so
-// container environments without hardware PMU counter privileges retain occupancy diagnostics.
-var focusedTools = []string{"kb_search", "kb_get", "hw_get", "hw_record", "profile_analyze", "diag_resource_diff", "diag_ptxas", "diag_ir", "recall"}
+// Includes read-only static verifier (lint, lint_and_check_patch) and compiler/IR diagnostics
+// (diag_compiler, diag_resource_diff, diag_ptxas, diag_ir) so shell-free or container agents
+// can inspect KP01-KP59 rules, compiler logs, and occupancy before submitting.
+var focusedTools = []string{
+	"kb_search", "kb_get", "hw_get", "hw_record",
+	"profile_analyze", "diag_resource_diff", "diag_ptxas", "diag_compiler", "diag_ir",
+	"lint", "lint_and_check_patch", "recall",
+}
 
 func (s *Server) offers(name string) bool {
 	if s.NoFinish && (name == "campaign_finish" || name == "campaign_start") {
@@ -299,7 +304,7 @@ func (s *Server) serveTool(name string, argsRaw json.RawMessage) map[string]any 
 	if res["isError"] != true && s.Campaigns != nil {
 		switch name {
 		case "kb_get", "kb_search", "recall", "diag_ir", "hw_get", "hw_record",
-			"profile_analyze", "diag_resource_diff", "diag_ptxas", "diag_compiler", "lint_and_check_patch":
+			"profile_analyze", "diag_resource_diff", "diag_ptxas", "diag_compiler", "lint", "lint_and_check_patch":
 			if robs, ok := s.Campaigns.(contextReadResultObserver); ok {
 				robs.ObserveContextReadWithResult(context.Background(), name, argsRaw, firstText)
 			} else if obs, ok := s.Campaigns.(tools.ContextReadObserver); ok && (name == "kb_get" || name == "recall") {

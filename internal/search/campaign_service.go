@@ -544,6 +544,14 @@ func (s *CampaignService) ActiveScope(ctx context.Context, campaignID string) (t
 	if len(cfg.DeviceIndices) > 0 {
 		devIdx = cfg.DeviceIndices[0]
 	}
+	lintPol := cfg.LintPolicy
+	if ctrlPath := nonEmpty(cfg.originControlPath, nonEmpty(cfg.ControlPath, o.baseline)); ctrlPath != "" {
+		ctrlBytes, _ := os.ReadFile(o.baseline)
+		if len(ctrlBytes) == 0 {
+			ctrlBytes, _ = os.ReadFile(ctrlPath)
+		}
+		lintPol = verify.PolicyWithControlContext(lintPol, ctrlPath, ctrlBytes)
+	}
 	return tools.CampaignScope{
 		CampaignID:              o.ID,
 		ArchSpec:                cfg.ArchSpec,
@@ -567,7 +575,7 @@ func (s *CampaignService) ActiveScope(ctx context.Context, campaignID string) (t
 		OracleConfig:            cfg.OracleConfig,
 		DeviceIndex:             devIdx,
 		DisableEarlyStop:        cfg.DisableEarlyStop,
-		LintPolicy:              cfg.LintPolicy,
+		LintPolicy:              lintPol,
 		EvolvedRules:            rules,
 		ProtectedPatterns:       cfg.ProtectedPatterns,
 		MemoryRoot:              cfg.MemoryRoot,

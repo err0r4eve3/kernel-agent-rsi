@@ -57,4 +57,35 @@ func TestDiagIRFocusedAndRootConfined(t *testing.T) {
 	if badRes["isError"] != true {
 		t.Fatalf("expected out-of-root control_path rejected, got %v", badRes)
 	}
+
+	// Directory lookup must discover .maca_asm lowered assembly artifacts.
+	macaDir := filepath.Join(root, "maca-cache")
+	if err := os.MkdirAll(macaDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	macaAsm := filepath.Join(macaDir, "baseline_bin.maca_asm")
+	if err := os.WriteFile(macaAsm, []byte("// xcore1020 dlink-asm\n.text\nv_fma_f32 v0, v1, v2, v3\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dirArgs, _ := json.Marshal(map[string]any{"path": macaDir})
+	dirRes := s.callTool("diag_ir", dirArgs)
+	if dirRes["isError"] != false {
+		t.Fatalf("diag_ir directory lookup failed to discover .maca_asm: %v", dirRes)
+	}
+
+	// Focused+NoFinish mode must offer static verifier and compiler diag tools.
+	for _, toolName := range []string{"lint", "lint_and_check_patch", "diag_compiler"} {
+		if !s.offers(toolName) {
+			t.Fatalf("expected %s to be offered in Focused+NoFinish mode", toolName)
+		}
+	}
+	cuPath := filepath.Join(root, "cand.cu")
+	if err := os.WriteFile(cuPath, []byte("__global__ void k(float* out, int n) {\n  int idx = threadIdx.x;\n  if (idx < n) out[idx] = 1.0f;\n}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	lintArgs, _ := json.Marshal(map[string]any{"domain": "kernel", "path": cuPath})
+	lintRes := s.callTool("lint", lintArgs)
+	if lintRes["isError"] != false || !strings.Contains(resultText(lintRes), `"passed":true`) {
+		t.Fatalf("focused lint(path) failed: %v", lintRes)
+	}
 }

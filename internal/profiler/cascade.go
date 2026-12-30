@@ -549,7 +549,7 @@ func diagnoseLoweredIRDir(verifier *verify.Client, cacheDir string) string {
 
 func irKernelStem(base string) string {
 	low := strings.ToLower(base)
-	for _, suf := range []string{".dlink-asm", ".maca.s", ".amdgcn", ".ptx", ".ttgir", ".ir"} {
+	for _, suf := range []string{".maca_asm", ".dlink-asm", ".maca.s", ".amdgcn", ".ptx", ".ttgir", ".ir"} {
 		if strings.HasSuffix(low, suf) {
 			return strings.TrimSpace(base[:len(base)-len(suf)])
 		}
@@ -560,7 +560,7 @@ func irKernelStem(base string) string {
 func classifyIRPath(path string) (hint string, prio int, ok bool) {
 	base := strings.ToLower(filepath.Base(path))
 	switch {
-	case strings.HasSuffix(base, ".dlink-asm") || strings.HasSuffix(base, ".maca.s") || strings.Contains(base, "dlink"):
+	case strings.HasSuffix(base, ".maca_asm") || strings.HasSuffix(base, ".dlink-asm") || strings.HasSuffix(base, ".maca.s") || strings.Contains(base, "dlink"):
 		return "maca_asm", 1, true
 	case strings.HasSuffix(base, ".amdgcn"):
 		return "amdgcn", 1, true

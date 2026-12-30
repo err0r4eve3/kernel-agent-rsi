@@ -210,6 +210,7 @@ func cmdLint(args []string) error {
 		observeCLIError(cctx, hasCamp, "lint", err)
 		return err
 	}
+	observeCLIRead(cctx, hasCamp, "lint", map[string]any{"domain": sub, "path": target}, rep)
 	if err := printJSON(rep); err != nil {
 		return err
 	}
@@ -231,7 +232,7 @@ func cmdDiag(args []string) error {
 	fs := flag.NewFlagSet("diag "+sub, flag.ExitOnError)
 	file := fs.String("file", "", "compiler, sanitizer, IR, or check log path")
 	ctrlFile := fs.String("control-file", "", "control/parent IR file path (for ir-diff)")
-	irFormat := fs.String("format", "auto", "IR format hint: auto|ptx|llvm|ttgir|amdgcn|sass|riscv-v (for diag ir|ir-diff)")
+	irFormat := fs.String("format", "auto", "IR format hint: auto|ptx|llvm|ttgir|amdgcn|sass|maca_asm|riscv-v (for diag ir|ir-diff)")
 	irFamily := fs.String("family", "", "intended transformation family (for diag ir-diff)")
 	ctrlLog := fs.String("control-log", "", "control compiler log path (for resource-diff)")
 	candLog := fs.String("candidate-log", "", "candidate compiler log path (for resource-diff)")

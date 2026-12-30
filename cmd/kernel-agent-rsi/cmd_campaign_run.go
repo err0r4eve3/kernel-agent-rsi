@@ -48,6 +48,7 @@ type agentLauncher struct {
 	model           string   // optional strong/primary model
 	fastModel       string   // optional cheaper execution/repair model (SoL-Pi v2 Model Switch)
 	proxyUpstream   string   // optional HTTP(S) upstream URL for in-flight loopback Model Switch proxy
+	toolPolicy      string   // on_demand (default) or forced (for controlled A/B verifier & tool studies)
 	allowShell      bool     // keep Bash/Glob/Grep built-in tools enabled on claude (default false for slim context)
 	isolateAgentGPU bool     // mask *_VISIBLE_DEVICES=-1 on agent process while passing real GPU env to MCP
 	extra           []string // custom: the whole command. codex and claude: arguments added before the prompt
@@ -97,10 +98,29 @@ func (l *agentLauncher) prompt() string {
 		root = l.service.Root
 	}
 	base := harness.RenderCampaignPrompt(l.liveSurface(), l.campaign, workerBin, root)
+	if pol := toolPolicyGuidance(l.toolPolicy); pol != "" {
+		base = strings.TrimRight(base, "\n") + "\n\n" + pol
+	}
 	if strings.TrimSpace(l.snapshot) == "" {
 		return base
 	}
 	return strings.TrimRight(base, "\n") + "\n\n" + strings.TrimSpace(l.snapshot) + "\n"
+}
+
+func toolPolicyGuidance(policy string) string {
+	switch strings.ToLower(strings.TrimSpace(policy)) {
+	case "", "on_demand":
+		return ""
+	case "forced":
+		return strings.Join([]string{
+			"## Tool & Verifier Policy (FORCED)",
+			"- Before your first kernel rewrite, inspect `baseline_profile` (or capture hardware PMU via `campaign_submit(..., profile=true)` / CLI `profile --backend auto`), run `diag_ir` on `baseline_ir_path` when available, and query `kb_search`/`kb_get` or `recall` for target-arch rules (citing every applied ID in `evidence_refs`).",
+			"- Run `lint(domain=\"kernel\", path=...)` (or `lint_and_check_patch`) before risky rewrites, inspect every `t0_warnings` diagnostic (`KP44`–`KP59`) and `hints` item returned by `campaign_submit` / `campaign_next` (or the snapshot), and resolve real pointer-width, barrier, precision, or wave64-lane warnings before scoring.",
+			"- Before multi-stage structural rewrites, run one ablation (`campaign_submit(..., purpose=\"ablate\")`) to measure the stage ceiling; after finding a winning kernel family, run `campaign_sweep(mode=\"knobs\", promote=true)` to tune launch parameters and `campaign_sweep(mode=\"synthesize\", promote=true)` whenever complementary specialists or `regressed_cases` exist.",
+		}, "\n")
+	default:
+		return ""
+	}
 }
 
 func buildWorkerSessionSnapshot(workspace string, st search.CampaignNextView, stagedPath string, workerID, totalWorkers int, focusCases []int, bucketLabel string, structureSeed ...string) string {
@@ -140,6 +160,9 @@ func buildWorkerSessionSnapshot(workspace string, st search.CampaignNextView, st
 			}
 		}
 	}
+	if strings.TrimSpace(st.BaselineIRPath) != "" {
+		fmt.Fprintf(&sb, "- Lowered IR artifact (call diag_ir(path=%q) on demand): %s\n", st.BaselineIRPath, st.BaselineIRPath)
+	}
 	if len(st.Headroom) > 0 {
 		sb.WriteString("- Roofline Headroom:\n")
 		for _, hl := range st.Headroom[:min(4, len(st.Headroom))] {
@@ -178,6 +201,25 @@ func buildWorkerSessionSnapshot(workspace string, st search.CampaignNextView, st
 	}
 	if strings.TrimSpace(st.PriorExperience) != "" {
 		fmt.Fprintf(&sb, "- Prior experience: %s\n", st.PriorExperience)
+	}
+	if len(st.FailedDirections) > 0 {
+		sb.WriteString("- Failed directions (avoid repeating CLOSED_REFUTED on same parent):\n")
+		for _, fd := range st.FailedDirections[:min(6, len(st.FailedDirections))] {
+			fmt.Fprintf(&sb, "  %s [%s] cases=%v\n", fd.Family, fd.Status, fd.Cases)
+		}
+	}
+	if len(st.RegressedCases) > 0 {
+		var rcParts []string
+		for _, rc := range st.RegressedCases[:min(4, len(st.RegressedCases))] {
+			rcParts = append(rcParts, fmt.Sprintf("case %d trails %s (%.3fx)", rc.Case, rc.FasterCandidateID, rc.RatioToArchiveBest))
+		}
+		fmt.Fprintf(&sb, "- Regressed shapes (run campaign_sweep(mode=\"synthesize\", promote=true) on demand): %s\n", strings.Join(rcParts, "; "))
+	}
+	if hints := tools.ClampHints(st.ToolHints()); len(hints) > 0 {
+		sb.WriteString("- Engine hints (act on demand):\n")
+		for _, h := range hints {
+			fmt.Fprintf(&sb, "  %s\n", h)
+		}
 	}
 	if totalWorkers > 1 && workerID > 0 {
 		labelTxt := ""
@@ -351,7 +393,7 @@ func (l *agentLauncher) command(mcpConfig string) ([]string, error) {
 			cmd = append(cmd,
 				"--disable-slash-commands",
 				"--tools=Read,Edit,Write",
-				"--system-prompt=You are an expert GPU kernel optimization engineer. The pre-staged kernel file in the working directory is already synced to the current parent and shown verbatim in the prompt snapshot — call campaign_submit directly on Turn 1 without calling Read first. PRIMARY 1-turn Action Fusion path: call campaign_submit(path=<kernel>, parent=<id>, edits=[{search, replace}], purpose=\"quick\", auto_promote=true, wait_seconds=90) (or compact SEARCH/REPLACE patch) directly — send only changed lines + <=2 context lines. Avoid separate Read+Edit turns and prefer surgical SEARCH/REPLACE hunks over echoing unchanged lines (mismatches return nearest_snippet). Use Edit only if inline edits cannot apply. Avoid drafting full verbatim kernel files inside thinking so output tokens stay available for tool calls — reason through bottlenecks and tile/index math as needed, then emit code directly in the tool call. Read inline case_us and next_state (including team_delta). Shell execution is disabled; campaign_submit compiles, checks correctness, and benchmarks on the GPU.",
+				"--system-prompt=You are an expert GPU kernel optimization engineer. The pre-staged kernel file in the working directory is already synced to the current parent and shown verbatim in the prompt snapshot — call campaign_submit directly on Turn 1 without calling Read first. PRIMARY 1-turn Action Fusion path: call campaign_submit(path=<kernel>, parent=<id>, edits=[{search, replace}], purpose=\"quick\", auto_promote=true, wait_seconds=90) (or compact SEARCH/REPLACE patch) directly — send only changed lines + <=2 context lines. Avoid separate Read+Edit turns and prefer surgical SEARCH/REPLACE hunks over echoing unchanged lines (mismatches return nearest_snippet). Use Edit only if inline edits cannot apply. Avoid drafting full verbatim kernel files inside thinking so output tokens stay available for tool calls — reason through bottlenecks and tile/index math as needed, then emit code directly in the tool call. Read inline case_us, t0_warnings (KP44-KP59), hints, and next_state (including team_delta). Call MCP tools on demand when signaled: lint/lint_and_check_patch, diag_compiler/diag_resource_diff/diag_ptxas/diag_ir, campaign_submit(profile=true), profile_analyze, ablate, campaign_sweep(knobs/synthesize), campaign_restore_parent, kb_search/kb_get, hw_get/hw_record, and recall (cite applied IDs in evidence_refs). Shell execution is disabled; campaign_submit compiles, checks correctness, and benchmarks on the GPU.",
 				"--allowedTools=mcp__"+mcpServerName+",Read,Edit,Write",
 			)
 		}
@@ -903,12 +945,21 @@ func cmdCampaignRun(args []string) (retErr error) {
 	fs.StringVar(&l.proxyUpstream, "proxy-upstream", "", "optional HTTP(S) LLM upstream URL for in-flight loopback Model Switch proxy")
 	fs.StringVar(&l.workspace, "workspace", ".", "directory the agent works in; it keeps NOTES.md there")
 	fs.StringVar(&l.harnessDir, "harness-dir", "", "harness surface that writes the agent's prompt (default: <root>/rsi/live_harness)")
+	fs.StringVar(&l.toolPolicy, "tool-policy", "on_demand", "tool/verifier invocation policy: on_demand|forced")
 	fs.BoolVar(&l.allowShell, "allow-shell", false, "keep Bash/Glob/Grep tools enabled in claude sessions (default false for slim context)")
 	fs.DurationVar(&l.sessionLimit, "session-timeout", 2*time.Hour, "longest single agent session")
 	fs.IntVar(&l.maxSessions, "max-sessions", 0, "stop after this many sessions (default: only the campaign budget stops it)")
 	fs.IntVar(&l.maxIdle, "max-idle-sessions", 3, "stop after this many sessions in a row without a submission")
 	fs.IntVar(&l.workers, "workers", 1, "parallel shape-bucket specialist workspaces sharing the campaign ledger (1..4)")
 	_ = fs.Parse(args)
+	switch strings.ToLower(strings.TrimSpace(l.toolPolicy)) {
+	case "", "on_demand":
+		l.toolPolicy = "on_demand"
+	case "forced":
+		l.toolPolicy = "forced"
+	default:
+		return fmt.Errorf("--tool-policy must be on_demand or forced, got %q", l.toolPolicy)
+	}
 	if l.maxSessions < 0 {
 		return fmt.Errorf("--max-sessions must be >= 0, got %d", l.maxSessions)
 	}

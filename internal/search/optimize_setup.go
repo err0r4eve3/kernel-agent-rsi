@@ -304,9 +304,10 @@ func (r *optimizeRun) rejectAblationDraft(src string) map[string]any {
 	return r.rejectDraftWithOptions(src, true)
 }
 
-func (r *optimizeRun) rejectDraftWithOptions(src string, allowUnlaunchedTriton bool) map[string]any {
+func (r *optimizeRun) rejectDraftWithWarnings(src string, allowUnlaunchedTriton bool) (map[string]any, []string) {
+	var t0Warnings []string
 	if !r.cfg.SkipT0 && r.cfg.Verifier != nil {
-		if lres := tools.LintAndCheckPatch(r.cfg.Verifier, tools.LintPatchRequest{
+		lres := tools.LintAndCheckPatch(r.cfg.Verifier, tools.LintPatchRequest{
 			ParentSource:      string(r.ctrlRaw),
 			FilePath:          "candidate" + r.ext,
 			CandidateSource:   src,
@@ -315,7 +316,8 @@ func (r *optimizeRun) rejectDraftWithOptions(src string, allowUnlaunchedTriton b
 			Policy:            r.cfg.LintPolicy,
 			ArchSpec:          r.cfg.ArchSpec,
 			EvolvedRules:      r.evolvedRules,
-		}); !lres.OK {
+		})
+		if !lres.OK {
 			if allowUnlaunchedTriton && lres.WSOK && lres.ProtectedOK && lres.DelimiterOK && onlyUnlaunchedTritonErrors(lres.Errors) {
 				// Ablations intentionally bypass launching a stage's @triton.jit kernel.
 			} else {
@@ -323,9 +325,10 @@ func (r *optimizeRun) rejectDraftWithOptions(src string, allowUnlaunchedTriton b
 					"passed":      false,
 					"error_stage": "lint",
 					"lint_result": lres.ToolSummary(),
-				}
+				}, nil
 			}
 		}
+		t0Warnings = summarizeLintWarningDiags(lres.Warnings, 5)
 	}
 	if r.cfg.LockKernelSignatures {
 		if lvs := patch.ValidateLockedRegions(string(r.ctrlRaw), src, patch.LockPolicy{LockSignatures: true}); len(lvs) > 0 {
@@ -333,10 +336,15 @@ func (r *optimizeRun) rejectDraftWithOptions(src string, allowUnlaunchedTriton b
 				"passed":      false,
 				"error_stage": "lock",
 				"error":       lvs[0].Rule + ": " + lvs[0].Message,
-			}
+			}, nil
 		}
 	}
-	return nil
+	return nil, t0Warnings
+}
+
+func (r *optimizeRun) rejectDraftWithOptions(src string, allowUnlaunchedTriton bool) map[string]any {
+	rej, _ := r.rejectDraftWithWarnings(src, allowUnlaunchedTriton)
+	return rej
 }
 
 func onlyUnlaunchedTritonErrors(errs []verify.LintDiagnostic) bool {

@@ -540,12 +540,30 @@ func findFirstIRFile(cacheDir string) string {
 	if err != nil {
 		return ""
 	}
-	for _, ext := range []string{".ttgir", ".amdgcn", ".ptx", ".sass"} {
+	for _, ext := range []string{".maca_asm", ".dlink-asm", ".maca.s", ".ttgir", ".amdgcn", ".ptx", ".sass", ".llir", ".ll", ".s"} {
 		for _, e := range ents {
-			if !e.IsDir() && strings.EqualFold(filepath.Ext(e.Name()), ext) {
+			if !e.IsDir() && strings.HasSuffix(strings.ToLower(e.Name()), ext) {
 				return filepath.Join(cacheDir, e.Name())
 			}
 		}
+	}
+	return ""
+}
+
+func findCachedIRForSHA(campaignDir, sha string) string {
+	if campaignDir == "" || sha == "" {
+		return ""
+	}
+	shared := filepath.Join(campaignDir, "eval", "shared-caches")
+	short := sha
+	if len(short) > 16 {
+		short = short[:16]
+	}
+	if p := findFirstIRFile(filepath.Join(shared, "cache-"+short)); p != "" {
+		return p
+	}
+	if len(sha) > 16 {
+		return findFirstIRFile(filepath.Join(shared, "cache-"+sha))
 	}
 	return ""
 }
@@ -554,22 +572,8 @@ func findCompiledIRPair(campaignDir, candSHA, parentSHA string) (candIR, parentI
 	if campaignDir == "" || candSHA == "" || parentSHA == "" || candSHA == parentSHA {
 		return "", ""
 	}
-	shared := filepath.Join(campaignDir, "eval", "shared-caches")
-	pick := func(sha string) string {
-		short := sha
-		if len(short) > 16 {
-			short = short[:16]
-		}
-		if p := findFirstIRFile(filepath.Join(shared, "cache-"+short)); p != "" {
-			return p
-		}
-		if len(sha) > 16 {
-			return findFirstIRFile(filepath.Join(shared, "cache-"+sha))
-		}
-		return ""
-	}
-	c := pick(candSHA)
-	p := pick(parentSHA)
+	c := findCachedIRForSHA(campaignDir, candSHA)
+	p := findCachedIRForSHA(campaignDir, parentSHA)
 	if c == "" || p == "" {
 		return "", ""
 	}

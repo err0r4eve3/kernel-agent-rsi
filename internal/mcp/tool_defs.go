@@ -83,15 +83,16 @@ func evaluationToolDefs() []map[string]any {
 	return []map[string]any{
 		{
 			"name":        "lint",
-			"description": "Run unified Rust linter on kernel source, memory note, or 11-column TSV ledger.",
+			"description": "Run unified Rust linter (KP01-KP59) on kernel source (path or inline content), memory note, or 11-column TSV ledger.",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"domain":   map[string]any{"type": "string", "enum": []string{"kernel", "memory", "ledger"}},
-					"content":  map[string]any{"type": "string"},
+					"content":  map[string]any{"type": "string", "description": "Inline source/text to lint (wins over path)."},
+					"path":     map[string]any{"type": "string", "description": "Optional file path inside allowed roots to read content from."},
 					"campaign": campaignArg(),
 				},
-				"required": []string{"domain", "content"},
+				"required": []string{"domain"},
 			},
 		},
 		{
@@ -216,15 +217,15 @@ func diagnosisToolDefs() []map[string]any {
 		},
 		{
 			"name":        "diag_ir",
-			"description": "Diagnose lowered IR (PTX/LLVM/TTGIR/AMDGCN/SASS/RISC-V V) for F1-F5 probe opportunities, post-RA WAR/WAW false dependences, and optional contrastive ir_noop realization diff.",
+			"description": "Diagnose lowered IR/assembly (PTX/LLVM/TTGIR/AMDGCN/SASS/MACA .maca_asm/RISC-V V) for F1-F5 probe opportunities, post-RA WAR/WAW false dependences, and optional contrastive ir_noop realization diff.",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"path":            map[string]any{"type": "string", "description": "Path to candidate lowered IR/assembly file (inside allowed roots)."},
+					"path":            map[string]any{"type": "string", "description": "Path to candidate lowered IR/assembly file or cache dir (inside allowed roots)."},
 					"ir_text":         map[string]any{"type": "string", "description": "Inline candidate IR/assembly text (wins over path)."},
 					"control_path":    map[string]any{"type": "string", "description": "Optional path to control/parent IR file for realization diff (inside allowed roots)."},
 					"control_ir":      map[string]any{"type": "string", "description": "Optional inline control/parent IR text for realization diff."},
-					"format":          map[string]any{"type": "string", "description": "IR format hint: auto|ptx|llvm|ttgir|amdgcn|sass|riscv-v."},
+					"format":          map[string]any{"type": "string", "description": "IR format hint: auto|ptx|llvm|ttgir|amdgcn|sass|maca_asm|riscv-v."},
 					"intended_family": map[string]any{"type": "string", "description": "Optional intended transformation family (e.g. interleave, pipeline, tree-reduce, remat, recolor)."},
 					"campaign":        campaignArg(),
 				},

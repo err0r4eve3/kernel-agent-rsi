@@ -140,3 +140,13 @@ func TestDiagnoseLoweredIRPrioritizesSpillingSubkernelOverLargerSpecializations(
 		t.Fatalf("expected duplicate shape specializations of _chunk_delta_out_kernel deduplicated to 1 line, got:\n%s", got)
 	}
 }
+
+func TestClassifyIRPathRecognizesMacaAsm(t *testing.T) {
+	hint, prio, ok := classifyIRPath("/tmp/cache/baseline_bin.maca_asm")
+	if !ok || hint != "maca_asm" || prio != 1 {
+		t.Fatalf("classifyIRPath(.maca_asm) = (%q, %d, %v), want (maca_asm, 1, true)", hint, prio, ok)
+	}
+	if stem := irKernelStem("baseline_bin.maca_asm"); stem != "baseline_bin" {
+		t.Fatalf("irKernelStem(.maca_asm) = %q, want baseline_bin", stem)
+	}
+}

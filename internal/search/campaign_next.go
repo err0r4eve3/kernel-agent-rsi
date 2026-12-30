@@ -132,6 +132,7 @@ type CampaignNextView struct {
 	Workloads          []string                  `json:"workloads"`
 	WorkloadsPath      string                    `json:"workloads_path,omitempty"`
 	BaselineProfile    string                    `json:"baseline_profile,omitempty"`
+	BaselineIRPath     string                    `json:"baseline_ir_path,omitempty"`
 	BestProfile        string                    `json:"best_profile,omitempty"` // only when best_so_far is not the parent
 	PriorExperience    string                    `json:"prior_experience,omitempty"`
 	Headroom           []string                  `json:"headroom,omitempty"`
@@ -228,6 +229,12 @@ func (s *CampaignService) Next(ctx context.Context, a tools.CampaignNextArgs) (a
 	out.HardwareFacts = buildHardwareFacts(archSpec)
 	parent := r.arch.byID[snap.parentID]
 	out.Parent = CampaignParent{ID: parent.ID, SourcePath: parent.SourcePath, GainPct: round3(parent.SpeedupPct)}
+	if irPath := nonEmpty(
+		findCachedIRForSHA(o.Dir, hashContent(snap.parentSource)),
+		nonEmpty(findCachedIRForSHA(o.Dir, o.contract.BaselineSHA256), strings.TrimSpace(r.cfg.IRFilePath)),
+	); irPath != "" {
+		out.BaselineIRPath = irPath
+	}
 	if best := r.arch.Best(); best != nil && best.ID != "root" {
 		out.Champion = &RetestedCandidate{ID: best.ID, GainPct: round3(best.SpeedupPct), Confirmed: best.Confirmed != nil && *best.Confirmed}
 	}
@@ -791,7 +798,7 @@ func summarizeSubmission(s store.Submission) SubmissionView {
 	var full map[string]any
 	if json.Unmarshal([]byte(s.ResultJSON), &full) == nil {
 		short := make(map[string]any)
-		for _, k := range []string{"verdict", "accepted", "gain_vs_baseline_pct", "gain_vs_parent_pct", "objective_speedup", "parent_speedup", "max_gain_pct", "resolved", "warnings", "error_stage", "occupancy_cliff", "hypothesis_check"} {
+		for _, k := range []string{"verdict", "accepted", "gain_vs_baseline_pct", "gain_vs_parent_pct", "objective_speedup", "parent_speedup", "max_gain_pct", "resolved", "warnings", "t0_warnings", "error_stage", "occupancy_cliff", "hypothesis_check"} {
 			if x, ok := full[k]; ok {
 				short[k] = x
 			}

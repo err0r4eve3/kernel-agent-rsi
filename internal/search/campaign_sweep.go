@@ -70,6 +70,14 @@ type CampaignSweepReply struct {
 	NextStep           string                 `json:"next_step"`
 }
 
+// ToolHints implements tools.HintCarrier so MCP and CLI callers receive promoted submission hints.
+func (r CampaignSweepReply) ToolHints() []string {
+	if r.PromotedSubmission == nil {
+		return nil
+	}
+	return r.PromotedSubmission.ToolHints()
+}
+
 type sweepOrigin int
 
 const (

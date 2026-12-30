@@ -7,165 +7,9 @@
 
 use std::collections::BTreeSet;
 
-use regex::Regex;
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PtxasKernelInfo {
-    pub name: String,
-    pub registers_per_thread: Option<u64>,
-    pub smem_bytes: u64,
-    pub lmem_bytes: u64,
-    pub spill_stores_bytes: u64,
-    pub spill_loads_bytes: u64,
-    pub cmem_bytes: u64,
-    pub has_spills: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PtxasReport {
-    pub kernels: Vec<PtxasKernelInfo>,
-    pub has_spills: bool,
-    pub total_spill_bytes: u64,
-    pub max_registers_per_thread: Option<u64>,
-    pub warnings: Vec<String>,
-}
-
-/// Parses `nvcc --ptxas-options=-v` output into structured per-kernel resource usage.
-pub fn parse_ptxas_output(stderr: &str) -> PtxasReport {
-    let re_compile = Regex::new(r"Compiling entry function '([^']+)'").unwrap();
-    let re_fn_props =
-        Regex::new(r"(?i)Function\s+properties\s+for\s+['`]?([A-Za-z0-9_:$<>]+)['`]?").unwrap();
-    let re_regs = Regex::new(r"\bUsed\s+(\d+)\s+registers\b").unwrap();
-    let re_smem = Regex::new(r"(\d+)\s+bytes\s+smem").unwrap();
-    let re_lmem = Regex::new(r"(\d+)\s+bytes\s+lmem").unwrap();
-    let re_stack_frame = Regex::new(r"(?i)(\d+)\s+bytes?\s+stack\s+frame").unwrap();
-    let re_spill_store = Regex::new(r"(?i)(\d+)\s+bytes?\s+spill\s+stores?").unwrap();
-    let re_spill_load = Regex::new(r"(?i)(\d+)\s+bytes?\s+spill\s+loads?").unwrap();
-    let re_cmem = Regex::new(r"(\d+)\s+bytes\s+cmem\[0\]").unwrap();
-
-    let mut kernels: Vec<PtxasKernelInfo> = Vec::new();
-    let mut current_name: Option<String> = None;
-    let mut pending_stack = 0u64;
-    let mut pending_spill_s = 0u64;
-    let mut pending_spill_l = 0u64;
-
-    for line in stderr.lines() {
-        if let Some(caps) = re_compile.captures(line) {
-            current_name = Some(caps[1].to_string());
-            pending_stack = 0;
-            pending_spill_s = 0;
-            pending_spill_l = 0;
-            continue;
-        }
-        if let Some(caps) = re_fn_props.captures(line) {
-            if current_name.is_none() {
-                current_name = Some(caps[1].to_string());
-            }
-            continue;
-        }
-        if !re_regs.is_match(line) {
-            if let Some(sf) = re_stack_frame
-                .captures(line)
-                .and_then(|c| c[1].parse::<u64>().ok())
-            {
-                pending_stack = pending_stack.max(sf);
-            }
-            if let Some(ss) = re_spill_store
-                .captures(line)
-                .and_then(|c| c[1].parse::<u64>().ok())
-            {
-                pending_spill_s = pending_spill_s.max(ss);
-            }
-            if let Some(sl) = re_spill_load
-                .captures(line)
-                .and_then(|c| c[1].parse::<u64>().ok())
-            {
-                pending_spill_l = pending_spill_l.max(sl);
-            }
-            continue;
-        }
-        let regs = re_regs
-            .captures(line)
-            .and_then(|c| c[1].parse::<u64>().ok());
-        let smem = re_smem
-            .captures(line)
-            .and_then(|c| c[1].parse::<u64>().ok())
-            .unwrap_or(0);
-        let stack = re_stack_frame
-            .captures(line)
-            .and_then(|c| c[1].parse::<u64>().ok())
-            .unwrap_or(0)
-            .max(pending_stack);
-        let lmem = re_lmem
-            .captures(line)
-            .and_then(|c| c[1].parse::<u64>().ok())
-            .unwrap_or(0)
-            .max(stack);
-        let spill_s = re_spill_store
-            .captures(line)
-            .and_then(|c| c[1].parse::<u64>().ok())
-            .unwrap_or(0)
-            .max(pending_spill_s);
-        let spill_l = re_spill_load
-            .captures(line)
-            .and_then(|c| c[1].parse::<u64>().ok())
-            .unwrap_or(0)
-            .max(pending_spill_l);
-        let cmem = re_cmem
-            .captures(line)
-            .and_then(|c| c[1].parse::<u64>().ok())
-            .unwrap_or(0);
-        let has_spills = spill_s > 0 || spill_l > 0 || lmem > 0 || stack > 0;
-        let name = current_name
-            .take()
-            .unwrap_or_else(|| format!("kernel_{}", kernels.len()));
-        pending_stack = 0;
-        pending_spill_s = 0;
-        pending_spill_l = 0;
-        kernels.push(PtxasKernelInfo {
-            name,
-            registers_per_thread: regs,
-            smem_bytes: smem,
-            lmem_bytes: lmem,
-            spill_stores_bytes: spill_s,
-            spill_loads_bytes: spill_l,
-            cmem_bytes: cmem,
-            has_spills,
-        });
-    }
-
-    let mut total_spill_bytes = 0u64;
-    let mut max_regs: Option<u64> = None;
-    let mut warnings = Vec::new();
-    for k in &kernels {
-        total_spill_bytes += k.spill_stores_bytes + k.spill_loads_bytes;
-        if let Some(r) = k.registers_per_thread {
-            max_regs = Some(max_regs.map_or(r, |m| m.max(r)));
-            if r >= 128 {
-                warnings.push(format!(
-                    "kernel '{}' uses {r} registers/thread (>=128 may sharply limit occupancy)",
-                    k.name
-                ));
-            }
-        }
-        if k.has_spills {
-            warnings.push(format!(
-                "kernel '{}' spilled registers (lmem={}B, spill_stores={}B, spill_loads={}B)",
-                k.name, k.lmem_bytes, k.spill_stores_bytes, k.spill_loads_bytes
-            ));
-        }
-    }
-
-    let has_spills = kernels.iter().any(|k| k.has_spills);
-    PtxasReport {
-        kernels,
-        has_spills,
-        total_spill_bytes,
-        max_registers_per_thread: max_regs,
-        warnings,
-    }
-}
+pub use crate::diag_ptxas::{parse_ptxas_output, PtxasKernelInfo, PtxasReport};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SanitizerReport {
@@ -179,11 +23,10 @@ pub struct SanitizerReport {
 /// Fails closed (`passed = false`, category `missing_summary`) when no `ERROR SUMMARY` / `RACECHECK SUMMARY`
 /// line is present so empty or truncated logs cannot silently pass.
 pub fn parse_sanitizer_output(output: &str) -> SanitizerReport {
-    let re_summary = Regex::new(r"(?i)ERROR\s+SUMMARY:\s*(\d+)\s+errors?").unwrap();
-    let re_race_summary = Regex::new(
-        r"(?i)RACECHECK\s+SUMMARY:\s*(\d+)\s+hazards?\s+displayed(?:\s*\((\d+)\s+errors?)?",
-    )
-    .unwrap();
+    let re_summary = static_re!(r"(?i)ERROR\s+SUMMARY:\s*(\d+)\s+errors?");
+    let re_race_summary = static_re!(
+        r"(?i)RACECHECK\s+SUMMARY:\s*(\d+)\s+hazards?\s+displayed(?:\s*\((\d+)\s+errors?)?"
+    );
     let mut summary_count: Option<u64> = None;
     let mut saw_summary = false;
     let mut cats = BTreeSet::new();
@@ -462,52 +305,44 @@ pub fn parse_compiler_diag(stderr: &str, max_errors: usize) -> CompilerDiagRepor
     let ptxas = parse_ptxas_output(stderr);
 
     let re_diag =
-        Regex::new(r"^(?:([^:\s][^:]*):(\d+):(?:(\d+):)?\s*)?(fatal error|error):\s*(.+)$")
-            .unwrap();
+        static_re!(r"^(?:([^:\s][^:]*):(\d+):(?:(\d+):)?\s*)?(fatal error|error):\s*(.+)$");
     let re_fn_props =
-        Regex::new(r"(?i)function\s+properties\s+for\s+['`]?([A-Za-z0-9_:$<>]+)['`]?").unwrap();
+        static_re!(r"(?i)function\s+properties\s+for\s+['`]?([A-Za-z0-9_:$<>]+)['`]?");
     let re_fn_hdr =
-        Regex::new(r"(?:Compiling entry function|kernel|function)\s+['`]?([A-Za-z0-9_:$<>]+)['`]?")
-            .unwrap();
-    let re_ptxas_used = Regex::new(r"\bUsed\s+\d+\s+registers\b").unwrap();
-    let re_used_mt = Regex::new(r"(?i)\bUsed\s+(\d+)\s+MTregisters?\b").unwrap();
-    let re_used_st = Regex::new(r"(?i)\b(\d+)\s+STregisters?\b").unwrap();
+        static_re!(r"(?:Compiling entry function|kernel|function)\s+['`]?([A-Za-z0-9_:$<>]+)['`]?");
+    let re_ptxas_used = static_re!(r"\bUsed\s+\d+\s+registers\b");
+    let re_used_mt = static_re!(r"(?i)\bUsed\s+(\d+)\s+MTregisters?\b");
+    let re_used_st = static_re!(r"(?i)\b(\d+)\s+STregisters?\b");
     let re_vgpr =
-        Regex::new(r"(?i)\b(?:vgpr[s]?|mt(?:reg(?:isters?)?)?|registers?)\s*[:=]?\s*(\d+)\b")
-            .unwrap();
-    let re_mt_short = Regex::new(r"\b(\d+)\s+MT\b").unwrap();
-    let re_sgpr =
-        Regex::new(r"(?i)\b(?:sgpr[s]?|st(?:reg(?:isters?)?)?)\s*[:=]?\s*(\d+)\b").unwrap();
-    let re_st_short = Regex::new(r"\b(\d+)\s+ST\b").unwrap();
-    let re_agpr = Regex::new(r"(?i)\bagpr[s]?\s*[:=]?\s*(\d+)\b").unwrap();
-    let re_lds = Regex::new(
-        r"(?i)\b(?:lds|smem|wsm|bsm|group_segment_fixed_size|shared(?:\s+mem(?:ory)?)?)\s*[:=]?\s*(\d+)\s*(kib|kb|bytes?|b)?\b",
-    )
-    .unwrap();
-    let re_shared_after_num = Regex::new(
-        r"(?i)\b(\d+)\s*(kib|kb|bytes?|b)\s+(?:shared(?:\s+mem(?:ory)?)?|wsm|bsm|smem)\b",
-    )
-    .unwrap();
-    let re_static_max_warps = Regex::new(r"(?i)\bstaticMaxWarps\s*[:=]?\s*(\d+)\b").unwrap();
-    let re_spill_stores = Regex::new(r"(?i)(\d+)\s+bytes?\s+spill\s+stores?").unwrap();
-    let re_spill_loads = Regex::new(r"(?i)(\d+)\s+bytes?\s+spill\s+loads?").unwrap();
-    let re_stack_frame = Regex::new(r"(?i)(\d+)\s+bytes?\s+stack\s+frame").unwrap();
-    let re_scratch = Regex::new(
-        r"(?i)\b(?:scratch|lmem|spill(?:\s+(?:stores?|loads?|bytes?))?)\s*[:=]?\s*(\d+)\b",
-    )
-    .unwrap();
+        static_re!(r"(?i)\b(?:vgpr[s]?|mt(?:reg(?:isters?)?)?|registers?)\s*[:=]?\s*(\d+)\b");
+    let re_mt_short = static_re!(r"\b(\d+)\s+MT\b");
+    let re_sgpr = static_re!(r"(?i)\b(?:sgpr[s]?|st(?:reg(?:isters?)?)?)\s*[:=]?\s*(\d+)\b");
+    let re_st_short = static_re!(r"\b(\d+)\s+ST\b");
+    let re_agpr = static_re!(r"(?i)\bagpr[s]?\s*[:=]?\s*(\d+)\b");
+    let re_lds = static_re!(
+        r"(?i)\b(?:lds|smem|wsm|bsm|group_segment_fixed_size|shared(?:\s+mem(?:ory)?)?)\s*[:=]?\s*(\d+)\s*(kib|kb|bytes?|b)?\b"
+    );
+    let re_shared_after_num = static_re!(
+        r"(?i)\b(\d+)\s*(kib|kb|bytes?|b)\s+(?:shared(?:\s+mem(?:ory)?)?|wsm|bsm|smem)\b"
+    );
+    let re_static_max_warps = static_re!(r"(?i)\bstaticMaxWarps\s*[:=]?\s*(\d+)\b");
+    let re_spill_stores = static_re!(r"(?i)(\d+)\s+bytes?\s+spill\s+stores?");
+    let re_spill_loads = static_re!(r"(?i)(\d+)\s+bytes?\s+spill\s+loads?");
+    let re_stack_frame = static_re!(r"(?i)(\d+)\s+bytes?\s+stack\s+frame");
+    let re_scratch = static_re!(
+        r"(?i)\b(?:scratch|lmem|spill(?:\s+(?:stores?|loads?|bytes?))?)\s*[:=]?\s*(\d+)\b"
+    );
     // ROCm .amdgpu_metadata YAML / llvm-readelf --notes fields.
-    let re_amd_name = Regex::new(r"^\.?name\s*:\s*'?([^'\s]+)'?$").unwrap();
-    let re_amd_vgpr = Regex::new(r"^\.?vgpr_count\s*:\s*(\d+)").unwrap();
-    let re_amd_sgpr = Regex::new(r"^\.?sgpr_count\s*:\s*(\d+)").unwrap();
-    let re_amd_agpr = Regex::new(r"^\.?agpr_count\s*:\s*(\d+)").unwrap();
-    let re_amd_vspill = Regex::new(r"^\.?vgpr_spill_count\s*:\s*(\d+)").unwrap();
-    let re_amd_grp = Regex::new(r"^\.?group_segment_fixed_size\s*:\s*(\d+)").unwrap();
-    let re_amd_priv = Regex::new(r"^\.?private_segment_fixed_size\s*:\s*(\d+)").unwrap();
-    let re_mma_inst = Regex::new(
-        r"(?:__builtin_mxc_mma_[A-Za-z0-9_]*|@llvm\.mxc\.mma[A-Za-z0-9_.]*|\bmma_16x16[A-Za-z0-9_]*|\bv_mfma_[A-Za-z0-9_]*|\bv_wmma_[A-Za-z0-9_]*|\bmma\.sync\b)",
-    )
-    .unwrap();
+    let re_amd_name = static_re!(r"^\.?name\s*:\s*'?([^'\s]+)'?$");
+    let re_amd_vgpr = static_re!(r"^\.?vgpr_count\s*:\s*(\d+)");
+    let re_amd_sgpr = static_re!(r"^\.?sgpr_count\s*:\s*(\d+)");
+    let re_amd_agpr = static_re!(r"^\.?agpr_count\s*:\s*(\d+)");
+    let re_amd_vspill = static_re!(r"^\.?vgpr_spill_count\s*:\s*(\d+)");
+    let re_amd_grp = static_re!(r"^\.?group_segment_fixed_size\s*:\s*(\d+)");
+    let re_amd_priv = static_re!(r"^\.?private_segment_fixed_size\s*:\s*(\d+)");
+    let re_mma_inst = static_re!(
+        r"(?:__builtin_mxc_mma_[A-Za-z0-9_]*|@llvm\.mxc\.mma[A-Za-z0-9_.]*|\bmma_16x16[A-Za-z0-9_]*|\bv_mfma_[A-Za-z0-9_]*|\bv_wmma_[A-Za-z0-9_]*|\bmma\.sync\b)"
+    );
     let mma_hits = re_mma_inst.find_iter(stderr).count() as u64;
     let looks_like_asm_or_ir = stderr.contains(".text")
         || stderr.contains("define ")
@@ -1351,10 +1186,11 @@ fn detect_ir_format(ir_text: &str, hint: Option<&str>) -> String {
         }
     }
     let low = ir_text.to_ascii_lowercase();
-    let re_sass = Regex::new(r"\b(?:FFMA|HMMA|IMAD|LDG\.|LDS\.|STG\.|BAR\.SYNC)\b").unwrap();
-    let re_amd_pure = Regex::new(r"\b(?:v_(?:add|sub|mul|fma|xor|and|or|min|max|mov|lshl|lshr)_|s_(?:add|mul|mov|and|or|endpgm))").unwrap();
-    let re_rvv =
-        Regex::new(r"\b(?:vsetvli|vle\d+\.v|vse\d+\.v|vmin\.vv|vxor\.vv|vns\d+)\b").unwrap();
+    let re_sass = static_re!(r"\b(?:FFMA|HMMA|IMAD|LDG\.|LDS\.|STG\.|BAR\.SYNC)\b");
+    let re_amd_pure = static_re!(
+        r"\b(?:v_(?:add|sub|mul|fma|xor|and|or|min|max|mov|lshl|lshr)_|s_(?:add|mul|mov|and|or|endpgm))"
+    );
+    let re_rvv = static_re!(r"\b(?:vsetvli|vle\d+\.v|vse\d+\.v|vmin\.vv|vxor\.vv|vns\d+)\b");
     if low.contains("__builtin_mxc_")
         || low.contains("mxc_mma")
         || low.contains("arrive_gvmcnt")
@@ -1757,7 +1593,7 @@ fn expand_reg_token(tok: &str, format: &str) -> Vec<String> {
             Vec::new()
         }
         "maca_asm" => {
-            let re_range = Regex::new(r"^(mt|st|[vasr])\[(\d+):(\d+)\]$").unwrap();
+            let re_range = static_re!(r"^(mt|st|[vasr])\[(\d+):(\d+)\]$");
             if let Some(c) = re_range.captures(&low) {
                 let prefix = &c[1];
                 if let (Ok(lo), Ok(hi)) = (c[2].parse::<u32>(), c[3].parse::<u32>()) {
@@ -1780,7 +1616,7 @@ fn expand_reg_token(tok: &str, format: &str) -> Vec<String> {
             Vec::new()
         }
         "amdgcn" => {
-            let re_range = Regex::new(r"^([vas])\[(\d+):(\d+)\]$").unwrap();
+            let re_range = static_re!(r"^([vas])\[(\d+):(\d+)\]$");
             if let Some(c) = re_range.captures(&low) {
                 let prefix = &c[1];
                 if let (Ok(lo), Ok(hi)) = (c[2].parse::<u32>(), c[3].parse::<u32>()) {
@@ -1883,8 +1719,7 @@ fn canonical_assoc_stem(op: &str) -> String {
 
 fn extract_regs_from_segment(seg: &str, format: &str, out: &mut Vec<String>) {
     let re_tok =
-        Regex::new(r"(?:%[a-zA-Z][a-zA-Z0-9_]*|\b(?:mt|st|[vasr])\[\d+:\d+\]|\b[a-zA-Z]+\d+\b)")
-            .unwrap();
+        static_re!(r"(?:%[a-zA-Z][a-zA-Z0-9_]*|\b(?:mt|st|[vasr])\[\d+:\d+\]|\b[a-zA-Z]+\d+\b)");
     for m in re_tok.find_iter(seg) {
         for r in expand_reg_token(m.as_str(), format) {
             if !out.contains(&r) {
@@ -2017,7 +1852,7 @@ fn parse_inst_regs(
     let mut defs = Vec::new();
     let mut data_reads = Vec::new();
     let mut addr_reads = Vec::new();
-    let re_bracket = Regex::new(r"\[[^\]]+\]|\([^)]+\)").unwrap();
+    let re_bracket = static_re!(r"\[[^\]]+\]|\([^)]+\)");
 
     for (i, operand) in ops.iter().enumerate() {
         if i == 0 && has_dst {
@@ -2322,8 +2157,8 @@ fn analyze_ir_flow(ir_text: &str, format: &str, spill_op_count: usize) -> IrFlow
 }
 
 fn normalized_ir_skeleton(ir_text: &str, mask_regs: bool) -> Vec<String> {
-    let re_ws = Regex::new(r"\s+").unwrap();
-    let re_reg_num = Regex::new(r"(%[a-zA-Z]+|\b(?:vns|ur|sr|[vVaAsSrRtTxX]))\d+").unwrap();
+    let re_ws = static_re!(r"\s+");
+    let re_reg_num = static_re!(r"(%[a-zA-Z]+|\b(?:vns|ur|sr|[vVaAsSrRtTxX]))\d+");
     let mut out = Vec::new();
     for raw in ir_text.lines() {
         let Some(clean) = is_ir_code_line(raw) else {
@@ -2582,19 +2417,25 @@ pub fn diff_lowered_ir(
 
 pub fn diagnose_lowered_ir(ir_text: &str, format_hint: Option<&str>) -> IrDiagReport {
     let format = detect_ir_format(ir_text, format_hint);
-    let re_llvm_vec =
-        Regex::new(r"<\s*(\d+)\s*x\s*(float|double|half|bfloat|i8|i16|i32|i64)\s*>").unwrap();
-    let re_ptx_ld = Regex::new(r"\bld\.global(?:\.[a-z0-9]+)*").unwrap();
-    let re_spill_bytes = Regex::new(r"(\d+)\s+bytes?\s+spill\s+(?:stores?|loads?)").unwrap();
-    let re_maca_mt = Regex::new(r"(?i)(?:\bused\s+(\d+)\s+mtregisters?\b|\bmt(?:reg(?:isters?)?)?\s*[:=]\s*(\d+)\b|\b(\d+)\s+mt\b)").unwrap();
-    let re_maca_st = Regex::new(r"(?i)(?:\b(\d+)\s+stregisters?\b|\bst(?:reg(?:isters?)?)?\s*[:=]\s*(\d+)\b|\b(\d+)\s+st\b)").unwrap();
-    let re_maca_wsm = Regex::new(r"(?i)(?:\bwsm\s*[:=]?\s*(\d+)\s*(kib|kb|bytes?|b)?\b|\b(\d+)\s*(kib|kb|bytes?|b)\s+(?:shared(?:\s+mem(?:ory)?)?|wsm|bsm)\b|\bgroup_segment_fixed_size\s*[:=]\s*(\d+)\b)").unwrap();
-    let re_maca_stack = Regex::new(r"(?i)(\d+)\s+bytes?\s+stack\s+frame").unwrap();
-    let re_maca_mma = Regex::new(r"(?:__builtin_mxc_mma_[A-Za-z0-9_]*|@llvm\.mxc\.mma[A-Za-z0-9_.]*|\bmma_16x16[A-Za-z0-9_]*|\bv_mfma_[A-Za-z0-9_]*|\bv_wmma_[A-Za-z0-9_]*|\bmma\.sync\b)").unwrap();
+    let re_llvm_vec = static_re!(r"<\s*(\d+)\s*x\s*(float|double|half|bfloat|i8|i16|i32|i64)\s*>");
+    let re_ptx_ld = static_re!(r"\bld\.global(?:\.[a-z0-9]+)*");
+    let re_spill_bytes = static_re!(r"(\d+)\s+bytes?\s+spill\s+(?:stores?|loads?)");
+    let re_maca_mt = static_re!(
+        r"(?i)(?:\bused\s+(\d+)\s+mtregisters?\b|\bmt(?:reg(?:isters?)?)?\s*[:=]\s*(\d+)\b|\b(\d+)\s+mt\b)"
+    );
+    let re_maca_st = static_re!(
+        r"(?i)(?:\b(\d+)\s+stregisters?\b|\bst(?:reg(?:isters?)?)?\s*[:=]\s*(\d+)\b|\b(\d+)\s+st\b)"
+    );
+    let re_maca_wsm = static_re!(
+        r"(?i)(?:\bwsm\s*[:=]?\s*(\d+)\s*(kib|kb|bytes?|b)?\b|\b(\d+)\s*(kib|kb|bytes?|b)\s+(?:shared(?:\s+mem(?:ory)?)?|wsm|bsm)\b|\bgroup_segment_fixed_size\s*[:=]\s*(\d+)\b)"
+    );
+    let re_maca_stack = static_re!(r"(?i)(\d+)\s+bytes?\s+stack\s+frame");
+    let re_maca_mma = static_re!(
+        r"(?:__builtin_mxc_mma_[A-Za-z0-9_]*|@llvm\.mxc\.mma[A-Za-z0-9_.]*|\bmma_16x16[A-Za-z0-9_]*|\bv_mfma_[A-Za-z0-9_]*|\bv_wmma_[A-Za-z0-9_]*|\bmma\.sync\b)"
+    );
     let re_maca_async_ld =
-        Regex::new(r"(?i)(?:__builtin_mxc_load_global_async(\d*)|\bldg_b(\d+)\b)").unwrap();
-    let re_maca_wait =
-        Regex::new(r"(?i)(?:__builtin_mxc_arrive_gvmcnt|arrive_gvmcnt|wait_gvmcnt)").unwrap();
+        static_re!(r"(?i)(?:__builtin_mxc_load_global_async(\d*)|\bldg_b(\d+)\b)");
+    let re_maca_wait = static_re!(r"(?i)(?:__builtin_mxc_arrive_gvmcnt|arrive_gvmcnt|wait_gvmcnt)");
 
     let mut total_ops = 0usize;
     let mut sync_barrier_count = 0usize;

@@ -205,7 +205,7 @@ func (o *openCampaign) reply(ctx context.Context, s store.Submission) (Submissio
 		if o.DB != nil {
 			allSubs, _ = o.DB.ListSubmissions(ctx, o.ID, "")
 		}
-		out.NextState = o.computeInlineNextState(ctx, s)
+		out.NextState = o.computeInlineNextState(ctx, s, allSubs)
 		out.ParentDelta = parentDelta(s, allSubs)
 		if candIR := findCachedIRForSHA(o.Dir, s.SourceSHA256); candIR != "" {
 			out.IRPath = candIR
@@ -446,134 +446,6 @@ func ClassifySubmissionBottleneck(resultJSON string) (bound string, roofPct floa
 		bound = "LOW_OCCUPANCY_UNDERUTILIZED"
 	}
 	return bound, roofPct, saturated
-}
-
-func (o *openCampaign) computeInlineNextState(ctx context.Context, current store.Submission) *SubmissionNextState {
-	var allSubs []store.Submission
-	if subs, serr := o.DB.ListSubmissions(ctx, o.ID, ""); serr == nil {
-		allSubs = subs
-	}
-	trailingBarren := computeTrailingBarren(allSubs)
-	minPivotTurns := 2
-	if pol := activeHintPolicyForRoot(filepath.Dir(o.Dir)); pol.StagnationPivotTurns > 0 {
-		minPivotTurns = pol.StagnationPivotTurns
-	}
-
-	arch, err := loadLedgerSanitizedArchive(ctx, o)
-	if err != nil || arch == nil {
-		return &SubmissionNextState{
-			ParentID:          "root",
-			ParentPath:        o.baseline,
-			ResidualDiagnosis: buildOnlineResidualDiagnosis(allSubs, false, trailingBarren, minPivotTurns),
-		}
-	}
-	ns := &SubmissionNextState{
-		ParentID:   "root",
-		ParentPath: o.baseline,
-	}
-	ns.DominantBound, ns.PhysicalRooflinePct, ns.SaturatedBuckets = ClassifySubmissionBottleneck(current.ResultJSON)
-	root := arch.byID["root"]
-	best := arch.Best()
-	if best != nil && best.ID != "" && best.ID != "root" {
-		ns.ParentID = best.ID
-		if best.SourcePath != "" {
-			ns.ParentPath = best.SourcePath
-		}
-		ns.BestID = best.ID
-		ns.BestGainPct = round3(best.SpeedupPct)
-	}
-	cases := o.spec.Optimize.Cases
-	if len(cases) > 1 && root != nil && best != nil && best.ID != "root" && len(best.CaseLatenciesUs) > 0 {
-		type cSpd struct {
-			cid int
-			spd float64
-		}
-		var spds []cSpd
-		for _, cid := range cases {
-			bu, cu := root.CaseLatenciesUs[cid], best.CaseLatenciesUs[cid]
-			if bu > 0 && cu > 0 {
-				spds = append(spds, cSpd{cid: cid, spd: bu / cu})
-			}
-		}
-		slices.SortFunc(spds, func(a, b cSpd) int {
-			if a.spd < b.spd {
-				return -1
-			}
-			if a.spd > b.spd {
-				return 1
-			}
-			return a.cid - b.cid
-		})
-		for i := 0; i < min(4, len(spds)); i++ {
-			ns.LaggingCases = append(ns.LaggingCases, spds[i].cid)
-		}
-	}
-
-	// Check complementary per-shape wins and zero-remeasurement ledger synthesis headroom across valid scored nodes.
-	if len(cases) >= 2 && root != nil && best != nil && len(best.CaseLatenciesUs) > 0 {
-		curLats := extractSubmissionCaseLatencies(current.ResultJSON, cases)
-		if current.Purpose == campaign.PurposeScore && len(curLats) == len(cases) &&
-			(resultVerdict(current) == "REGRESSION" || resultVerdict(current) == "REGRESSION_VS_PARENT") &&
-			isCorrectMixedScoreResult(current.ResultJSON, len(cases)) {
-			for _, cid := range cases {
-				bu := best.CaseLatenciesUs[cid]
-				if bu > 0 && curLats[cid] > 0 && curLats[cid] <= bu*0.95 {
-					ns.ComplementaryWinCases = append(ns.ComplementaryWinCases, cid)
-				}
-			}
-		}
-		oracleBest := make(map[int]float64, len(cases))
-		for _, cid := range cases {
-			if u := best.CaseLatenciesUs[cid]; u > 0 {
-				oracleBest[cid] = u
-			}
-		}
-		if subs, serr := o.DB.ListSubmissions(ctx, o.ID, store.SubmissionDone); serr == nil {
-			for _, sub := range subs {
-				if sub.Purpose != campaign.PurposeScore || sub.ZeroGPUT0 {
-					continue
-				}
-				v := resultVerdict(sub)
-				if v != "GAIN" && v != "REGRESSION_VS_PARENT" && !(v == "REGRESSION" && isCorrectMixedScoreResult(sub.ResultJSON, len(cases))) {
-					continue
-				}
-				cl := extractSubmissionCaseLatencies(sub.ResultJSON, cases)
-				if len(cl) != len(cases) {
-					continue
-				}
-				for _, cid := range cases {
-					if u := cl[cid]; u > 0 && (oracleBest[cid] <= 0 || u < oracleBest[cid]) {
-						oracleBest[cid] = u
-					}
-				}
-			}
-		}
-		var champLog, oracleLog float64
-		complete := true
-		for _, cid := range cases {
-			ru := root.CaseLatenciesUs[cid]
-			cu := best.CaseLatenciesUs[cid]
-			ou := oracleBest[cid]
-			if ru <= 0 || cu <= 0 || ou <= 0 {
-				complete = false
-				break
-			}
-			champLog += math.Log(ru / cu)
-			oracleLog += math.Log(ru / ou)
-		}
-		if complete {
-			champGeo := math.Exp(champLog / float64(len(cases)))
-			oracleGeo := math.Exp(oracleLog / float64(len(cases)))
-			if champGeo > 0 && oracleGeo > champGeo*1.005 {
-				ns.SynthesisHeadroomPct = round3(100.0 * (oracleGeo/champGeo - 1.0))
-			}
-		}
-	}
-	ns.ArchivePivot = selectHeterogeneousArchivePivot(arch, cases, trailingBarren, minPivotTurns)
-	ns.ResidualDiagnosis = buildOnlineResidualDiagnosis(allSubs, best != nil && best.ID != "root", trailingBarren, minPivotTurns)
-	ns.HotspotProfile, ns.ProfileTier = o.resolveActiveHotspotProfile(allSubs, current, best)
-
-	return ns
 }
 
 func extractProfileTierBadge(prof string) string {

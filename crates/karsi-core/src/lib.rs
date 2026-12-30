@@ -1,6 +1,10 @@
 //! Deterministic Rust verification, UQ pruning, Variant Zoo oracle, and
 //! mechanical lint core for `kernel-agent-rsi`.
 
+#[macro_use]
+mod re_cache;
+mod diag_ptxas;
+
 pub mod diag;
 pub mod ipc;
 pub mod leak;

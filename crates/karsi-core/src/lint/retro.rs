@@ -1,4 +1,3 @@
-use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -19,10 +18,10 @@ const VALID_EVIDENCE_TIERS: &[&str] = &[
 const VALID_RETRO_LAYERS: &[&str] = &["guard", "lint", "gate", "kb", "prose"];
 
 fn mask_non_assertive_spans(text: &str) -> String {
-    let re_inline_code = Regex::new(r"`[^`\n]*`").unwrap();
-    let re_zh_quote1 = Regex::new(r"“[^”\n]{0,160}”").unwrap();
-    let re_zh_quote2 = Regex::new(r"「[^」\n]{0,160}」").unwrap();
-    let re_en_quote = Regex::new(r#""[^"\n]{0,160}""#).unwrap();
+    let re_inline_code = static_re!(r"`[^`\n]*`");
+    let re_zh_quote1 = static_re!(r"“[^”\n]{0,160}”");
+    let re_zh_quote2 = static_re!(r"「[^」\n]{0,160}」");
+    let re_en_quote = static_re!(r#""[^"\n]{0,160}""#);
 
     let mut out = Vec::new();
     let mut in_fence = false;
@@ -236,9 +235,8 @@ fn lint_retro_json(content: &str, val: &Value) -> LintReport {
 
 fn check_rl07_relative_time(content: &str, diags: &mut Vec<LintDiagnostic>) {
     let masked = mask_non_assertive_spans(content);
-    let re_rel_time =
-        Regex::new(r"(?i)(?:\b(?:today|currently|recently)\b|今天|目前|刚才|最近)").unwrap();
-    let re_recent_exempt = Regex::new(r"(?i)(?:recent\s+\d+|最近\s*\d+|最近邻)").unwrap();
+    let re_rel_time = static_re!(r"(?i)(?:\b(?:today|currently|recently)\b|今天|目前|刚才|最近)");
+    let re_recent_exempt = static_re!(r"(?i)(?:recent\s+\d+|最近\s*\d+|最近邻)");
     for (idx, line) in masked.lines().enumerate() {
         let stripped = re_recent_exempt.replace_all(line, "");
         if re_rel_time.is_match(&stripped) {
@@ -255,7 +253,7 @@ fn check_rl07_relative_time(content: &str, diags: &mut Vec<LintDiagnostic>) {
 
 fn check_rl01_secrets_and_downgrade(content: &str, diags: &mut Vec<LintDiagnostic>) {
     let sec_rules = secret_rules();
-    let re_downgrade = Regex::new(super::SECURITY_DOWNGRADE_PATTERN).unwrap();
+    let re_downgrade = static_re!(super::SECURITY_DOWNGRADE_PATTERN);
     for (idx, line) in content.lines().enumerate() {
         let lineno = idx + 1;
         for (rule_name, re) in sec_rules {
@@ -287,21 +285,18 @@ fn check_rl01_secrets_and_downgrade(content: &str, diags: &mut Vec<LintDiagnosti
 fn check_rl03_anti_optimism(raw_text: &str, is_dev_only: bool, diags: &mut Vec<LintDiagnostic>) {
     let masked = mask_non_assertive_spans(raw_text);
     let raw_lines: Vec<&str> = raw_text.lines().collect();
-    let re_hype = Regex::new(
-        r"(全面双杀|重挫|彻底消除|完全消除|完美适配|无懈可击|一举反超|全部攻克|碾压|秒杀|反超开环)",
-    )
-    .unwrap();
+    let re_hype = static_re!(
+        r"(全面双杀|重挫|彻底消除|完全消除|完美适配|无懈可击|一举反超|全部攻克|碾压|秒杀|反超开环)"
+    );
     let re_premature_venue =
-        Regex::new(r"(NeurIPS|ICML|ICLR)[^\n]{0,30}(就绪|可投|主轴|理论支撑|投稿)").unwrap();
-    let re_premature_neg = Regex::new(r"(不投|尚不足|待.*评估|无法支撑)").unwrap();
-    let re_zero_gap = Regex::new(
-        r"(?i)(?:Replay\s*Gap\s*[=:：≈]\s*\+?0(?:\.0+)?\s*pp|零\s*Replay\s*Gap|\+0\.000\s*pp)",
-    )
-    .unwrap();
-    let re_sim_qual = Regex::new(
-        r"(?i)(?:构造|仿真|合成|理想|自检|近似|按设计|simulation_only|by[- ]construction)",
-    )
-    .unwrap();
+        static_re!(r"(NeurIPS|ICML|ICLR)[^\n]{0,30}(就绪|可投|主轴|理论支撑|投稿)");
+    let re_premature_neg = static_re!(r"(不投|尚不足|待.*评估|无法支撑)");
+    let re_zero_gap = static_re!(
+        r"(?i)(?:Replay\s*Gap\s*[=:：≈]\s*\+?0(?:\.0+)?\s*pp|零\s*Replay\s*Gap|\+0\.000\s*pp)"
+    );
+    let re_sim_qual = static_re!(
+        r"(?i)(?:构造|仿真|合成|理想|自检|近似|按设计|simulation_only|by[- ]construction)"
+    );
 
     for (idx, line) in masked.lines().enumerate() {
         let lineno = idx + 1;
@@ -342,9 +337,9 @@ fn check_rl03_anti_optimism(raw_text: &str, is_dev_only: bool, diags: &mut Vec<L
 }
 
 fn check_rl05_provenance(raw_text: &str, diags: &mut Vec<LintDiagnostic>) {
-    let re_prov = Regex::new(
+    let re_prov = static_re!(
         r"(?:\bsub-[A-Za-z0-9_-]+|\bep-[A-Za-z0-9_-]+|\bf\d{2,}\b|\b[0-9a-f]{7,40}\b|\.(?:db|json|jsonl|py|go|rs)\b)"
-    ).unwrap();
+    );
     if !re_prov.is_match(raw_text) {
         diags.push(LintDiagnostic {
             rule_id: "RL05".into(),
@@ -478,10 +473,9 @@ pub fn lint_retro_artifact(content: &str, _cfg: &RetroLintConfig) -> LintReport 
     check_rl01_secrets_and_downgrade(content, &mut diags);
 
     // RL02: evidence boundary
-    let re_boundary = Regex::new(
-        r"(?i)(?:边界声明|实证边界|证据边界|Evidence\s+Boundary|已验证|离线反事实|\bVerified\b)",
-    )
-    .unwrap();
+    let re_boundary = static_re!(
+        r"(?i)(?:边界声明|实证边界|证据边界|Evidence\s+Boundary|已验证|离线反事实|\bVerified\b)"
+    );
     if !re_boundary.is_match(content) {
         diags.push(LintDiagnostic {
             rule_id: "RL02".into(),
@@ -493,20 +487,18 @@ pub fn lint_retro_artifact(content: &str, _cfg: &RetroLintConfig) -> LintReport 
     }
 
     // RL03: anti-optimism
-    let re_dev_only = Regex::new(
-        r"(?i)(?:只读.*开发|未跑新?真机|纯\s*CPU.*仿真|simulation_only|offline_counterfactual)",
-    )
-    .unwrap();
+    let re_dev_only = static_re!(
+        r"(?i)(?:只读.*开发|未跑新?真机|纯\s*CPU.*仿真|simulation_only|offline_counterfactual)"
+    );
     let is_dev_only = re_dev_only.is_match(content) && !content.contains("真机实证");
     check_rl03_anti_optimism(content, is_dev_only, &mut diags);
 
     // RL04: adverse baseline & cost when claiming speedup/gain percentages
-    let re_claim = Regex::new(r"(?:\b\d+\.\d+x\b|[+-]\d+(?:\.\d+)?%)").unwrap();
-    let re_adverse = Regex::new(
+    let re_claim = static_re!(r"(?:\b\d+\.\d+x\b|[+-]\d+(?:\.\d+)?%)");
+    let re_adverse = static_re!(
         r"(?i)(?:不利|失灵|翻车|负结果|退化|最差|遗憾|误杀|漏杀|Regret|worst|adverse|fallback|NOT_CONFIRMED|baseline|torch\.compile|\bB0\b)"
-    ).unwrap();
-    let re_cost =
-        Regex::new(r"(?i)(?:GPU|墙钟|耗时|延迟|Token|token|\bms\b|\bs\b|\bus\b|秒)").unwrap();
+    );
+    let re_cost = static_re!(r"(?i)(?:GPU|墙钟|耗时|延迟|Token|token|\bms\b|\bs\b|\bus\b|秒)");
     if re_claim.is_match(content) {
         if !re_adverse.is_match(content) {
             diags.push(LintDiagnostic {

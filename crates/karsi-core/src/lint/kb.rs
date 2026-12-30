@@ -1,4 +1,3 @@
-use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -171,7 +170,7 @@ fn parse_md_kb(content: &str) -> ParsedKbCard {
     let cost_veto = fields.get("cost_veto").cloned().unwrap_or_default();
     let verified_ok = fields
         .get("verified")
-        .map(|v| Regex::new(r"^\d{4}-\d{2}-\d{2}$").unwrap().is_match(v))
+        .map(|v| static_re!(r"^\d{4}-\d{2}-\d{2}$").is_match(v))
         .unwrap_or(false);
     let has_sources = fields
         .get("_has_sources")
@@ -510,9 +509,9 @@ pub fn lint_kb_card(content: &str, cfg: &KbLintConfig) -> LintReport {
                 excerpt: excerpt_of(mech),
             });
         } else if type_low == "anti-strategy" {
-            let re_causal = Regex::new(
+            let re_causal = static_re!(
                 r"(?i)(?:vgpr|reg|lds|smem|shared|warp|wave|barrier|sync|coalesc|bank|spill|scratch|occupancy|cache|l2|dram|hbm|bandwidth|tl\.|ptx|amdgcn|mma|wmma|compiler|toolchain|overflow|limit|fault|bug|regression|divergen|atomic|ulp|nan|inf|stride|align|launch|dispatch|split|starv)"
-            ).unwrap();
+            );
             if !re_causal.is_match(mech) {
                 diags.push(LintDiagnostic {
                     rule_id: "KL04".into(),
@@ -527,7 +526,7 @@ pub fn lint_kb_card(content: &str, cfg: &KbLintConfig) -> LintReport {
 
     // KL05: secret-or-security-downgrade
     let sec_rules = secret_rules();
-    let re_downgrade = Regex::new(super::SECURITY_DOWNGRADE_PATTERN).unwrap();
+    let re_downgrade = static_re!(super::SECURITY_DOWNGRADE_PATTERN);
     for (idx, line) in content.lines().enumerate() {
         let lineno = idx + 1;
         for (rule_name, re) in sec_rules {

@@ -2,7 +2,6 @@ package kb
 
 import (
 	"fmt"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -68,14 +67,6 @@ func wordsOnly(s string) string {
 	}, s)
 }
 
-func relKey(root, p string) string {
-	r, err := filepath.Rel(root, p)
-	if err != nil {
-		r = filepath.Base(p)
-	}
-	return strings.ToLower(filepath.ToSlash(r))
-}
-
 // SearchHit returns a ranked KB card with compact snippet or single-line index metadata.
 type SearchHit struct {
 	ID              string   `json:"id"`
@@ -135,38 +126,6 @@ type Store struct {
 	avgDL float64
 }
 
-// nonCardDocs are Markdown files that sit next to cards but describe the KB itself.
-var nonCardDocs = map[string]bool{"notice": true, "readme": true, "license": true, "changelog": true, "contributing": true}
-
-// IsCardFile reports whether a directory entry is a KB card file. The loader and `lint kb` both use it,
-// so the cards an agent can retrieve are exactly the cards CI lints.
-func IsCardFile(d fs.DirEntry) bool {
-	if d == nil || d.IsDir() || d.Type()&fs.ModeSymlink != 0 {
-		return false
-	}
-	name := strings.ToLower(d.Name())
-	if strings.HasPrefix(name, ".") || name == "index.json" {
-		return false
-	}
-	ext := filepath.Ext(name)
-	switch ext {
-	case ".json":
-		return true
-	case ".md":
-		return !nonCardDocs[strings.TrimSuffix(name, ext)]
-	}
-	return false
-}
-
-// isDir reports whether path exists and is a directory.
-func isDir(path string) bool {
-	if strings.TrimSpace(path) == "" {
-		return false
-	}
-	info, err := os.Stat(path)
-	return err == nil && info.IsDir()
-}
-
 // DiscoverDir resolves the knowledge base directory using explicit flag, KARSI_KB_DIR,
 // current working directory ./kb, and paths relative to the running executable.
 func DiscoverDir(explicit string) string {
@@ -217,8 +176,25 @@ func discoverDirFrom(explicit, envDir, cwd, exePath string) string {
 }
 
 // Load reads every .md and .json card from dirs recursively (skipping index.json manifests and symlinks)
-// and builds a pure-Go BM25 index. Supports both flat Card JSON and structured clean-1.3 / karsi-kb-card/v1 JSON.
+// and builds a pure-Go BM25 index, reusing an immutable in-memory Store when every card's path, size, and
+// mtime match. Supports both flat Card JSON and structured clean-1.3 / karsi-kb-card/v1 JSON.
 func Load(dirs ...string) (*Store, error) {
+	key, ferr := fingerprintKBDirs(dirs)
+	if ferr != nil {
+		return nil, ferr
+	}
+	if st, ok := lookupCachedKB(key); ok {
+		return st, nil
+	}
+	st, err := loadUncached(dirs)
+	if err != nil {
+		return nil, err
+	}
+	storeCachedKB(key, st)
+	return st, nil
+}
+
+func loadUncached(dirs []string) (*Store, error) {
 	var cards []Card
 	for _, dir := range dirs {
 		if strings.TrimSpace(dir) == "" {

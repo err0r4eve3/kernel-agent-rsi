@@ -2869,6 +2869,7 @@ fn check_cpp_shared_single_stride_and_unguarded_tid(
     let re_stride_param = static_re!(
         r"\b(?:int|int32_t|uint32_t|unsigned|int64_t|size_t|ptrdiff_t|index_t)\s+([A-Za-z_][A-Za-z0-9_]*stride[A-Za-z0-9_]*)\b"
     );
+    let re_strided = static_re!(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\[[^\]]*\bstride\b");
 
     let mut i = 0usize;
     while i < code_lines.len() {
@@ -2925,18 +2926,14 @@ fn check_cpp_shared_single_stride_and_unguarded_tid(
         // 1) Cross-buffer single-stride aliasing: >=2 distinct pointer params exist, only 1 `stride` param exists,
         //    and at least one pointer indexes `[... * stride]` while another pointer lacks its own stride parameter.
         if ptr_names.len() >= 2 && stride_names.len() == 1 && stride_names[0] == "stride" {
-            let mut strided_ptrs = 0usize;
-            let mut used_ptrs = 0usize;
-            for p in &ptr_names {
-                if body_joined.contains(p.as_str()) {
-                    used_ptrs += 1;
-                }
-                let pat = format!(r"\b{}\s*\[[^\]]*\bstride\b", regex::escape(p));
-                if Regex::new(&pat).is_ok_and(|re| re.is_match(&body_joined)) {
-                    strided_ptrs += 1;
-                }
-            }
-            if strided_ptrs >= 1 && used_ptrs >= 2 {
+            let used_ptrs = ptr_names
+                .iter()
+                .filter(|p| body_joined.contains(p.as_str()))
+                .count();
+            let has_strided = re_strided
+                .captures_iter(&body_joined)
+                .any(|c| ptr_names.iter().any(|p| p == &c[1]));
+            if has_strided && used_ptrs >= 2 {
                 let orig = raw_lines
                     .get(hdr_ln.saturating_sub(1))
                     .copied()

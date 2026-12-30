@@ -344,12 +344,11 @@ pub(super) fn compute_kp21_error_lines(
         }
     }
 
-    let re_ident = Regex::new(r"\b([A-Za-z_][A-Za-z0-9_]*)\b").unwrap();
-    let re_self_attr = Regex::new(r"\bself\.([A-Za-z_][A-Za-z0-9_]*)\b").unwrap();
-    let re_call = Regex::new(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\(").unwrap();
-    let re_out_kw = Regex::new(r"\bout\s*=\s*([A-Za-z_][A-Za-z0-9_]*)\b").unwrap();
-    let re_copy_inplace =
-        Regex::new(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\.copy_\s*\((.*)\)\s*$").unwrap();
+    let re_ident = static_re!(r"\b([A-Za-z_][A-Za-z0-9_]*)\b");
+    let re_self_attr = static_re!(r"\bself\.([A-Za-z_][A-Za-z0-9_]*)\b");
+    let re_call = static_re!(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\(");
+    let re_out_kw = static_re!(r"\bout\s*=\s*([A-Za-z_][A-Za-z0-9_]*)\b");
+    let re_copy_inplace = static_re!(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\.copy_\s*\((.*)\)\s*$");
 
     let is_jit_launch = |stmt: &str| -> bool {
         for jn in &jit_names {

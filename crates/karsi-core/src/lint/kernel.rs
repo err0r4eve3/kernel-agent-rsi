@@ -2471,82 +2471,72 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
     // KP28: SM90/SM100 async primitive sync hazards (TensorLean FA4 / DeepGEMM / TileLang classes).
     // Note: PTX instructions often appear inside inline asm string literals, so strip only comments
     // (/* ... */ block comments, // and # line comments, preserving string contents and line numbers).
-    let kp28_source = if is_cuda_cpp {
-        let mut out = String::with_capacity(source.len());
-        let bytes = source.as_bytes();
-        let mut bi = 0usize;
-        let mut in_block_comment = false;
-        let mut in_str = false;
-        let mut escape = false;
-        while bi < bytes.len() {
-            let b = bytes[bi];
-            if in_block_comment {
-                if b == b'*' && bi + 1 < bytes.len() && bytes[bi + 1] == b'/' {
+    if ["tcgen05", "mbarrier", ".bulk", "cluster"]
+        .iter()
+        .any(|k| source.contains(k))
+    {
+        let kp28_source = if is_cuda_cpp {
+            let mut out = String::with_capacity(source.len());
+            let bytes = source.as_bytes();
+            let mut bi = 0usize;
+            let mut in_block_comment = false;
+            let mut in_str = false;
+            let mut escape = false;
+            while bi < bytes.len() {
+                let b = bytes[bi];
+                if in_block_comment {
+                    if b == b'*' && bi + 1 < bytes.len() && bytes[bi + 1] == b'/' {
+                        out.push(' ');
+                        out.push(' ');
+                        bi += 2;
+                        in_block_comment = false;
+                    } else if b == b'\n' {
+                        out.push('\n');
+                        bi += 1;
+                    } else {
+                        out.push(' ');
+                        bi += 1;
+                    }
+                } else if in_str {
+                    out.push(b as char);
+                    if escape {
+                        escape = false;
+                    } else if b == b'\\' {
+                        escape = true;
+                    } else if b == b'"' {
+                        in_str = false;
+                    }
+                    bi += 1;
+                } else if b == b'/' && bi + 1 < bytes.len() && bytes[bi + 1] == b'*' {
                     out.push(' ');
                     out.push(' ');
                     bi += 2;
-                    in_block_comment = false;
-                } else if b == b'\n' {
-                    out.push('\n');
+                    in_block_comment = true;
+                } else if b == b'"' {
+                    in_str = true;
+                    out.push('"');
                     bi += 1;
                 } else {
-                    out.push(' ');
+                    out.push(b as char);
                     bi += 1;
                 }
-            } else if in_str {
-                out.push(b as char);
-                if escape {
-                    escape = false;
-                } else if b == b'\\' {
-                    escape = true;
-                } else if b == b'"' {
-                    in_str = false;
-                }
-                bi += 1;
-            } else if b == b'/' && bi + 1 < bytes.len() && bytes[bi + 1] == b'*' {
-                out.push(' ');
-                out.push(' ');
-                bi += 2;
-                in_block_comment = true;
-            } else if b == b'"' {
-                in_str = true;
-                out.push('"');
-                bi += 1;
-            } else {
-                out.push(b as char);
-                bi += 1;
             }
-        }
-        out
-    } else {
-        source.to_string()
-    };
-    let kp28_lines: Vec<(usize, String)> = kp28_source
-        .lines()
-        .enumerate()
-        .map(|(idx, line)| {
-            let trimmed = if is_cuda_cpp {
-                line.split("//").next().unwrap_or(line)
-            } else {
-                line.split('#').next().unwrap_or(line)
-            };
-            (idx + 1, trimmed.to_string())
-        })
-        .collect();
-    let kp28_full = kp28_lines
-        .iter()
-        .map(|(_, s)| s.as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
-    if is_cuda_cpp
-        || is_tilelang
-        || kp28_full.contains("tcgen05")
-        || kp28_full.contains("mbarrier")
-        || kp28_full.contains("st.bulk")
-        || kp28_full.contains("cp.async.bulk")
-        || kp28_full.contains("shared::cluster")
-        || kp28_full.contains("barrier.cluster")
-    {
+            out
+        } else {
+            source.to_string()
+        };
+        let kp28_lines: Vec<(usize, String)> = kp28_source
+            .lines()
+            .enumerate()
+            .map(|(idx, line)| {
+                let trimmed = if is_cuda_cpp {
+                    line.split("//").next().unwrap_or(line)
+                } else {
+                    line.split('#').next().unwrap_or(line)
+                };
+                (idx + 1, trimmed.to_string())
+            })
+            .collect();
         let re_tcgen05_op = static_re!(
             r"\btcgen05(?:[._](?:mma|ld|st|cp|alloc|dealloc)|_(?:mma|ld|st|cp|alloc|dealloc)[A-Za-z0-9_]*)\b"
         );

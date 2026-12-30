@@ -1,7 +1,6 @@
 use super::{
     build_report, excerpt_of, secret_rules, LintDiagnostic, LintReport, Severity, LEDGER_COLUMNS,
 };
-use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -181,7 +180,7 @@ pub fn lint_memory_note(content: &str, cfg: &MemoryLintConfig) -> LintReport {
         {
             let existing: BTreeSet<&str> =
                 cfg.existing_note_files.iter().map(String::as_str).collect();
-            let re_link = Regex::new(r"\[[^\]]+\]\(([^)#]+\.md)\)").unwrap();
+            let re_link = static_re!(r"\[[^\]]+\]\(([^)#]+\.md)\)");
             for (idx, line) in content.lines().enumerate() {
                 for caps in re_link.captures_iter(line) {
                     let target = caps[1].trim().trim_start_matches("./");
@@ -232,7 +231,7 @@ pub fn lint_memory_note(content: &str, cfg: &MemoryLintConfig) -> LintReport {
         let verified_ok = fm
             .fields
             .get("verified")
-            .map(|v| Regex::new(r"^\d{4}-\d{2}-\d{2}$").unwrap().is_match(v))
+            .map(|v| static_re!(r"^\d{4}-\d{2}-\d{2}$").is_match(v))
             .unwrap_or(false);
         if !verified_ok {
             diags.push(LintDiagnostic {
@@ -267,18 +266,14 @@ pub fn lint_memory_note(content: &str, cfg: &MemoryLintConfig) -> LintReport {
         }
     }
 
-    let re_downgrade = Regex::new(super::SECURITY_DOWNGRADE_PATTERN).unwrap();
-    let re_url = Regex::new(r"https?://[^\s)\]>]+").unwrap();
-    let re_fetch_ctx =
-        Regex::new(r"(?i)(?:curl|wget|fetch|pull|login|re-?login|拉取|下载|登录)").unwrap();
-    let re_remote_exec =
-        Regex::new(r"(?i)(?:curl|wget)[^|\n]+\|\s*(?:sh|bash|zsh|python3?)").unwrap();
-    let re_rel_time =
-        Regex::new(r"(?i)(?:\b(?:today|currently|recently)\b|今天|目前|刚才|最近)").unwrap();
-    let re_recent_n = Regex::new(r"(?i)(?:recent\s+\d+|最近\s*\d+)").unwrap();
-    let re_quoted = Regex::new(r#""[^"]*"|'[^']*'|“[^”]*”"#).unwrap();
-    let re_volatile =
-        Regex::new(r"(?i)(?:\bremaining\s+\d+\b|\bcountdown\b|还剩\s*\d+|倒计时)").unwrap();
+    let re_downgrade = static_re!(super::SECURITY_DOWNGRADE_PATTERN);
+    let re_url = static_re!(r"https?://[^\s)\]>]+");
+    let re_fetch_ctx = static_re!(r"(?i)(?:curl|wget|fetch|pull|login|re-?login|拉取|下载|登录)");
+    let re_remote_exec = static_re!(r"(?i)(?:curl|wget)[^|\n]+\|\s*(?:sh|bash|zsh|python3?)");
+    let re_rel_time = static_re!(r"(?i)(?:\b(?:today|currently|recently)\b|今天|目前|刚才|最近)");
+    let re_recent_n = static_re!(r"(?i)(?:recent\s+\d+|最近\s*\d+)");
+    let re_quoted = static_re!(r#""[^"]*"|'[^']*'|“[^”]*”"#);
+    let re_volatile = static_re!(r"(?i)(?:\bremaining\s+\d+\b|\bcountdown\b|还剩\s*\d+|倒计时)");
     let sec_rules = secret_rules();
 
     for (idx, line) in content.lines().enumerate() {

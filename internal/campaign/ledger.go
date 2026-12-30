@@ -556,12 +556,26 @@ func (l *Ledger) isSettling(id string) bool {
 	return true
 }
 
+// A wait reads the submission often, which costs one indexed query. It pumps rarely while the submission runs:
+// a pump takes two locks and starts a ps, on the machine that is taking the measurement.
+const (
+	waitPollMin     = 5 * time.Millisecond
+	waitPollMax     = 50 * time.Millisecond
+	waitPumpRunning = 500 * time.Millisecond
+)
+
 // Wait returns the submission once it is terminal (and its post-acceptance hooks settled) or wait has passed.
 func (l *Ledger) Wait(ctx context.Context, id string, wait time.Duration) (store.Submission, error) {
-	deadline := time.Now().Add(wait)
+	began := time.Now()
+	deadline := began.Add(wait)
+	var pumped time.Time
+	pumpEvery := time.Duration(0)
 	for {
-		if err := l.Pump(ctx); err != nil {
-			return store.Submission{}, err
+		if time.Since(pumped) >= pumpEvery {
+			if err := l.Pump(ctx); err != nil {
+				return store.Submission{}, err
+			}
+			pumped = time.Now()
 		}
 		s, err := l.DB.GetSubmission(ctx, id)
 		if err != nil {
@@ -573,10 +587,16 @@ func (l *Ledger) Wait(ctx context.Context, id string, wait time.Duration) (store
 		if (s.Terminal() && !l.isSettling(id)) || !time.Now().Before(deadline) {
 			return s, nil
 		}
+		pumpEvery = waitPollMax // a queued submission may need a worker
+		if s.State == store.SubmissionRunning {
+			pumpEvery = waitPumpRunning
+		}
+		// A long evaluation does not need a fast answer: the pause grows to 1/50 of the time waited.
+		pause := min(max(waitPollMin, time.Since(began)/50), waitPollMax, time.Until(deadline))
 		select {
 		case <-ctx.Done():
 			return s, ctx.Err()
-		case <-time.After(min(50*time.Millisecond, time.Until(deadline))):
+		case <-time.After(pause):
 		}
 	}
 }

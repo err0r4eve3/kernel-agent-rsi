@@ -62,7 +62,7 @@ func memoryToolDefs() []map[string]any {
 	return []map[string]any{
 		{
 			"name":        "recall",
-			"description": "Search L1 notes and L2 episodes with arch/same-task/ratchet isolation, or read one item by id with line_offset/max_lines.",
+			"description": "Search L1 notes and L2 episodes with arch/same-task/ratchet isolation, or read one item by id with line_offset/max_lines. A memory was true on its as_of date: check it against the current source before you rely on it. Cite the ref of an item that you apply in evidence_refs.",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{

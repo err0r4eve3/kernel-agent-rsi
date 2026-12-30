@@ -70,10 +70,6 @@ func TestSettleLockedUpdatesMemoryUsageAndRatchet(t *testing.T) {
 		Ledger: &campaign.Ledger{DB: db, ID: "c-attr", Dir: campDir},
 		spec:   CampaignSpec{Optimize: OptimizeConfig{MemoryRoot: memDir}},
 	}
-	st := &sessionAttributionState{
-		CreditedSHAs:       map[string]bool{},
-		QuickTentativeRefs: map[string][]string{},
-	}
 
 	// Settle a GAIN submission citing note:attr-note and ep:ep-attr.
 	sub1 := store.Submission{
@@ -90,7 +86,7 @@ func TestSettleLockedUpdatesMemoryUsageAndRatchet(t *testing.T) {
 	if _, _, err := db.ReserveSubmission(ctx, sub1); err != nil {
 		t.Fatal(err)
 	}
-	svc.settleLocked(ctx, o, sub1, st, "GAIN", "T2")
+	svc.settleSubmissionAttribution(ctx, o, sub1)
 
 	// Settle a harmful COMPILE_ERROR submission citing note:attr-note.
 	sub2 := store.Submission{
@@ -107,7 +103,7 @@ func TestSettleLockedUpdatesMemoryUsageAndRatchet(t *testing.T) {
 	if _, _, err := db.ReserveSubmission(ctx, sub2); err != nil {
 		t.Fatal(err)
 	}
-	svc.settleLocked(ctx, o, sub2, st, "COMPILE_ERROR", "compile")
+	svc.settleSubmissionAttribution(ctx, o, sub2)
 
 	ms2, err := memory.Open(memDir, vc)
 	if err != nil {
@@ -148,7 +144,7 @@ func TestSettleLockedUpdatesMemoryUsageAndRatchet(t *testing.T) {
 		if _, _, err := db.ReserveSubmission(ctx, sf); err != nil {
 			t.Fatal(err)
 		}
-		svc.settleLocked(ctx, o, sf, st, "COMPILE_ERROR", "compile")
+		svc.settleSubmissionAttribution(ctx, o, sf)
 	}
 	evicted, _ := kb.LoadRatchetFilter(store.RSIDir(root))
 	if !evicted["note:attr-note"] {
@@ -165,7 +161,7 @@ func TestSettleLockedUpdatesMemoryUsageAndRatchet(t *testing.T) {
 	}
 	for _, h := range afterHits {
 		if h.ID == "attr-note.md" {
-			t.Fatalf("evicted note:attr-note still returned after real settleLocked eviction: %+v", afterHits)
+			t.Fatalf("evicted note:attr-note still returned after real eviction: %+v", afterHits)
 		}
 	}
 }

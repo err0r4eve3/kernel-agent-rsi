@@ -85,6 +85,13 @@
       "one_offs": [
         "1"
       ]
+    },
+    {
+      "id": "2026-12-30-attribution-review",
+      "date": "2026-12-30",
+      "commit": "cbcb646",
+      "findings": 4,
+      "complete": true
     }
   ],
   "classes": [
@@ -186,6 +193,13 @@
           "finding": "5",
           "what": "the failure of the exit command was only in the printed report, so a later finish reported success",
           "missed_by": "the end-to-end test broke the archive and the exit command together",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-30-attribution-review",
+          "finding": "4",
+          "what": "a corrupt usage_stats.json was read as empty, and the next write replaced every count without a trace",
+          "missed_by": "the error was handled by returning an empty map, which the scan reads as handled",
           "status": "fixed"
         }
       ]
@@ -549,6 +563,50 @@
           "finding": "11",
           "what": "the close looked for escaped bad kernels by the verdict FAIL_CHECK, but a score writes INCORRECT, so the contract never learned from them",
           "missed_by": "the test of this step used hand-written results",
+          "status": "fixed"
+        }
+      ]
+    },
+    {
+      "id": "interrupted-write",
+      "property": "A change that spans several stores is complete or resumable after a stop at any point, and resuming it applies each part once.",
+      "layer": "property-test",
+      "since": "2026-12-30",
+      "enforcers": [
+        "internal/search/attribution_settlement_test.go#TestInterruptedSettlementIsDeliveredOnce"
+      ],
+      "occurrences": [
+        {
+          "review": "2026-12-30-attribution-review",
+          "finding": "2",
+          "what": "a submission was marked as settled before its playbook, usage and ratchet counts were written, so a stop in between lost them",
+          "missed_by": "the tests settle twice in one process and never stop in between",
+          "status": "fixed"
+        }
+      ]
+    },
+    {
+      "id": "exposure-as-use",
+      "property": "Experience is scored only when the agent adopted it. What was only shown stays in the audit trail.",
+      "layer": "property-test",
+      "since": "2026-12-30",
+      "enforcers": [
+        "internal/search/attribution_settlement_test.go#TestOnlyAdoptedMemoryIsScored",
+        "internal/search/attribution_settlement_test.go#TestSearchHitsDoNotPushOutAnOpenedNote"
+      ],
+      "occurrences": [
+        {
+          "review": "2026-12-30-attribution-review",
+          "finding": "1",
+          "what": "every recall and kb_search hit, and every Micro-KB hint, was scored with the next submission",
+          "missed_by": "the tests expected a search hit to be recorded like a read",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-30-attribution-review",
+          "finding": "3",
+          "what": "search hits filled the 16 pending references and pushed out the notes that the agent opened",
+          "missed_by": "no test records more than 16 references",
           "status": "fixed"
         }
       ]

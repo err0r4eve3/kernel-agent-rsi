@@ -156,14 +156,14 @@ func TestASubmissionScoresAPairOnce(t *testing.T) {
 		return n
 	}
 	for range 3 {
-		if err := db.SettlePairRetrieval(ctx, "s1", id, false, false); err != nil {
+		if _, err := db.SettleAttribution(ctx, AttributionSettlement{SubmissionID: "s1", PairIDs: []int64{id}}); err != nil {
 			t.Fatal(err)
 		}
 	}
 	if n := fails(); n != 1 {
 		t.Errorf("one submission counted %d failures", n)
 	}
-	if err := db.SettlePairRetrieval(ctx, "s2", id, false, false); err != nil || fails() != 2 {
+	if _, err := db.SettleAttribution(ctx, AttributionSettlement{SubmissionID: "s2", PairIDs: []int64{id}}); err != nil || fails() != 2 {
 		t.Errorf("another submission must count: %d err=%v", fails(), err)
 	}
 }

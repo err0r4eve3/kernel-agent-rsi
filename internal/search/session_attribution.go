@@ -38,6 +38,8 @@ type sessionAttributionState struct {
 	BestGainPct        float64             `json:"best_gain_pct,omitempty"`
 	HasBestGain        bool                `json:"has_best_gain,omitempty"`
 	QuickTentativeRefs map[string][]string `json:"quick_tentative_refs,omitempty"`
+	// AppliedDeliveries names the pending settlements that this state already includes.
+	AppliedDeliveries map[string]bool `json:"applied_deliveries,omitempty"`
 }
 
 func (st *sessionAttributionState) worker(id string) *workerAttribution {
@@ -151,11 +153,18 @@ func addPendingSessionRefs(ctx context.Context, campaignDir, worker string, refs
 				w.ReadKBCards[id] = true
 			}
 		}
-		w.PendingRefs = appendRefs(w.PendingRefs, refs...)
-		if n := len(w.PendingRefs); n > maxPendingRefs {
-			w.PendingRefs = w.PendingRefs[n-maxPendingRefs:]
-		}
+		w.PendingRefs = trimPendingRefs(appendRefs(w.PendingRefs, refs...))
 	})
+}
+
+// trimPendingRefs keeps the newest references. One that can score outlives the ones that are only an audit trail,
+// so a few searches do not push out the note that the agent opened.
+func trimPendingRefs(refs []string) []string {
+	for len(refs) > maxPendingRefs {
+		i := slices.IndexFunc(refs, func(r string) bool { return len(adoptedRefs(nil, []string{r})) == 0 })
+		refs = slices.Delete(refs, max(i, 0), max(i, 0)+1)
+	}
+	return refs
 }
 
 // contextRefsForSubmission returns the cited refs plus everything this worker read since its last settled
@@ -181,6 +190,19 @@ func clearPendingSessionRefs(ctx context.Context, campaignDir, worker string) er
 // recordSessionRefs notes what this agent has read. A failure costs the credit of these refs, not the call.
 func (s *CampaignService) recordSessionRefs(ctx context.Context, campaignDir string, refs ...string) {
 	if err := addPendingSessionRefs(ctx, campaignDir, s.WorkerID, refs...); err != nil {
+		fmt.Fprintf(os.Stderr, "campaign %s: context refs were not kept: %v\n", filepath.Base(campaignDir), err)
+	}
+}
+
+// recordShownCard notes a card whose text a hint already shows. The agent does not need the hint again, but only
+// opening or citing the card makes it an adopted one.
+func (s *CampaignService) recordShownCard(ctx context.Context, campaignDir, cardID string) {
+	err := updateSessionAttribution(ctx, campaignDir, func(st *sessionAttributionState) {
+		w := st.worker(s.WorkerID)
+		w.ReadKBCards[cardID] = true
+		w.PendingRefs = trimPendingRefs(appendRefs(w.PendingRefs, "kb"+hitSuffix+cardID))
+	})
+	if err != nil {
 		fmt.Fprintf(os.Stderr, "campaign %s: context refs were not kept: %v\n", filepath.Base(campaignDir), err)
 	}
 }

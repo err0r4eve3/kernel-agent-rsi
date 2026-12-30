@@ -20,7 +20,10 @@ type RatchetItem struct {
 	Passes      int    `json:"passes"`
 	LastUpdated string `json:"last_updated,omitempty"`
 	EvictReason string `json:"evict_reason,omitempty"` // set by RatchetEvict on evicted items
-	fresh       bool   // written or changed by the gated run
+	// Deliveries names the outcomes that are already counted, and EvictedBy the one that caused the eviction.
+	Deliveries []string `json:"deliveries,omitempty"`
+	EvictedBy  string   `json:"evicted_by,omitempty"`
+	fresh      bool     // written or changed by the gated run
 }
 
 // EmpiricalContribution returns \hat{c}(s) = 2*\hat{p}(s) - 1 in [-1, 1], or 0 when untested.

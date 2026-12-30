@@ -103,6 +103,7 @@ type SourceExcerpt struct {
 type RecallHit struct {
 	Layer          string          `json:"layer"` // note | episode
 	ID             string          `json:"id"`
+	Ref            string          `json:"ref,omitempty"` // what a submission cites in evidence_refs
 	Title          string          `json:"title"`
 	Score          float64         `json:"score"`
 	Snippet        string          `json:"snippet"`

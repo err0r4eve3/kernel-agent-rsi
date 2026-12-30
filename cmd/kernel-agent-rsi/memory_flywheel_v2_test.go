@@ -112,6 +112,13 @@ func TestMemoryFlywheelArchHoldoutAndCitationRatchet(t *testing.T) {
 	if !strings.Contains(searchRes, "sm89-good.md") || strings.Contains(searchRes, "gfx-other") || strings.Contains(searchRes, "sm89-same") {
 		t.Fatalf("MCP recall isolation failed: %s", searchRes)
 	}
+	if !strings.Contains(searchRes, `"ref":"note:sm89-good"`) {
+		t.Fatalf("a search hit must carry the reference to cite: %s", searchRes)
+	}
+	refsPath := filepath.Join(f.root, "c1", "active_context_refs.json")
+	if raw, err := os.ReadFile(refsPath); err != nil || !strings.Contains(string(raw), `"note_hit:sm89-good"`) || strings.Contains(string(raw), `"note:sm89-good"`) {
+		t.Fatalf("a search must record a hit and no read: %s err=%v", raw, err)
+	}
 	readRes := callText(t, srv, "recall", map[string]any{"id": "sm89-good.md", "line_offset": 1, "max_lines": 4})
 	if !strings.Contains(searchRes, `"as_of":"2026-12-29"`) || !strings.Contains(readRes, `"as_of":"2026-12-29"`) {
 		t.Fatalf("MCP recall lacks the evidence date: %s\n%s", searchRes, readRes)
@@ -126,11 +133,11 @@ func TestMemoryFlywheelArchHoldoutAndCitationRatchet(t *testing.T) {
 		t.Fatalf("expected MCP recall(id=sm89-same.md) blocked by holdout, got: %s", blocked)
 	}
 
-	refsRaw, err := os.ReadFile(filepath.Join(f.root, "c1", "active_context_refs.json"))
+	refsRaw, err := os.ReadFile(refsPath)
 	if err != nil {
 		t.Fatalf("expected active_context_refs.json: %v", err)
 	}
-	if !strings.Contains(string(refsRaw), "note_idx:sm89-good") || !strings.Contains(string(refsRaw), "note:sm89-good") {
+	if !strings.Contains(string(refsRaw), "note_idx:sm89-good") || !strings.Contains(string(refsRaw), `"note:sm89-good"`) {
 		t.Fatalf("expected note_idx and note refs in active_context_refs.json, got: %s", refsRaw)
 	}
 

@@ -279,45 +279,6 @@ func (d *DB) ListSealedManifests(ctx context.Context, campaignID string) ([]Seal
 	return out, rows.Err()
 }
 
-// MarkSubmissionAttributionSettled idempotently stamps settled_attribution_at on a submission,
-// returning true only on the first transition from unsettled (”) to settled.
-func (d *DB) MarkSubmissionAttributionSettled(ctx context.Context, submissionID string, injectedRefs []string) (bool, error) {
-	if d == nil || d.sql == nil || strings.TrimSpace(submissionID) == "" {
-		return false, nil
-	}
-	ts := nowUTC()
-	injJSON := "[]"
-	if len(injectedRefs) > 0 {
-		var sb strings.Builder
-		sb.WriteByte('[')
-		for i, r := range injectedRefs {
-			if i > 0 {
-				sb.WriteByte(',')
-			}
-			sb.WriteString(fmt.Sprintf("%q", r))
-		}
-		sb.WriteByte(']')
-		injJSON = sb.String()
-	}
-	changed := false
-	err := d.WithTx(ctx, func(conn *sql.Conn) error {
-		res, err := conn.ExecContext(ctx, `
-			UPDATE campaign_submissions
-			SET settled_attribution_at = ?,
-			    injected_context_json = CASE WHEN injected_context_json = '[]' OR injected_context_json = '' THEN ? ELSE injected_context_json END
-			WHERE id = ? AND settled_attribution_at = ''`,
-			ts, injJSON, submissionID,
-		)
-		if err != nil {
-			return err
-		}
-		n, err := res.RowsAffected()
-		changed = n == 1
-		return err
-	})
-	return changed, err
-}
-
 // SetSubmissionPrunedSource records the SHA-256 of a confirm-pruned candidate source variant.
 func (d *DB) SetSubmissionPrunedSource(ctx context.Context, submissionID, prunedSHA string) error {
 	if d == nil || d.sql == nil || strings.TrimSpace(submissionID) == "" || strings.TrimSpace(prunedSHA) == "" {

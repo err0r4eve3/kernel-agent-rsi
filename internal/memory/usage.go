@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -21,6 +23,8 @@ type UsageStat struct {
 	HelpfulCount  int    `json:"helpful_count"`
 	HarmfulCount  int    `json:"harmful_count"`
 	LastUsedAt    string `json:"last_used_at,omitempty"`
+	// Deliveries names the outcomes that are already in the two counts, so that a repeated delivery adds nothing.
+	Deliveries []string `json:"deliveries,omitempty"`
 }
 
 // maxUnusedAge is how long a read keeps lifting the rank of an item. Settled outcomes do not expire.
@@ -86,6 +90,8 @@ func NormalizeUsageKey(raw string) string {
 	}
 }
 
+var errCorruptUsageStats = errors.New("corrupt usage_stats.json")
+
 func readUsageStatsFile(path string) (map[string]UsageStat, error) {
 	b, err := os.ReadFile(path)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -99,7 +105,7 @@ func readUsageStatsFile(path string) (map[string]UsageStat, error) {
 	}
 	var out map[string]UsageStat
 	if err := json.Unmarshal(b, &out); err != nil {
-		return map[string]UsageStat{}, nil
+		return nil, fmt.Errorf("%w: %w", errCorruptUsageStats, err)
 	}
 	if out == nil {
 		out = map[string]UsageStat{}
@@ -139,12 +145,20 @@ func (s *Store) RecordLookup(keys ...string) error {
 	})
 }
 
-// RecordOutcomeAtRoot updates cache/usage_stats.json under root without spawning a verifier subprocess.
-func RecordOutcomeAtRoot(root string, keys []string, helpful bool) error {
+// RecordOutcomeAtRoot updates cache/usage_stats.json under root without spawning a verifier subprocess. The
+// delivery ID and the counts are stored in one write, so repeating a delivery is safe.
+func RecordOutcomeAtRoot(root, delivery string, keys []string, helpful bool) error {
 	if strings.TrimSpace(root) == "" || len(keys) == 0 {
 		return nil
 	}
+	if delivery == "" {
+		return errors.New("a memory outcome needs its delivery ID")
+	}
 	return updateUsageStatsFile(store.MemoryUsageStatsPath(root), keys, func(st *UsageStat, now string) {
+		if slices.Contains(st.Deliveries, delivery) {
+			return
+		}
+		st.Deliveries = append(st.Deliveries, delivery)
 		if helpful {
 			st.HelpfulCount++
 		} else {
@@ -184,6 +198,12 @@ func updateUsageStatsFile(path string, keys []string, apply func(st *UsageStat, 
 	}
 	defer unlock()
 	stats, err := readUsageStatsFile(path)
+	if errors.Is(err, errCorruptUsageStats) {
+		// Keep the damaged file for repair, and go on counting.
+		if err = os.Rename(path, path+".corrupt"); err == nil {
+			stats = map[string]UsageStat{}
+		}
+	}
 	if err != nil {
 		return err
 	}

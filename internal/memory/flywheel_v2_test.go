@@ -179,7 +179,7 @@ func TestRoutesForScopeAndRebuildL0Hooks(t *testing.T) {
 	if err := st.RecordLookup("note:beta"); err != nil {
 		t.Fatal(err)
 	}
-	if err := RecordOutcomeAtRoot(st.Root, []string{"note:beta"}, true); err != nil {
+	if err := RecordOutcomeAtRoot(st.Root, "d1", []string{"note:beta"}, true); err != nil {
 		t.Fatal(err)
 	}
 

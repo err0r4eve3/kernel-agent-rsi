@@ -169,8 +169,8 @@ func TestRunDreamGateApplyUsesUsageStatsBefore24KiBCutoff(t *testing.T) {
 	}
 	// Boost oldest family fam-00 with high helpful attribution; RunDreamGateApply (DA236)
 	// must rank with stats BEFORE the 24 KiB budget truncation so fam-00 survives.
-	for range 5 {
-		if err := memory.RecordOutcomeAtRoot(st.Root, []string{"note:family-gfx1100-fam-00"}, true); err != nil {
+	for i := range 5 {
+		if err := memory.RecordOutcomeAtRoot(st.Root, fmt.Sprint("d", i), []string{"note:family-gfx1100-fam-00"}, true); err != nil {
 			t.Fatal(err)
 		}
 	}

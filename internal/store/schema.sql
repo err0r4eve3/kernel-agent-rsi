@@ -459,3 +459,15 @@ CREATE TABLE IF NOT EXISTS pair_settlements (
     settled_at TEXT NOT NULL,
     PRIMARY KEY (submission_id, pair_id)
 ) STRICT;
+
+-- SCHEMA_VERSION = 17 additions: the decision of each settled submission. A row stays undelivered until the
+-- shared JSON counters have it too.
+CREATE TABLE IF NOT EXISTS attribution_settlements (
+    submission_id TEXT PRIMARY KEY,
+    campaign_id TEXT NOT NULL,
+    delivery_id TEXT NOT NULL UNIQUE,
+    effects_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    delivered_at TEXT NOT NULL DEFAULT ''
+) STRICT;
+CREATE INDEX IF NOT EXISTS idx_attribution_settlements_open ON attribution_settlements(campaign_id) WHERE delivered_at = '';

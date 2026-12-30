@@ -32,6 +32,7 @@ type RecallOptions struct {
 type MemoryReadResult struct {
 	Layer          string   `json:"layer"`
 	ID             string   `json:"id"`
+	Ref            string   `json:"ref"` // what a submission cites in evidence_refs
 	Title          string   `json:"title"`
 	StartLine      int      `json:"start_line"`
 	EndLine        int      `json:"end_line"`
@@ -356,6 +357,7 @@ func (s *Store) RecallWithOptions(query string, opts RecallOptions) ([]RecallHit
 	}
 
 	for i := range hits {
+		hits[i].Ref = CitationRef(hits[i].Layer, hits[i].ID)
 		if hits[i].Layer == "episode" {
 			if ep, ok := epMap[hits[i].ID]; ok {
 				hits[i].Snippet = formatEpisodeRecallSnippet(ep, 420)
@@ -513,6 +515,18 @@ func formatEpisodeFullText(ep Episode) string {
 	return sb.String()
 }
 
+// CitationRef names a note or an episode the way evidence_refs and the usage statistics do. Other layers carry no
+// outcome, so they have no reference.
+func CitationRef(layer, id string) string {
+	switch layer {
+	case "note":
+		return NormalizeUsageKey("note:" + id)
+	case "episode":
+		return NormalizeUsageKey("ep:" + id)
+	}
+	return ""
+}
+
 func sliceMemoryLines(layer, id, title, content string, sources []string, lineOffset, maxLines int) MemoryReadResult {
 	normalized := strings.ReplaceAll(strings.TrimSuffix(content, "\n"), "\r\n", "\n")
 	lines := strings.Split(normalized, "\n")
@@ -521,6 +535,7 @@ func sliceMemoryLines(layer, id, title, content string, sources []string, lineOf
 		return MemoryReadResult{
 			Layer:      layer,
 			ID:         id,
+			Ref:        CitationRef(layer, id),
 			Title:      title,
 			StartLine:  lineOffset,
 			EndLine:    total,
@@ -533,6 +548,7 @@ func sliceMemoryLines(layer, id, title, content string, sources []string, lineOf
 	res := MemoryReadResult{
 		Layer:      layer,
 		ID:         id,
+		Ref:        CitationRef(layer, id),
 		Title:      title,
 		StartLine:  lineOffset,
 		EndLine:    endIdx,

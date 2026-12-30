@@ -539,7 +539,7 @@ tbody tr.step-row.selected { background: var(--accent-soft); }
           seen.add(r);
           let a = map.get(r);
           if (!a) {
-            const kind = r.startsWith("kb_idx:") ? "kb_index" : r.startsWith("kb:") ? "kb_card" : (r.startsWith("pb-") || r.startsWith("pb:")) ? "playbook" : r.startsWith("hw_get:") ? "hw_profile" : "hint_or_rubric";
+            const kind = r.startsWith("kb_idx:") ? "kb_index" : r.startsWith("kb:") ? "kb_card" : r.startsWith("kb_hit:") ? "kb_hit" : (r.startsWith("pb-") || r.startsWith("pb:")) ? "playbook" : r.startsWith("hw_get:") ? "hw_profile" : "hint_or_rubric";
             a = { ref: r, kind, exp: 0, gain: 0, drop: 0, reg: 0, best: 0 };
             map.set(r, a);
           }

@@ -1,0 +1,261 @@
+package search
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/campaign"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/kb"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/rsi"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
+)
+
+// settlementFixture opens (or reopens) the ledger of campaign "c" under root.
+func settlementFixture(t *testing.T, root string) (*CampaignService, *openCampaign) {
+	t.Helper()
+	db, err := store.Open(store.CampaignsDBPath(root))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	dir := filepath.Join(root, "c")
+	for _, d := range []string{dir, store.MemoryDir(root), store.RSIDir(root)} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return &CampaignService{Root: root}, &openCampaign{Ledger: &campaign.Ledger{ID: "c", Dir: dir, DB: db}}
+}
+
+func finishedScore(t *testing.T, o *openCampaign, sha, result string, cited, shown []string) store.Submission {
+	t.Helper()
+	ctx := context.Background()
+	sub, _, err := o.DB.ReserveSubmission(ctx, store.Submission{CampaignID: "c", DedupKey: sha, Purpose: campaign.PurposeScore,
+		SourceSHA256: sha, SourceExt: ".cu", EvidenceRefs: cited, InjectedContext: shown})
+	if err == nil {
+		_, err = o.DB.FinishSubmission(ctx, sub.ID, store.SubmissionOutcome{State: store.SubmissionDone, ResultJSON: result})
+	}
+	if err == nil {
+		sub, err = o.DB.GetSubmission(ctx, sub.ID)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return sub
+}
+
+func usageOf(t *testing.T, root, key string) memory.UsageStat {
+	t.Helper()
+	stats, err := (&memory.Store{Root: store.MemoryDir(root)}).UsageStats()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return stats[key]
+}
+
+// The process dies at every point between two writes. The next settlement finishes the work, and every counter
+// has the outcome exactly once.
+func TestInterruptedSettlementIsDeliveredOnce(t *testing.T) {
+	const result = `{"verdict":"INCORRECT","stage":"check"}`
+	ctx := context.Background()
+	if root := os.Getenv("KARSI_SETTLE_CHILD_ROOT"); root != "" {
+		settlementStep = func(step string) {
+			if step == os.Getenv("KARSI_SETTLE_CHILD_STOP") {
+				os.Exit(9)
+			}
+		}
+		svc, o := settlementFixture(t, root)
+		sub, err := o.DB.GetSubmission(ctx, os.Getenv("KARSI_SETTLE_CHILD_SUB"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		svc.settleSubmissionAttribution(ctx, o, sub)
+		return
+	}
+	t.Parallel()
+	for _, stop := range []string{"decision", "session", "usage", "evicted", "ratchet"} {
+		t.Run(stop, func(t *testing.T) {
+			t.Parallel()
+			root := t.TempDir()
+			svc, o := settlementFixture(t, root)
+			if err := o.DB.CreateCampaign(ctx, store.Campaign{ID: "c", State: "active"}); err != nil {
+				t.Fatal(err)
+			}
+			if err := o.DB.CreateCampaignContract(ctx, store.CampaignContract{CampaignID: "c", BaselineSHA256: "b", ConfigJSON: "{}"}); err != nil {
+				t.Fatal(err)
+			}
+			if err := o.DB.ApplyPlaybookDeltas(ctx, []store.PlaybookDelta{{Action: "add", Scope: "global", Section: "tiling", Content: "tiles"}}); err != nil {
+				t.Fatal(err)
+			}
+			bullets, err := o.DB.ListActivePlaybookBullets(ctx, "global", 1)
+			if err != nil || len(bullets) != 1 {
+				t.Fatalf("%v %v", bullets, err)
+			}
+			// One more failure evicts the first card.
+			if err := writeRatchetFile(store.RatchetPoolPath(store.RSIDir(root)), []rsi.RatchetItem{
+				{ID: "dying", Trials: rsi.DefaultRatchetMinTrials - 1}, {ID: "sound", Trials: 10, Passes: 9}}); err != nil {
+				t.Fatal(err)
+			}
+			sub := finishedScore(t, o, "sha", result, []string{"kb:dying", "kb:sound", "note:n", bullets[0].ID}, nil)
+
+			cmd := exec.Command(os.Args[0], "-test.run=^TestInterruptedSettlementIsDeliveredOnce$")
+			cmd.Env = append(os.Environ(), "KARSI_SETTLE_CHILD_ROOT="+root, "KARSI_SETTLE_CHILD_STOP="+stop, "KARSI_SETTLE_CHILD_SUB="+sub.ID)
+			out, err := cmd.CombinedOutput()
+			var exit *exec.ExitError
+			if !errors.As(err, &exit) || exit.ExitCode() != 9 {
+				t.Fatalf("the child did not stop at %q: %v\n%s", stop, err, out)
+			}
+
+			reason := "test"
+			if err := o.DB.UpdateCampaignProgress(ctx, "c", nil, 0, "closed", &reason); err != nil {
+				t.Fatal(err)
+			}
+			settled := func() bool {
+				t.Helper()
+				rep, err := svc.Audit(ctx, "c")
+				if err != nil {
+					t.Fatal(err)
+				}
+				raw, _ := json.Marshal(rep)
+				if !strings.Contains(string(raw), "undelivered_outcomes=") {
+					t.Fatalf("no attribution check in %s", raw)
+				}
+				return strings.Contains(string(raw), "undelivered_outcomes=0")
+			}
+			if settled() {
+				t.Error("the audit accepts an undelivered outcome")
+			}
+			sub, err = o.DB.GetSubmission(ctx, sub.ID)
+			if err != nil || sub.SettledAt == "" {
+				t.Fatalf("the decision is not stored: %+v %v", sub, err)
+			}
+			for range 2 {
+				svc.settleSubmissionAttribution(ctx, o, sub)
+			}
+			if !settled() {
+				t.Error("the audit still reports an undelivered outcome")
+			}
+
+			if u := usageOf(t, root, "note:n"); u.HarmfulCount != 1 || u.HelpfulCount != 0 {
+				t.Errorf("note usage %+v", u)
+			}
+			pool, err := readRatchetFile(store.RatchetPoolPath(store.RSIDir(root)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			gone, err := readRatchetFile(store.RatchetEvictedPath(store.RSIDir(root)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			trials := map[string]int{}
+			for _, it := range pool {
+				trials[it.ID] = it.Trials
+			}
+			if len(gone) != 1 || gone[0].ID != "dying" || gone[0].Trials != rsi.DefaultRatchetMinTrials ||
+				len(pool) != 2 || trials["sound"] != 11 || trials["note:n"] != 1 {
+				t.Errorf("pool %+v, evicted %+v", pool, gone)
+			}
+			after, err := o.DB.ListActivePlaybookBullets(ctx, "global", 1)
+			if err != nil || len(after) != 1 || after[0].HarmfulCount != bullets[0].HarmfulCount+1 {
+				t.Errorf("bullet %+v err=%v", after, err)
+			}
+			evs, err := o.DB.ListRSIEvents(ctx)
+			evictions := 0
+			for _, ev := range evs {
+				if ev.Kind == "evict" && ev.SubjectID == "dying" {
+					evictions++
+				}
+			}
+			if err != nil || evictions != 1 {
+				t.Errorf("%d eviction events, err=%v", evictions, err)
+			}
+			st, err := loadSessionAttribution(o.Dir)
+			if err != nil || !st.CreditedSHAs["sha"] {
+				t.Errorf("session state %+v err=%v", st, err)
+			}
+		})
+	}
+}
+
+// A search result that the agent only saw keeps its counters. One that it opened or cited gets the outcome.
+func TestOnlyAdoptedMemoryIsScored(t *testing.T) {
+	t.Parallel()
+	hits := extractRecallResultRefs(`{"hits":[{"layer":"note","id":"n.md"},{"layer":"episode","id":"e"}]}`)
+	read := extractRecallResultRefs(`{"item":{"layer":"note","id":"n.md"}}`)
+	for _, tc := range []struct {
+		name         string
+		cited, shown []string
+		scored       []string
+	}{
+		{"search only", nil, append(slices.Clone(hits), "kb_hit:k"), nil},
+		{"opened by ID", nil, append(slices.Clone(hits), read...), []string{"note:n"}},
+		{"cited after a search", []string{"ep:e"}, hits, []string{"ep:e"}},
+		{"a citation overrides what was only opened", []string{"ep:e"}, append(slices.Clone(hits), read...), []string{"ep:e"}},
+		{"bare IDs as the tools print them", []string{"n.md", "e", "k"}, append(slices.Clone(hits), "kb_hit:k"), []string{"note:n", "ep:e", "k"}},
+		{"a cited profile does not hide an opened note", []string{"profile:ncu"}, read, []string{"note:n"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			root := t.TempDir()
+			svc, o := settlementFixture(t, root)
+			if err := o.DB.CreateCampaign(t.Context(), store.Campaign{ID: "c", State: "active"}); err != nil {
+				t.Fatal(err)
+			}
+			if err := o.DB.CreateCampaignContract(t.Context(), store.CampaignContract{CampaignID: "c", BaselineSHA256: "b", ConfigJSON: "{}"}); err != nil {
+				t.Fatal(err)
+			}
+			svc.settleSubmissionAttribution(t.Context(), o, finishedScore(t, o, "sha", `{"verdict":"GAIN","gain_vs_baseline_pct":20}`, tc.cited, tc.shown))
+			_, pool := kb.LoadRatchetFilter(store.RSIDir(root))
+			for _, id := range []string{"note:n", "ep:e", "k"} {
+				want := slices.Contains(tc.scored, id)
+				if _, got := pool[id]; got != want {
+					t.Errorf("%s in the ratchet pool: %v, want %v", id, got, want)
+				}
+				if got := usageOf(t, root, id).HelpfulCount == 1; id != "k" && got != want {
+					t.Errorf("%s counted as helpful: %v, want %v", id, got, want)
+				}
+			}
+		})
+	}
+}
+
+// A gain without references still sets the best result that later gains are compared with.
+func TestUncitedGainMovesTheBest(t *testing.T) {
+	t.Parallel()
+	st := sessionAttributionState{CreditedSHAs: map[string]bool{}, QuickTentativeRefs: map[string][]string{}}
+	score := func(sha, result string, cited ...string) settlementEffects {
+		_, eff, _ := decideSettlement(&st, "c", store.Submission{ID: sha, Purpose: campaign.PurposeScore, SourceSHA256: sha, EvidenceRefs: cited, ResultJSON: result}, "GAIN", "T2")
+		st.apply(eff)
+		return eff
+	}
+	score("a", `{"gain_vs_baseline_pct":30}`)
+	if eff := score("b", `{"gain_vs_baseline_pct":12}`, "note:n"); len(eff.MemoryKeys) != 0 {
+		t.Errorf("a gain below the best was credited: %+v", eff)
+	}
+}
+
+func TestSearchHitsDoNotPushOutAnOpenedNote(t *testing.T) {
+	t.Parallel()
+	ctx, dir := t.Context(), t.TempDir()
+	if err := addPendingSessionRefs(ctx, dir, "", "note:read"); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 2 * maxPendingRefs {
+		if err := addPendingSessionRefs(ctx, dir, "", fmt.Sprintf("note_hit:%d", i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	st, err := loadSessionAttribution(dir)
+	if err != nil || len(st.PendingRefs) != maxPendingRefs || !slices.Contains(st.PendingRefs, "note:read") {
+		t.Fatalf("%v err=%v", st.PendingRefs, err)
+	}
+}

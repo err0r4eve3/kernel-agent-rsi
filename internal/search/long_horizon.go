@@ -222,7 +222,7 @@ func (lh *longHorizonEngine) Observe(
 		lh.lastEscapeArm = ""
 	}
 	if lh.storeDB != nil && lh.campaignID != "" && !open {
-		// A gain becomes shared experience when the campaign closes (runCloseEpochRSI), and settleLocked scores the
+		// A gain becomes shared experience when the campaign closes (runCloseEpochRSI), and settleSubmissionAttribution scores the
 		// recalled experience that a submission was shown.
 		marginalPct := cand.SpeedupPct
 		if cand.ParentID != "" && cand.ParentID != "root" {

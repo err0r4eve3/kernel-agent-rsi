@@ -504,7 +504,7 @@ func TestCLIFallbackHooksScopeRatchetRulesAndTrace(t *testing.T) {
 	if rerr != nil {
 		t.Fatalf("expected c1/active_context_refs.json: %v", rerr)
 	}
-	if !strings.Contains(string(refsBytes), "kb:keep-card") || !strings.Contains(string(refsBytes), "diag_ir:cand.ptx") {
+	if !strings.Contains(string(refsBytes), `"kb_hit:keep-card"`) || strings.Contains(string(refsBytes), `"kb:keep-card"`) || !strings.Contains(string(refsBytes), "diag_ir:cand.ptx") {
 		t.Fatalf("expected CLI attribution refs in active_context_refs.json, got: %s", refsBytes)
 	}
 }

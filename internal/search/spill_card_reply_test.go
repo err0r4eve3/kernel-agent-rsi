@@ -79,13 +79,13 @@ def eval_latency_for_case(src, c):
 	if err != nil {
 		t.Fatalf("loadSessionAttribution: %v", err)
 	}
-	wantRef := "kb:" + wantCardID
+	wantRef := "kb_hit:" + wantCardID
 	seenWant := false
 	for _, ref := range st.PendingRefs {
 		if ref == wantRef {
 			seenWant = true
 		}
-		if cardID, ok := strings.CutPrefix(ref, "kb:"); ok {
+		if cardID, ok := strings.CutPrefix(ref, "kb_hit:"); ok {
 			if !strings.Contains(all, cardID) {
 				t.Fatalf("unshown Micro-KB card %q was credited in PendingRefs (%v) despite not appearing in ToolHints:\n%s", cardID, st.PendingRefs, all)
 			}

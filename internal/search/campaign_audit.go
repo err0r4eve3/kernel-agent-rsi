@@ -411,7 +411,16 @@ func (s *CampaignService) Audit(ctx context.Context, campaignID string) (Campaig
 			}
 		}
 	}
-	addCheck("attribution_settlement", unsettled == 0, fmt.Sprintf("unsettled_scored_submissions=%d", unsettled))
+	undelivered := 0
+	if c.State == "closed" {
+		pending, perr := db.PendingAttributions(ctx, c.ID)
+		if perr != nil {
+			addReadFailure("attribution_settlement", perr)
+		}
+		undelivered = len(pending)
+	}
+	addCheck("attribution_settlement", unsettled+undelivered == 0,
+		fmt.Sprintf("unsettled_scored_submissions=%d undelivered_outcomes=%d", unsettled, undelivered))
 
 	// 11. Diagnostic IR event log readability (closes write/read loop on diag_ir_events.jsonl).
 	diagIRPath := filepath.Join(campDir, "diag_ir_events.jsonl")

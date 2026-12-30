@@ -110,6 +110,8 @@ func classifyInjectedRefKind(ref string) string {
 		return "kb_index"
 	case strings.HasPrefix(ref, "kb:"):
 		return "kb_card"
+	case strings.HasPrefix(ref, "kb_hit:"):
+		return "kb_hit"
 	case strings.HasPrefix(ref, "pb-") || strings.HasPrefix(ref, "pb:"):
 		return "playbook"
 	case strings.HasPrefix(ref, "hw_get:") || strings.HasPrefix(ref, "hw:"):
@@ -117,6 +119,11 @@ func classifyInjectedRefKind(ref string) string {
 	default:
 		return "hint_or_rubric"
 	}
+}
+
+// isReceivedKBRef reports whether the agent saw the text of a card, opened or as a search hit.
+func isReceivedKBRef(ref string) bool {
+	return strings.HasPrefix(ref, "kb:") || strings.HasPrefix(ref, "kb_hit:")
 }
 
 func isSpillRelevantKBRef(ref string) bool {
@@ -562,7 +569,7 @@ func buildCampaignWhiteBoxAudit(
 
 		hasKBCard := false
 		for _, ref := range st.InjectedRefs {
-			if strings.HasPrefix(ref, "kb:") || strings.HasPrefix(ref, "pb-") || strings.HasPrefix(ref, "pb:") {
+			if isReceivedKBRef(ref) || strings.HasPrefix(ref, "pb-") || strings.HasPrefix(ref, "pb:") {
 				hasKBCard = true
 				break
 			}
@@ -633,7 +640,7 @@ func buildCampaignWhiteBoxAudit(
 				kbCards := 0
 				hasSpillCard := false
 				for _, ref := range st.InjectedRefs {
-					if strings.HasPrefix(ref, "kb:") {
+					if isReceivedKBRef(ref) {
 						kbCards++
 						if isSpillRelevantKBRef(ref) {
 							hasSpillCard = true

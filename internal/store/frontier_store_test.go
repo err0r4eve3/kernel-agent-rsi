@@ -259,8 +259,8 @@ func TestStoreV4MigrationAntiPoisoningAndDualQ(t *testing.T) {
 
 	// 5. Three consecutive retrieval failures auto-deactivate the pair.
 	for i := 0; i < 3; i++ {
-		if err := db.SettlePairRetrieval(ctx, fmt.Sprint("s", i), idFast, false, false); err != nil {
-			t.Fatalf("SettlePairRetrieval[%d]: %v", i, err)
+		if _, err := db.SettleAttribution(ctx, AttributionSettlement{SubmissionID: fmt.Sprint("s", i), PairIDs: []int64{idFast}}); err != nil {
+			t.Fatalf("SettleAttribution[%d]: %v", i, err)
 		}
 	}
 	after, err := db.QuerySlowFastPairsRanked(ctx, SlowFastQuery{

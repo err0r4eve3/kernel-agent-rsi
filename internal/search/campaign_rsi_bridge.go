@@ -3,13 +3,10 @@ package search
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
@@ -19,8 +16,6 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/kb"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/patch"
-	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
-	"github.com/err0r4eve3/kernel-agent-rsi/internal/rsi"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/tools"
 )
@@ -65,7 +60,7 @@ func (s *CampaignService) ObserveContextReadWithResult(ctx context.Context, tool
 			if json.Unmarshal([]byte(resultText), &res) == nil {
 				for _, h := range res.Hits {
 					if strings.TrimSpace(h.ID) != "" {
-						refs = append(refs, "kb:"+strings.TrimSpace(h.ID))
+						refs = append(refs, "kb"+hitSuffix+strings.TrimSpace(h.ID))
 					}
 				}
 			}
@@ -124,7 +119,8 @@ func extractRecallResultRefs(resultText string) []string {
 		ID    string `json:"id"`
 	}
 	var refs []string
-	appendEntry := func(e recallEntry) {
+	// A search hit was only shown. An item that was opened by its ID was read.
+	appendEntry := func(e recallEntry, sep string) {
 		id := strings.TrimSpace(e.ID)
 		if id == "" {
 			return
@@ -132,17 +128,17 @@ func extractRecallResultRefs(resultText string) []string {
 		switch strings.ToLower(strings.TrimSpace(e.Layer)) {
 		case "note":
 			if slug := strings.TrimSuffix(id, ".md"); slug != "" {
-				refs = append(refs, "note:"+slug)
+				refs = append(refs, "note"+sep+slug)
 			}
 		case "episode":
-			refs = append(refs, "ep:"+id)
+			refs = append(refs, "ep"+sep+id)
 		}
 	}
 	if strings.HasPrefix(trimmed, "[") {
 		var list []recallEntry
 		if json.Unmarshal([]byte(trimmed), &list) == nil {
 			for _, e := range list {
-				appendEntry(e)
+				appendEntry(e, hitSuffix)
 			}
 		}
 		return refs
@@ -154,13 +150,13 @@ func extractRecallResultRefs(resultText string) []string {
 	}
 	if json.Unmarshal([]byte(trimmed), &envelope) == nil {
 		for _, e := range envelope.Hits {
-			appendEntry(e)
+			appendEntry(e, hitSuffix)
 		}
 		if envelope.Item != nil {
-			appendEntry(*envelope.Item)
+			appendEntry(*envelope.Item, ":")
 		}
 		if len(envelope.Hits) == 0 && envelope.Item == nil {
-			appendEntry(envelope.recallEntry)
+			appendEntry(envelope.recallEntry, ":")
 		}
 	}
 	return refs
@@ -207,174 +203,6 @@ func warmStartCampaignExperience(ctx context.Context, db *store.DB, campaignID, 
 	}
 }
 
-func (s *CampaignService) settleSubmissionAttribution(ctx context.Context, o *openCampaign, sub store.Submission) {
-	if o == nil || o.DB == nil || !sub.Terminal() || sub.State != store.SubmissionDone ||
-		sub.Purpose == store.PurposeConfirm || sub.Purpose == campaign.PurposeAblate {
-		return
-	}
-	if sub.SettledAt != "" {
-		return
-	}
-	verdict, stage, _ := parseSubmissionDiag(sub)
-	if verdict == "" && (stage == "lint" || stage == "lock" || sub.ZeroGPUT0) {
-		verdict = "REJECTED_T0"
-	}
-	switch verdict {
-	case "", "NOISY", "INCONCLUSIVE", "CHECK_MEASUREMENT", "CONTROL_ONLY", "EVALUATION_ERROR":
-		return
-	}
-	// The lock covers the check of SettledAt and the scoring: the evaluation worker and a client that waited
-	// for the same result both get here.
-	err := updateSessionAttribution(ctx, o.Dir, func(st *sessionAttributionState) {
-		if cur, gerr := o.DB.GetSubmission(context.WithoutCancel(ctx), sub.ID); gerr == nil && cur.SettledAt != "" {
-			return
-		}
-		s.settleLocked(context.WithoutCancel(ctx), o, sub, st, verdict, stage)
-	})
-	if err != nil {
-		recordEngineRSIFailure(ctx, o.DB, o.ID, "rsi:session_attribution_failed", err)
-	}
-}
-
-// settleLocked is the only place where a submission scores the experience that it used.
-func (s *CampaignService) settleLocked(ctx context.Context, o *openCampaign, sub store.Submission, st *sessionAttributionState, verdict, stage string) {
-	refs := appendRefs(nil, sub.EvidenceRefs...)
-	refs = appendRefs(refs, sub.InjectedContext...)
-	refs = appendRefs(refs, st.QuickTentativeRefs[sub.SourceSHA256]...)
-	markSettled := func() {
-		if _, merr := o.DB.MarkSubmissionAttributionSettled(ctx, sub.ID, refs); merr != nil {
-			recordEngineRSIFailure(ctx, o.DB, o.ID, "rsi:mark_attribution_settled_failed", merr)
-		}
-	}
-	if len(refs) == 0 || sub.SourceSHA256 != "" && st.CreditedSHAs[sub.SourceSHA256] {
-		markSettled()
-		return
-	}
-
-	gained := verdict == "GAIN" || verdict == "PASS_FASTER"
-	compiledOK := stage != "T0" && stage != "compile" && verdict != "COMPILE_ERROR" && verdict != "FAIL_COMPILE" && verdict != "REJECTED_T0" && verdict != "REJECTED_BY_EDIT_RULES"
-	candGain := extractGainPct(sub.ResultJSON)
-	isHarmful := !gained && (!compiledOK || strings.HasPrefix(verdict, "INCORRECT") || verdict == "FAIL_CHECK" || candGain <= -8.0)
-
-	// ProcEvo checklist maturity gate: single-case quick PASS_FASTER stays TENTATIVE and must NOT
-	// lock CreditedSHAs or bump_helpful before full-suite score verification.
-	if sub.Purpose == campaign.PurposeQuick && gained {
-		if sub.SourceSHA256 != "" {
-			st.QuickTentativeRefs[sub.SourceSHA256] = refs
-		}
-		return
-	}
-
-	// Mark first: "campaign_finish stop" may kill this process at any point, and a lost score is better
-	// than one that the next reader adds again.
-	markSettled()
-	st.consume(sub.SourceSHA256, refs)
-	// A recalled pair is a prediction, so every decided outcome scores it, also a small loss.
-	for _, ref := range refs {
-		id, ok := strings.CutPrefix(ref, "pair:")
-		if pid, err := strconv.ParseInt(id, 10, 64); ok && err == nil {
-			if perr := o.DB.SettlePairRetrieval(ctx, sub.ID, pid, compiledOK, gained); perr != nil {
-				recordEngineRSIFailure(ctx, o.DB, o.ID, "rsi:pair_outcome_failed", perr)
-			}
-		}
-	}
-	if !gained && !isHarmful {
-		return
-	}
-	if sub.SourceSHA256 != "" {
-		delete(st.QuickTentativeRefs, sub.SourceSHA256)
-		st.CreditedSHAs[sub.SourceSHA256] = true
-	}
-
-	// ProcEvo historical-best progress gate: compare against baseline gain (not parent delta)
-	// so a new global champion improving over an earlier champion still earns bump_helpful.
-	baseGain := extractBaselineGainPct(sub.ResultJSON)
-	if sub.Purpose == campaign.PurposeScore && gained {
-		if baseGain <= 0 || (st.HasBestGain && baseGain < st.BestGainPct-1.0) {
-			return
-		}
-		if !st.HasBestGain || baseGain > st.BestGainPct {
-			st.BestGainPct = baseGain
-			st.HasBestGain = true
-		}
-	}
-
-	action := "bump_harmful"
-	if gained {
-		action = "bump_helpful"
-	}
-
-	var pbDeltas []store.PlaybookDelta
-	var ratchetUpdates []string
-	var memOutcomeKeys []string
-	for _, ref := range refs {
-		switch {
-		case strings.HasPrefix(ref, "pb-"):
-			pbDeltas = append(pbDeltas, store.PlaybookDelta{Action: action, ID: ref, CampaignID: o.ID, SubmissionID: sub.ID})
-		case strings.HasPrefix(ref, "kb:"):
-			if kbID := strings.TrimPrefix(ref, "kb:"); kbID != "" {
-				ratchetUpdates = append(ratchetUpdates, kbID)
-			}
-		case strings.HasPrefix(ref, "exp:"):
-			if expID := strings.TrimSpace(strings.TrimPrefix(ref, "exp:")); expID != "" {
-				ratchetUpdates = append(ratchetUpdates, "exp:"+expID)
-			}
-		case strings.HasPrefix(ref, "note:"):
-			if slug := strings.TrimSuffix(strings.TrimSpace(strings.TrimPrefix(ref, "note:")), ".md"); slug != "" {
-				key := "note:" + slug
-				ratchetUpdates = append(ratchetUpdates, key)
-				memOutcomeKeys = append(memOutcomeKeys, key)
-			}
-		case strings.HasPrefix(ref, "ep:"):
-			if epID := strings.TrimSpace(strings.TrimPrefix(ref, "ep:")); epID != "" {
-				key := "ep:" + epID
-				ratchetUpdates = append(ratchetUpdates, key)
-				memOutcomeKeys = append(memOutcomeKeys, key)
-			}
-		}
-		// kb_idx:, note_idx:, recall:, hw_*, profile: and diag* refs stay in injected_context_json for the audit trail only.
-	}
-	if len(pbDeltas) > 0 {
-		if derr := o.DB.ApplyPlaybookDeltas(ctx, pbDeltas); derr != nil {
-			recordEngineRSIFailure(ctx, o.DB, o.ID, "rsi:playbook_delta_failed", derr)
-		}
-		if _, perr := o.DB.PrunePlaybook(ctx, o.ID, 24, 2); perr != nil {
-			recordEngineRSIFailure(ctx, o.DB, o.ID, "rsi:playbook_prune_failed", perr)
-		}
-		if _, perr := o.DB.PrunePlaybook(ctx, "global", 24, 2); perr != nil {
-			recordEngineRSIFailure(ctx, o.DB, o.ID, "rsi:playbook_prune_global_failed", perr)
-		}
-	}
-	if len(memOutcomeKeys) > 0 {
-		memDir := strings.TrimSpace(o.spec.Optimize.MemoryRoot)
-		if memDir == "" && s != nil && s.Root != "" {
-			memDir = store.MemoryDir(s.Root)
-		}
-		if memDir != "" && !store.IsDisabledPath(memDir) {
-			if _, serr := os.Stat(memDir); serr == nil {
-				if oerr := memory.RecordOutcomeAtRoot(memDir, memOutcomeKeys, gained); oerr != nil {
-					recordEngineRSIFailure(ctx, o.DB, o.ID, "rsi:memory_usage_outcome_failed", oerr)
-				}
-			}
-		}
-	}
-	if len(ratchetUpdates) > 0 && s != nil && s.Root != "" {
-		evictedIDs, rerr := updateRatchetPool(ctx, store.RSIDir(s.Root), ratchetUpdates, gained)
-		if rerr != nil {
-			recordEngineRSIFailure(ctx, o.DB, o.ID, "rsi:ratchet_pool_failed", rerr)
-		}
-		if len(evictedIDs) > 0 {
-			evs := make([]store.RSIEvent, 0, len(evictedIDs))
-			for _, id := range evictedIDs {
-				evs = append(evs, store.RSIEvent{Layer: store.RSILayerGate, Kind: "evict", SubjectID: id, Scope: o.ID, Delta: 1})
-			}
-			if aerr := o.DB.AppendRSIEvents(ctx, evs...); aerr != nil {
-				recordEngineRSIFailure(ctx, o.DB, o.ID, "rsi:append_events_failed", aerr)
-			}
-		}
-	}
-}
-
 func extractGainPct(resultJSON string) float64 {
 	var doc struct {
 		GainPct       float64 `json:"gain_vs_baseline_pct"`
@@ -401,110 +229,6 @@ func extractBaselineGainPct(resultJSON string) float64 {
 		return doc.GainPct
 	}
 	return doc.ParentGainPct
-}
-
-// updateRatchetPool counts one trial per card and returns the cards evicted by the ratchet.
-// Every campaign under the root shares the two files.
-func updateRatchetPool(ctx context.Context, rsiDir string, ids []string, passed bool) ([]string, error) {
-	if rsiDir == "" || len(ids) == 0 {
-		return nil, nil
-	}
-	if err := os.MkdirAll(rsiDir, 0o755); err != nil {
-		return nil, err
-	}
-	var evictedIDs []string
-	err := withStateLock(ctx, store.RatchetPoolPath(rsiDir), func() error {
-		var uerr error
-		evictedIDs, uerr = updateRatchetFiles(rsiDir, ids, passed)
-		return uerr
-	})
-	return evictedIDs, err
-}
-
-func updateRatchetFiles(rsiDir string, ids []string, passed bool) ([]string, error) {
-	poolPath := store.RatchetPoolPath(rsiDir)
-	evictPath := store.RatchetEvictedPath(rsiDir)
-	var items []rsi.RatchetItem
-	b, err := os.ReadFile(poolPath)
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return nil, err
-	}
-	if len(strings.TrimSpace(string(b))) > 0 {
-		if uerr := json.Unmarshal(b, &items); uerr != nil {
-			_ = os.WriteFile(poolPath+".corrupt", b, 0o644)
-			return nil, fmt.Errorf("corrupt ratchet_pool.json backed up: %w", uerr)
-		}
-	}
-	byID := make(map[string]int, len(items))
-	for i, it := range items {
-		byID[it.ID] = i
-	}
-	now := time.Now().UTC().Format(time.RFC3339)
-	for _, id := range ids {
-		if idx, ok := byID[id]; ok {
-			items[idx].Trials++
-			if passed {
-				items[idx].Passes++
-			}
-			items[idx].LastUpdated = now
-		} else {
-			p := 0
-			if passed {
-				p = 1
-			}
-			byID[id] = len(items)
-			items = append(items, rsi.RatchetItem{ID: id, Trials: 1, Passes: p, LastUpdated: now})
-		}
-	}
-	kept, evicted, err := rsi.RatchetEvict(items, rsi.RatchetConfig{}, 0.0)
-	if err != nil {
-		return nil, err
-	}
-	if len(evicted) > 0 {
-		var priorEvicted []rsi.RatchetItem
-		eb, eerr := os.ReadFile(evictPath)
-		if eerr != nil && !errors.Is(eerr, fs.ErrNotExist) {
-			return nil, eerr
-		}
-		if len(strings.TrimSpace(string(eb))) > 0 {
-			if uerr := json.Unmarshal(eb, &priorEvicted); uerr != nil {
-				return nil, errors.Join(fmt.Errorf("corrupt ratchet_evicted.json: %w", uerr), os.WriteFile(evictPath+".corrupt", eb, 0o644))
-			}
-		}
-		evMap := make(map[string]rsi.RatchetItem, len(priorEvicted)+len(evicted))
-		var order []string
-		for _, it := range append(priorEvicted, evicted...) {
-			if it.ID == "" {
-				continue
-			}
-			if _, ok := evMap[it.ID]; !ok {
-				order = append(order, it.ID)
-			}
-			evMap[it.ID] = it
-		}
-		mergedEv := make([]rsi.RatchetItem, 0, len(order))
-		for _, id := range order {
-			mergedEv = append(mergedEv, evMap[id])
-		}
-		if eb, err = json.MarshalIndent(mergedEv, "", "  "); err != nil {
-			return nil, err
-		}
-		if err := proc.WriteFileAtomic(evictPath, append(eb, '\n'), 0o644); err != nil {
-			return nil, err
-		}
-	}
-	b, err = json.MarshalIndent(kept, "", "  ")
-	if err != nil {
-		return nil, err
-	}
-	if err := proc.WriteFileAtomic(poolPath, append(b, '\n'), 0o644); err != nil {
-		return nil, err
-	}
-	out := make([]string, len(evicted))
-	for i, it := range evicted {
-		out[i] = it.ID
-	}
-	return out, nil
 }
 
 func isRetryableMeasurementSub(sub store.Submission) bool {
@@ -811,7 +535,7 @@ func (s *CampaignService) injectBottleneckMicroCard(ctx context.Context, o *open
 				suffix := fmt.Sprintf(" — kb_get(id=%q)", h.ID)
 				bodyBudget := max(96, maxBytes-len(prefix)-len(suffix))
 				line := prefix + kb.FormatBoundedIndexLine(h, bodyBudget) + suffix
-				s.recordSessionRefs(ctx, o.Dir, "kb:"+h.ID)
+				s.recordShownCard(ctx, o.Dir, h.ID)
 				out.hints = withLastHint(out.hints, line)
 				return
 			}
@@ -848,6 +572,7 @@ func (s *CampaignService) injectBottleneckMicroCard(ctx context.Context, o *open
 // learnFromClosed runs once per closed campaign, and again when an earlier run was cut off or had an error. All
 // of it is idempotent. closeEpochMarker is written last and says that nothing is left to do.
 func (s *CampaignService) learnFromClosed(ctx context.Context, o *openCampaign, confirmed bool) {
+	s.deliverSettlements(ctx, o)
 	marker := filepath.Join(o.Dir, closeEpochMarker)
 	if _, err := os.Stat(marker); err == nil {
 		return

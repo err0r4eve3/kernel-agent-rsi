@@ -395,25 +395,19 @@ func revokeRejectedCampaign(ctx context.Context, conn *sql.Conn, campaignID stri
 	return nil
 }
 
-// SettlePairRetrieval scores a recalled pair with the outcome of the submission that was shown it. Each
-// submission scores a pair once, whoever reports it first.
-func (d *DB) SettlePairRetrieval(ctx context.Context, submissionID string, pairID int64, compiledOK, gained bool) error {
+// settlePairRetrieval scores a recalled pair with the outcome of the submission that was shown it. Each
+// submission scores a pair once.
+func settlePairRetrieval(ctx context.Context, conn *sql.Conn, submissionID string, pairID int64, compiledOK, gained bool) error {
 	if pairID <= 0 {
 		return nil
 	}
-	if strings.TrimSpace(submissionID) == "" {
-		return errors.New("a pair outcome needs the submission that used the pair")
+	res, err := conn.ExecContext(ctx, `INSERT INTO pair_settlements (submission_id, pair_id, settled_at) VALUES (?, ?, ?) ON CONFLICT DO NOTHING`,
+		submissionID, pairID, nowUTC())
+	if err != nil {
+		return err
 	}
-	return d.WithTx(ctx, func(conn *sql.Conn) error {
-		var settled bool
-		if err := conn.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM pair_settlements WHERE submission_id = ? AND pair_id = ?)`,
-			submissionID, pairID).Scan(&settled); err != nil || settled {
-			return err
-		}
-		if _, err := conn.ExecContext(ctx, `INSERT INTO pair_settlements (submission_id, pair_id, settled_at) VALUES (?, ?, ?)`,
-			submissionID, pairID, nowUTC()); err != nil {
-			return err
-		}
-		return recordPairOutcome(ctx, conn, pairID, compiledOK, gained)
-	})
+	if n, err := res.RowsAffected(); err != nil || n == 0 {
+		return err
+	}
+	return recordPairOutcome(ctx, conn, pairID, compiledOK, gained)
 }

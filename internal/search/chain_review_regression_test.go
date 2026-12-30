@@ -192,10 +192,6 @@ func TestEpRefEntersRatchetPoolAndEvicts(t *testing.T) {
 		Ledger: &campaign.Ledger{ID: "c-ep", Dir: campDir, DB: db},
 		spec:   CampaignSpec{Optimize: OptimizeConfig{MemoryRoot: memDir}},
 	}
-	st := &sessionAttributionState{
-		CreditedSHAs:       map[string]bool{},
-		QuickTentativeRefs: map[string][]string{},
-	}
 	for i := 1; i <= 20; i++ {
 		sub := store.Submission{
 			ID:           fmt.Sprintf("s-ep-%02d", i),
@@ -211,7 +207,7 @@ func TestEpRefEntersRatchetPoolAndEvicts(t *testing.T) {
 		if _, _, err := db.ReserveSubmission(ctx, sub); err != nil {
 			t.Fatal(err)
 		}
-		svc.settleLocked(ctx, o, sub, st, "COMPILE_ERROR", "compile")
+		svc.settleSubmissionAttribution(ctx, o, sub)
 	}
 	evicted, _ := kb.LoadRatchetFilter(store.RSIDir(root))
 	if !evicted["ep:ep-bad"] {

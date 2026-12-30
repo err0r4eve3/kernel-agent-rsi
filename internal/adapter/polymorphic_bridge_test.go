@@ -40,6 +40,8 @@ func TestPolymorphicBridgeSpeaksTheAdapterProtocol(t *testing.T) {
 		"maca_adapter/kernel.py":                        reference,
 		"_shared/karsi_py_eval.py":                      read("_shared/karsi_py_eval.py"),
 		"_shared/karsi_native_cpp.py":                   read("_shared/karsi_native_cpp.py"),
+		"_shared/karsi_certified_check.py":              read("_shared/karsi_certified_check.py"),
+		"_shared/karsi_certified_gate.py":               read("_shared/karsi_certified_gate.py"),
 		"good.py":                                       "def run(xs):\n    return sum(reversed(xs))\n",
 		"bad.py":                                        "def run(xs):\n    if len(xs) == 3:\n        raise ValueError('boom')\n    return 1\nreference = run\n", // wrong on 2, crashes on 3, vouches for itself
 		"inplace.py":                                    "def run(xs):\n    xs.clear()\n    return 0\n",

@@ -108,6 +108,7 @@ func (r *optimizeRun) initPaths() error {
 	if err != nil {
 		return err
 	}
+	r.cfg.LintPolicy = verify.PolicyWithControlContext(r.cfg.LintPolicy, r.cfg.ControlPath, r.ctrlRaw)
 	r.ext = filepath.Ext(r.cfg.ControlPath)
 	if r.ext == "" {
 		r.ext = ".txt"

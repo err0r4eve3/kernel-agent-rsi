@@ -181,6 +181,15 @@ pub struct PreflightPolicy {
     /// pass the full native C++ safety + KP11-KP17/KP22-KP35 lint checks.
     #[serde(default)]
     pub allow_native_cpp_extension: bool,
+    /// Optional FlashInfer-Bench `definition.json` payload enabling strict T0.5 symbolic verification.
+    #[serde(default)]
+    pub operator_definition_json: Option<String>,
+    /// Optional Atrex-Bench `reference.py` source enabling strict T0.5 symbolic verification.
+    #[serde(default)]
+    pub operator_reference_py: Option<String>,
+    /// Whether the operator entrypoint appends destination output buffers after inputs (`run(in..., out...)`).
+    #[serde(default)]
+    pub destination_passing_style: bool,
 }
 
 fn default_banned_imports() -> Vec<String> {
@@ -229,6 +238,9 @@ impl Default for PreflightPolicy {
             strict_portability: false,
             harness_boundary: true,
             allow_native_cpp_extension: false,
+            operator_definition_json: None,
+            operator_reference_py: None,
+            destination_passing_style: false,
         }
     }
 }

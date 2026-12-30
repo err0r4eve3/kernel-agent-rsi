@@ -75,6 +75,7 @@ from karsi_py_eval import (  # noqa: E402  (eval_rules put _shared on sys.path)
     queue_stream_busy_guard,
     sha256_file as _sha256_file,
 )
+from karsi_certified_gate import verify_flashinfer_certified_gate
 
 TL_PROBES_ENABLED = os.environ.get("KARSI_DISABLE_TL_PROBES", "0") != "1"
 
@@ -1211,6 +1212,20 @@ def _run_candidate_checks(defn, inputs, fresh, set_a, set_b, seed, fn, ref, big,
                 e = compare(f"{prefix}{n}[{tag}]", outs[i], wants[i])
                 if e:
                     errors.append(e)
+        errors.extend(
+            verify_flashinfer_certified_gate(
+                defn,
+                inputs,
+                set_a,
+                outs_a,
+                fn,
+                as_tuple,
+                seed=seed,
+                allow_atomic=allow_atomic,
+                probes_enabled=TL_PROBES_ENABLED,
+                prefix=prefix,
+            )
+        )
 
     if other_stateful_errs:
         errors.extend(f"{prefix}{e}" for e in other_stateful_errs)

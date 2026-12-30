@@ -27,6 +27,8 @@ _SHARED_DIR = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__fi
 if _SHARED_DIR not in sys.path:
     sys.path.insert(0, _SHARED_DIR)
 
+from karsi_certified_gate import verify_atrex_certified_gate
+
 from karsi_py_eval import (  # noqa: E402
     alloc_clean_l2_flush,
     build_extreme_ragged_seqlens,
@@ -1658,13 +1660,28 @@ def main(argv=None):
             outs_a = [t.clone() for t in raw_a]
             del raw_a
             mut.extend(k for k in saved_a if checksum(inputs_a[k]) != saved_a[k])
-            del inputs_a
             if len(outs_a) != n_out:
                 errors.append(f"returned {len(outs_a)} outputs on A, expected {n_out}")
             else:
-                errors.extend(compare_output_list(f"case{case}[A]", outs_a, ref["A"], prob["atol"], prob["rtol"]))
+                tag_a = f"case{case}[A]"
+                errors.extend(compare_output_list(tag_a, outs_a, ref["A"], prob["atol"], prob["rtol"]))
+                errors.extend(
+                    verify_atrex_certified_gate(
+                        prob,
+                        fn,
+                        as_tuple,
+                        init_kw,
+                        inputs_a,
+                        outs_a,
+                        ref["A"],
+                        label=tag_a,
+                        seed=seed,
+                        cache_dir=args.ref_dir,
+                    )
+                )
                 if oracle_path:
                     e_s, g_s, inf_bad_a = sample_oracle_outputs(ref["A"], outs_a)
+            del inputs_a
             del outs_a
             torch.cuda.empty_cache()
 

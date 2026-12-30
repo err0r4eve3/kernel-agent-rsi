@@ -724,7 +724,26 @@ pub(super) fn verify_kernel_symbolic_diags(
     if is_cuda_cpp {
         cpp_verify::verify_native_cpp_kernel(code_lines, raw_lines, policy)
     } else if is_triton {
-        triton_eval::verify_triton_python_kernel(source, raw_lines, policy, sig)
+        let def_sig = policy
+            .operator_definition_json
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|raw| {
+                OperatorSig::from_flashinfer_json_str(raw, policy.destination_passing_style)
+            });
+        let ref_sig = policy
+            .operator_reference_py
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|raw| OperatorSig::from_atrex_reference("policy_op", raw));
+        triton_eval::verify_triton_python_kernel(
+            source,
+            raw_lines,
+            policy,
+            sig.or(def_sig.as_ref()).or(ref_sig.as_ref()),
+        )
     } else {
         Vec::new()
     }

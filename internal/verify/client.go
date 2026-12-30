@@ -381,6 +381,12 @@ type PreflightPolicy struct {
 	HarnessBoundary *bool `json:"harness_boundary,omitempty"`
 	// AllowNativeCPPExtension opts Python benchmarks into audited load_inline C++/CUDA/HIP/MACA extensions.
 	AllowNativeCPPExtension bool `json:"allow_native_cpp_extension,omitempty"`
+	// OperatorDefinitionJSON carries an optional FlashInfer definition.json for strict T0 symbolic checks.
+	OperatorDefinitionJSON string `json:"operator_definition_json,omitempty"`
+	// OperatorReferencePy carries an optional Atrex reference.py for strict T0 symbolic checks.
+	OperatorReferencePy string `json:"operator_reference_py,omitempty"`
+	// DestinationPassingStyle marks run(inputs..., outputs...) signatures for FlashInfer T0 symbolic checks.
+	DestinationPassingStyle bool `json:"destination_passing_style,omitempty"`
 }
 
 type MemoryLintConfig struct {

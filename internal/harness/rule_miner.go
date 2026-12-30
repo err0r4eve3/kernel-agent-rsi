@@ -619,30 +619,10 @@ func EvolveVerifierRules(ctx context.Context, db *store.DB, cfg RuleEvolutionCon
 		return rec, nil
 	}
 
-	// Stage A corpus gate: verify merged rules + Rust T0 against real kernel directories with LintPolicyPath.
-	if cfg.CleanKernelDir != "" || cfg.AdversarialKernelDir != "" {
-		baseCorpus, berr := EvaluateKernelCorpus(nil, cfg.LintPolicyPath, existing, existing, cfg.CleanKernelDir, cfg.AdversarialKernelDir)
-		if berr != nil {
-			return rec, berr
-		}
-		candCorpus, cerr := EvaluateKernelCorpus(nil, cfg.LintPolicyPath, gate.MergedRules, existing, cfg.CleanKernelDir, cfg.AdversarialKernelDir)
-		if cerr != nil {
-			return rec, cerr
-		}
-		if len(candCorpus.FalsePositives) > 0 {
-			rec.Approved = false
-			rec.FalsePositives = candCorpus.FalsePositives
-			rec.Errors = append(rec.Errors, fmt.Sprintf("stage_a clean-corpus false positives under T0+rules: %v", candCorpus.FalsePositives))
-			rec.ActiveRules = existing
-			return rec, nil
-		}
-		if candCorpus.AdversarialTotal > 0 && candCorpus.AdversarialCaught < baseCorpus.AdversarialCaught {
-			rec.Approved = false
-			rec.Errors = append(rec.Errors, fmt.Sprintf("stage_a regressed adversarial recall (%d/%d vs baseline %d/%d)",
-				candCorpus.AdversarialCaught, candCorpus.AdversarialTotal, baseCorpus.AdversarialCaught, baseCorpus.AdversarialTotal))
-			rec.ActiveRules = existing
-			return rec, nil
-		}
+	// Stage A + 3-vendor fixed PR corpus zero-false-positive gate.
+	okCorpus, cerr := runEvolutionCorpusGates(cfg, existing, gate.MergedRules, &rec)
+	if cerr != nil || !okCorpus {
+		return rec, cerr
 	}
 
 	prunedSet := make(map[string]bool, len(gate.PrunedRuleIDs))

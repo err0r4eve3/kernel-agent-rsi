@@ -9,6 +9,7 @@ import (
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/harness"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
 func (s *screenRun) readSources() (bool, error) {
@@ -34,7 +35,8 @@ func (s *screenRun) lintT0() (bool, error) {
 	cfg, rep := &s.cfg, &s.rep
 	ctrlBytes, candBytes := s.ctrlBytes, s.candBytes
 	if !cfg.SkipT0 {
-		lintRep, err := harness.LintKernelWithRules(cfg.Verifier, string(candBytes), cfg.Policy, cfg.ArchSpec, cfg.EvolvedRules)
+		pol := verify.PolicyWithControlContext(cfg.Policy, cfg.ControlPath, ctrlBytes)
+		lintRep, err := harness.LintKernelWithRules(cfg.Verifier, string(candBytes), pol, cfg.ArchSpec, cfg.EvolvedRules)
 		if err != nil {
 			return false, err
 		}

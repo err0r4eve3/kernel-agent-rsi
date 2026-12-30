@@ -43,6 +43,7 @@ from karsi_py_eval import (
     queue_stream_busy_guard,
     sha256_file as _sha256_file,
 )
+from karsi_certified_gate import verify_polymorphic_certified_pair
 
 VALID_MODES = ("python_dir", "cpp_extension", "json_trace")
 
@@ -381,7 +382,15 @@ def cmd_check_multi(manifest: dict[str, Any], args: argparse.Namespace) -> int:
         want = ref_fn(**copy.deepcopy(kwargs))  # the candidate may write to its inputs
         error = ""
         try:
-            ok, max_err = _compare_values(cand_fn(**copy.deepcopy(kwargs)), want, atol=args.atol, rtol=args.rtol)
+            ok, max_err = verify_polymorphic_certified_pair(
+                ref_fn,
+                kwargs,
+                cand_fn(**copy.deepcopy(kwargs)),
+                want,
+                _compare_values,
+                atol=args.atol,
+                rtol=args.rtol,
+            )
         except Exception as exc:  # keep going: the funnel trusts every case this command does not name
             ok, max_err, error = False, float("inf"), f"{type(exc).__name__}: {exc}"
         row: dict[str, Any] = {"case": cid, "label": c.get("label", ""), "passed": ok, "max_err": max_err}

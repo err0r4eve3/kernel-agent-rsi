@@ -21,6 +21,7 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/probe"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/profiler"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/tools"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
@@ -429,6 +430,18 @@ func (s *CampaignService) Start(ctx context.Context, a tools.CampaignStartArgs) 
 			}
 		}
 	}
+	// The campaign keeps its own copy of the baseline IR, so that every tool may read the path it is given.
+	if irPath := strings.TrimSpace(spec.Optimize.IRFilePath); irPath != "" {
+		ir, dst, rerr := readBaselineIR(irPath, campDir)
+		if rerr != nil {
+			return nil, fmt.Errorf("ir_file_path: %w", rerr)
+		}
+		if snapshotFiles == nil {
+			snapshotFiles = map[string][]byte{}
+		}
+		snapshotFiles[dst] = ir
+		spec.Optimize.IRFilePath, cfg.IRFilePath = dst, dst
+	}
 	specJSON, err := json.Marshal(spec)
 	if err != nil {
 		return nil, err
@@ -516,6 +529,22 @@ func (s *CampaignService) Start(ctx context.Context, a tools.CampaignStartArgs) 
 	return view, nil
 }
 
+// readBaselineIR returns the configured IR file and the absolute path of its copy in campDir.
+func readBaselineIR(path, campDir string) (ir []byte, dst string, err error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, "", err
+	}
+	if !info.Mode().IsRegular() || info.Size() > profiler.MaxIRFileBytes {
+		return nil, "", fmt.Errorf("%s is not a regular file of at most %d bytes", path, profiler.MaxIRFileBytes)
+	}
+	if ir, err = os.ReadFile(path); err != nil {
+		return nil, "", err
+	}
+	dst, err = filepath.Abs(filepath.Join(campDir, "baseline-ir"+filepath.Ext(path)))
+	return ir, dst, err
+}
+
 func campaignSlug(s string) string {
 	s = strings.Map(func(r rune) rune {
 		if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '_' {
@@ -587,7 +616,6 @@ func (s *CampaignService) ActiveScope(ctx context.Context, campaignID string) (t
 		MemoryRoot:              cfg.MemoryRoot,
 		KBDir:                   o.spec.KBDir,
 		HardwareDir:             cfg.HardwareDir,
-		IRFilePath:              strings.TrimSpace(cfg.IRFilePath),
 		TaskName:                nonEmpty(cfg.taskName, memory.CanonicalTaskName(nonEmpty(cfg.originControlPath, cfg.ControlPath))),
 	}, nil
 }

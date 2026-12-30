@@ -8,7 +8,8 @@ import (
 )
 
 const (
-	maxIRFileBytes = 4 * 1024 * 1024
+	// MaxIRFileBytes bounds a lowered-code file that is read as a whole.
+	MaxIRFileBytes = 4 * 1024 * 1024
 	maxIRVisited   = 256 // files and directories; a compile cache is small
 )
 
@@ -80,7 +81,7 @@ func BestIRFile(dir string) string {
 			return nil
 		}
 		fi, err := d.Info()
-		if err != nil || fi.Size() <= 0 || fi.Size() > maxIRFileBytes {
+		if err != nil || fi.Size() <= 0 || fi.Size() > MaxIRFileBytes {
 			return nil
 		}
 		if best == "" || prio < bestPrio || prio == bestPrio && fi.Size() > bestSize {

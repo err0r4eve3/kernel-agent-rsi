@@ -91,17 +91,9 @@ func TestDiagIRFocusedAndRootConfined(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(macaDir, "a.ttgir"), []byte("module {}\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if text, err := s.readConfinedIRFile(macaDir, ""); err != nil || !strings.Contains(text, "xcore1020") {
+	if text, err := s.readConfinedIRFile(macaDir); err != nil || !strings.Contains(text, "xcore1020") {
 		t.Fatalf("directory lookup must prefer the assembly: %q, %v", text, err)
 	}
-	// campaign_next hands out the configured IR file, so diag_ir must read it even outside the roots, and only it.
-	if _, err := s.readConfinedIRFile(outsideIR, outsideIR); err != nil {
-		t.Fatalf("configured IR file: %v", err)
-	}
-	if _, err := s.readConfinedIRFile(outsideIR, filepath.Join(outside, "other.s")); err == nil {
-		t.Fatal("a file outside the roots must stay unreadable")
-	}
-
 	// Focused+NoFinish mode must offer static verifier and compiler diag tools.
 	for _, toolName := range []string{"lint", "lint_and_check_patch", "diag_compiler"} {
 		if !s.offers(toolName) {

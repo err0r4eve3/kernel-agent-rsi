@@ -365,6 +365,9 @@ func summarizeSubmissionProcessCredit(subs []store.Submission, parsed []rawTraje
 		}
 		r := parsed[i]
 		v := learningVerdict(r.Verdict, r.ErrorStage)
+		if v == "PASS_FASTER" { // a quick one is masked below
+			v = "GAIN"
+		}
 		spd := r.GainVsBaselinePct
 		if spd == 0 { // quick reports a ratio instead
 			spd = memory.ReductionPctFromSpeedup(r.ObjectiveSpeedup)

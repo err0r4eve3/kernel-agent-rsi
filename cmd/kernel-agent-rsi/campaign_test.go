@@ -649,6 +649,9 @@ func TestCampaignKeepsTheOptionalSettings(t *testing.T) {
 		"memory_root":"none","verifier_rules_dir":"rules","ir_file_path":"ir.txt",
 		"profile_cmd":["/bin/sh","-c","{config_dir}/prof.sh {config_dir}/later.sh"]}`)
 	next := f.start()
+	if ir, err := os.ReadFile(next.BaselineIRPath); err != nil || !strings.Contains(string(ir), "@kernel") || !strings.HasPrefix(next.BaselineIRPath, f.root) {
+		t.Fatalf("baseline IR %q must be a copy in the campaign directory: %v", next.BaselineIRPath, err)
+	}
 	if len(next.UnsealedFiles) != 1 || filepath.Base(next.UnsealedFiles[0]) != "later.sh" {
 		t.Fatalf("unsealed files: %v", next.UnsealedFiles)
 	}

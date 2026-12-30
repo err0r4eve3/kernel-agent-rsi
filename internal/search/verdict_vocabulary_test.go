@@ -3,11 +3,13 @@ package search
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/campaign"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/harness"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/rsi"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 )
 
@@ -62,6 +64,23 @@ func TestHintsNameOnlyFilesThatExist(t *testing.T) {
 	all := []store.Submission{slow, slow, slow, ablated}
 	if got := strings.Join(buildSubmissionHintsWithContext(o, ablated, CampaignBudget{}, nil, all, true), "\n"); strings.Contains(got, `purpose="ablate"`) {
 		t.Errorf("an ablation just ran, but the hint asks for one: %s", got)
+	}
+}
+
+func TestAblationHintNeedsCorrectCandidates(t *testing.T) {
+	sub := func(id, result string) store.Submission {
+		return store.Submission{ID: id, Purpose: "quick", State: store.SubmissionDone, ResultJSON: result}
+	}
+	suggests := func(subs ...store.Submission) bool {
+		return slices.ContainsFunc(rsi.DiagnoseCampaignSubmissionsWithPolicy(subs, nil, 3), func(r rsi.BehavioralRubric) bool {
+			return r.ID == "ablate-stage-ceiling-before-rewrite"
+		})
+	}
+	if suggests(sub("a", `{"verdict":"FAIL_COMPILE"}`), sub("b", `{"verdict":"FAIL_CHECK"}`), sub("c", `{"error_stage":"lint"}`)) {
+		t.Error("failed drafts say nothing about the ceiling of a stage")
+	}
+	if !suggests(sub("a", `{"verdict":"PASS_SLOWER"}`), sub("b", `{"verdict":"PASS_SLOWER"}`)) {
+		t.Error("two correct candidates without speedup must suggest an ablation")
 	}
 }
 

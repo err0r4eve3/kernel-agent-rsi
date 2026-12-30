@@ -174,13 +174,12 @@ func (s *Server) toolDiagIR(argsRaw json.RawMessage) map[string]any {
 	if err := json.Unmarshal(argsRaw, &args); err != nil {
 		return wrapToolResult(map[string]any{"error": err.Error()}, true)
 	}
-	sc, err := s.scope(args.Campaign)
-	if err != nil {
+	if _, err := s.scope(args.Campaign); err != nil {
 		return wrapToolResult(map[string]any{"error": err.Error()}, true)
 	}
 	candIR := args.IRText
 	if candIR == "" && args.Path != "" {
-		text, err := s.readConfinedIRFile(args.Path, sc.IRFilePath)
+		text, err := s.readConfinedIRFile(args.Path)
 		if err != nil {
 			return wrapToolResult(map[string]any{"error": err.Error()}, true)
 		}
@@ -191,7 +190,7 @@ func (s *Server) toolDiagIR(argsRaw json.RawMessage) map[string]any {
 	}
 	ctrlIR := args.ControlIR
 	if ctrlIR == "" && args.ControlPath != "" {
-		text, err := s.readConfinedIRFile(args.ControlPath, sc.IRFilePath)
+		text, err := s.readConfinedIRFile(args.ControlPath)
 		if err != nil {
 			return wrapToolResult(map[string]any{"error": err.Error()}, true)
 		}
@@ -212,13 +211,8 @@ func (s *Server) toolDiagIR(argsRaw json.RawMessage) map[string]any {
 }
 
 // readConfinedIRFile reads a lowered-code file, or the best one of a directory. A missing file is looked up by
-// name below its directory, because a compiler may put it in a subdirectory. Besides the allowed roots, the IR
-// file that the campaign was configured with is readable: campaign_next hands out its path.
-func (s *Server) readConfinedIRFile(rawPath, campaignIR string) (string, error) {
-	if campaignIR != "" && filepath.Clean(rawPath) == filepath.Clean(campaignIR) {
-		b, err := os.ReadFile(campaignIR)
-		return string(b), err
-	}
+// name below its directory, because a compiler may put it in a subdirectory.
+func (s *Server) readConfinedIRFile(rawPath string) (string, error) {
 	resolved, err := s.resolvePath(rawPath)
 	if err != nil {
 		return "", err

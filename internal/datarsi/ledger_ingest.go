@@ -240,6 +240,9 @@ func IngestCampaignLedger(ctx context.Context, db *store.DB, campaignDir string,
 		}
 
 		verdict := learningVerdict(rawVerdict, "")
+		if verdict == "PASS_FASTER" { // masked below
+			verdict = "GAIN"
+		}
 		isPositive := verdict == "GAIN"
 
 		maskSample := false

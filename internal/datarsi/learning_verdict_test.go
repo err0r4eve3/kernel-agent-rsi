@@ -1,7 +1,9 @@
 package datarsi
 
 import (
+	"maps"
 	"math"
+	"slices"
 	"strings"
 	"testing"
 
@@ -34,6 +36,12 @@ func TestQuickOutcomesTeachLikeScores(t *testing.T) {
 	}
 }
 
+func TestUnmaskedQuickWinIsNoGain(t *testing.T) {
+	if r := immediateReward("PASS_FASTER", 1, 50); r != 0 {
+		t.Errorf("an unconfirmed quick win earns %v", r)
+	}
+}
+
 func TestIngestNamesQuickResultsAndConvertsTheirRatios(t *testing.T) {
 	ctx := t.Context()
 	db, err := store.Open(":memory:")
@@ -55,9 +63,11 @@ func TestIngestNamesQuickResultsAndConvertsTheirRatios(t *testing.T) {
 		"c-s0001": {`{"error_stage":"lint","errors":["KP09"]}`, "REJECTED_T0", 0, false},
 		"c-s0002": {`{"verdict":"FAIL_COMPILE","error_stage":"compile"}`, "COMPILE_ERROR", 0, false},
 		"c-s0003": {`{"verdict":"PASS_SLOWER","objective_speedup":0.8}`, "REGRESSION", -25, false},
+		"c-s0005": {`{"error_stage":"lint","errors":["KP09"]}`, "REJECTED_T0", 0, false},
 		"c-s0004": {`{"verdict":"PASS_FASTER","objective_speedup":2}`, "GAIN", 50, true}, // no score confirmed it
 	}
-	for id, w := range want {
+	for _, id := range slices.Sorted(maps.Keys(want)) { // the store numbers submissions in insertion order
+		w := want[id]
 		sub, _, err := db.ReserveSubmission(ctx, store.Submission{ID: id, CampaignID: "c", DedupKey: id, Purpose: "quick", ParentID: "root", SourceSHA256: id, SourceExt: ".c", Family: "fam" + id})
 		if err != nil {
 			t.Fatal(err)
@@ -92,7 +102,7 @@ func TestIngestNamesQuickResultsAndConvertsTheirRatios(t *testing.T) {
 	if _, err := CurateOnline(ctx, db, OnlineCurateConfig{CampaignID: "c", Scope: "c"}); err != nil {
 		t.Fatal(err)
 	}
-	rows, err := db.Raw().QueryContext(ctx, `SELECT content FROM playbook_bullets WHERE section='anti-strategy'`)
+	rows, err := db.Raw().QueryContext(ctx, `SELECT content FROM playbook_bullets WHERE section IN ('anti-strategy','pitfall')`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -102,8 +112,8 @@ func TestIngestNamesQuickResultsAndConvertsTheirRatios(t *testing.T) {
 		if err := rows.Scan(&c); err != nil {
 			t.Fatal(err)
 		}
-		if strings.Contains(c, "fam") {
-			t.Errorf("a quick draft made an anti-strategy: %s", c)
+		if strings.Contains(c, "fam") || strings.Contains(c, "measurement_invalid") {
+			t.Errorf("a quick draft made a warning: %s", c)
 		}
 	}
 	if err := rows.Err(); err != nil {

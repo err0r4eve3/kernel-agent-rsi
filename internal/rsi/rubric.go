@@ -273,7 +273,8 @@ func DiagnoseCampaignSubmissionsWithPolicy(subs []store.Submission, workloadTags
 		var unrewarded []string
 		for _, s := range finished {
 			o := parseSubOutcome(s.ResultJSON)
-			if !o.Accepted && o.Verdict != "PASS_FASTER" && o.Verdict != "GAIN" {
+			// A kernel that never ran correctly says nothing about how fast a stage can get.
+			if !o.Accepted && o.Verdict != "PASS_FASTER" && o.Verdict != "GAIN" && !isHardFailureVerdict(o.Verdict) {
 				unrewarded = append(unrewarded, s.ID)
 			}
 		}
@@ -281,7 +282,7 @@ func DiagnoseCampaignSubmissionsWithPolicy(subs []store.Submission, workloadTags
 			addIfValid(BehavioralRubric{
 				ID:            "ablate-stage-ceiling-before-rewrite",
 				Behavior:      "Measure a stage's maximum latency headroom with an ablation submission before investing in multi-step rewrites.",
-				Applicability: "When two or more candidate submissions fail to deliver speedup and no stage ablation has been measured yet.",
+				Applicability: "When two or more correct candidates bring no speedup and no stage ablation has been measured yet.",
 				Boundary:      "Skip ablation for trivial single-loop kernels or stages whose latency ceiling was already measured.",
 				EvidenceIDs:   unrewarded[len(unrewarded)-2:],
 			})

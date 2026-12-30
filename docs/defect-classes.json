@@ -99,13 +99,16 @@
       "id": "2026-12-30-workflow-break-review",
       "date": "2026-12-30",
       "commit": "c0e5af2",
-      "findings": 9,
+      "findings": 12,
       "complete": true,
       "one_offs": [
         "3",
         "4",
         "5",
-        "8"
+        "8",
+        "10",
+        "11",
+        "12"
       ]
     }
   ],

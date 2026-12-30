@@ -293,6 +293,9 @@ func (o *openCampaign) reply(ctx context.Context, s store.Submission) (Submissio
 			if out.NextState != nil && out.NextState.ParentID != "" {
 				parent = out.NextState.ParentID
 			}
+			if out.NextState != nil && out.NextState.ParentPath != "" && !submissionPassedCorrectness(s) {
+				srcPath = out.NextState.ParentPath // an ablation of a broken source measures nothing
+			}
 			if rHints := throttleSubmitRubricHints(o.Dir, srcPath, parent, rubs); len(rHints) > 0 {
 				out.hints = tools.ClampHints(append(rHints, out.hints...))
 			}

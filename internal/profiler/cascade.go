@@ -459,7 +459,7 @@ func diagnoseLoweredIRDir(verifier *verify.Client, cacheDir string) string {
 			return nil
 		}
 		st, serr := d.Info()
-		if serr != nil || st.Size() == 0 || st.Size() > maxIRFileBytes {
+		if serr != nil || st.Size() == 0 || st.Size() > MaxIRFileBytes {
 			return nil
 		}
 		found = append(found, irFile{path: path, hint: hint, prio: prio, size: st.Size()})

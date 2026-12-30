@@ -81,12 +81,10 @@ func clipText(s string, maxBytes int) string {
 	return s[:maxBytes]
 }
 
-// learningVerdict names an outcome for reward, failure class, and lineage. A timed quick result gets the name of
-// the score result that it predicts; the caller must mask such a GAIN, because no full score confirmed it.
+// learningVerdict names an outcome for reward, failure class, and lineage. A slower quick result gets the name of
+// the score result that it predicts. PASS_FASTER stays, because only a caller that masks it may call it a GAIN.
 func learningVerdict(verdict, errorStage string) string {
 	switch v := verify.CanonicalVerdict(verdict, errorStage); v {
-	case "PASS_FASTER":
-		return "GAIN"
 	case "PASS_SLOWER":
 		return "REGRESSION"
 	case "PASS_SLOWER_ON_TAIL", "PASS_SLOWER_THAN_PARENT":

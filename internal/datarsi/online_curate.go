@@ -3,6 +3,7 @@ package datarsi
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
@@ -295,6 +296,10 @@ func CurateOnline(ctx context.Context, db *store.DB, cfg OnlineCurateConfig) (On
 		return rep, err
 	}
 	for _, cl := range clusters {
+		// Static rejections of quick drafts cost no measurement, and the linter names the rule each time.
+		if cl.FailClass == "measurement_invalid" && !slices.ContainsFunc(cl.EpisodeIDs, func(id string) bool { return !quick[id] }) {
+			continue
+		}
 		pitContent := fmt.Sprintf("Avoid %s (%s, seen %dx)", cl.FailClass, cl.Signature, cl.Count)
 		if verify.IsConcreteArchTag(inferredArch) {
 			pitContent = fmt.Sprintf("Avoid [%s] %s (%s, seen %dx)", inferredArch, cl.FailClass, cl.Signature, cl.Count)

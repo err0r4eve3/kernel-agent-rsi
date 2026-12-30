@@ -4,6 +4,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
@@ -230,7 +231,7 @@ func classifyVisibility(archTag, machineID, operatorID string, paths ...string) 
 func valueHasRestrictedContent(v any) bool {
 	switch tv := v.(type) {
 	case string:
-		return verify.IsRestrictedArch(tv) || reRestrictedTerm.MatchString(tv)
+		return restrictedText.of(tv)
 	case []string:
 		for _, item := range tv {
 			if valueHasRestrictedContent(item) {
@@ -292,7 +293,50 @@ func sanitizePublicPath(wsRoot, p string) string {
 }
 
 // sanitizePublicText removes home paths, secrets, fleet nicknames, and IP literals from free-form text while preserving SHA-256 and metrics.
-func sanitizePublicText(s string) string {
+func sanitizePublicText(s string) string { return publicText.of(s) }
+
+// textMemo remembers what a pure function of a string returned. The rows of a corpus repeat a few thousand
+// metric names, protocols and hosts, and the functions run ten regular expressions on each.
+type textMemo[T any] struct {
+	fn    func(string) T
+	mu    sync.RWMutex
+	known map[string]T
+	bytes int
+}
+
+const (
+	textMemoMaxLen   = 8 << 10
+	textMemoMaxBytes = 64 << 20
+)
+
+func (m *textMemo[T]) of(s string) T {
+	if len(s) > textMemoMaxLen {
+		return m.fn(s)
+	}
+	m.mu.RLock()
+	v, ok := m.known[s]
+	m.mu.RUnlock()
+	if ok {
+		return v
+	}
+	v = m.fn(s)
+	m.mu.Lock()
+	if m.bytes+len(s) <= textMemoMaxBytes {
+		m.known[strings.Clone(s)] = v
+		m.bytes += len(s) + 64 // an estimate of the map entry
+	}
+	m.mu.Unlock()
+	return v
+}
+
+var (
+	publicText     = textMemo[string]{fn: redactPublicText, known: map[string]string{}}
+	restrictedText = textMemo[bool]{fn: func(s string) bool {
+		return verify.IsRestrictedArch(s) || reRestrictedTerm.MatchString(s)
+	}, known: map[string]bool{}}
+)
+
+func redactPublicText(s string) string {
 	if s == "" {
 		return ""
 	}

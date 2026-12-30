@@ -164,6 +164,7 @@ func (s *Store) ClosedIndex(opts ClosedIndexOptions) (ClosedIndexReport, error) 
 		return ClosedIndexReport{}, err
 	}
 	var all []CoverageEntry
+	heldByHash := map[string]string{} // the episodes of a campaign share their control source
 	for _, ep := range EffectiveEpisodes(eps) {
 		if ep.Kind == "profile" {
 			continue
@@ -174,8 +175,18 @@ func (s *Store) ClosedIndex(opts ClosedIndexOptions) (ClosedIndexReport, error) 
 		}
 		heldFixed := strings.TrimSpace(ep.Metadata[MetaHeldFixed])
 		if heldFixed == "" && ep.HasPairedJSON {
-			if raw, rerr := os.ReadFile(filepath.Join(s.blobsDir(ep.ID), BlobControlSrc)); rerr == nil && len(raw) > 0 {
-				heldFixed = FormatHeldFixed(ExtractKernelScopeConstants(string(raw)))
+			hash := ep.BlobHashes[BlobControlSrc]
+			known := false
+			if hash != "" {
+				heldFixed, known = heldByHash[hash]
+			}
+			if !known {
+				if raw, rerr := os.ReadFile(filepath.Join(s.blobsDir(ep.ID), BlobControlSrc)); rerr == nil && len(raw) > 0 {
+					heldFixed = FormatHeldFixed(ExtractKernelScopeConstants(string(raw)))
+					if hash != "" {
+						heldByHash[hash] = heldFixed
+					}
+				}
 			}
 		}
 		all = append(all, CoverageEntry{

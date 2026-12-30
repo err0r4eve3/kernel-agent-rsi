@@ -7,6 +7,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync"
 	"unicode"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/campaign"
@@ -157,6 +158,29 @@ func readSourceForPivot(c *Candidate) string {
 	return string(b)
 }
 
+// dissimByHashes keeps the code distance of two sources by their content hashes. The best candidate is compared
+// with the whole archive on every reply, and the distance of two snapshots never changes.
+var dissimByHashes sync.Map // [2]string -> float64
+
+func candidateDissimilarity(a, b *Candidate) float64 {
+	key := [2]string{a.SourceHash, b.SourceHash}
+	known := a.SourceHash != "" && b.SourceHash != ""
+	if known {
+		if d, ok := dissimByHashes.Load(key); ok {
+			return d.(float64)
+		}
+	}
+	srcA, srcB := readSourceForPivot(a), readSourceForPivot(b)
+	if srcA == "" || srcB == "" {
+		return 0
+	}
+	d := token5GramDissimilarity(srcA, srcB)
+	if known {
+		dissimByHashes.Store(key, d)
+	}
+	return d
+}
+
 // selectHeterogeneousArchivePivot returns a valid older archive candidate (or root) to branch from
 // when trailingBarren >= minTurns. Candidates are scored by per-shape wins against best, family
 // novelty, and 5-gram code dissimilarity.
@@ -168,8 +192,6 @@ func selectHeterogeneousArchivePivot(arch *Archive, cases []int, trailingBarren,
 	if best == nil {
 		return nil
 	}
-	bestSrc := readSourceForPivot(best)
-
 	var bestSug *ArchivePivotSuggestion
 	bestScore := -1.0
 	for _, cand := range arch.All {
@@ -190,11 +212,7 @@ func selectHeterogeneousArchivePivot(arch *Archive, cases []int, trailingBarren,
 			slices.Sort(winCases)
 		}
 		famDiff := best.Family != "" && cand.Family != "" && !strings.EqualFold(cand.Family, best.Family)
-		candSrc := readSourceForPivot(cand)
-		dissim := 0.0
-		if bestSrc != "" && candSrc != "" {
-			dissim = token5GramDissimilarity(bestSrc, candSrc)
-		}
+		dissim := candidateDissimilarity(best, cand)
 		if len(winCases) == 0 && isTunerMetaFamily(best.Family) && best.ParentID == cand.ID && cand.ID != "root" {
 			continue
 		}

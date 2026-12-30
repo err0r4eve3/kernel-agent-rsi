@@ -285,7 +285,7 @@ pub fn lint_memory_note(content: &str, cfg: &MemoryLintConfig) -> LintReport {
         let lineno = idx + 1;
 
         // ML10: secret / home-path leak
-        for (rule_name, re) in &sec_rules {
+        for (rule_name, re) in sec_rules {
             if re.is_match(line) {
                 diags.push(LintDiagnostic {
                     rule_id: "ML10".into(),

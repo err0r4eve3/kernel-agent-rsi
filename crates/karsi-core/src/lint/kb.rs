@@ -530,7 +530,7 @@ pub fn lint_kb_card(content: &str, cfg: &KbLintConfig) -> LintReport {
     let re_downgrade = Regex::new(super::SECURITY_DOWNGRADE_PATTERN).unwrap();
     for (idx, line) in content.lines().enumerate() {
         let lineno = idx + 1;
-        for (rule_name, re) in &sec_rules {
+        for (rule_name, re) in sec_rules {
             if re.is_match(line) {
                 diags.push(LintDiagnostic {
                     rule_id: "KL05".into(),

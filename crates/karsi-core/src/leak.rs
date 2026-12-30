@@ -179,11 +179,11 @@ pub fn scan_path(root: &Path, extra_patterns: &[String]) -> Result<LeakReport, S
                 if let Some(ex) = &excerpt_cache {
                     return ex.clone();
                 }
-                let ex = redact_leak_excerpt(line, &rules, &extra);
+                let ex = redact_leak_excerpt(line, rules, &extra);
                 excerpt_cache = Some(ex.clone());
                 ex
             };
-            for (name, re) in &rules {
+            for (name, re) in rules {
                 if re.is_match(line) {
                     hits.push(LeakHit {
                         file: display_path.clone(),

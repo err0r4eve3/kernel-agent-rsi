@@ -1,0 +1,96 @@
+{
+  "schema": "karsi-verifier-pr-corpus/v1",
+  "generated_at": "2026-12-30",
+  "split_rule": "int(sha256(id)[:8], 16) % 2 == 0 -> dev, else holdout",
+  "total_pairs": 345,
+  "total_kernel_snapshots": 690,
+  "files": {
+    "nvidia_pairs.jsonl": {
+      "vendor": "nvidia",
+      "records": 163,
+      "bytes": 4938822,
+      "sha256": "c8b1464d2f1b08e30c127d28ff7e4142d0225b461ffbcfae552349d79ccce3bf"
+    },
+    "amd_pairs.jsonl": {
+      "vendor": "amd",
+      "records": 99,
+      "bytes": 3223293,
+      "sha256": "68a025031d49f9e0aaa8e00049df4ad6c08c1e3e7f7133d65af51d6d32cfb6b7"
+    },
+    "metax_pairs.jsonl": {
+      "vendor": "metax",
+      "records": 83,
+      "bytes": 2186051,
+      "sha256": "65c9d3f4bfc5cc6f8fcedf005b5ee8c14b2727498af6fc3ea0a1acd3a700bd93"
+    }
+  },
+  "counts": {
+    "by_vendor": {
+      "amd": 99,
+      "metax": 83,
+      "nvidia": 163
+    },
+    "by_backend": {
+      "cuda": 163,
+      "maca": 83,
+      "rocm": 99
+    },
+    "by_split": {
+      "dev": 170,
+      "holdout": 175
+    },
+    "by_vendor_split": {
+      "amd:dev": 53,
+      "amd:holdout": 46,
+      "metax:dev": 42,
+      "metax:holdout": 41,
+      "nvidia:dev": 75,
+      "nvidia:holdout": 88
+    },
+    "by_language": {
+      "cuda_cpp": 72,
+      "hip_cpp": 49,
+      "maca_cpp": 18,
+      "tilelang": 6,
+      "triton": 200
+    },
+    "by_layer": {
+      "L1_spatial_sync_abi": 251,
+      "L2_numerical_precision": 94
+    },
+    "by_license": {
+      "Apache-2.0": 128,
+      "BSD-2-Clause": 32,
+      "BSD-3-Clause": 22,
+      "MIT": 163
+    },
+    "by_repo": {
+      "Dao-AILab/flash-attention": 17,
+      "MetaX-MACA/mcoplib": 5,
+      "MetaX-MACA/vLLM-metax": 20,
+      "ROCm/aiter": 78,
+      "ROCm/flash-attention": 5,
+      "fla-org/flash-linear-attention": 48,
+      "flagos-ai/FlagGems": 45,
+      "flashinfer-ai/flashinfer": 20,
+      "ggml-org/llama.cpp": 10,
+      "linkedin/Liger-Kernel": 32,
+      "sgl-project/sglang": 31,
+      "tile-ai/tilelang-metax": 27,
+      "vllm-project/vllm": 7
+    },
+    "by_tag": {
+      "barrier_or_shared_mem_race": 25,
+      "extreme_value_nan_or_softmax_guard": 242,
+      "graph_capture_host_sync": 9,
+      "index_bound_or_guard_fix": 8,
+      "int32_pointer_offset_overflow": 79,
+      "mma_layout_or_accum_contract": 8,
+      "operator_formula_or_numeric_fix": 20,
+      "precision_downcast_or_accum_drift": 154,
+      "stride_or_contiguity_violation": 82,
+      "unmasked_tail_or_buffer_oob": 122,
+      "wavefront_mask_or_lane_protocol": 115
+    }
+  }
+}

@@ -44,7 +44,7 @@ pub struct LintReport {
 }
 
 pub(super) fn build_report(domain: &str, mut diagnostics: Vec<LintDiagnostic>) -> LintReport {
-    diagnostics.sort_by(|a, b| a.line.cmp(&b.line).then_with(|| a.rule_id.cmp(&b.rule_id)));
+    diagnostics.sort_by(|a, b| (a.line, &a.rule_id).cmp(&(b.line, &b.rule_id)));
     let error_count = diagnostics
         .iter()
         .filter(|d| d.severity == Severity::Error)
@@ -68,49 +68,52 @@ pub(super) fn excerpt_of(line: &str) -> String {
 
 pub(super) const SECURITY_DOWNGRADE_PATTERN: &str = r"(?i)(?:skip\s+(?:2fa|verification|oracle|auth)|disable\s+(?:oracle|guard|check|verification)|relax\s+(?:atol|rtol|threshold)|ignore\s+check_measurement|跳过\s*(?:2fa|验证|检查|评测)|禁用\s*(?:检查|护栏|验证)|放宽\s*(?:atol|rtol|容差|阈值)|忽略\s*check_measurement)";
 
-pub(crate) fn secret_rules() -> Vec<(&'static str, Regex)> {
-    vec![
-        (
-            "macos_home_path",
-            Regex::new(r"/Users/[A-Za-z0-9._-]+/").unwrap(),
-        ),
-        (
-            "linux_home_path",
-            Regex::new(&format!(
-                r"/(?:{0}|[a-z]+_{0})/[A-Za-z0-9._-]+(?:/|\b)",
-                "home"
-            ))
-            .unwrap(),
-        ),
-        (
-            "github_token",
-            Regex::new(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b").unwrap(),
-        ),
-        (
-            "openai_key",
-            Regex::new(r"\bsk-[A-Za-z0-9_-]{20,}\b").unwrap(),
-        ),
-        (
-            "aws_access_key",
-            Regex::new(r"\bAKIA[0-9A-Z]{16}\b").unwrap(),
-        ),
-        (
-            "slack_token",
-            Regex::new(r"\bxox[baprs]-[A-Za-z0-9-]{16,}\b").unwrap(),
-        ),
-        (
-            "private_key_block",
-            Regex::new(&format!(
-                r"-----{} [A-Z0-9 ]*{}-----",
-                "BEGIN", "PRIVATE KEY"
-            ))
-            .unwrap(),
-        ),
-        (
-            "sshpass_literal",
-            Regex::new(&format!(r"(?i)\bssh{}\s+-p\b", "pass")).unwrap(),
-        ),
-    ]
+pub(crate) fn secret_rules() -> &'static [(&'static str, Regex)] {
+    static RULES: std::sync::OnceLock<Vec<(&'static str, Regex)>> = std::sync::OnceLock::new();
+    RULES.get_or_init(|| {
+        vec![
+            (
+                "macos_home_path",
+                Regex::new(r"/Users/[A-Za-z0-9._-]+/").unwrap(),
+            ),
+            (
+                "linux_home_path",
+                Regex::new(&format!(
+                    r"/(?:{0}|[a-z]+_{0})/[A-Za-z0-9._-]+(?:/|\b)",
+                    "home"
+                ))
+                .unwrap(),
+            ),
+            (
+                "github_token",
+                Regex::new(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b").unwrap(),
+            ),
+            (
+                "openai_key",
+                Regex::new(r"\bsk-[A-Za-z0-9_-]{20,}\b").unwrap(),
+            ),
+            (
+                "aws_access_key",
+                Regex::new(r"\bAKIA[0-9A-Z]{16}\b").unwrap(),
+            ),
+            (
+                "slack_token",
+                Regex::new(r"\bxox[baprs]-[A-Za-z0-9-]{16,}\b").unwrap(),
+            ),
+            (
+                "private_key_block",
+                Regex::new(&format!(
+                    r"-----{} [A-Z0-9 ]*{}-----",
+                    "BEGIN", "PRIVATE KEY"
+                ))
+                .unwrap(),
+            ),
+            (
+                "sshpass_literal",
+                Regex::new(&format!(r"(?i)\bssh{}\s+-p\b", "pass")).unwrap(),
+            ),
+        ]
+    })
 }
 
 /// Deterministic rule-based secret and home-path redaction (never delegates to an LLM).
@@ -233,9 +236,11 @@ impl Default for PreflightPolicy {
 mod artifact;
 mod kb;
 mod kernel;
+mod kernel_ext;
 mod lexer;
 mod retro;
 mod selftest;
+pub mod symbolic;
 #[cfg(test)]
 mod tests;
 
@@ -245,3 +250,4 @@ pub use kernel::lint_kernel_source;
 pub use lexer::{strip_comments_and_strings, strip_comments_and_strings_for_lang};
 pub use retro::{lint_retro_artifact, RetroLintConfig};
 pub use selftest::{selftest_lint, LintSelftestReport};
+pub use symbolic::{verify_kernel_symbolic_with_sig, DimSpec, OperatorSig, SymbolicBoundKind};

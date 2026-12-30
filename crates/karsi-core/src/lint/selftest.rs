@@ -250,6 +250,9 @@ t = 'FORBIDDEN_TOKEN'
         );
     }
 
+    // 10. Symbolic & cross-vendor kernel verifier rules (KP41..KP48)
+    super::symbolic::run_symbolic_selftests(&mut check);
+
     LintSelftestReport {
         passed: failures.is_empty(),
         checks_passed: passed,

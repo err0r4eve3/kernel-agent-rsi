@@ -258,7 +258,7 @@ fn check_rl01_secrets_and_downgrade(content: &str, diags: &mut Vec<LintDiagnosti
     let re_downgrade = Regex::new(super::SECURITY_DOWNGRADE_PATTERN).unwrap();
     for (idx, line) in content.lines().enumerate() {
         let lineno = idx + 1;
-        for (rule_name, re) in &sec_rules {
+        for (rule_name, re) in sec_rules {
             if re.is_match(line) {
                 diags.push(LintDiagnostic {
                     rule_id: "RL01".into(),

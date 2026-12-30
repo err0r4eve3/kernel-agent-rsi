@@ -68,10 +68,8 @@ func applyFusedSubmitEdits(candPath, parentID, parentPath, parentSrc string, edi
 	if len(allOps) == 0 {
 		return 0, "", "", "", "", nil
 	}
-	for i, op := range allOps {
-		if op.Search != "" && op.Search == op.Replace {
-			return 0, "", "", "", "", fmt.Errorf("edit[%d]: no-op edit (search equals replace)", i)
-		}
+	if err := validateNoopEdits(allOps); err != nil {
+		return 0, "", "", "", "", err
 	}
 	for _, prot := range append([]string{parentPath}, protectedPaths...) {
 		if sameCleanPath(candPath, prot) {

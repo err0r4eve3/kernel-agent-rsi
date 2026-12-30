@@ -33,6 +33,8 @@ import contextlib
 import hashlib
 import math
 import os
+
+from karsi_mismatch_diag import build_interval_violation_summary
 import pickle
 from collections import OrderedDict
 from typing import Any, Callable
@@ -767,50 +769,11 @@ class FastCertificate:
         if torch_mod is None or len(cand_list) != len(self.items):
             return {"reason": "arity_mismatch", "got": len(cand_list), "want": len(self.items)}
         for idx, (shp, dt, c, it) in enumerate(zip(self.ref_shapes, self.ref_dtypes, cand_list, self.items)):
-            if tuple(int(d) for d in c.shape) != shp:
-                return {"output_index": idx, "reason": "shape_mismatch", "got": tuple(c.shape), "want": shp}
-            if c.dtype != dt:
-                return {"output_index": idx, "reason": "dtype_mismatch", "got": str(c.dtype), "want": str(dt)}
-            if it is None:
-                continue
-            lo, hi, fin, ref_t = it
-            if lo is None:
-                bad = fin & (c != ref_t)
-                cnt = int(bad.sum().item())
-                if cnt > 0:
-                    return {"output_index": idx, "reason": "integer_mismatch", "bad_elements": cnt, "total": int(c.numel())}
-                continue
-            cf, lof, hif = c.float(), lo.float(), hi.float()
-            below = torch_mod.where(fin & (cf < lof), lof - cf, torch_mod.zeros_like(cf))
-            above = torch_mod.where(fin & (cf > hif), cf - hif, torch_mod.zeros_like(cf))
-            excess = torch_mod.maximum(below, above)
-            nan_bad = (~fin) & ~(
-                (cf == ref_t.float()) | (torch_mod.isnan(cf) & torch_mod.isnan(ref_t.float()))
+            diag = build_interval_violation_summary(
+                idx, shp, dt, c, it, self.joint_z2, self._passes_joint_z2_and_bias, is_fp8_dtype, torch_mod
             )
-            bad_mask = (excess > 0) | nan_bad | (fin & torch_mod.isnan(cf))
-            bad_cnt = int(bad_mask.sum().item())
-            if bad_cnt > 0:
-                mx = float(torch_mod.nan_to_num(excess, nan=float("inf")).max().item())
-                return {
-                    "output_index": idx,
-                    "reason": "outside_certified_interval",
-                    "bad_elements": bad_cnt,
-                    "total": int(c.numel()),
-                    "bad_fraction": round(bad_cnt / max(1, int(c.numel())), 6),
-                    "max_interval_excess": mx,
-                }
-            if (
-                self.joint_z2
-                and not is_fp8_dtype(c.dtype)
-                and int(c.numel()) >= 256
-                and not self._passes_joint_z2_and_bias(c, lo, hi, fin, ref_t, torch_mod)
-            ):
-                return {
-                    "output_index": idx,
-                    "reason": "systematic_z2_or_truncation_bias",
-                    "bad_elements": int(((c != ref_t) & fin).sum().item()),
-                    "total": int(c.numel()),
-                }
+            if diag is not None:
+                return diag
         return {"reason": "ok", "bad_elements": 0}
 
 

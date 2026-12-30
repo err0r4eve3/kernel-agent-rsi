@@ -365,8 +365,9 @@ func runZooOnPair(v *verify.Client, tag string, expected, actual []float64, muta
 }
 
 // AuditOracleSample loads a harness oracle dump and runs the candidate + mutant zoo.
-// override (if non-nil) replaces the harness-provided tolerance config.
-func AuditOracleSample(v *verify.Client, path string, override map[string]any) (OracleAuditResult, error) {
+// override (if non-nil) replaces the harness-provided tolerance config; optional fallbackControlOut
+// supplies T1 control_output when a standalone adapter-cmd check harness did not embed control_output.
+func AuditOracleSample(v *verify.Client, path string, override map[string]any, fallbackControlOut ...[]float64) (OracleAuditResult, error) {
 	var res OracleAuditResult
 	b, err := os.ReadFile(path)
 	if err != nil {
@@ -402,27 +403,8 @@ func AuditOracleSample(v *verify.Client, path string, override map[string]any) (
 		return res, nil
 	}
 
-	// 1. Optional relative error-ratio baseline from control_max_err or control_output.
-	// Note: when control_output equals expected (mx == 0) and no positive control_max_err
-	// was supplied, keep ctrlMaxErr nil so control_output still feeds signed_ulp_bias without
-	// fabricating a 0.0 -> 4e-6 error_ratio false kill.
-	var ctrlMaxErr *float64
-	var ctrlOut []float64
-	if s.ControlMaxErr != nil && !math.IsNaN(*s.ControlMaxErr) && !math.IsInf(*s.ControlMaxErr, 0) && *s.ControlMaxErr > 0 {
-		v := *s.ControlMaxErr
-		ctrlMaxErr = &v
-	}
-	if len(s.ControlOutput) == len(s.Expected) {
-		validatedCtrl, badCtrl := validateFiniteOutput(s.ControlOutput)
-		if badCtrl == 0 {
-			ctrlOut = validatedCtrl
-			if ctrlMaxErr == nil {
-				if mx := maxSliceDiff(ctrlOut, s.Expected); mx > 0 {
-					ctrlMaxErr = &mx
-				}
-			}
-		}
-	}
+	// 1. Optional relative error-ratio baseline and control_output from embedded or T1 control dump.
+	ctrlMaxErr, ctrlOut := resolveOracleControl(s, cfg, fallbackControlOut)
 
 	resA, err := runZooOnPair(v, "", s.Expected, out, s.MutatedInput, ctrlMaxErr, ctrlOut, cfg)
 	if err != nil {

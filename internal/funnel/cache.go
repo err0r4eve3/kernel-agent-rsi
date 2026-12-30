@@ -26,12 +26,14 @@ func atomicLockedWrite(path string, data []byte) error {
 
 // BaselineEntry caches a T1 fast-screen control measurement ONLY (never used for T2).
 type BaselineEntry struct {
-	MedianUs        float64 `json:"median_us"`
-	NativeSignature *string `json:"native_signature,omitempty"`
-	CompileLog      string  `json:"compile_log,omitempty"`
-	HotPathAllocs   *int    `json:"hot_path_allocs,omitempty"`
-	Correct         bool    `json:"correct"`
-	Timestamp       string  `json:"timestamp"`
+	MedianUs            float64   `json:"median_us"`
+	NativeSignature     *string   `json:"native_signature,omitempty"`
+	CompileLog          string    `json:"compile_log,omitempty"`
+	HotPathAllocs       *int      `json:"hot_path_allocs,omitempty"`
+	ExpectedDigest      string    `json:"expected_digest,omitempty"`
+	OracleControlOutput []float64 `json:"oracle_control_output,omitempty"`
+	Correct             bool      `json:"correct"`
+	Timestamp           string    `json:"timestamp"`
 }
 
 // BaselineCache persists T1 baseline timings keyed by source, case, protocol, and env fingerprint.

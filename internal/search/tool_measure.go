@@ -63,7 +63,7 @@ func (r *optimizeRun) auditOracleOut(path string) (bool, string) {
 	if r.cfg.Verifier == nil {
 		return false, "oracle verifier not configured"
 	}
-	oa, oerr := funnel.AuditOracleSample(r.cfg.Verifier, path, r.cfg.OracleConfig)
+	oa, oerr := funnel.AuditOracleSample(r.cfg.Verifier, path, r.cfg.OracleConfig, r.lookupControlOracle(path))
 	if oerr != nil {
 		return false, "oracle sample unreadable: " + oerr.Error()
 	}
@@ -262,6 +262,7 @@ func (r *optimizeRun) storeBaseline(m caseMeasurements) {
 		}
 	}
 	r.mu.Unlock()
+	r.recordControlOracleSamples(m)
 	if len(r.ctrlRaw) > 0 {
 		r.storeSourceTimings(string(r.ctrlRaw), m)
 	}

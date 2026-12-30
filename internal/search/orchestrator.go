@@ -65,6 +65,7 @@ type optimizeRun struct {
 	finalAblation         *FinalAblation
 	routeBaselineUs       map[measureRoute]map[int]float64            // root baselines, per timing route
 	routeSourceUs         map[measureRoute]map[string]map[int]float64 // cached timings by canonical source hash
+	ctrlOracleByExpected  map[string][]float64                        // control oracle outputs keyed by Expected digest
 	lastOutcomeLine       string
 	lastGuardrailLine     string
 }

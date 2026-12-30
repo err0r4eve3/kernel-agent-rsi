@@ -28,6 +28,7 @@ if _SHARED_DIR not in sys.path:
     sys.path.insert(0, _SHARED_DIR)
 
 from karsi_certified_gate import verify_atrex_certified_gate
+from karsi_mismatch_diag import scan_chunked_float_mismatch
 
 from karsi_py_eval import (  # noqa: E402
     alloc_clean_l2_flush,
@@ -403,52 +404,20 @@ def compare_tensors(name, got, want, atol, rtol, allow_fp32_from_16bit: bool = F
             f"first bad flat idx {first_inf_idx}: got {first_inf_gv:.5g} want {first_inf_wv:.5g}"
         )
 
-    bad_cnt = 0
-    first_bad_idx = -1
-    first_bad_gv = 0.0
-    first_bad_wv = 0.0
-    max_abs_err = 0.0
-    for start in range(0, n_elem, chunk_elems):
-        end = min(start + chunk_elems, n_elem)
-        gc = g_flat[start:end].to(device=dev, dtype=torch.float32)
-        wc = w_flat[start:end].to(device=dev, dtype=torch.float32)
-        finite_mask = torch.isfinite(wc) & torch.isfinite(gc)
-        if not bool(finite_mask.any().item()):
-            continue
-        wv_abs = torch.where(finite_mask, wc.abs(), torch.zeros_like(wc))
-        diff = torch.where(finite_mask, (gc - wc).abs(), torch.zeros_like(wc))
-        if is_want_fp8:
-            _, mant_bits, min_exp = fp8_specs[want.dtype]
-            exp_w = torch.where(
-                wv_abs > 0.0,
-                torch.floor(torch.log2(torch.clamp(wv_abs, min=2.0 ** -30))),
-                torch.full_like(wv_abs, float(min_exp)),
-            )
-            ulp_w = torch.ldexp(
-                torch.ones_like(wv_abs),
-                (torch.clamp(exp_w, min=float(min_exp)) - float(mant_bits)).to(torch.int32),
-            )
-            tol = ulp_w + eff_atol + eff_rtol * wv_abs
-        else:
-            tol = eff_atol + eff_rtol * wv_abs
-        bad = finite_mask & (diff > tol)
-        cnt = int(bad.sum().item())
-        if cnt > 0:
-            chunk_mx = float(diff.max().item())
-            if chunk_mx > max_abs_err:
-                max_abs_err = chunk_mx
-            if first_bad_idx < 0:
-                rel_idx = int(torch.nonzero(bad)[0].item())
-                first_bad_idx = start + rel_idx
-                first_bad_gv = float(gc[rel_idx].item())
-                first_bad_wv = float(wc[rel_idx].item())
-            bad_cnt += cnt
-    if bad_cnt > 0:
-        return (
-            f"{name}: {bad_cnt}/{n_elem} elements outside atol={eff_atol} rtol={eff_rtol}; "
-            f"max_abs_err={max_abs_err:.4g}; first bad flat idx {first_bad_idx}: got {first_bad_gv:.5g} want {first_bad_wv:.5g}"
-        )
-    return None
+    return scan_chunked_float_mismatch(
+        name,
+        tuple(int(d) for d in want.shape),
+        want.dtype,
+        g_flat,
+        w_flat,
+        n_elem,
+        chunk_elems,
+        dev,
+        is_want_fp8,
+        fp8_specs,
+        eff_atol,
+        eff_rtol,
+    )
 
 
 def _is_bit_exact_within_topk_tie_permutation(got_ids, want_ids, want_weights) -> bool:

@@ -49,6 +49,7 @@ func (s *screenRun) t1Control(t *t1Loop, caseID int, ctrlBatch map[int]adapter.M
 		if ent.HotPathAllocs != nil && *ent.HotPathAllocs > 0 {
 			b.hotPathAllocs = *ent.HotPathAllocs
 		}
+		s.rememberControlOracle(caseID, ent.OracleControlOutput)
 		b.hit = true
 		if t.ctrlCompileLog == "" && ent.CompileLog != "" {
 			t.ctrlCompileLog = ent.CompileLog
@@ -95,13 +96,16 @@ func (s *screenRun) t1Control(t *t1Loop, caseID int, ctrlBatch map[int]adapter.M
 		if res.HotPathAllocs != nil && *res.HotPathAllocs > 0 {
 			b.hotPathAllocs = *res.HotPathAllocs
 		}
+		expDigest, ctrlOut := s.recordFreshControlOracle(caseID, res.OracleOutPath)
 		cache.Entries[key] = BaselineEntry{
-			MedianUs:        b.us,
-			NativeSignature: res.NativeSignature,
-			CompileLog:      t.ctrlCompileLog,
-			HotPathAllocs:   res.HotPathAllocs,
-			Correct:         res.Correct,
-			Timestamp:       time.Now().UTC().Format(time.RFC3339),
+			MedianUs:            b.us,
+			NativeSignature:     res.NativeSignature,
+			CompileLog:          t.ctrlCompileLog,
+			HotPathAllocs:       res.HotPathAllocs,
+			ExpectedDigest:      expDigest,
+			OracleControlOutput: ctrlOut,
+			Correct:             res.Correct,
+			Timestamp:           time.Now().UTC().Format(time.RFC3339),
 		}
 	}
 	return b, nil
@@ -283,24 +287,7 @@ func (s *screenRun) t1CheckCandidate(caseID int, candRes adapter.MeasureResult, 
 		}
 		return
 	}
-	if candRes.OracleOutPath != "" && cfg.Verifier != nil {
-		oa, oerr := AuditOracleSample(cfg.Verifier, candRes.OracleOutPath, cfg.OracleConfig)
-		if oerr != nil {
-			oa = OracleAuditResult{Reasons: []string{"oracle sample unreadable: " + oerr.Error()}}
-		}
-		if rep.OracleAudits == nil {
-			rep.OracleAudits = map[int]OracleAuditResult{}
-		}
-		rep.OracleAudits[caseID] = oa
-		if !oa.Passed {
-			s.t1Rejected = true
-			rep.ErrorStage = "oracle"
-			rep.DiagnosticTrace = joinReasons(oa.Reasons)
-			rep.PromotionStats.T1Incorrect = 1
-			s.t1RejectReason = fmt.Sprintf("T1 framework oracle rejected case=%d: %s", caseID, joinReasons(oa.Reasons))
-			return
-		}
-	}
+	s.auditCandidateOracle(caseID, candRes.OracleOutPath)
 }
 
 func (s *screenRun) t1Record(t *t1Loop, caseID int, ctrl t1Baseline, candRes adapter.MeasureResult, candUs float64) error {

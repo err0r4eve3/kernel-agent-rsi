@@ -76,6 +76,7 @@ from karsi_py_eval import (  # noqa: E402  (eval_rules put _shared on sys.path)
     sha256_file as _sha256_file,
 )
 from karsi_certified_gate import verify_flashinfer_certified_gate
+from karsi_mismatch_diag import format_float_mismatch_line
 
 TL_PROBES_ENABLED = os.environ.get("KARSI_DISABLE_TL_PROBES", "0") != "1"
 
@@ -849,23 +850,7 @@ def compare(name, got, want):
     bad = (diff > eff_atol + eff_rtol * w.abs()) | nan | inf_bad
     bad[both_inf] = False
     if bool(bad.any()):
-        idx = int(torch.nonzero(bad.flatten())[0])
-        finite = diff[torch.isfinite(diff)]
-        if finite.numel():
-            mx = float(finite.max())
-        elif bool(inf_bad[bad].any()):
-            mx = float("inf")
-        else:
-            mx = float("nan")
-        extra = ""
-        if bool(torch.isfinite(g).all()) and bool(torch.isfinite(w).all()) and g.numel() >= 4:
-            gn = float(torch.linalg.vector_norm(g))
-            wn = float(torch.linalg.vector_norm(w))
-            cos = float(torch.dot(g.flatten(), w.flatten()) / max(gn * wn, 1e-12)) if (gn > 0 and wn > 0) else 0.0
-            nratio = (gn / wn) if wn > 1e-12 else float("nan")
-            extra = f"; cos_sim={cos:.5f} norm_ratio={nratio:.4f}"
-        return (f"{name}: {int(bad.sum())}/{bad.numel()} elements outside atol={eff_atol} rtol={eff_rtol}; "
-                f"max_abs_err={mx:.4g}{extra}; first bad flat idx {idx}: got {float(g.flatten()[idx]):.5g} want {float(w.flatten()[idx]):.5g}")
+        return format_float_mismatch_line(name, g, w, diff, bad, inf_bad, eff_atol, eff_rtol, torch)
     return None
 
 

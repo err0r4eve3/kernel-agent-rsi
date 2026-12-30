@@ -164,20 +164,16 @@ func decideSettlement(st *sessionAttributionState, campaignID string, sub store.
 	return d, eff, true
 }
 
-// adoptedRefs selects what a submission is responsible for: the references that it cites, and the experience
-// that the engine itself put into the prompt. A submission that cites no card, note or episode answers for the
-// ones it opened by ID instead. Search hits never count.
+// adoptedRefs selects what a submission is responsible for: what it cites, what the agent opened by ID, and the
+// experience that the engine itself put into the prompt. Search hits never count.
 func adoptedRefs(cited, shown []string) []string {
 	var out []string
-	citesKnowledge := false
 	for _, ref := range cited {
-		ref = canonicalCitation(ref, shown)
-		citesKnowledge = citesKnowledge || isKnowledgeRef(ref)
-		out = appendRefs(out, ref)
+		out = appendRefs(out, canonicalCitation(ref, shown))
 	}
 	for _, ref := range shown {
 		pushed := strings.HasPrefix(ref, "pb-") || strings.HasPrefix(ref, "pair:") || strings.HasPrefix(ref, "exp:")
-		if pushed || !citesKnowledge && isKnowledgeRef(ref) {
+		if pushed || isKnowledgeRef(ref) {
 			out = appendRefs(out, canonicalCitation(ref, nil))
 		}
 	}

@@ -199,9 +199,8 @@ func TestOnlyAdoptedMemoryIsScored(t *testing.T) {
 		{"search only", nil, append(slices.Clone(hits), "kb_hit:k"), nil},
 		{"opened by ID", nil, append(slices.Clone(hits), read...), []string{"note:n"}},
 		{"cited after a search", []string{"ep:e"}, hits, []string{"ep:e"}},
-		{"a citation overrides what was only opened", []string{"ep:e"}, append(slices.Clone(hits), read...), []string{"ep:e"}},
+		{"one cited and one opened", []string{"ep:e"}, append(slices.Clone(hits), read...), []string{"note:n", "ep:e"}},
 		{"bare IDs as the tools print them", []string{"n.md", "e", "k"}, append(slices.Clone(hits), "kb_hit:k"), []string{"note:n", "ep:e", "k"}},
-		{"a cited profile does not hide an opened note", []string{"profile:ncu"}, read, []string{"note:n"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

@@ -428,33 +428,20 @@ fn collect_host_entries(module: &PyModule) -> Vec<(Option<String>, PyFunc)> {
 }
 
 fn stmts_contain_jit_launch(stmts: &[PyStmt], jits: &BTreeMap<String, PyFunc>) -> bool {
-    for st in stmts {
-        match st {
-            PyStmt::Expr { expr, .. } | PyStmt::Assign { value: expr, .. } => {
-                if expr_contains_jit_launch(expr, jits) {
-                    return true;
-                }
-            }
-            PyStmt::If {
-                then_body,
-                else_body,
-                ..
-            } => {
-                if stmts_contain_jit_launch(then_body, jits)
-                    || stmts_contain_jit_launch(else_body, jits)
-                {
-                    return true;
-                }
-            }
-            PyStmt::For { body, .. } | PyStmt::While { body, .. } => {
-                if stmts_contain_jit_launch(body, jits) {
-                    return true;
-                }
-            }
-            _ => {}
+    stmts.iter().any(|st| match st {
+        PyStmt::Expr { expr, .. } | PyStmt::Assign { value: expr, .. } => {
+            expr_contains_jit_launch(expr, jits)
         }
-    }
-    false
+        PyStmt::If {
+            then_body,
+            else_body,
+            ..
+        } => stmts_contain_jit_launch(then_body, jits) || stmts_contain_jit_launch(else_body, jits),
+        PyStmt::For { body, .. } | PyStmt::While { body, .. } => {
+            stmts_contain_jit_launch(body, jits)
+        }
+        _ => false,
+    })
 }
 
 fn expr_contains_jit_launch(expr: &PyExpr, jits: &BTreeMap<String, PyFunc>) -> bool {
@@ -2878,7 +2865,7 @@ fn apply_assign(target: &AssignTarget, val: Val, env: &mut EnvMap) {
         }
         AssignTarget::Tuple(names) => {
             if let Val::Tuple(elts) = val {
-                for (nm, v) in names.iter().zip(elts.into_iter()) {
+                for (nm, v) in names.iter().zip(elts) {
                     if !nm.is_empty() && nm != "_" {
                         env.insert(nm.clone(), v);
                     }

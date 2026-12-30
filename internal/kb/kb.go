@@ -7,12 +7,13 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"unicode"
 )
 
 // Card represents one read-only hardware constraint or Kernel Zoo reference card.
 type Card struct {
 	ID              string   `json:"id"`
-	Title           string   `json:"title"`
+	Title           string   `json:"title,omitempty"`
 	Tags            []string `json:"tags,omitempty"`
 	Backend         string   `json:"backend,omitempty"`
 	Arch            []string `json:"arch,omitempty"`
@@ -35,9 +36,36 @@ type Card struct {
 	DerivedFrom     []string `json:"derived_from,omitempty"` // operators whose campaigns taught this card
 	SourceRefs      []string `json:"source_refs,omitempty"`  // files this card was written from (provenance.source_ref, frontmatter sources)
 	SchemaVersion   string   `json:"schema_version,omitempty"`
-	Path            string   `json:"path"`
+	Path            string   `json:"path,omitempty"`
 	Content         string   `json:"content"`
 	rel             string   // lower-case slash path relative to the KB root it was loaded from
+}
+
+// ForAgent is the card as kb_get returns it: without the fields that serve search and bookkeeping, and without
+// a field whose text the content already has.
+func (c Card) ForAgent() Card {
+	c.Tags, c.BottleneckTags, c.SourceRefs, c.DerivedFrom = nil, nil, nil, nil
+	c.Path, c.SchemaVersion, c.PortableScope = "", "", ""
+	content := wordsOnly(c.Content)
+	for _, f := range []*string{&c.Summary, &c.WhenNarrow, &c.WhenBroad, &c.CostVeto, &c.Boundary, &c.FailureCategory, &c.Title} {
+		if strings.Contains(content, wordsOnly(*f)) {
+			*f = ""
+		}
+	}
+	if c.Summary == c.Title {
+		c.Summary = ""
+	}
+	return c
+}
+
+// wordsOnly keeps letters and digits, so that line breaks, quotes and markup do not hide a repeated text.
+func wordsOnly(s string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			return unicode.ToLower(r)
+		}
+		return -1
+	}, s)
 }
 
 func relKey(root, p string) string {

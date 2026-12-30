@@ -401,6 +401,9 @@ func CompactSearchResponse(hits []SearchHit, indexOnly bool) map[string]any {
 	out := make([]CompactHit, 0, len(hits))
 	for _, h := range hits {
 		snip := stripDuplicateHeaderLines(h)
+		if strings.HasPrefix(wordsOnly(h.Title), wordsOnly(h.Summary)) {
+			h.Summary = "" // the title says it
+		}
 		out = append(out, CompactHit{
 			ID:         h.ID,
 			Title:      h.Title,

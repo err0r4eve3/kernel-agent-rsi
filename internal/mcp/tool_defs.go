@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"slices"
+	"strings"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/tools"
 )
@@ -46,6 +47,10 @@ func (s *Server) sharedToolDefs() []map[string]any {
 			props["source"] = map[string]any{"type": "string", "description": "Parent source text; wins over path."}
 			delete(props, "file_path")
 		}
+		if name == "lint_and_check_patch" && !s.offers("read_hashlines") {
+			delete(props, "hashline_edits") // its anchors come from read_hashlines
+			def["description"] = strings.Replace(def["description"].(string), "hashline_edits, ", "", 1)
+		}
 		if name == "lint_and_check_patch" || name == "hw_get" || name == "hw_record" {
 			props["campaign"] = campaignArg()
 		}
@@ -55,7 +60,7 @@ func (s *Server) sharedToolDefs() []map[string]any {
 }
 
 func campaignArg() map[string]any {
-	return map[string]any{"type": "string", "description": "Campaign whose rules and hardware apply (default: the active one)."}
+	return map[string]any{"type": "string", "description": "Default: the active campaign."}
 }
 
 func memoryToolDefs() []map[string]any {

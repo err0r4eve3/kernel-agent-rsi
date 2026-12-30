@@ -190,3 +190,20 @@ func TestEveryListedToolCarriesAnnotations(t *testing.T) {
 		}
 	}
 }
+
+// An argument that takes the output of a tool is listed only together with that tool.
+func TestHashlineEditsNeedReadHashlines(t *testing.T) {
+	t.Parallel()
+	for _, focused := range []bool{false, true} {
+		s := &Server{Focused: focused}
+		for _, d := range s.toolDefs() {
+			if d["name"] != "lint_and_check_patch" {
+				continue
+			}
+			_, listed := d["inputSchema"].(map[string]any)["properties"].(map[string]any)["hashline_edits"]
+			if listed != s.offers("read_hashlines") || strings.Contains(d["description"].(string), "hashline_edits") != listed {
+				t.Errorf("focused=%v: hashline_edits listed=%v", focused, listed)
+			}
+		}
+	}
+}

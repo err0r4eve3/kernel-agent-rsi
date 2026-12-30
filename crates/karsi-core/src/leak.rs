@@ -11,8 +11,10 @@ use std::path::{Path, PathBuf};
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 
-const SKIP_DIRS: [&str; 14] = [
+const SKIP_DIRS: [&str; 16] = [
     ".git",
+    "__pycache__",
+    ".pytest_cache",
     "node_modules",
     "dist",
     "build",
@@ -76,24 +78,15 @@ fn compile_extra_rules(extra_patterns: &[String]) -> Result<Vec<(String, Regex)>
 
 fn should_skip_dir(path: &Path) -> bool {
     let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-    if SKIP_DIRS.contains(&name) {
-        return true;
-    }
-    if let Some(parent_name) = path
+    let parent_name = path
         .parent()
         .and_then(|p| p.file_name())
         .and_then(|s| s.to_str())
-    {
-        if parent_name == ".karsi" && name != "memory" {
-            return true;
-        }
-        if (parent_name == "memory" || parent_name == ".karsi-memory")
-            && (name == "cache" || name == "staging")
-        {
-            return true;
-        }
-    }
-    false
+        .unwrap_or("");
+    SKIP_DIRS.contains(&name)
+        || (parent_name == ".karsi" && name != "memory")
+        || (matches!(parent_name, "memory" | ".karsi-memory")
+            && matches!(name, "cache" | "staging"))
 }
 
 fn collect_files(root: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
@@ -110,21 +103,17 @@ fn collect_files(root: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
     }
     paths.sort();
     for p in paths {
+        if should_skip_dir(&p) || p.file_name().and_then(|s| s.to_str()) == Some(".git") {
+            continue;
+        }
         let meta = fs::symlink_metadata(&p)
             .map_err(|e| format!("failed to inspect {}: {e}", p.display()))?;
         if meta.file_type().is_symlink() {
             continue;
         }
         if meta.is_dir() {
-            if should_skip_dir(&p) {
-                continue;
-            }
             collect_files(&p, out)?;
         } else if meta.is_file() {
-            // In a git worktree, `.git` is a regular pointer file containing a local absolute path.
-            if p.file_name().and_then(|s| s.to_str()) == Some(".git") {
-                continue;
-            }
             out.push(p);
         }
     }

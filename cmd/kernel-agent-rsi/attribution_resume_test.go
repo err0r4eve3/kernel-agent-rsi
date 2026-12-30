@@ -27,7 +27,8 @@ func TestSubmitAfterAnInterruptedSettlement(t *testing.T) {
 		EffectsJSON: `{"context_refs":["note:scored"]}`}); err != nil || !ok {
 		t.Fatalf("%v %v", ok, err)
 	}
-	rep := f.judged(nil, kernelSource(90, ""), "quick", "root", "x")
+	var outcome map[string]any
+	rep := f.judged(&outcome, kernelSource(90, ""), "quick", "root", "x")
 	sub, err := db.GetSubmission(t.Context(), rep.ID)
 	if err != nil || slices.Contains(sub.InjectedContext, "note:scored") || !slices.Contains(sub.InjectedContext, "note:later") {
 		t.Fatalf("context %v err=%v", sub.InjectedContext, err)

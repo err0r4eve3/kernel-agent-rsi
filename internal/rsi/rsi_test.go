@@ -370,6 +370,18 @@ func TestEvaluateCandidateCardFourTracksAndAntiFabrication(t *testing.T) {
 			t.Fatalf("expected hardcoded benchmark ID rejected, got %+v", got)
 		}
 	}
+	block := tech // a building block of many operators is no benchmark ID
+	block.Mechanism = "fold the rms_norm scale and the mrope rotation into one pass, which saves a launch and an L2 round trip"
+	if got := EvaluateCandidateCard(block, evOK, limits); got.Verdict == VerdictReject {
+		t.Fatalf("a card about a building block was rejected: %+v", got)
+	}
+	for _, id := range KnownBenchmarkProblemIDs {
+		for _, other := range KnownBenchmarkProblemIDs {
+			if id != other && strings.Contains(other, id) {
+				t.Errorf("%s is a part of %s, so it names a building block and must not be banned", id, other)
+			}
+		}
+	}
 	shortAnti := anti
 	shortAnti.Mechanism = "LDS overflow hit on gfx1100 wave32."
 	if got := EvaluateCandidateCard(shortAnti, ExtractedEvidence{LDSBytes: 98304}, limits); got.Verdict != VerdictReject {

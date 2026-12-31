@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -43,10 +44,66 @@ type ShadowTaskSpec struct {
 	OptimizeJSON string `json:"optimize_json"`
 }
 
+var evalPlaceholders = map[string]string{
+	"{arm_dir}": "KARSI_EVAL_ARM_DIR", "{label}": "KARSI_EVAL_LABEL", "{task_id}": "KARSI_EVAL_TASK_ID", "{query}": "KARSI_EVAL_QUERY",
+}
+
+// innerScriptRe matches the text before a word that an inner shell runs as its script, as in sh -c '...'.
+var innerScriptRe = regexp.MustCompile(`(^|\s)(-[a-z]*c|eval)\s*$`)
+
+// evalScript puts a variable reference in the place of each placeholder, in the form that its quotes need. A shell does
+// not expand a reference in single quotes, so the quotes are closed around it. In the script of an inner shell the
+// inner shell must expand it. The outer one would put the value into the script as code.
+// An inline script in another language has to read the KARSI_EVAL_* variables itself.
+func evalScript(tmpl string) string {
+	var sb strings.Builder
+	var quote byte                // the quote character that is open, or 0
+	inner, single := false, false // the word is the script of an inner shell; single quotes are open in that script
+scan:
+	for i := 0; i < len(tmpl); {
+		for ph, name := range evalPlaceholders {
+			if !strings.HasPrefix(tmpl[i:], ph) {
+				continue
+			}
+			ref := "${" + name + "}"
+			switch {
+			case quote == '\'' && !inner:
+				ref = `'"` + ref + `"'`
+			case quote == '"' && inner && single:
+				ref = `'\"\` + ref + `\"'`
+			case quote == '"' && inner:
+				ref = `\` + ref
+			}
+			sb.WriteString(ref)
+			i += len(ph)
+			continue scan
+		}
+		c := tmpl[i]
+		if c == '\\' && quote != '\'' && i+1 < len(tmpl) {
+			sb.WriteString(tmpl[i : i+2])
+			i += 2
+			continue
+		}
+		switch {
+		case quote == c:
+			quote = 0
+		case quote == 0 && (c == '\'' || c == '"'):
+			sameWord := i > 0 && !strings.ContainsRune(" \t\n", rune(tmpl[i-1]))
+			quote, single = c, false
+			inner = inner && sameWord || innerScriptRe.MatchString(tmpl[:i])
+		case quote == '"' && c == '\'':
+			single = !single
+		}
+		sb.WriteByte(c)
+		i++
+	}
+	return sb.String()
+}
+
 // NewCommandArmEvaluator builds a real sandbox arm evaluator that executes cmdTemplate inside
 // each arm's $HOME-isolated materialized directory via internal/proc.RunIsolated.
 // Placeholders {arm_dir}, {label}, {task_id}, and {query} become references to KARSI_EVAL_* variables, so the shell
-// never reads a value as code: an agent chose the text of a query. Stdout JSON
+// that runs the template never reads a value as code: an agent chose the text of a query. Stdout JSON
 // {"score": ..., "speedup": ..., "input_tokens": ..., "output_tokens": ..., "calls": ...} feeds CheckCandidateEfficiencyGate.
 func NewCommandArmEvaluator(
 	cmdTemplate string,
@@ -60,12 +117,7 @@ func NewCommandArmEvaluator(
 			return nil, fmt.Errorf("empty command template for sandbox arm evaluator")
 		}
 		out := make(map[int]HarnessCaseMetric, len(tasks))
-		script := strings.NewReplacer(
-			"{arm_dir}", "${KARSI_EVAL_ARM_DIR}",
-			"{label}", "${KARSI_EVAL_LABEL}",
-			"{task_id}", "${KARSI_EVAL_TASK_ID}",
-			"{query}", "${KARSI_EVAL_QUERY}",
-		).Replace(cmdTemplate)
+		script := evalScript(cmdTemplate)
 		for idx, tk := range tasks {
 			res, err := proc.RunIsolated(ctx, proc.RunOptions{
 				Command: []string{"/bin/sh", "-c", script},

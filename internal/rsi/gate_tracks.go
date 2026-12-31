@@ -311,8 +311,8 @@ func ReconcileToolchainLineage(card CandidateCard, env RuntimeEnv) string {
 }
 
 // KnownBenchmarkProblemIDs are the operators that campaigns and the corpus are about. A portable rule must not contain
-// one, because it would fit one problem. The corpus parsers name a run after the first one found in its path, so a
-// name stands before any shorter name that it contains.
+// one, because it would fit one problem. The name of a building block that many operators share, such as rms_norm, does
+// not belong here: a portable rule may be about it.
 var KnownBenchmarkProblemIDs = []string{
 	"mla_paged_decode",
 	"mla_decode_attention",
@@ -339,8 +339,6 @@ var KnownBenchmarkProblemIDs = []string{
 	"native_sparse_attention",
 	"label_smoothing_cross_entropy",
 	"topp_renorm_probs",
-	"rms_norm",
-	"mrope",
 }
 
 var causalMechanismTokens = []string{

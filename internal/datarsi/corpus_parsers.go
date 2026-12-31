@@ -211,10 +211,13 @@ func inferMachineFromPath(originPath, archTag string) string {
 	}
 }
 
+// buildingBlocks can name a run too, but only when no operator that contains one names it.
+var buildingBlocks = []string{"rms_norm", "mrope"}
+
 func inferOperatorName(candidates ...string) string {
 	for _, raw := range candidates {
 		low := strings.ToLower(raw)
-		for _, op := range rsi.KnownBenchmarkProblemIDs {
+		for _, op := range slices.Concat(rsi.KnownBenchmarkProblemIDs, buildingBlocks) {
 			if strings.Contains(low, op) {
 				return op
 			}

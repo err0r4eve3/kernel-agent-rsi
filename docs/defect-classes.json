@@ -409,6 +409,16 @@
         "6",
         "8"
       ]
+    },
+    {
+      "id": "2027-01-01-prepush-review-r7",
+      "date": "2027-01-01",
+      "commit": "91a4d4e",
+      "findings": 2,
+      "one_offs": [
+        "1"
+      ],
+      "complete": true
     }
   ],
   "classes": [
@@ -1547,7 +1557,8 @@
         "scripts/defect_twin_code_check.go#scanTwinCode",
         "internal/search/optimize_config_test.go#TestConfigPathsStartAtTheConfig",
         "internal/adapter/bench_rounds_test.go#TestBenchRoundsKeepTheHotPathAllocations",
-        "scripts/defect_twin_code_check.go#scanPassThrough"
+        "scripts/defect_twin_code_check.go#scanPassThrough",
+        "internal/rsi/rsi_test.go#TestEvaluateCandidateCardFourTracksAndAntiFabrication"
       ],
       "occurrences": [
         {
@@ -1835,6 +1846,13 @@
           "finding": "3",
           "what": "rule distillation and contract extraction each built their own model client and request for JSON that follows a schema",
           "missed_by": "each literal has its own role name and concurrency",
+          "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-prepush-review-r7",
+          "finding": "2",
+          "what": "the merge of two operator lists made the generic names rms_norm and mrope forbidden in portable cards, rules and surfaces",
+          "missed_by": "D6 asks for one list, and nobody checked that the two readers want the same names; a test now rejects a banned ID that is a part of another ID",
           "status": "fixed"
         }
       ]

@@ -3,6 +3,7 @@ package search
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -107,6 +108,20 @@ func (s *CampaignService) maybePromoteCEGISCounterexample(ctx context.Context, o
 		return
 	}
 	promoteEscapes(ctx, o, "contract:cegis_promote_failed", store.ContractPath(s.Root, task), task, ctrlPath, escapedPaths, champs, existing)
+}
+
+// recordUnprobedHostBranches keeps the shapes that enter large-shape branches of an escaped kernel when no probe
+// came out of it, for example because the inputs need a GPU. The shapes tell a person or agent what to test.
+func recordUnprobedHostBranches(ctx context.Context, o *openCampaign, escPath string, rep harness.CEGISPromoteReport) {
+	if rep.Promoted || rep.AlreadyCaught || len(rep.HostWitnesses) == 0 {
+		return
+	}
+	shapes := make([]string, 0, len(rep.HostWitnesses))
+	for _, w := range rep.HostWitnesses {
+		shapes = append(shapes, w.String())
+	}
+	recordEngineRSIFailure(ctx, o.DB, o.ID, "contract:cegis_host_branch_unprobed", fmt.Errorf("%s: %s; untested branches: %s",
+		filepath.Base(escPath), rep.SkipReason, strings.Join(shapes, "; ")))
 }
 
 func isConfirmRetestCorrectnessEscape(reason string) bool {
@@ -267,6 +282,7 @@ func promoteEscapes(
 			recordEngineRSIFailure(ctx, o.DB, o.ID, failSignature, perr)
 			continue
 		}
+		recordUnprobedHostBranches(ctx, o, escPath, cegisRep)
 		if cegisRep.Promoted {
 			updated := cegisRep.Contract
 			contract = &updated

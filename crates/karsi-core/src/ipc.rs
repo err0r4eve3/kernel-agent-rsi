@@ -34,7 +34,9 @@ use crate::profiler::{
     align_stage_trace, analyze_profile, selftest_profiler, ArchSpec, ProfileAnalyzeRequest,
     StageTraceAlignRequest,
 };
-use crate::uq::{fit_router, ConformalRiskCalibrator, ShapeEarlyStopper, ShapeRouter};
+use crate::uq::{
+    fit_router, BettingEProcessMonitor, ConformalRiskCalibrator, ShapeEarlyStopper, ShapeRouter,
+};
 use crate::verdict::{
     evaluate_results, exit_code_for_verdicts, regrade_diff, render_verdict_markdown,
     selftest_verdict_formal, PairedRow, Verdict, VerdictOptions,
@@ -92,12 +94,17 @@ impl IpcResponse {
 pub fn run_full_selftest() -> Value {
     let zoo = selftest_variant_zoo();
     let lint = selftest_lint();
-    let mut cal = ConformalRiskCalibrator::new(4, 0.10, 0, 0.0, false, 42).unwrap();
+    let mut cal = ConformalRiskCalibrator::new(4, 0.10, 0, 0.0, false, 42)
+        .expect("valid calibrator settings");
     for _ in 0..8 {
-        cal.update(&[0.0, 0.0, 0.0, 0.0]).unwrap();
+        cal.update(&[0.0, 0.0, 0.0, 0.0]).expect("losses in [0, 1]");
     }
     let locked = cal.state().k == 0;
-    let unlocked = cal.update(&[0.0, 0.0, 0.0, 0.0]).unwrap().k == 3;
+    let unlocked = cal
+        .update(&[0.0, 0.0, 0.0, 0.0])
+        .expect("losses in [0, 1]")
+        .k
+        == 3;
     let uq_ok = locked && unlocked;
     let profiler_ok = selftest_profiler();
     let verdict_formal_ok = selftest_verdict_formal();
@@ -386,6 +393,21 @@ fn handle_op(op: &str, payload: Value) -> Result<Value, String> {
                 &inp.config,
             );
             serde_json::to_value(res).map_err(|e| e.to_string())
+        }
+
+        "monitor_loss" => {
+            #[derive(Deserialize)]
+            struct In {
+                losses: Vec<f64>,
+                alpha: f64,
+                delta: f64,
+            }
+            let inp: In = serde_json::from_value(payload).map_err(|e| e.to_string())?;
+            let mut mon = BettingEProcessMonitor::new(inp.alpha, inp.delta, 1.0, 0.5, 0.8)?;
+            for &x in &inp.losses {
+                mon.update(x)?;
+            }
+            serde_json::to_value(mon.state()).map_err(|e| e.to_string())
         }
 
         "early_stop" => {

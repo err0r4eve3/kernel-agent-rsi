@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -166,9 +167,18 @@ func ParseProbeOutput(raw string) ([]HardwareMetric, []HardwareFinding) {
 	return metrics, findings
 }
 
+// formatMetric writes a number as a person would: 8388608, not 8.388608e+06.
+func formatMetric(v float64) string {
+	if a := math.Abs(v); a >= 1 && a < 1e15 {
+		return strconv.FormatFloat(v, 'f', -1, 64)
+	}
+	return strconv.FormatFloat(v, 'g', -1, 64)
+}
+
 // CompactSummary renders a deterministic, byte-capped Markdown summary of verified facts
 // for APC-stable ImmutablePrefix injection. Refuted entries are omitted; stale entries are
-// summarized as a count so the model re-verifies after toolchain upgrades.
+// summarized as a count so the model re-verifies after toolchain upgrades. Limits and findings about the
+// chip come before facts about the host, and the last line counts what the cap left out.
 func (p HardwareProfile) CompactSummary(maxBytes int) string {
 	if maxBytes <= 0 {
 		maxBytes = 1200
@@ -196,60 +206,96 @@ func (p HardwareProfile) CompactSummary(maxBytes int) string {
 	}
 	sb.WriteByte('\n')
 
-	var metricKeys []string
+	// Lines go in by rank: measured limits, but at most half of the space; findings about the chip; the other
+	// chip metrics; facts about the host.
+	const (
+		rankLimit = iota
+		rankFinding
+		rankDetail
+		rankHost
+	)
+	type factLine struct {
+		rank      int
+		key, text string
+	}
+	var facts []factLine
 	staleCount := 0
 	for k, m := range p.Metrics {
 		switch m.Status {
 		case HardwareStatusVerified:
-			metricKeys = append(metricKeys, k)
+			line := "- " + k + ": " + formatMetric(m.Value)
+			if m.Unit != "" {
+				line += " " + m.Unit
+			}
+			if m.Method != "" {
+				line += " (" + m.Method + ")"
+			}
+			rank := rankDetail
+			switch group, _, _ := strings.Cut(k, "."); group {
+			case "ceiling", "topology":
+				rank = rankLimit
+			case "host", "kb":
+				rank = rankHost
+			}
+			facts = append(facts, factLine{rank, k, line + "\n"})
 		case HardwareStatusStale:
 			staleCount++
 		}
 	}
-	sort.Strings(metricKeys)
-	for _, k := range metricKeys {
-		m := p.Metrics[k]
-		line := fmt.Sprintf("- %s: %g", k, m.Value)
-		if m.Unit != "" {
-			line += " " + m.Unit
-		}
-		if m.Method != "" {
-			line += " (" + m.Method + ")"
-		}
-		line += "\n"
-		if sb.Len()+len(line) > maxBytes {
-			break
-		}
-		sb.WriteString(line)
-	}
-
-	var findings []HardwareFinding
 	for _, f := range p.Findings {
 		switch f.Status {
 		case HardwareStatusVerified:
-			findings = append(findings, f)
+			rank, first := rankFinding, "1"
+			switch cat := strings.ToLower(f.Category); {
+			case strings.Contains(cat, "cliff"), strings.Contains(cat, "capacity"), strings.Contains(cat, "occupancy"):
+				first = "0" // where the kernel falls off a limit matters most
+			case strings.Contains(cat, "numa"), cat == "storage", cat == "embedding", cat == "retrieval":
+				rank = rankHost
+			}
+			facts = append(facts, factLine{rank, first + f.Category + "\x00" + f.ID,
+				fmt.Sprintf("- [%s] %s\n", f.Category, strings.Join(strings.Fields(f.Summary), " "))})
 		case HardwareStatusStale:
 			staleCount++
 		}
 	}
-	sort.Slice(findings, func(i, j int) bool {
-		if findings[i].Category != findings[j].Category {
-			return findings[i].Category < findings[j].Category
+	sort.Slice(facts, func(i, j int) bool {
+		if facts[i].rank != facts[j].rank {
+			return facts[i].rank < facts[j].rank
 		}
-		return findings[i].ID < findings[j].ID
+		return facts[i].key < facts[j].key
 	})
-	for _, f := range findings {
-		line := fmt.Sprintf("- [%s] %s\n", f.Category, strings.Join(strings.Fields(f.Summary), " "))
-		if sb.Len()+len(line) > maxBytes {
-			break
+	footer := func(left int) string {
+		out := ""
+		if staleCount > 0 {
+			out = fmt.Sprintf("- stale_toolchain_entries: %d (re-run microbench/probe after toolchain change)\n", staleCount)
 		}
-		sb.WriteString(line)
+		if left > 0 {
+			out += fmt.Sprintf("- %d more verified entries: raise max_bytes\n", left)
+		}
+		return out
 	}
-	if staleCount > 0 {
-		line := fmt.Sprintf("- stale_toolchain_entries: %d (re-run microbench/probe after toolchain change)\n", staleCount)
-		if sb.Len()+len(line) <= maxBytes {
-			sb.WriteString(line)
+	room := maxBytes - len(footer(len(facts)))
+	hasFindings := slices.ContainsFunc(facts, func(f factLine) bool { return f.rank == rankFinding })
+	used := make([]bool, len(facts))
+	left := len(facts)
+	take := func(rank, limit int) {
+		for i, f := range facts {
+			if !used[i] && f.rank == rank && sb.Len()+len(f.text) <= limit {
+				used[i] = true
+				left--
+				sb.WriteString(f.text)
+			}
 		}
+	}
+	if hasFindings {
+		take(rankLimit, room/2)
+		take(rankFinding, room)
+	}
+	for _, rank := range []int{rankLimit, rankFinding, rankDetail, rankHost} {
+		take(rank, room)
+	}
+	if foot := footer(left); sb.Len()+len(foot) <= maxBytes {
+		sb.WriteString(foot)
 	}
 	return verify.ClipHead(strings.TrimSpace(sb.String()), maxBytes)
 }

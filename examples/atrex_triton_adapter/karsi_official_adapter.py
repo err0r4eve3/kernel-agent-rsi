@@ -14,6 +14,7 @@ Upgraded for Campaign RSI vNext (M2):
 """
 import argparse
 import ast
+import functools
 import glob
 import hashlib
 import importlib.util
@@ -2038,7 +2039,7 @@ def main(argv=None):
                     nbytes = int(rinfo.get("semantic_Q_read_bytes", 0)) + int(rinfo.get("semantic_Q_write_bytes", 0))
                     gbps = nbytes / (med * 1e-6) / 1e9 if med > 0 else 0.0
                     io_note = f" [{full_io_bytes/1e6:.0f}MB full tensor IO]" if full_io_bytes > max(nbytes * 1.5, 64e6) else ""
-                    hot = capture_torch_subkernel_hotspots(lambda: fn(**ia))
+                    hot = capture_torch_subkernel_hotspots(functools.partial(fn, **ia))
                     line = (
                         f"case {c} (sid={sid}) {prob['shapes'][sid]['input_kwargs']}: gpu_event_us={med:.1f}us warm, "
                         f"~{nbytes/1e6:.2f}MB min traffic{io_note}, {gbps:.0f} GB/s ({100*gbps/args.peak_gbps:.0f}% of {args.peak_gbps:.0f} GB/s peak)"

@@ -9,6 +9,7 @@ status: measured
 verified: 2026-12-26
 portable_scope: dsl_portable
 boundary: "Do not enable Split-KV when kv_len is short enough for a single-kernel launch or when empty splits lack LSE=-inf guards."
+when_guard: "op_class in ['attention', 'other']"
 ---
 
 # Kernel Zoo: FlashMLA Split-KV & Numerical Triage

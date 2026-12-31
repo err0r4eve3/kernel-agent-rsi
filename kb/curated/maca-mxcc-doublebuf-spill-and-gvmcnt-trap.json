@@ -34,6 +34,7 @@
     ]
   },
   "when_conditions": {
+    "when_guard": "backend == 'maca'",
     "when_narrow": "MACA C++ kernels compiled with mxcc or cu-bridge using 2D register double-buffers (LoadBuffer[2][N], BMma[2][N]), partial __builtin_mxc_arrive_gvmcnt(N>0), 2-argument __launch_bounds__, or interleaved Soft-FP8 dequant + MMA inline hazard barriers",
     "when_broad": "Hand-tuned MACA XCORE Wave64 C++ kernels using explicit async global loads, register staging arrays, or launch-bound attributes",
     "boundary": "Run karsi-verify lint (KP29-KP31) before queueing GPU builds and audit MTregisters, STregisters, shared mem, stack frame, spill stores/loads, and staticMaxWarps via cu-bridge -resource-usage or mxcc -Rpass-analysis=kernel-resource-usage."

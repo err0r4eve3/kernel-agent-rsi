@@ -46,6 +46,7 @@
     ]
   },
   "when_conditions": {
+    "when_guard": "backend == 'maca' && op_class in ['attention', 'other']",
     "when_narrow": "DeepSeek FlashMLA 656B compressed KV page decode/prefill on MACA C600 (xcore1500) Wave64 with 64 KiB default/2-CTA-safe WSM budget (128 KiB max opt-in on C600-A)",
     "when_broad": "Paged latent multi-query attention with Split-KV LSE combine on Wave64 GPUs"
   },

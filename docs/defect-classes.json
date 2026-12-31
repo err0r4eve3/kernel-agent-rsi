@@ -358,6 +358,19 @@
       "one_offs": []
     },
     {
+      "id": "2026-12-31-formal-lint",
+      "date": "2026-12-31",
+      "commit": "2d199c6",
+      "findings": 9,
+      "complete": true,
+      "one_offs": [
+        "1",
+        "3",
+        "6",
+        "9"
+      ]
+    },
+    {
       "id": "2027-01-01-twin-steps-r4",
       "date": "2027-01-01",
       "commit": "c78a10c",
@@ -382,6 +395,20 @@
       "findings": 3,
       "one_offs": [],
       "complete": true
+    },
+    {
+      "id": "2027-01-01-agent-memory-reach",
+      "date": "2027-01-01",
+      "commit": "faf9488",
+      "findings": 9,
+      "complete": true,
+      "one_offs": [
+        "1",
+        "2",
+        "5",
+        "6",
+        "8"
+      ]
     }
   ],
   "classes": [
@@ -692,6 +719,13 @@
           "what": "the index rebuild left out all hardware profiles without an error when it could not list them",
           "missed_by": "D2 follows errors of writes, not of reads that feed a write",
           "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-formal-lint",
+          "finding": "4",
+          "what": "a failure to synthesize the shape router was dropped, so a campaign showed no router and no reason",
+          "missed_by": "D2 follows calls that change stored state, and the synthesizer returns its result only",
+          "status": "fixed"
         }
       ]
     },
@@ -699,7 +733,7 @@
       "id": "incomplete-identity",
       "property": "A cache key, dedup key, or lookup uses every input that decides the result, taken from the same snapshot that is evaluated.",
       "layer": "property-test",
-      "since": "2026-12-31",
+      "since": "2027-01-01",
       "enforcers": [
         "internal/funnel/reuse_key_fields_test.go#TestReuseKeyCoversEveryScreenConfigField",
         "internal/search/identity_parity_test.go#TestSingleReadSnapshotAndStoreIsolation",
@@ -713,7 +747,11 @@
         "internal/datarsi/public_id_test.go#TestSecondHarvestDoesNotDuplicateAnAliasedRun",
         "internal/funnel/t1_fallback_route_test.go#TestT1FallbackKeepsTimingRoutesSeparate",
         "internal/search/arch_audit_remediation_test.go#TestAutotuneTwiceKeepsBothRuns",
-        "cmd/kernel-agent-rsi/cmd_rsi_test.go#TestUnifiedRSIFlywheelDistillRollbackAndFrictionExport"
+        "cmd/kernel-agent-rsi/cmd_rsi_test.go#TestUnifiedRSIFlywheelDistillRollbackAndFrictionExport",
+        "internal/synth/route_proof_test.go#TestPythonRouterCountsEveryTensorAndEmptyAxes",
+        "internal/kb/layered_ecosystem_test.go#TestSelectLayeredEcosystemCardsPrefersTheChip",
+        "internal/tools/hardware_reply_test.go#TestHWGetKeepsItsLimitAndNamesTheRest",
+        "cmd/kernel-agent-rsi/agent_memory_reach_test.go#TestHardwareFactsComeFromTheCampaignChip"
       ],
       "occurrences": [
         {
@@ -876,6 +914,48 @@
           "what": "the rollback of a harness version left the version recorded as adopted, so the next version could take it as its parent",
           "missed_by": "no check follows a record after its rollback",
           "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-formal-lint",
+          "finding": "2",
+          "what": "a generated shape router counted only the first positional tensor when run() also got keyword tensors, so the bucket did not match the shapes that were measured",
+          "missed_by": "router tests called run() with positional arguments only",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-formal-lint",
+          "finding": "5",
+          "what": "the shapes for a counterexample search were written to one fixed file name in a directory that all workers of a campaign share",
+          "missed_by": "each test ran one kernel in its own work directory",
+          "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-agent-memory-reach",
+          "finding": "3",
+          "what": "the fixed recommended cards were chosen by vendor, so an xcore1020 campaign got four cards with xcore1500 limits and none of its own",
+          "missed_by": "the test for the MACA slots used xcore1500 only",
+          "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-agent-memory-reach",
+          "finding": "4",
+          "what": "hw_get without arguments ignored the campaign's chip and returned every profile, and max_bytes limited the summary but not the reply",
+          "missed_by": "tests passed a profile ID or an arch and did not measure the reply",
+          "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-agent-memory-reach",
+          "finding": "7",
+          "what": "a baseline file named baseline or reference counted as an operator name, so cards that contain the word were reported as cards about the task",
+          "missed_by": "tests gave generic files a directory that names the operator",
+          "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-agent-memory-reach",
+          "finding": "9",
+          "what": "the hardware facts of the first reply looked up the profile by device name only, although the campaign knows the chip",
+          "missed_by": "tests started campaigns with a complete arch_spec",
+          "status": "fixed"
         }
       ]
     },
@@ -997,7 +1077,8 @@
         "internal/search/arch_audit_remediation_test.go#TestCorruptEvictionListGivesNoHints",
         "internal/search/arch_audit_remediation_test.go#TestAuditFlagsCampaignWithoutRealPreflight",
         "internal/search/verdict_vocabulary_test.go#TestEarlyStopIsNoCorrectParent",
-        "internal/harness/pr_corpus_gate_test.go#TestCorpusGateNamesTheGateThatCouldNotRun"
+        "internal/harness/pr_corpus_gate_test.go#TestCorpusGateNamesTheGateThatCouldNotRun",
+        "internal/verify/guard_test.go#TestOperatorNameDecidesItsClass"
       ],
       "occurrences": [
         {
@@ -1426,6 +1507,13 @@
           "what": "the PR corpus gate for rules of three vendors passed in silence when the corpus was missing or unreadable; the receipt now names the gate that could not run, and a damaged corpus fails",
           "missed_by": "D9 reads error results that a caller drops, not a gate that returns early with a pass",
           "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-formal-lint",
+          "finding": "8",
+          "what": "a kernel whose name does not state its operator got a class from words in its source, and that guess hid the soft-FP8 cards from 142 of the 252 recorded kernels that they are for",
+          "missed_by": "the guard tests gave each kernel a name that states its operator",
+          "status": "fixed"
         }
       ]
     },
@@ -1459,9 +1547,7 @@
         "scripts/defect_twin_code_check.go#scanTwinCode",
         "internal/search/optimize_config_test.go#TestConfigPathsStartAtTheConfig",
         "internal/adapter/bench_rounds_test.go#TestBenchRoundsKeepTheHotPathAllocations",
-        "scripts/defect_twin_code_check.go#scanPassThrough",
-        "internal/memory/note_section.go#NoteBullets",
-        "internal/gateway/extractor.go#Extractor"
+        "scripts/defect_twin_code_check.go#scanPassThrough"
       ],
       "occurrences": [
         {
@@ -1862,7 +1948,8 @@
         "scripts/defect_outcome_check.go#scanUnknownNames",
         "internal/verify/verdict_names_test.go#TestVerdictVocabularyIsClosed",
         "scripts/defect_closed_set_check.go#scanClosedSets",
-        "internal/funnel/adapter_stage_test.go#TestT2KeepsTheStageThatTheAdapterNamed"
+        "internal/funnel/adapter_stage_test.go#TestT2KeepsTheStageThatTheAdapterNamed",
+        "internal/kb/repo_guard_test.go#TestRepositoryCardGuards"
       ],
       "occurrences": [
         {
@@ -1954,6 +2041,13 @@
           "finding": "6",
           "what": "the portability gate knew 9 of the 27 operator names, so a card that names one of the other 18 passed as portable",
           "missed_by": "D6 listed the two lists as known",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-formal-lint",
+          "finding": "7",
+          "what": "the guards of three soft-FP8 cards allowed the class gemm_moe, and a kernel named after its data type, such as fp8_linear, has the class quant",
+          "missed_by": "the library test tried the bare operator names of a card only",
           "status": "fixed"
         }
       ]

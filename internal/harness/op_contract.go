@@ -46,6 +46,8 @@ type MicroCounterexampleSpec struct {
 	TimeoutMillis  int      `json:"timeout_ms,omitempty"`
 	// SubCases names the probes that one script runs in a single process. See attributeMicroFailure.
 	SubCases []MicroSubCase `json:"sub_cases,omitempty"`
+	// KilledSHAs names the escaped kernels that this probe refutes. It ranks the generated probes when their slots are full.
+	KilledSHAs []string `json:"killed_shas,omitempty"`
 }
 
 // MicroSubCase maps one probe inside a suite script to the precondition that it tests.

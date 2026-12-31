@@ -9,10 +9,12 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
@@ -36,13 +38,17 @@ type CEGISPromoteOptions struct {
 
 // CEGISPromoteReport captures the outcome of one deterministic CEGIS counterexample promotion attempt.
 type CEGISPromoteReport struct {
-	Promoted        bool             `json:"promoted"`
-	AlreadyCaught   bool             `json:"already_caught,omitempty"`
-	AddedCaseName   string           `json:"added_case_name,omitempty"`
-	PreconditionID  string           `json:"precondition_id,omitempty"`
-	ShrunkDimension string           `json:"shrunk_dimension,omitempty"`
-	SkipReason      string           `json:"skip_reason,omitempty"`
-	Contract        OperatorContract `json:"contract"`
+	Promoted        bool   `json:"promoted"`
+	AlreadyCaught   bool   `json:"already_caught,omitempty"`
+	AddedCaseName   string `json:"added_case_name,omitempty"`
+	PreconditionID  string `json:"precondition_id,omitempty"`
+	ShrunkDimension string `json:"shrunk_dimension,omitempty"`
+	SkipReason      string `json:"skip_reason,omitempty"`
+	// ReplacedCaseName is the generated probe that lost its slot to the new one, which refutes more kernels on its own.
+	ReplacedCaseName string `json:"replaced_case_name,omitempty"`
+	// HostWitnesses are the shapes that enter branches of the escaped kernel which the small built-in probes miss.
+	HostWitnesses []HostBranchWitness `json:"host_witnesses,omitempty"`
+	Contract      OperatorContract    `json:"contract"`
 }
 
 type cegisShrinkPayload struct {
@@ -94,17 +100,6 @@ func SynthesizeAndPromoteCEGIS(ctx context.Context, opts CEGISPromoteOptions) (C
 			rep.Contract = *opts.ExistingContract
 			return rep, nil
 		}
-		cegisCount := 0
-		for _, mc := range opts.ExistingContract.MicroCases {
-			if strings.HasPrefix(mc.Name, "cegis_") {
-				cegisCount++
-			}
-		}
-		if cegisCount >= maxCEGISAutoCases {
-			rep.SkipReason = "cegis micro_case cap reached"
-			rep.Contract = *opts.ExistingContract
-			return rep, nil
-		}
 	}
 
 	if !strings.EqualFold(filepath.Ext(opts.ControlPath), ".py") || !strings.EqualFold(filepath.Ext(opts.EscapedCandidatePath), ".py") {
@@ -112,8 +107,11 @@ func SynthesizeAndPromoteCEGIS(ctx context.Context, opts CEGISPromoteOptions) (C
 		return rep, nil
 	}
 
-	// 2. Run isolated deterministic binary delta-shrinker subprocess.
-	shrunk, skipped, err := runIsolatedPythonCEGISShrinker(ctx, opts, workDir)
+	// 2. Find the large-shape host branches, then run the isolated deterministic shrinker. A kernel that the
+	// analysis cannot parse still gets the built-in probes.
+	hostPaths, hostErr := HostBranchWitnesses(ctx, opts.Python, opts.EscapedCandidatePath, workDir)
+	rep.HostWitnesses = beyondProbeWitnesses(hostPaths)
+	shrunk, skipped, err := runIsolatedPythonCEGISShrinker(ctx, opts, rep.HostWitnesses, workDir)
 	if err != nil {
 		return rep, err
 	}
@@ -125,18 +123,22 @@ func SynthesizeAndPromoteCEGIS(ctx context.Context, opts CEGISPromoteOptions) (C
 		if rep.SkipReason == "" {
 			rep.SkipReason = "no separating micro-counterexample found within budget"
 		}
+		if hostErr != nil {
+			rep.SkipReason += "; " + hostErr.Error()
+		}
 		return rep, nil
 	}
 
 	// 3. Assemble candidate contract and verify both Must-Kill separation and Zero-FP soundness.
+	candBytes, err := os.ReadFile(opts.EscapedCandidatePath)
+	if err != nil {
+		return rep, err
+	}
+	candSum := sha256.Sum256(candBytes)
+	candSHA := hex.EncodeToString(candSum[:])
 	caseName := strings.TrimSpace(shrunk.CaseName)
 	if caseName == "" {
-		candBytes, rerr := os.ReadFile(opts.EscapedCandidatePath)
-		if rerr != nil {
-			return rep, rerr
-		}
-		candSum := sha256.Sum256(candBytes)
-		caseName = "cegis_" + hex.EncodeToString(candSum[:4])
+		caseName = "cegis_" + candSHA[:8]
 	}
 
 	var next OperatorContract
@@ -233,6 +235,25 @@ func SynthesizeAndPromoteCEGIS(ctx context.Context, opts CEGISPromoteOptions) (C
 		return rep, nil
 	}
 
+	// Every probe in the contract passed this kernel, so only the new probe needs runs to extend the kill sets.
+	killCache := ""
+	if strings.TrimSpace(opts.ContractPath) != "" {
+		killCache = store.ContractKillCacheDir(opts.ContractPath)
+		if err := proc.WriteFileAtomic(filepath.Join(killCache, candSHA+".py"), candBytes, 0o644); err != nil {
+			return rep, err
+		}
+	}
+	newMC.KilledSHAs = append([]string{candSHA}, measureKills(ctx, singleEval, opts.ControlPath, killCache, knownKills(next.MicroCases), workDir)...)
+	replaced := ""
+	if drop, full := cegisSlotToFree(next.MicroCases, newMC, maxCEGISAutoCases); full {
+		if drop < 0 {
+			rep.SkipReason = "cegis slots are full and every kept probe refutes at least as many kernels that no other probe refutes"
+			return rep, nil
+		}
+		replaced = next.MicroCases[drop].Name
+		next.MicroCases = slices.Delete(next.MicroCases, drop, drop+1)
+	}
+
 	// Gate B (Zero-FP Soundness): merged contract must pass 100% (Verified, zero skip) on ControlPath and all CONFIRMED champions.
 	next.MicroCases = append(next.MicroCases, newMC)
 	nextEval := next.WithInterpreter(opts.Python)
@@ -253,12 +274,13 @@ func SynthesizeAndPromoteCEGIS(ctx context.Context, opts CEGISPromoteOptions) (C
 	}
 	rep.Promoted = true
 	rep.AddedCaseName = caseName
+	rep.ReplacedCaseName = replaced
 	rep.PreconditionID = preID
 	rep.ShrunkDimension = shrunk.ShrunkDimension
 	return rep, nil
 }
 
-func runIsolatedPythonCEGISShrinker(ctx context.Context, opts CEGISPromoteOptions, workDir string) (cegisShrinkPayload, string, error) {
+func runIsolatedPythonCEGISShrinker(ctx context.Context, opts CEGISPromoteOptions, hostWitnesses []HostBranchWitness, workDir string) (cegisShrinkPayload, string, error) {
 	var out cegisShrinkPayload
 	driverPath := filepath.Join(workDir, "cegis_shrink_driver.py")
 	if err := proc.WriteFileAtomic(driverPath, []byte(cegisPythonShrinkDriver), 0o755); err != nil {
@@ -277,16 +299,18 @@ func runIsolatedPythonCEGISShrinker(ctx context.Context, opts CEGISPromoteOption
 		py = "python3"
 	}
 	argv := []string{py, driverPath, "--control", absCtrl, "--candidate", absCand}
-	if opts.ExistingContract != nil {
-		for i, mc := range opts.ExistingContract.MicroCases {
-			if strings.Contains(mc.ScriptBody, "make_micro_counterexamples") {
-				existingScript := filepath.Join(workDir, fmt.Sprintf("existing_mc_%d.py", i))
-				if werr := proc.WriteFileAtomic(existingScript, []byte(mc.ScriptBody), 0o644); werr == nil {
-					argv = append(argv, "--existing-script", existingScript)
-					break
-				}
-			}
+	if len(hostWitnesses) > 0 {
+		b, err := json.Marshal(hostWitnesses)
+		if err != nil {
+			return out, "", err
 		}
+		// Workers of one campaign share workDir, so the name follows the content.
+		sum := sha256.Sum256(b)
+		path := filepath.Join(workDir, "cegis_host_witnesses_"+hex.EncodeToString(sum[:8])+".json")
+		if err := proc.WriteFileAtomic(path, b, 0o644); err != nil {
+			return out, "", err
+		}
+		argv = append(argv, "--host-witnesses", path)
 	}
 	res, rerr := proc.RunIsolated(ctx, proc.RunOptions{
 		Command: argv,
@@ -308,4 +332,88 @@ func runIsolatedPythonCEGISShrinker(ctx context.Context, opts CEGISPromoteOption
 		return out, "", fmt.Errorf("decode CEGIS shrinker JSON: %w", err)
 	}
 	return out, "", nil
+}
+
+// maxKillSetTime bounds the replay of known escaped kernels. A kernel without a result counts as not refuted, which
+// favours the probes that are already in the contract.
+const maxKillSetTime = 30 * time.Second
+
+// knownKills returns the escaped kernels that the generated probes refute, in a stable order.
+func knownKills(cases []MicroCounterexampleSpec) []string {
+	var out []string
+	for _, mc := range cases {
+		for _, sha := range mc.KilledSHAs {
+			if !slices.Contains(out, sha) {
+				out = append(out, sha)
+			}
+		}
+	}
+	return out
+}
+
+// measureKills replays probe on the cached sources of known escaped kernels and returns those that it refutes.
+func measureKills(ctx context.Context, probe *OperatorContract, controlPath, cacheDir string, known []string, workDir string) []string {
+	if cacheDir == "" {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, maxKillSetTime)
+	defer cancel()
+	var out []string
+	for _, sha := range known {
+		path := filepath.Join(cacheDir, sha+".py")
+		if _, err := os.Stat(path); err != nil {
+			continue
+		}
+		// best-effort: a replay that fails counts as not refuted, which keeps the probes already in the contract.
+		rep, err := RunMicroCounterexamples(ctx, probe, controlPath, path, workDir)
+		if ctx.Err() != nil {
+			break
+		}
+		if err == nil && !rep.Passed {
+			out = append(out, sha)
+		}
+	}
+	return out
+}
+
+// cegisSlotToFree reports whether the generated probes fill all slots and, if so, which one to replace with fresh.
+// Exactly one probe has to go, so comparing every single removal finds the largest coverage. It returns -1 when no
+// removal loses fewer kernels than leaving fresh out. A probe without recorded kills has an unknown value and stays.
+func cegisSlotToFree(cases []MicroCounterexampleSpec, fresh MicroCounterexampleSpec, slots int) (int, bool) {
+	var auto []int
+	holders := make(map[string]int)
+	for i, mc := range cases {
+		if strings.HasPrefix(mc.Name, "cegis_") {
+			auto = append(auto, i)
+			for _, sha := range mc.KilledSHAs {
+				holders[sha]++
+			}
+		}
+	}
+	if len(auto) < slots {
+		return -1, false
+	}
+	leastLoss := 0
+	for _, sha := range fresh.KilledSHAs {
+		if holders[sha] == 0 {
+			leastLoss++
+		}
+		holders[sha]++
+	}
+	drop := -1
+	for _, i := range auto {
+		if len(cases[i].KilledSHAs) == 0 {
+			continue
+		}
+		loss := 0
+		for _, sha := range cases[i].KilledSHAs {
+			if holders[sha] == 1 {
+				loss++
+			}
+		}
+		if loss < leastLoss {
+			drop, leastLoss = i, loss
+		}
+	}
+	return drop, true
 }

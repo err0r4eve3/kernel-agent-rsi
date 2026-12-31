@@ -33,6 +33,7 @@
     "portable_scope": "dsl_portable"
   },
   "when_conditions": {
+    "when_guard": "op_class in ['attention', 'other']",
     "when_narrow": "Two-stage Split-KV paged attention under extreme long-short ragged seqlens where SPLIT is capped by avg_blocks = nblocks_total // batch_size or num_cus // batch_size",
     "when_broad": "Variable-length paged MLA/GQA decode kernels that size static Split-KV grids from average sequence length",
     "boundary": "Capping SPLIT by max_split_mem bounds workspace bytes independently of batch size, requires zero host-device sync (100% CUDA/HIP/MACA Graph Capture safe), and avoids wasting partial-buffer HBM writes or combine reads on short sequences."

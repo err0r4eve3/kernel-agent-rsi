@@ -41,6 +41,7 @@
     ]
   },
   "when_conditions": {
+    "when_guard": "backend == 'rocm' && op_class in ['attention', 'other']",
     "when_narrow": "Low-batch decode attention with fused pre/post ops (e.g. QK-norm + output gating) on gfx1100 where one CTA per (batch, kv_head) underutilizes 96 CUs",
     "when_broad": "Fused decode attention kernels on RDNA3 whose serial KV scan leaves CUs idle and inflates live registers with post-attention gating state",
     "boundary": "Measured on RX 7900 XTX (gfx1100, ROCm 7.2, Triton 3.5.1). Always test single-token and short-window edge cases where serial merge beats wide split."

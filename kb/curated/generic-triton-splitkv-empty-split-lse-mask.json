@@ -33,6 +33,7 @@
     "portable_scope": "dsl_portable"
   },
   "when_conditions": {
+    "when_guard": "op_class in ['attention', 'other']",
     "when_narrow": "Two-stage Split-KV attention where mid_out is allocated via torch.empty and short/ragged sequences produce empty splits (t_start >= t_end)",
     "when_broad": "Split-K / Split-KV Stage-2 LSE combine over uninitialized partial output buffers",
     "boundary": "Never replace torch.empty(mid_out) with torch.zeros(mid_out) on large decode batches (which wastes an extra full-buffer HBM write); load-masking mid_out by (lse > -inf) in Stage-2 costs zero extra HBM traffic and actually skips global memory transactions on empty splits."

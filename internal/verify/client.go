@@ -1300,3 +1300,22 @@ func (c *Client) DiffLoweredIR(controlIR, candidateIR, formatHint, intendedFamil
 	err := c.Call("diag_ir_diff", payload, &out)
 	return out, err
 }
+
+type MonitorLossResult struct {
+	N         int     `json:"n"`
+	MeanLoss  float64 `json:"mean_loss"`
+	EAlarm    float64 `json:"e_alarm"`
+	ECert     float64 `json:"e_cert"`
+	Alarmed   bool    `json:"alarmed"`
+	Certified bool    `json:"certified"`
+}
+
+func (c *Client) MonitorLoss(losses []float64, alpha, delta float64) (MonitorLossResult, error) {
+	var out MonitorLossResult
+	err := c.Call("monitor_loss", map[string]any{
+		"losses": losses,
+		"alpha":  alpha,
+		"delta":  delta,
+	}, &out)
+	return out, err
+}

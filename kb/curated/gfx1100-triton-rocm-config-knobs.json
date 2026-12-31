@@ -32,6 +32,7 @@
     ]
   },
   "when_conditions": {
+    "when_guard": "backend == 'rocm'",
     "when_narrow": "Writing or autotuning @triton.jit kernels with AMD-specific knobs on ROCm gfx1100",
     "when_broad": "ROCm Triton backend expects AMD WMMA hints inside triton.Config positional dict",
     "boundary": "Exclude CDNA-only knobs like xcd_swizzle and matrix_instr_nonkdim=32 on single-GCD gfx1100."

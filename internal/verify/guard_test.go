@@ -235,3 +235,27 @@ func TestProjectGuardStateSeparatesAttentionFromElementwise(t *testing.T) {
 		t.Fatalf("expected refuted on fused_qkv_rope (prevent negative transfer), got %+v err=%v", resRope, err)
 	}
 }
+
+// Only a name that states the operator sets its class. A guard hides cards on the class, so a word in the source or a
+// name that says nothing leaves it unknown.
+func TestOperatorNameDecidesItsClass(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct{ task, source, want string }{
+		{"bf16_gemm.py", "# tile layout taken from the attention kernel", "gemm_moe"},
+		{"softfp8_gemm_moe.cu", "topk = router(quant)", "gemm_moe"},
+		{"deltanet_bwd_maca.py", "def linear_attention_step(): pass", "scan_recurrence"},
+		{"/data/mla_paged_decode/control.py", "tl.dot(a, b)", "attention"},
+		{"b1-new.py", "def run(q_nope, ckv_cache): pass", ""},
+		{"/data/attention-host/run1/control.py", "", ""},
+		{"", "tl.dot(a, b)", ""},
+	} {
+		st := ProjectGuardState(GuardProjectionInput{TaskOrPath: c.task, Source: c.source})
+		if got := st.Strs["op_class"]; got != c.want {
+			t.Errorf("op_class of %q with source %q = %q, want %q", c.task, c.source, got, c.want)
+		}
+		res, err := EvalGuardLocal(GuardEvalRequest{WhenGuard: "op_class == 'attention'", State: st})
+		if hidden := res.Disposition == GuardRefuted; err != nil || hidden != (c.want != "" && c.want != "attention") {
+			t.Errorf("attention card for %q: %+v err=%v", c.task, res, err)
+		}
+	}
+}

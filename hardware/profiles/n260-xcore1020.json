@@ -1,0 +1,187 @@
+{
+  "schema": "karsi-hardware-profile/v1",
+  "id": "n260-xcore1020",
+  "public": true,
+  "fingerprint": {
+    "hardware": {
+      "backend": "maca",
+      "vendor": "MetaX",
+      "device_name": "MetaX N260",
+      "arch": "xcore1020",
+      "device_count": 1,
+      "vram_bytes": 68719476736,
+      "host_os": "linux",
+      "hardware_id": "n260xcore1020"
+    },
+    "toolchain": {
+      "runtime_version": "MACA 3.10.1.11",
+      "compiler": "mxcc",
+      "offload_arch": "xcore1020",
+      "toolchain_id": "maca310111"
+    },
+    "profile_id": "n260-xcore1020"
+  },
+  "arch_spec": {
+    "name": "xcore1020",
+    "num_cus": 56,
+    "warp_size": 64,
+    "l2_cache_bytes": 8388608,
+    "peak_gflops": 133660,
+    "copy_bandwidth_gbps": 1354.31,
+    "pure_read_bandwidth_gbps": 1426.63,
+    "pure_write_bandwidth_gbps": 1214.33,
+    "launch_floor_us": 3.453
+  },
+  "metrics": {
+    "ceiling.pure_read_bandwidth_gbps": {
+      "key": "ceiling.pure_read_bandwidth_gbps",
+      "value": 1426.63,
+      "unit": "GB/s",
+      "scope": "hardware",
+      "method": "microbench",
+      "status": "verified",
+      "measured_at": "2026-12-30T00:00:00Z",
+      "notes": "Read-only stream over cold HBM. Compare read-dominated kernels (GEMV, embedding, KV scan) with this value, not with the copy bandwidth."
+    },
+    "ceiling.copy_bandwidth_gbps": {
+      "key": "ceiling.copy_bandwidth_gbps",
+      "value": 1354.31,
+      "unit": "GB/s",
+      "scope": "hardware",
+      "method": "microbench",
+      "status": "verified",
+      "measured_at": "2026-12-30T00:00:00Z",
+      "notes": "Read plus write traffic."
+    },
+    "ceiling.pure_write_bandwidth_gbps": {
+      "key": "ceiling.pure_write_bandwidth_gbps",
+      "value": 1214.33,
+      "unit": "GB/s",
+      "scope": "hardware",
+      "method": "microbench",
+      "status": "verified",
+      "measured_at": "2026-12-30T00:00:00Z",
+      "notes": "Write-only stream."
+    },
+    "ceiling.peak_gflops": {
+      "key": "ceiling.peak_gflops",
+      "value": 133660,
+      "unit": "GFLOPS",
+      "scope": "hardware",
+      "method": "microbench",
+      "status": "verified",
+      "measured_at": "2026-12-30T00:00:00Z",
+      "notes": "FP16 Matrix Core, __builtin_mxc_mma_16x16x16f16, sustained over all compute units."
+    },
+    "ceiling.peak_int8_gflops": {
+      "key": "ceiling.peak_int8_gflops",
+      "value": 255310,
+      "unit": "GOPS",
+      "scope": "hardware",
+      "method": "microbench",
+      "status": "verified",
+      "measured_at": "2026-12-30T00:00:00Z",
+      "notes": "INT8 Matrix Core, __builtin_mxc_mma_16x16x16i8 (1.91x FP16)."
+    },
+    "ceiling.launch_floor_us": {
+      "key": "ceiling.launch_floor_us",
+      "value": 3.453,
+      "unit": "us",
+      "scope": "toolchain",
+      "method": "microbench",
+      "status": "verified",
+      "measured_at": "2026-12-30T00:00:00Z",
+      "notes": "Empty kernel."
+    },
+    "topology.num_cus": {
+      "key": "topology.num_cus",
+      "value": 56,
+      "unit": "CUs",
+      "scope": "hardware",
+      "method": "probe",
+      "status": "verified",
+      "measured_at": "2026-12-31T00:00:00Z",
+      "notes": "4 PEU per CU."
+    },
+    "topology.peu_per_cu": {
+      "key": "topology.peu_per_cu",
+      "value": 4,
+      "unit": "PEUs",
+      "scope": "hardware",
+      "method": "probe",
+      "status": "verified",
+      "measured_at": "2026-12-31T00:00:00Z",
+      "notes": ""
+    },
+    "topology.warp_size": {
+      "key": "topology.warp_size",
+      "value": 64,
+      "unit": "lanes",
+      "scope": "hardware",
+      "method": "probe",
+      "status": "verified",
+      "measured_at": "2026-12-31T00:00:00Z",
+      "notes": "Full-wave masks need 64 bits (~0ULL)."
+    },
+    "topology.l2_cache_bytes": {
+      "key": "topology.l2_cache_bytes",
+      "value": 8388608,
+      "unit": "bytes",
+      "scope": "hardware",
+      "method": "probe",
+      "status": "verified",
+      "measured_at": "2026-12-31T00:00:00Z",
+      "notes": ""
+    },
+    "topology.l1_cache_bytes": {
+      "key": "topology.l1_cache_bytes",
+      "value": 32768,
+      "unit": "bytes",
+      "scope": "hardware",
+      "method": "probe",
+      "status": "verified",
+      "measured_at": "2026-12-31T00:00:00Z",
+      "notes": ""
+    },
+    "topology.l2_line_bytes": {
+      "key": "topology.l2_line_bytes",
+      "value": 128,
+      "unit": "bytes",
+      "scope": "hardware",
+      "method": "probe",
+      "status": "verified",
+      "measured_at": "2026-12-31T00:00:00Z",
+      "notes": ""
+    }
+  },
+  "findings": [
+    {
+      "id": "n260-mma-tile-width",
+      "category": "cliff",
+      "summary": "A 32x32 INT8 MMA tile for 5..16 columns wastes half of the waves (-1.89% on 6-token prefill); the 64x16 tile keeps all 4 waves busy and turned it into +6.64%.",
+      "scope": "hardware",
+      "status": "verified",
+      "evidence": "kb/xcore1020-repack-and-mma-tiles.md",
+      "measured_at": "2026-12-30T00:00:00Z"
+    },
+    {
+      "id": "n260-int8-mma-form",
+      "category": "compiler",
+      "summary": "xcore1020 has __builtin_mxc_mma_16x16x16i8 only; 16x16x32i8 needs xcore1500 or later.",
+      "scope": "toolchain",
+      "status": "verified",
+      "evidence": "kb/xcore1020-repack-and-mma-tiles.md",
+      "measured_at": "2026-12-30T00:00:00Z"
+    },
+    {
+      "id": "n260-global-saddr-crash",
+      "category": "compiler",
+      "summary": "-metaxgpu-force-global-saddr=1 gains 1.2-9.1% in single-kernel probes, but mxcc 3.10.1.11 crashes on large translation units; test it per kernel.",
+      "scope": "toolchain",
+      "status": "verified",
+      "evidence": "kb/xcore1020-repack-and-mma-tiles.md",
+      "measured_at": "2026-12-30T00:00:00Z"
+    }
+  ],
+  "updated_at": "2026-12-31T00:00:00Z"
+}

@@ -3,6 +3,7 @@ id: rdna3-fp8-experiments
 title: RDNA3 E4M3FN software decode for block-scaled GEMM
 backend: triton
 arch: [gfx1100]
+when_guard: "backend == 'rocm'"
 wave_mode: wave32
 card_type: technique-card
 status: measured

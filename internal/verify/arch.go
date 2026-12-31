@@ -15,6 +15,15 @@ func IsConcreteArchTag(tag string) bool {
 	return t != "" && t != "unknown" && t != "unknown-arch" && t != "none" && t != "generic"
 }
 
+// IsGenericTaskName reports whether name is what any operator's file may be called, so that it names no operator.
+func IsGenericTaskName(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "baseline", "reference", "kernel", "solution", "model", "control", "candidate":
+		return true
+	}
+	return false
+}
+
 // CanonicalTaskName normalizes a kernel source path or operator name across memory, KB, and store holdout gates.
 func CanonicalTaskName(pathOrName string) string {
 	raw := strings.TrimSpace(pathOrName)
@@ -23,8 +32,7 @@ func CanonicalTaskName(pathOrName string) string {
 	}
 	base := strings.ToLower(filepath.Base(raw))
 	stem := strings.TrimSuffix(base, filepath.Ext(base))
-	switch stem {
-	case "", "baseline", "reference", "kernel", "solution", "model", "control", "candidate":
+	if stem == "" || IsGenericTaskName(stem) {
 		if dir := strings.ToLower(filepath.Base(filepath.Dir(raw))); dir != "" && dir != "." && dir != "/" {
 			return dir
 		}

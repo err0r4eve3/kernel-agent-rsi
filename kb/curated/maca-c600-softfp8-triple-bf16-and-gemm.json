@@ -47,6 +47,7 @@
     ]
   },
   "when_conditions": {
+    "when_guard": "backend == 'maca' && op_class in ['gemm_moe', 'quant', 'other']",
     "when_narrow": "MACA C600 Soft-FP8 block-scale GEMM or MoE failing BF16 relative_l2/cosine tolerance under heavy cancellation or hitting unverified direct FP8 MMA warnings",
     "when_broad": "High-accuracy Soft-FP8 dequantization to BF16/triple-BF16 residual 16x16x16 MMA on Wave64 XCORE accelerators"
   },

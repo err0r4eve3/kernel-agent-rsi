@@ -3,6 +3,7 @@
 package synth
 
 import (
+	"fmt"
 	"math"
 	"regexp"
 	"slices"
@@ -413,15 +414,7 @@ func fitMonotonicThresholds(
 func workloadTotalNumel(wc adapter.WorkloadCase) int64 {
 	var numel int64
 	for _, t := range wc.Tensors {
-		if t.NumEl > 0 {
-			numel += t.NumEl
-			continue
-		}
-		prod := int64(1)
-		for _, d := range t.Shape {
-			prod *= max(int64(1), d)
-		}
-		numel += prod
+		numel += tensorShapeNumel(t)
 	}
 	return numel
 }
@@ -721,11 +714,15 @@ func SynthesizePythonBucketRouter(
 	for i, sp := range chosen {
 		ids[i] = sp.ID
 	}
-	return newBucketRouterResult(src, ids, caseToID, chosen[0].ID, expectedGeo, bestSingle.GeomeanSpeedup, bestSingle.ID), true, nil
+	route, err := certifyPythonRoute(src, winPlan, orderedCases, wlByCase, caseToID, ids)
+	if err != nil {
+		return PythonRouterResult{}, false, fmt.Errorf("python bucket router: %w", err)
+	}
+	return newBucketRouterResult(route, ids, caseToID, chosen[0].ID, expectedGeo, bestSingle.GeomeanSpeedup, bestSingle.ID), true, nil
 }
 
 func newBucketRouterResult(
-	src string,
+	route certifiedRoute,
 	selectedIDs []string,
 	routing map[int]string,
 	defaultID string,
@@ -738,7 +735,7 @@ func newBucketRouterResult(
 		gainOverSinglePct = 100.0 * (1.0 - bestSingleGeo/expectedGeo)
 	}
 	return PythonRouterResult{
-		Source:          src,
+		Source:          route.source,
 		SelectedIDs:     selectedIDs,
 		CaseToVariantID: routing,
 		DefaultID:       defaultID,

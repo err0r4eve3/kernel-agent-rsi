@@ -29,6 +29,7 @@
     ]
   },
   "when_conditions": {
+    "when_guard": "backend == 'maca' && op_class in ['gemm_moe', 'quant', 'other']",
     "when_narrow": "Storing packed raw E4M3 FP8 weights in LDS/WSM and running register-side byte_perm + scale dequantization inside the consumer MMA inner loop of a multi-wave Wave64 Soft-FP8 GEMM",
     "when_broad": "Compute-bound Soft-FP8 prefill linear layers on MACA C600 Wave64 where multiple consumer wavefronts reuse the same weight tile from shared memory",
     "boundary": "Check compiler resource usage and full numerical accuracy (row-wise relative L2 and cosine) plus multi-call fused kernel traces before accepting changes; never apply to memory-bound decode shapes without paired measurement."

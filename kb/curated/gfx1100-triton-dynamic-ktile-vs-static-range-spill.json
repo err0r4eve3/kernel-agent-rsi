@@ -41,6 +41,7 @@
     ]
   },
   "when_conditions": {
+    "when_guard": "backend == 'rocm' && n_spills > 0",
     "when_narrow": "Triton kernel on gfx1100 hits n_regs=256 and n_spills>0 when holding full [M, K], [K, N], and [M, N] tiles simultaneously across multiple tl.dot stages",
     "when_broad": "Multi-GEMM fused Triton kernels on RDNA3 (gfx1100, 256 VGPR hard cap, no AccVGPR) that need K-tiling and live-range separation to eliminate scratch spills",
     "boundary": "Measured on RX 7900 XTX (gfx1100, ROCm 7.2, Triton 3.5.1). Always verify compiled VGPRs and scratch bytes after switching to a dynamic range loop."

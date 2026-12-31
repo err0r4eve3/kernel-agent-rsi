@@ -60,6 +60,16 @@ func LookupKBCardOrEpisode(st *kb.Store, id string, scope kb.SearchOptions, camp
 	return card, true, nil
 }
 
+// attemptPrefix may stand before the submission ID in recall(id=...).
+const attemptPrefix = "attempt:"
+
+// withAttempts adds attempts after the hits from memory and keeps at most limit. Attempts get two fifths of the
+// places, or more when memory leaves them free; scores of the two searches do not compare.
+func withAttempts(hits, attempts []memory.RecallHit, limit int) []memory.RecallHit {
+	room := min(len(attempts), max(limit-len(hits), 2*limit/5))
+	return append(hits[:min(len(hits), limit-room)], attempts[:room]...)
+}
+
 func registerWorkflowAndMemoryTools(reg *Registry, cfg BuiltinConfig) {
 	campaignArg := func() map[string]any {
 		return map[string]any{"type": "string", "description": "Default: the active campaign."}
@@ -67,13 +77,13 @@ func registerWorkflowAndMemoryTools(reg *Registry, cfg BuiltinConfig) {
 
 	reg.Register(ToolDef{
 		Name:        "recall",
-		Description: "Search L1 notes and L2 episodes with arch/same-task/ratchet isolation, or read one item by id with line_offset/max_lines. Verify recalled items against current source before relying on them, and cite applied IDs (note:<slug>, ep:<id>) in evidence_refs.",
+		Description: "Search L1 notes, L2 episodes and past attempts (every submission of this run root, quick tests included) with arch/same-task/ratchet isolation, or read one item by id with line_offset/max_lines; an attempt gives its hypothesis, result and source. Verify recalled items against current source before relying on them, and cite applied IDs (note:<slug>, ep:<id>) in evidence_refs. Attempts have no ref to cite.",
 		Annotations: ReadOnlyToolAnnotations(),
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
 				"query":       map[string]any{"type": "string"},
-				"id":          map[string]any{"type": "string", "description": "Optional note slug/filename or episode ID for bounded line-range read."},
+				"id":          map[string]any{"type": "string", "description": "Optional note slug/filename, episode ID or submission ID for bounded line-range read."},
 				"arch":        map[string]any{"type": "string", "description": "Optional target architecture filter override."},
 				"line_offset": map[string]any{"type": "integer", "default": 1},
 				"max_lines":   map[string]any{"type": "integer", "default": 80},
@@ -81,7 +91,7 @@ func registerWorkflowAndMemoryTools(reg *Registry, cfg BuiltinConfig) {
 				"campaign":    campaignArg(),
 			},
 		},
-	}, func(_ context.Context, argsRaw json.RawMessage) (any, error) {
+	}, func(ctx context.Context, argsRaw json.RawMessage) (any, error) {
 		var args struct {
 			Query      string `json:"query"`
 			ID         string `json:"id"`
@@ -128,9 +138,36 @@ func registerWorkflowAndMemoryTools(reg *Registry, cfg BuiltinConfig) {
 			excluded,
 		)
 		opts.GuardState = cmp.Or(guardState, opts.GuardState)
+		attempts := AttemptQuery{Query: args.Query, Options: opts}
+		if cfg.Attempts != nil {
+			eps, lerr := mem.ListEpisodes()
+			if lerr != nil {
+				return nil, lerr
+			}
+			attempts.Skip = make(map[string]bool, len(eps))
+			for _, ep := range eps {
+				attempts.Skip[ep.ID] = true
+			}
+			if id := strings.TrimSpace(args.ID); id != "" {
+				found, aerr := cfg.Attempts.ReadAttempt(ctx, strings.TrimPrefix(id, attemptPrefix), args.LineOffset, args.MaxLines, attempts)
+				if aerr != nil {
+					return nil, aerr
+				}
+				if found != nil {
+					return map[string]any{"item": found}, nil
+				}
+			}
+		}
 		item, hits, err := mem.ExecuteScopedRecall(args.ID, args.Query, args.LineOffset, args.MaxLines, opts)
 		if err != nil {
 			return nil, err
+		}
+		if item == nil && cfg.Attempts != nil {
+			found, aerr := cfg.Attempts.SearchAttempts(ctx, attempts)
+			if aerr != nil {
+				return nil, aerr
+			}
+			hits = withAttempts(hits, found, cmp.Or(max(args.Limit, 0), memory.DefaultRecallK))
 		}
 		if item != nil {
 			return map[string]any{"item": item}, nil

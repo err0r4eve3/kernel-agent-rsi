@@ -3,6 +3,7 @@ id: rdna3-gemm-moe-occupancy-experiments
 title: RDNA3 BK=32 waves_per_eu=2 WMMA occupancy for FP8 GEMM and Fused MoE
 backend: triton
 arch: [gfx1100]
+when_guard: "backend == 'rocm'"
 wave_mode: wave32
 card_type: technique-card
 status: measured_single

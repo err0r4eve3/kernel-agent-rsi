@@ -27,6 +27,13 @@ type goldenFile struct {
 		ExpectedStopped bool          `json:"expected_stopped"`
 		ExpectedStopAt  *int          `json:"expected_stop_at"`
 	} `json:"uq_early_stop"`
+	UQMonitorLoss []struct {
+		Name            string    `json:"name"`
+		Alpha           float64   `json:"alpha"`
+		Delta           float64   `json:"delta"`
+		Losses          []float64 `json:"losses"`
+		ExpectedAlarmed bool      `json:"expected_alarmed"`
+	} `json:"uq_monitor_loss"`
 	OracleByteFloor []struct {
 		Name               string  `json:"name"`
 		MeasuredUs         float64 `json:"measured_us"`
@@ -68,10 +75,10 @@ func TestGoldenVectorsViaGoIPC(t *testing.T) {
 		t.Fatalf("unexpected schema: %s", g.Schema)
 	}
 	if len(g.VerdictCases) == 0 || len(g.UQEarlyStop) == 0 ||
-		len(g.OracleByteFloor) == 0 ||
+		len(g.UQMonitorLoss) == 0 || len(g.OracleByteFloor) == 0 ||
 		len(g.OracleRoofline) == 0 || len(g.LintKernel) == 0 {
-		t.Fatalf("golden vector groups must all be non-empty: verdicts=%d early=%d bytefloor=%d roofline=%d lint=%d",
-			len(g.VerdictCases), len(g.UQEarlyStop),
+		t.Fatalf("golden vector groups must all be non-empty: verdicts=%d early=%d monitor=%d bytefloor=%d roofline=%d lint=%d",
+			len(g.VerdictCases), len(g.UQEarlyStop), len(g.UQMonitorLoss),
 			len(g.OracleByteFloor), len(g.OracleRoofline), len(g.LintKernel))
 	}
 
@@ -118,7 +125,18 @@ func TestGoldenVectorsViaGoIPC(t *testing.T) {
 		}
 	}
 
-	// 3. Byte floor & roofline
+	// 3. Monitor loss
+	for _, tc := range g.UQMonitorLoss {
+		res, err := c.MonitorLoss(tc.Losses, tc.Alpha, tc.Delta)
+		if err != nil {
+			t.Fatalf("monitor_loss %s error: %v", tc.Name, err)
+		}
+		if res.Alarmed != tc.ExpectedAlarmed {
+			t.Fatalf("monitor_loss %s alarmed mismatch: got %v want %v", tc.Name, res.Alarmed, tc.ExpectedAlarmed)
+		}
+	}
+
+	// 4. Byte floor & roofline
 	for _, tc := range g.OracleByteFloor {
 		res, err := c.ByteFloor(tc.MeasuredUs, tc.RequiredBytes, tc.CopyBandwidthGbps, tc.LaunchFloorUs, tc.Tolerance)
 		if err != nil {
@@ -138,7 +156,7 @@ func TestGoldenVectorsViaGoIPC(t *testing.T) {
 		}
 	}
 
-	// 4. Lint kernel
+	// 5. Lint kernel
 	for _, tc := range g.LintKernel {
 		rep, err := c.LintKernel(tc.Source, nil)
 		if err != nil {

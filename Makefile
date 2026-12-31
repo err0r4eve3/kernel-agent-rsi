@@ -1,6 +1,6 @@
 PY_ADAPTER_DIRS := examples/_shared examples/flashinfer_trace_adapter examples/atrex_triton_adapter examples/aka_share_kit examples/maca_adapter
 
-.PHONY: build install test test-py check-py-scope test-race check release-bundle clean
+.PHONY: build install lint test test-py check-py-scope test-race check release-bundle clean
 
 RUST_BIN := target/release/karsi-verify
 GO_BIN   := bin/kernel-agent-rsi
@@ -42,6 +42,11 @@ check-py-scope:
 		echo "Python files outside PY_ADAPTER_DIRS (Makefile):"; echo "$$found"; exit 1; \
 	fi
 
+# General linters for Go, Rust, Shell, and Python. The versions are pinned in scripts/lint.sh.
+lint:
+	./scripts/lint.sh
+	./scripts/lint.sh --selftest
+
 test: build test-py
 	cargo test --workspace --lib --bins --tests
 	KARSI_TEST_CLI_BIN="$(CURDIR)/$(GO_BIN)" CGO_ENABLED=0 go test -timeout 120s ./internal/... ./cmd/...
@@ -49,14 +54,13 @@ test: build test-py
 test-race: build
 	KARSI_TEST_CLI_BIN="$(CURDIR)/$(GO_BIN)" go test -race -timeout 300s ./internal/... ./cmd/...
 
-check: build check-py-scope
+check: build check-py-scope lint
 	./scripts/arch_lint.sh
 	./scripts/arch_lint.sh --selftest
 	./scripts/real_boundary_audit.sh
 	./scripts/real_boundary_audit.sh --selftest
 	CGO_ENABLED=0 go vet ./internal/... ./cmd/...
 	cargo fmt --all -- --check
-	cargo clippy --workspace --all-targets -- -D warnings
 	./$(RUST_BIN) selftest > /dev/null
 	./$(GO_BIN) leak-check --selftest > /dev/null
 	./$(GO_BIN) leak-check .

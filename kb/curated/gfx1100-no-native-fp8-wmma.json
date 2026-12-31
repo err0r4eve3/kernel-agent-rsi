@@ -30,6 +30,8 @@
     ]
   },
   "when_conditions": {
+    "when_guard": "backend == 'rocm'",
+    "action_key": "native_fp8_mma",
     "when_narrow": "Porting CDNA fp8_e4m3_fnuz / mfma_scaled or Blackwell FP4 kernels to gfx1100",
     "when_broad": "First-gen RDNA3 WMMA lacks native FP8/FP4 matrix instructions",
     "boundary": "Verify numerical accuracy against the reference dtype after dequantization; never relax tolerances."

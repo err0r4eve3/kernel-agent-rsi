@@ -36,6 +36,7 @@
     ]
   },
   "when_conditions": {
+    "when_guard": "backend == 'maca'",
     "when_narrow": "Building or benchmarking MACA C++/PyTorch extension kernels on C600-A where cpp_extension.load, suffixless compiled artifacts, reallocated input tensors, single-event timing, or cross-process DPM variance distort latency",
     "when_broad": "Adapter compilation, dynamic extension loading, L2 cold-flush sizing, and paired Graph calibration on MACA XCORE GPUs",
     "boundary": "Never promote a C600 candidate from single-seed eager quick timing alone, and keep .karsi/ SQLite WAL, build directories, and hot indexes on container root local NVMe (~120K 4K rand IOPS) rather than /shared (~32.8K IOPS) or NFS home (~903 rand-read IOPS)."

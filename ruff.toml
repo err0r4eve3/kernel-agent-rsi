@@ -1,0 +1,23 @@
+# scripts/lint.sh runs this configuration with a pinned ruff.
+target-version = "py39"
+line-length = 120
+# These kernels are data: adversarial samples and candidates that the tests read byte for byte.
+extend-exclude = [
+  "scratch", "target", ".claude",
+  "examples/flashinfer_trace_adapter/adversarial",
+  "examples/flashinfer_trace_adapter/candidates",
+  "examples/maca_adapter/skeletons",
+]
+
+[lint]
+# E7/E9 and F: errors and unused names. B: likely bugs. PLE: errors that pylint finds. S102/S307: exec and eval.
+select = ["E7", "E9", "F", "B", "PLE", "S102", "S307"]
+# E731/E741/B007/B009/B010 are style. B905 needs Python 3.10, and adapters run on older hosts.
+ignore = ["E731", "E741", "B007", "B009", "B010", "B905"]
+
+[lint.per-file-ignores]
+# These modules pass shared names on to the harness and the tests.
+"examples/flashinfer_trace_adapter/eval_rules.py" = ["F401"]
+"examples/atrex_triton_adapter/karsi_official_adapter.py" = ["F401"]
+# A test calls each closure inside the same loop step.
+"**/test_*.py" = ["B023"]

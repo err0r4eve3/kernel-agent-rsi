@@ -220,7 +220,11 @@ func (s *CampaignService) Next(ctx context.Context, a tools.CampaignNextArgs) (a
 	if archSpec == nil {
 		archSpec = o.spec.Optimize.ArchSpec
 	}
-	out.HardwareFacts = buildHardwareFacts(archSpec)
+	factSpec, err := r.withProfileFacts(archSpec)
+	if err != nil {
+		return nil, err
+	}
+	out.HardwareFacts = buildHardwareFacts(factSpec)
 	parent := r.arch.byID[snap.parentID]
 	out.Parent = CampaignParent{ID: parent.ID, SourcePath: parent.SourcePath, GainPct: round3(parent.SpeedupPct)}
 	out.BaselineIRPath = nonEmpty(findCachedIRForSHA(o.Dir, o.contract.BaselineSHA256), strings.TrimSpace(r.cfg.IRFilePath))
@@ -510,6 +514,20 @@ func laggingCampaignCases(cases []CampaignCase, hasNonRootBest bool) []CampaignC
 	})
 	limit := min(len(scored), 5)
 	return scored[:limit]
+}
+
+// withProfileFacts completes a spec that names the chip but has no measured limits, from the hardware profile of
+// that chip. Only the agent reads the result: the judge keeps the settings that the campaign locked.
+func (r *optimizeRun) withProfileFacts(spec *verify.ArchSpec) (*verify.ArchSpec, error) {
+	if spec == nil || spec.CopyBandwidthGBPS != nil || r.cfg.MemoryStore == nil || !verify.IsConcreteArchTag(spec.Name) {
+		return spec, nil
+	}
+	fp := memory.EnvFingerprint{Hardware: memory.HardwareFingerprint{Arch: spec.Name}}
+	prof, ok, err := r.cfg.MemoryStore.MatchHardwareProfile(fp, memory.DiscoverPublicHardwareDir(r.cfg.HardwareDir))
+	if err != nil || !ok {
+		return spec, err
+	}
+	return prof.MergeArchSpec(spec), nil
 }
 
 func buildHardwareFacts(arch *verify.ArchSpec) []string {

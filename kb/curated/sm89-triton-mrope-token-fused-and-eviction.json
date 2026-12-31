@@ -29,6 +29,7 @@
     ]
   },
   "when_conditions": {
+    "when_guard": "backend == 'cuda' && op_class in ['norm_elem', 'other']",
     "when_narrow": "Multimodal 3D section-mapped Rotary Position Embedding (MRoPE) applying shared cos/sin tables across query and key heads on Ada sm_89 (58 SMs, 48 MiB L2, 300 GB/s GDDR6)",
     "when_broad": "Fused token-major Q+K rotary embedding kernels with 3D axis-mapped cos/sin tables on NVIDIA Ada sm_89 GPUs",
     "boundary": "On Ada sm_89 GDDR6 (48 MiB L2), gate eviction_policy='evict_first' strictly on pure streaming operands whose total read+write working set exceeds 48 MiB: enabling it at >41 MiB (< 48 MiB L2) on MRoPE streams with reused cos/sin spikes NCU lg_throttle to 18.5% and regresses geomean latency (-0.134%). Do not unroll multiple tokens per CTA (TOKENS_PER_CTA >= 2 raises n_regs from 43 to 52, expands PTX instruction count 220->696, and regresses all shapes by ~6.5%)."

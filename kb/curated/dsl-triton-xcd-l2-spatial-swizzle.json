@@ -43,6 +43,7 @@
     ]
   },
   "when_conditions": {
+    "when_guard": "backend in ['cuda', 'maca', 'rocm']",
     "when_narrow": "Multi-CTA GEMM, Grouped GEMM, or prefill attention kernels running on GPUs with partitioned L2 caches or multiple XCD/MCD chiplets where profiler reports L2 hit rate below 55% and grid_ctas exceeds num_cus",
     "when_broad": "Optimizing spatial CTA rasterization order and intra-partition L2 cache locality across disaggregated or large-grid GPU architectures",
     "boundary": "Apply only when adjacent CTAs reuse shared matrix rows/columns or KV tiles across a grid larger than num_cus; preserve exact linear-to-2D bijection and guard tails for non-multiple grid sizes.",

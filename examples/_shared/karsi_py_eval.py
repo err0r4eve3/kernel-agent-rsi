@@ -396,7 +396,7 @@ def _capture_triton_event_subkernel_hotspots(run_once_fn, torch, top_k: int = 4)
     for _ in range(3):
         events = []
 
-        def timed_run(self, *args, **kwargs):
+        def timed_run(self, *args, _events=events, **kwargs):
             # Queue a brief GPU sleep ahead of e0 so Python JIT cache-key hashing completes while
             # the stream is still occupied, measuring pure back-to-back hardware kernel duration.
             if has_sleep:
@@ -407,7 +407,7 @@ def _capture_triton_event_subkernel_hotspots(run_once_fn, torch, top_k: int = 4)
             out = orig_run(self, *args, **kwargs)
             e1.record()
             kname = getattr(self, "__name__", "") or getattr(getattr(self, "fn", None), "__name__", "triton_kernel")
-            events.append((str(kname), e0, e1))
+            _events.append((str(kname), e0, e1))
             return out
 
         try:

@@ -267,6 +267,7 @@ func mergeOperatorContracts(base, next harness.OperatorContract, origin string) 
 	for _, mc := range next.MicroCases {
 		if !seenCase[mc.Name] {
 			seenCase[mc.Name] = true
+			mc.KilledSHAs = nil // only a replay may claim that a probe refutes a kernel
 			mergedCases = append(mergedCases, mc)
 		}
 	}

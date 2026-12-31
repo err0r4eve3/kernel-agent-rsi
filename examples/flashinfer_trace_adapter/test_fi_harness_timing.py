@@ -397,7 +397,7 @@ class ReferenceCacheTest(unittest.TestCase):
                 self.vals = list(vals)
                 self.shape = (len(self.vals),)
                 self.dtype = dtype
-                self.device = SimpleNamespace_dev = type("D", (), {"type": device})()
+                self.device = type("D", (), {"type": device})()
 
             def numel(self):
                 return len(self.vals)

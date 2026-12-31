@@ -819,6 +819,9 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 					}
 					router, okSynth, serr = synth.SynthesizeNativeBucketRouter(r.ext, cases, rootBase, wlCases, specialists)
 				}
+				if serr != nil {
+					recordEngineRSIFailure(ctx, o.DB, o.ID, "sweep:bucket_router_failed", serr)
+				}
 				if serr == nil && okSynth && !budgetReached() {
 					synthTrial, synthLats, _, okVerify := evalOneSource(lctx, "bucket-router", router.Source, nil)
 					reply.TrialsEvaluated++

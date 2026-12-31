@@ -38,7 +38,7 @@ func inferDeterministicCardGuardFields(t Trajectory, pkt DistillEvidencePacket, 
 	if canonArch == "" {
 		canonArch = arch
 	}
-	opCls := verify.ClassifyOperatorClass(pkt.Operator+" "+op, t.DiffHunk)
+	opCls := verify.ClassifyOperatorClass(pkt.Operator + " " + op)
 	whenGuard = fmt.Sprintf("arch == '%s'", canonArch)
 	if opCls != "" && opCls != "other" {
 		whenGuard = fmt.Sprintf("arch == '%s' && op_class == '%s'", canonArch, opCls)

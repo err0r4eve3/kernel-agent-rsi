@@ -36,6 +36,7 @@
     ]
   },
   "when_conditions": {
+    "when_guard": "backend == 'cuda'",
     "when_narrow": "DeepSeek-V3 128x128 block-scaled FP8 GEMM/MoE or FP8 dynamic quantizers (float8_e4m3fn / float8_e4m3fnuz) on NVIDIA Ampere sm_80 without native FP8 Tensor Cores",
     "when_broad": "Executing or quantizing e4m3fn / e4m3fnuz tensors in Triton on pre-Ada/Hopper NVIDIA GPUs",
     "boundary": "Never materialize full-model dequantized FP32/BF16 expert tensors in HBM for 128/256-expert MoE; only pre-unpack dense 2D GEMM matrices whose BF16 footprint is <= 128 MiB, and stream MoE weights directly via coalesced [BLOCK_N, BLOCK_K] 16-bit unpack."

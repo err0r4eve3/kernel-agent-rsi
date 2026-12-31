@@ -54,6 +54,7 @@ type BuiltinConfig struct {
 	ResolvePath          func(string) (string, error)
 	ResolveReadPath      func(string) (string, error)
 	Confine              func(...*string) error
+	Attempts             AttemptReader // nil: recall finds notes and episodes only
 	ScopeResolver        func(campaignID string) (CampaignScope, error)
 	KBScopeResolver      func(campaignID string) (kb.SearchOptions, error)
 	MemoryOpener         func(sc CampaignScope) (*memory.Store, func(), error)
@@ -323,17 +324,17 @@ func NewBuiltinRegistry(cfg BuiltinConfig) *Registry {
 
 	hwGetProps := map[string]any{
 		"profile_id":  map[string]any{"type": "string"},
-		"arch":        map[string]any{"type": "string"},
+		"arch":        map[string]any{"type": "string", "description": "Default: the active campaign's arch. \"all\" lists every profile."},
 		"device_name": map[string]any{"type": "string"},
 		"strict":      map[string]any{"type": "boolean", "description": "When true, enforce exact arch/device match and fail loudly on zero match."},
-		"max_bytes":   map[string]any{"type": "integer", "default": 1200},
+		"max_bytes":   map[string]any{"type": "integer", "default": hwGetDefaultBytes, "description": "Limit of the whole reply. The full profile is added when it fits."},
 	}
 	if cfg.ScopeResolver != nil {
 		hwGetProps["campaign"] = map[string]any{"type": "string", "description": "Default: the active campaign."}
 	}
 	reg.Register(ToolDef{
 		Name:        "hw_get",
-		Description: "Look up hardware fingerprint profiles (public seed + local .karsi/hardware/) and compact verified summary.",
+		Description: "Look up hardware fingerprint profiles (public seed + local .karsi/hardware/) and compact verified summary: measured limits, cliffs, toolchain traps.",
 		Annotations: ReadOnlyToolAnnotations(),
 		Parameters: map[string]any{
 			"type":       "object",
@@ -376,7 +377,13 @@ func NewBuiltinRegistry(cfg BuiltinConfig) *Registry {
 			pubDirs = []string{memory.DiscoverPublicHardwareDir("")}
 		}
 		if args.MaxBytes <= 0 {
-			args.MaxBytes = 1200
+			args.MaxBytes = hwGetDefaultBytes
+		}
+		listAll := strings.EqualFold(strings.TrimSpace(args.Arch), "all")
+		if listAll {
+			args.Arch = ""
+		} else if args.ProfileID == "" && args.Arch == "" && args.DeviceName == "" && sc.ArchSpec != nil {
+			args.Arch = sc.ArchSpec.Name
 		}
 		if strings.TrimSpace(args.ProfileID) != "" {
 			p, ok, err := mem.GetHardwareProfile(args.ProfileID, pubDirs...)
@@ -384,9 +391,9 @@ func NewBuiltinRegistry(cfg BuiltinConfig) *Registry {
 				return nil, err
 			}
 			if !ok {
-				return map[string]any{"found": false, "profile_id": args.ProfileID}, nil
+				return hardwareMiss(mem, map[string]any{"found": false, "profile_id": args.ProfileID}, pubDirs)
 			}
-			return map[string]any{"found": true, "profile": p, "summary": p.CompactSummary(args.MaxBytes)}, nil
+			return hardwareReply(p, false, args.MaxBytes)
 		}
 		if strings.TrimSpace(args.Arch) != "" || strings.TrimSpace(args.DeviceName) != "" {
 			fp := memory.EnvFingerprint{
@@ -400,22 +407,22 @@ func NewBuiltinRegistry(cfg BuiltinConfig) *Registry {
 				if err != nil {
 					return nil, err
 				}
-				return map[string]any{"found": true, "strict": true, "profile": p, "summary": p.CompactSummary(args.MaxBytes)}, nil
+				return hardwareReply(p, true, args.MaxBytes)
 			}
 			p, ok, err := mem.MatchHardwareProfile(fp, pubDirs...)
 			if err != nil {
 				return nil, err
 			}
 			if !ok {
-				return map[string]any{"found": false}, nil
+				return hardwareMiss(mem, map[string]any{"found": false, "arch": args.Arch}, pubDirs)
 			}
-			return map[string]any{"found": true, "profile": p, "summary": p.CompactSummary(args.MaxBytes)}, nil
+			return hardwareReply(p, false, args.MaxBytes)
 		}
 		profiles, err := mem.ListHardwareProfiles(pubDirs...)
 		if err != nil {
 			return nil, err
 		}
-		return map[string]any{"profiles": profiles}, nil
+		return map[string]any{"profiles": hardwareIndex(profiles)}, nil
 	})
 
 	hwRecProps := map[string]any{

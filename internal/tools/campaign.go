@@ -10,6 +10,7 @@ import (
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/harness"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/kb"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/patch"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
@@ -217,6 +218,22 @@ type CampaignOps interface {
 // KB/memory lookups during an active session for automatic white-box attribution.
 type ContextReadObserver interface {
 	ObserveContextRead(ctx context.Context, tool string, rawArgs json.RawMessage)
+}
+
+// AttemptQuery selects past submissions of the run root. Arch, holdout and ratchet exclusions are those of
+// memory recall.
+type AttemptQuery struct {
+	Query   string
+	Options memory.RecallOptions
+	Skip    map[string]bool // submissions that memory already holds as episodes
+}
+
+// AttemptReader reads the submissions that the campaign ledgers of one run root hold. Quick tests are only
+// there, because they write no episode.
+type AttemptReader interface {
+	SearchAttempts(ctx context.Context, q AttemptQuery) ([]memory.RecallHit, error)
+	// ReadAttempt gives nil when no submission has the ID or the options hide it.
+	ReadAttempt(ctx context.Context, id string, lineOffset, maxLines int, q AttemptQuery) (*memory.MemoryReadResult, error)
 }
 
 // CampaignKBScopeProvider is an optional extension implemented by CampaignService so MCP kb_search

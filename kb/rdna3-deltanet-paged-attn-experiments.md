@@ -3,6 +3,7 @@ id: rdna3-deltanet-paged-attn-experiments
 title: RDNA3 single-wave DeltaNet recurrence and coalesced paged attention
 backend: triton
 arch: [gfx1100]
+when_guard: "backend == 'rocm'"
 wave_mode: wave32
 card_type: technique-card
 status: measured_single

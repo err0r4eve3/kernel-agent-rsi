@@ -50,7 +50,7 @@ def _compile_cached_fn(ref_source: str, entry_symbol: str, *, promote_fp64: bool
     try:
         src = promote_reference_source_to_fp64(ref_source) if promote_fp64 else ref_source
         ns: dict[str, Any] = {}
-        exec(compile(src, "<karsi-cert-ref>", "exec"), ns)
+        exec(compile(src, "<karsi-cert-ref>", "exec"), ns)  # noqa: S102 - reference source from the trusted spec
         sym = ns.get(entry_symbol)
     except Exception:
         sym = None

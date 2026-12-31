@@ -161,3 +161,6 @@ D3 verify.VerdictOptions.AllowIdenticalCases @ main.memoryAnalysisCmd
 
 # The two functions copy five counters into two types. One merges the rounds of a bench, the other fills the result. The rules of the other fields differ.
 D13 adapter.applyMeasureExtras ~ adapter.mergeBenchStateful
+
+# 2027-01-01: the first list says whose measurements count as real hardware; the second finds chip names in the text of a playbook bullet, so it also holds wave widths and vendor names.
+D6 datarsi.isLegacyPromotableHardwareRun ~ store.knownArchMarkers

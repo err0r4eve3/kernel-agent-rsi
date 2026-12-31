@@ -469,7 +469,7 @@ def fp32_reference_fn(defn):
     (control_max_err) is measured against unrounded float32 accumulation on the same inputs."""
     src = rewrite_reference_to_fp32(defn["reference"])
     ns = {}
-    exec(compile(src, "<definition-reference-fp32>", "exec"), ns)
+    exec(compile(src, "<definition-reference-fp32>", "exec"), ns)  # noqa: S102 - framework-owned data
     return ns["run"]
 
 
@@ -612,7 +612,7 @@ def load_candidate():
 
 def reference_fn(defn):
     ns = {}
-    exec(compile(defn["reference"], "<definition-reference>", "exec"), ns)  # framework-owned data
+    exec(compile(defn["reference"], "<definition-reference>", "exec"), ns)  # noqa: S102 - framework-owned data
     return ns["run"]
 
 

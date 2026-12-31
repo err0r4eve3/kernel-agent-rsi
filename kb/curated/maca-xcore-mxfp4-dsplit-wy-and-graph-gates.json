@@ -60,6 +60,7 @@
     ]
   },
   "when_conditions": {
+    "when_guard": "backend == 'maca'",
     "when_narrow": "Optimizing MXFP4 MoE, Q8_0 projections, D=256 sparse MQA/DSA, Gated DeltaNet Chunked WY recurrence, or backporting standalone Wave64 champions into llama.cpp / MTP full-model serving graphs",
     "when_broad": "High-occupancy Wave64 Matrix Core kernels and full-graph serving integration on MetaX XCORE GPUs"
   },

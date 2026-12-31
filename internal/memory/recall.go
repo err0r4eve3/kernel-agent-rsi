@@ -508,6 +508,14 @@ func CitationRef(layer, id string) string {
 	return ""
 }
 
+// ReadText returns a bounded line slice of a text that is outside the memory store, with the limits of ReadItem.
+func ReadText(layer, id, title, content string, lineOffset, maxLines int) MemoryReadResult {
+	if maxLines <= 0 {
+		maxLines = defaultReadLines
+	}
+	return sliceMemoryLines(layer, id, title, content, nil, max(lineOffset, 1), min(maxLines, maxReadLines))
+}
+
 func sliceMemoryLines(layer, id, title, content string, sources []string, lineOffset, maxLines int) MemoryReadResult {
 	normalized := strings.ReplaceAll(strings.TrimSuffix(content, "\n"), "\r\n", "\n")
 	lines := strings.Split(normalized, "\n")

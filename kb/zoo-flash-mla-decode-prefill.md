@@ -15,6 +15,7 @@ status: measured
 verified: 2026-12-26
 portable_scope: dsl_portable
 boundary: "Do not apply MLA-512 latent KV layouts to standard GQA/MHA operators without shared latent K/V tensors."
+when_guard: "op_class in ['attention', 'other']"
 ---
 
 # Kernel Zoo: DeepSeek Compressed-KV MLA (`kv_lora_rank=512`)

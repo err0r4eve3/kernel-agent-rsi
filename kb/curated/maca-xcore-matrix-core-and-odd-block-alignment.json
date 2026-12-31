@@ -55,6 +55,7 @@
     ]
   },
   "when_conditions": {
+    "when_guard": "backend == 'maca'",
     "when_narrow": "Native MACA / XCORE Wave64 C++ Matrix Core GEMM/MoE/MQA/GDN kernels or odd-stride block-quantized loads (17B block_mxfp4, 34B block_q8_0)",
     "when_broad": "Unlocking XCORE Wave64 INT8/FP16/BF16 Matrix Core builtins with exact row/column-major operand order, eliminating odd-byte quantization scalar fallbacks, and preventing unified KV-cache NaN propagation"
   },

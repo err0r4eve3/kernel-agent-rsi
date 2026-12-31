@@ -480,8 +480,13 @@ fn check_cpp_int32_pointer_overflow(
                     let hit = ((a == "x" || i32_block_idxs.contains(a)) && i32_strides.contains(b))
                         || ((b == "x" || i32_block_idxs.contains(b)) && i32_strides.contains(a));
                     if hit {
-                        let w_lo = mc.get(0).unwrap().start().saturating_sub(24);
-                        let w_hi = (mc.get(0).unwrap().end() + 16).min(rhs_part.len());
+                        let w_lo = mc
+                            .get(0)
+                            .expect("group 0 is the whole match")
+                            .start()
+                            .saturating_sub(24);
+                        let w_hi = (mc.get(0).expect("group 0 is the whole match").end() + 16)
+                            .min(rhs_part.len());
                         let local_win = &rhs_part
                             [rhs_part.floor_char_boundary(w_lo)..rhs_part.ceil_char_boundary(w_hi)];
                         let key = format!("{a}*{b}");

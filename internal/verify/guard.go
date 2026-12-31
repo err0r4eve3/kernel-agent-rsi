@@ -2,6 +2,8 @@ package verify
 
 import (
 	"fmt"
+	"path"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -149,12 +151,24 @@ func validateGuardSymVal(varName, val string) (string, error) {
 	return norm, nil
 }
 
-// ClassifyOperatorClass maps an operator name/path and optional kernel source into the closed op_class domain.
-func ClassifyOperatorClass(taskOrPath, source string) string {
-	low := strings.ToLower(taskOrPath + " " + source)
-	if strings.TrimSpace(low) == "" {
+// ClassifyOperatorClass maps an operator name or path into the closed op_class domain.
+// Only the file name and its directory count. A guard hides cards on this value, and kernel text cannot carry it: a
+// comment or a helper often names another operator. The rest of a path belongs to the machine, not to the operator.
+func ClassifyOperatorClass(taskOrPath string) string {
+	name := filepath.ToSlash(strings.TrimSpace(taskOrPath))
+	if name == "" {
 		return ""
 	}
+	for _, text := range []string{path.Base(name), path.Base(path.Dir(name))} {
+		if cls := classifyOperatorText(text); cls != "other" {
+			return cls
+		}
+	}
+	return "other"
+}
+
+func classifyOperatorText(text string) string {
+	low := strings.ToLower(text)
 	switch {
 	case strings.Contains(low, "mla") || strings.Contains(low, "attn") || strings.Contains(low, "attention") ||
 		strings.Contains(low, "q_nope") || strings.Contains(low, "ckv_cache") || strings.Contains(low, "paged_decode") ||
@@ -228,7 +242,8 @@ func ProjectGuardState(in GuardProjectionInput) GuardState {
 			st.Ints["wave_width"] = int64(cls.WaveWidth)
 		}
 	}
-	if opCls := ClassifyOperatorClass(in.TaskOrPath, in.Source); opCls != "" {
+	// A name that matches no class leaves op_class unknown. Unknown keeps a card visible; "other" would hide it.
+	if opCls := ClassifyOperatorClass(in.TaskOrPath); opCls != "" && opCls != "other" {
 		st.Strs["op_class"] = opCls
 	}
 	if topo := InferKernelTopology(in.Source); topo != "" {

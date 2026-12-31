@@ -31,6 +31,7 @@
     ]
   },
   "when_conditions": {
+    "when_guard": "backend == 'rocm'",
     "when_narrow": "Double-buffered LDS padding grows from 32 KiB to 48 KiB+ inside a single gfx1100 workgroup",
     "when_broad": "Per-workgroup LDS ceiling is 64 KiB even though WGP physically holds 128 KiB across 2 CUs",
     "boundary": "Never copy CDNA or Hopper 164-228 KiB shared-memory multi-stage pipeline sizes into gfx1100 kernels."

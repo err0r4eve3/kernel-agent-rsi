@@ -594,7 +594,11 @@ where
             costs.insert(a, t.ln());
             trace.push([i, a]);
         }
-        let best_arm = *costs.iter().min_by(|a, b| a.1.total_cmp(b.1)).unwrap().0;
+        let best_arm = *costs
+            .iter()
+            .min_by(|a, b| a.1.total_cmp(b.1))
+            .expect("candidates > 0")
+            .0;
         rows.insert(i, costs);
         win.insert(i, best_arm);
         insert_order.push(i);
@@ -610,7 +614,7 @@ where
                 .sum::<f64>()
                 .total_cmp(&x[b].iter().sum::<f64>())
         })
-        .unwrap();
+        .expect("pending starts with every case");
     probe(
         first,
         &all_arms,
@@ -636,7 +640,7 @@ where
                         .fold(f64::INFINITY, f64::min);
                     da.total_cmp(&db)
                 })
-                .unwrap()
+                .expect("pending is not empty")
         };
 
     let anchors_limit = if strategy == "interpolate" {
@@ -698,8 +702,11 @@ where
             let nearest = *rows
                 .keys()
                 .min_by(|&&a, &&b| euclid(&x[i], &x[a]).total_cmp(&euclid(&x[i], &x[b])))
-                .unwrap();
-            cells.get_mut(&nearest).unwrap().push(i);
+                .expect("rows holds the first probe");
+            cells
+                .get_mut(&nearest)
+                .expect("nearest is a key of cells")
+                .push(i);
         }
         let mut best: Option<(f64, usize, usize, usize)> = None;
         for (&j, cell) in &cells {
@@ -796,7 +803,7 @@ where
                 .enumerate()
                 .min_by(|a, b| a.1.total_cmp(b.1))
                 .map(|(idx, _)| idx)
-                .unwrap()
+                .expect("each case has at least one candidate")
         })
         .collect();
     Ok(ShapeRouter {

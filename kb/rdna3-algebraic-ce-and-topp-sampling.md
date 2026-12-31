@@ -3,6 +3,7 @@ id: rdna3-algebraic-ce-and-topp-sampling
 title: Zero-materialization algebraic label-smoothing cross-entropy and bitwise zero-sort Top-P on gfx1100
 backend: triton
 arch: [gfx1100]
+when_guard: "backend == 'rocm'"
 wave_mode: wave32
 card_type: technique-card
 status: measured_single

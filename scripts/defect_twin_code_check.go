@@ -30,9 +30,28 @@ func (s *classScan) scanTwinCode() {
 			}
 			s.checked["D13"]++
 			where := pi.pkg.Name() + "." + funcLabel(fd)
+			report := func(key string, pos token.Pos) {
+				p, dup := first[key]
+				if !dup {
+					first[key] = place{where, pos}
+					return
+				}
+				pair := []string{p.where, where}
+				slices.Sort(pair)
+				name := strings.Join(pair, " ~ ")
+				if p.where == where || seen[name] {
+					return
+				}
+				seen[name] = true
+				s.add("D13", name, pos, fmt.Sprintf("the same steps are at %s", s.pos(p.pos)))
+			}
 			ast.Inspect(fd.Body, func(n ast.Node) bool {
 				var list []ast.Stmt
 				switch v := n.(type) {
+				case *ast.CompositeLit: // a conversion between two types, whatever statement it stands in
+					if key, size := codeShape(pi.info, v); size >= twinCodeMin {
+						report(key, v.Pos())
+					}
 				case *ast.BlockStmt:
 					list = v.List
 				case *ast.CaseClause:
@@ -53,20 +72,7 @@ func (s *classScan) scanTwinCode() {
 					if size < twinCodeMin {
 						break
 					}
-					key := strings.Join(shapes[i:end], ";")
-					p, dup := first[key]
-					if !dup {
-						first[key] = place{where, list[i].Pos()}
-						continue
-					}
-					pair := []string{p.where, where}
-					slices.Sort(pair)
-					name := strings.Join(pair, " ~ ")
-					if p.where == where || seen[name] {
-						continue
-					}
-					seen[name] = true
-					s.add("D13", name, list[i].Pos(), fmt.Sprintf("the same steps are at %s", s.pos(p.pos)))
+					report(strings.Join(shapes[i:end], ";"), list[i].Pos())
 				}
 				return true
 			})

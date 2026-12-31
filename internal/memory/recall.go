@@ -558,45 +558,23 @@ func extractNoteHook(body string, maxRunes int) string {
 	}
 	if candidate == "" {
 		var gainBullet, adHocBullet, antiBullet, obsBullet, ruleBullet string
-		inSec := ""
-		for _, line := range strings.Split(rest, "\n") {
-			t := strings.TrimSpace(line)
-			if strings.HasPrefix(t, "## ") {
-				low := strings.ToLower(t)
-				switch {
-				case strings.Contains(low, "verified gains"):
-					inSec = "gains"
-				case strings.Contains(low, "anti-strategies"):
-					inSec = "anti"
-				case strings.Contains(low, "observations"):
-					inSec = "obs"
-				case strings.Contains(low, "conditional search rules"):
-					inSec = "rules"
-				default:
-					inSec = "other"
-				}
-				continue
-			}
-			if !strings.HasPrefix(t, "- ") || strings.HasPrefix(t, "- ... (") {
-				continue
-			}
-			item := strings.TrimPrefix(t, "- ")
-			switch inSec {
-			case "gains":
+		for section, item := range NoteBullets(rest) {
+			switch section {
+			case NoteGains:
 				if gainBullet == "" {
 					gainBullet = item
 				}
-			case "obs":
+			case NoteObs:
 				if strings.Contains(item, "[ad-hoc note]") && adHocBullet == "" {
 					adHocBullet = item
 				} else if obsBullet == "" {
 					obsBullet = item
 				}
-			case "anti":
+			case NoteAnti:
 				if antiBullet == "" {
 					antiBullet = item
 				}
-			case "rules":
+			case NoteRules:
 				if strings.Contains(item, "`PROPOSAL`") && ruleBullet == "" {
 					ruleBullet = item
 				}
@@ -646,34 +624,15 @@ func classifyNoteSignalTier(body string) int {
 	hasGain := false
 	hasAdHoc := false
 	hasAnti := false
-	inSec := ""
-	for _, line := range strings.Split(body, "\n") {
-		t := strings.TrimSpace(line)
-		if strings.HasPrefix(t, "## ") {
-			low := strings.ToLower(t)
-			switch {
-			case strings.Contains(low, "verified gains"):
-				inSec = "gains"
-			case strings.Contains(low, "anti-strategies"):
-				inSec = "anti"
-			case strings.Contains(low, "observations"):
-				inSec = "obs"
-			default:
-				inSec = ""
-			}
-			continue
-		}
-		if !strings.HasPrefix(t, "- ") || strings.HasPrefix(t, "- ... (") {
-			continue
-		}
-		switch inSec {
-		case "gains":
+	for section, item := range NoteBullets(body) {
+		switch section {
+		case NoteGains:
 			hasGain = true
-		case "obs":
-			if strings.Contains(t, "[ad-hoc note]") {
+		case NoteObs:
+			if strings.Contains(item, "[ad-hoc note]") {
 				hasAdHoc = true
 			}
-		case "anti":
+		case NoteAnti:
 			hasAnti = true
 		}
 	}

@@ -194,28 +194,10 @@ func ExtractAndGateOperatorContract(ctx context.Context, opts ContractExtractOpt
 	if task == "" {
 		return harness.OperatorContract{}, "", errors.New("cannot derive canonical task name for operator contract")
 	}
-	if strings.TrimSpace(opts.BaseURL) == "" || strings.TrimSpace(opts.Model) == "" {
+	extractor := gateway.NewExtractor("contract_extractor", opts.BaseURL, opts.Model, opts.AllowNoAPIKey)
+	if extractor == nil {
 		return harness.OperatorContract{}, "", errors.New("gateway base_url and model are required for LLM contract extraction")
 	}
-	temp := 0.1
-	guided := true
-	respJSON := true
-	client := gateway.NewLLMClient(map[string]gateway.RoleProfile{
-		"contract_extractor": {
-			Name:               "contract_extractor",
-			BaseURL:            strings.TrimSpace(opts.BaseURL),
-			Model:              strings.TrimSpace(opts.Model),
-			APIKeyEnv:          "OPENAI_API_KEY",
-			AllowNoAPIKey:      opts.AllowNoAPIKey,
-			ThinkingDialect:    gateway.DialectAuto,
-			ThinkingMode:       gateway.ThinkingHigh,
-			MaxTokens:          16384,
-			Temperature:        &temp,
-			ResponseFormatJSON: respJSON,
-			GuidedJSON:         guided,
-			Concurrency:        1,
-		},
-	})
 
 	origin := "spec_s0"
 	var seedSection string
@@ -236,23 +218,9 @@ func ExtractAndGateOperatorContract(ctx context.Context, opts ContractExtractOpt
 	userPrompt := fmt.Sprintf("Task: %s\nReference / Control (%s):\n```\n%s\n```%s",
 		task, filepath.Base(opts.ControlPath), clipMiddle(string(ctrlBytes), 8000), seedSection)
 
-	resp, err := client.Chat(ctx, gateway.ChatRequest{
-		Role: "contract_extractor",
-		Messages: []gateway.Message{
-			{Role: "system", Content: sysPrompt},
-			{Role: "user", Content: userPrompt},
-		},
-		Temperature:        &temp,
-		ResponseFormatJSON: &respJSON,
-		GuidedJSON:         &guided,
-		ResponseSchema:     operatorContractJSONSchema(),
-	})
+	rawJSON, err := extractor.Extract(ctx, sysPrompt, userPrompt, operatorContractJSONSchema())
 	if err != nil {
 		return harness.OperatorContract{}, "", fmt.Errorf("gateway contract extraction: %w", err)
-	}
-	rawJSON := strings.TrimSpace(resp.Content)
-	if resp.ToolJSONRepaired && strings.TrimSpace(resp.RepairedSource) != "" {
-		rawJSON = strings.TrimSpace(resp.RepairedSource)
 	}
 	rawJSON = stripMarkdownFence(rawJSON)
 	var contract harness.OperatorContract

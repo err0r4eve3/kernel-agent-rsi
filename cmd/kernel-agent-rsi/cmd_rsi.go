@@ -610,49 +610,8 @@ func cmdRSIDistill(ctx context.Context, o *rsiOptions) error {
 	defer db.Close()
 
 	var caller datarsi.DistillCaller
-	if !o.detOnly && strings.TrimSpace(o.baseURL) != "" && strings.TrimSpace(o.model) != "" {
-		temp := 0.1
-		guided := true
-		respJSON := true
-		client := gateway.NewLLMClient(map[string]gateway.RoleProfile{
-			"distiller": {
-				Name:               "distiller",
-				BaseURL:            strings.TrimSpace(o.baseURL),
-				Model:              strings.TrimSpace(o.model),
-				APIKeyEnv:          "OPENAI_API_KEY",
-				AllowNoAPIKey:      o.allowNoKey,
-				ThinkingDialect:    gateway.DialectAuto,
-				ThinkingMode:       gateway.ThinkingHigh,
-				MaxTokens:          16384, // thinking and the answer share it
-				Temperature:        &temp,
-				ResponseFormatJSON: respJSON,
-				GuidedJSON:         guided,
-				Concurrency:        2,
-			},
-		})
-		caller = func(cctx context.Context, sysPrompt, userPrompt string, schema map[string]any) (string, error) {
-			resp, cerr := client.Chat(cctx, gateway.ChatRequest{
-				Role: "distiller",
-				Messages: []gateway.Message{
-					{Role: "system", Content: sysPrompt},
-					{Role: "user", Content: userPrompt},
-				},
-				Temperature:        &temp,
-				ResponseFormatJSON: &respJSON,
-				GuidedJSON:         &guided,
-				ResponseSchema:     schema,
-			})
-			if cerr != nil {
-				return "", cerr
-			}
-			if resp.ToolJSONRepaired && strings.TrimSpace(resp.RepairedSource) != "" {
-				return resp.RepairedSource, nil
-			}
-			if strings.TrimSpace(resp.Content) == "" {
-				return "", fmt.Errorf("distiller returned empty content")
-			}
-			return resp.Content, nil
-		}
+	if x := gateway.NewExtractor("distiller", o.baseURL, o.model, o.allowNoKey); x != nil && !o.detOnly {
+		caller = x.Extract
 	}
 
 	rep, err := datarsi.DistillCampaign(ctx, db, datarsi.DistillConfig{

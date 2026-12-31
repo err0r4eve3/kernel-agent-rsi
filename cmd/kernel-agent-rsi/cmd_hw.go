@@ -16,29 +16,6 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
-func envFingerprintFromSnapshot(s probe.EnvSnapshot) memory.EnvFingerprint {
-	return memory.EnvFingerprint{
-		Hardware: memory.HardwareFingerprint{
-			Backend:     s.Backend,
-			Vendor:      s.Vendor,
-			DeviceName:  s.DeviceName,
-			Arch:        s.Arch,
-			DeviceCount: s.DeviceCount,
-			VRAMBytes:   s.VRAMBytes,
-			HostOS:      s.HostOS,
-			IsWSL:       s.IsWSL,
-		},
-		Toolchain: memory.ToolchainFingerprint{
-			DriverVersion:   s.DriverVersion,
-			RuntimeVersion:  s.RuntimeVersion,
-			Compiler:        s.Compiler,
-			CompilerVersion: s.CompilerVersion,
-			OffloadArch:     s.OffloadArch,
-			KeyEnv:          s.KeyEnv,
-		},
-	}
-}
-
 func cmdHW(args []string) error {
 	if len(args) < 1 {
 		return fmt.Errorf("usage: hw <probe|list|show|record|import|export> [flags]")
@@ -110,7 +87,7 @@ func cmdHW(args []string) error {
 		if err != nil {
 			return err
 		}
-		fp := envFingerprintFromSnapshot(snap)
+		fp := memory.FingerprintOf(snap)
 		id := strings.TrimSpace(*profileID)
 		if id == "" {
 			id = memory.CanonicalProfileID(fp)

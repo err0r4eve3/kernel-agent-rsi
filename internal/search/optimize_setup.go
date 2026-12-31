@@ -712,26 +712,7 @@ func (r *optimizeRun) resolveHardwareProfile(ctx context.Context) error {
 				Backend:     mon,
 				DeviceIndex: r.defaultDev,
 			}); err == nil {
-				fp = memory.EnvFingerprint{
-					Hardware: memory.HardwareFingerprint{
-						Backend:     snap.Backend,
-						Vendor:      snap.Vendor,
-						DeviceName:  snap.DeviceName,
-						Arch:        snap.Arch,
-						DeviceCount: snap.DeviceCount,
-						VRAMBytes:   snap.VRAMBytes,
-						HostOS:      snap.HostOS,
-						IsWSL:       snap.IsWSL,
-					},
-					Toolchain: memory.ToolchainFingerprint{
-						DriverVersion:   snap.DriverVersion,
-						RuntimeVersion:  snap.RuntimeVersion,
-						Compiler:        snap.Compiler,
-						CompilerVersion: snap.CompilerVersion,
-						OffloadArch:     snap.OffloadArch,
-						KeyEnv:          snap.KeyEnv,
-					},
-				}
+				fp = memory.FingerprintOf(snap)
 			}
 		} else if r.cfg.ArchSpec != nil && strings.TrimSpace(r.cfg.ArchSpec.Name) != "" {
 			fp.Hardware.DeviceName = r.cfg.ArchSpec.Name

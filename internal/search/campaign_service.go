@@ -273,26 +273,7 @@ func resolveCampaignArch(ctx context.Context, opt *OptimizeConfig, connected Opt
 		DeviceIndex: dev,
 	})
 	if err == nil && (verify.IsConcreteArchTag(snap.Arch) || strings.TrimSpace(snap.DeviceName) != "") {
-		fp := memory.EnvFingerprint{
-			Hardware: memory.HardwareFingerprint{
-				Backend:     snap.Backend,
-				Vendor:      snap.Vendor,
-				DeviceName:  snap.DeviceName,
-				Arch:        snap.Arch,
-				DeviceCount: snap.DeviceCount,
-				VRAMBytes:   snap.VRAMBytes,
-				HostOS:      snap.HostOS,
-				IsWSL:       snap.IsWSL,
-			},
-			Toolchain: memory.ToolchainFingerprint{
-				DriverVersion:   snap.DriverVersion,
-				RuntimeVersion:  snap.RuntimeVersion,
-				Compiler:        snap.Compiler,
-				CompilerVersion: snap.CompilerVersion,
-				OffloadArch:     snap.OffloadArch,
-				KeyEnv:          snap.KeyEnv,
-			},
-		}
+		fp := memory.FingerprintOf(snap)
 		var merged *verify.ArchSpec
 		if connected.MemoryStore != nil {
 			prof, ok, err := connected.MemoryStore.MatchHardwareProfile(fp, pubDir)

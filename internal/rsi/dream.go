@@ -103,12 +103,12 @@ func revokeNote(pn parsedParentNote, dead map[string]bool) (out string, changed,
 				continue
 			}
 		case strings.HasPrefix(t, "## "):
-			section = strings.ToLower(t)
+			section = memory.NoteSection(t)
 		case citesAny(line, dead):
 			changed = true
-			if strings.HasPrefix(t, "- ") && strings.Contains(section, "verified gains") {
+			if strings.HasPrefix(t, "- ") && section == memory.NoteGains {
 				droppedGains++
-			} else if strings.HasPrefix(t, "- ") && strings.Contains(section, "anti-strategies") {
+			} else if strings.HasPrefix(t, "- ") && section == memory.NoteAnti {
 				droppedFails++
 			}
 			continue
@@ -231,37 +231,17 @@ func parseParentLiveNote(name, raw string) (parsedParentNote, bool) {
 	}
 	slug := memory.SafeID(strings.TrimSuffix(name, ".md"))
 	pn := parsedParentNote{slug: slug, sources: sources, raw: raw}
-	curSec := ""
-	for _, l := range strings.Split(body, "\n") {
-		tl := strings.TrimSpace(l)
-		if strings.HasPrefix(tl, "## ") {
-			low := strings.ToLower(tl)
-			switch {
-			case strings.Contains(low, "verified gains"):
-				curSec = "gains"
-			case strings.Contains(low, "anti-strategies"):
-				curSec = "antis"
-			case strings.Contains(low, "conditional search rules"):
-				curSec = "rules"
-			case strings.Contains(low, "observations"):
-				curSec = "obs"
-			default:
-				curSec = ""
-			}
-			continue
-		}
-		if !strings.HasPrefix(tl, "- ") || strings.HasPrefix(tl, "- ... (") {
-			continue
-		}
-		switch curSec {
-		case "gains":
-			pn.gains = append(pn.gains, tl)
-		case "antis":
-			pn.antis = append(pn.antis, tl)
-		case "rules":
-			pn.rules = append(pn.rules, tl)
-		case "obs":
-			pn.obs = append(pn.obs, tl)
+	for section, item := range memory.NoteBullets(body) {
+		line := "- " + item
+		switch section {
+		case memory.NoteGains:
+			pn.gains = append(pn.gains, line)
+		case memory.NoteAnti:
+			pn.antis = append(pn.antis, line)
+		case memory.NoteRules:
+			pn.rules = append(pn.rules, line)
+		case memory.NoteObs:
+			pn.obs = append(pn.obs, line)
 		}
 	}
 	return pn, true
@@ -772,10 +752,10 @@ func synthesizeDeterministic(episodes []memory.Episode, liveNotes map[string]str
 		}
 		sb.WriteString("\n> Scope: directional summary only; inspect L2 sources in frontmatter for exact per-case timings and diffs.\n")
 		// Evidence goes first, because clampNoteBytes cuts from the end.
-		appendBoundedSection(&sb, "## Verified Gains (technique-card)", gainLines)
-		appendBoundedSection(&sb, "## Deterministic Anti-Strategies (anti-strategy)", antiLines)
-		appendBoundedSection(&sb, "## Observations", otherLines)
-		appendBoundedSection(&sb, "## Conditional Search Rules (proposal / diagnosis / switching)", ruleLines)
+		appendBoundedSection(&sb, memory.NoteGains, gainLines)
+		appendBoundedSection(&sb, memory.NoteAnti, antiLines)
+		appendBoundedSection(&sb, memory.NoteObs, otherLines)
+		appendBoundedSection(&sb, memory.NoteRules, ruleLines)
 		updated = append(updated, StagedNote{
 			Slug:    slug,
 			Content: sb.String(),
@@ -817,10 +797,10 @@ func synthesizeDeterministic(episodes []memory.Episode, liveNotes map[string]str
 			}
 			sb.WriteString("---\nverified: " + verified + "\nsources:\n" + strings.Join(keptSrc, "\n") + "\n---\n\n")
 			sb.WriteString(fmt.Sprintf("# Inherited Policy: %s (gains=%d, fails=%d)\n", pn.slug, len(gains), len(antis)))
-			appendBoundedSection(&sb, "## Verified Gains (technique-card)", gains)
-			appendBoundedSection(&sb, "## Deterministic Anti-Strategies (anti-strategy)", antis)
-			appendBoundedSection(&sb, "## Observations", obs)
-			appendBoundedSection(&sb, "## Conditional Search Rules (proposal / diagnosis / switching)", rules)
+			appendBoundedSection(&sb, memory.NoteGains, gains)
+			appendBoundedSection(&sb, memory.NoteAnti, antis)
+			appendBoundedSection(&sb, memory.NoteObs, obs)
+			appendBoundedSection(&sb, memory.NoteRules, rules)
 			rawContent = sb.String()
 		}
 		inherited = append(inherited, StagedNote{

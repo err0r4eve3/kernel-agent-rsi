@@ -374,6 +374,14 @@
       "findings": 6,
       "one_offs": [],
       "complete": true
+    },
+    {
+      "id": "2027-01-01-copied-conversions-r6",
+      "date": "2027-01-01",
+      "commit": "8b92f2a",
+      "findings": 3,
+      "one_offs": [],
+      "complete": true
     }
   ],
   "classes": [
@@ -1451,7 +1459,9 @@
         "scripts/defect_twin_code_check.go#scanTwinCode",
         "internal/search/optimize_config_test.go#TestConfigPathsStartAtTheConfig",
         "internal/adapter/bench_rounds_test.go#TestBenchRoundsKeepTheHotPathAllocations",
-        "scripts/defect_twin_code_check.go#scanPassThrough"
+        "scripts/defect_twin_code_check.go#scanPassThrough",
+        "internal/memory/note_section.go#NoteBullets",
+        "internal/gateway/extractor.go#Extractor"
       ],
       "occurrences": [
         {
@@ -1718,6 +1728,27 @@
           "finding": "5",
           "what": "three functions only passed their parameters on under another name",
           "missed_by": "D13 compared long sequences only",
+          "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-copied-conversions-r6",
+          "finding": "1",
+          "what": "three places copied the fields of an environment snapshot to the fingerprint of a hardware profile, so a new field would reach only some of the matches",
+          "missed_by": "D13 compared runs of statements, and each copy stood in another kind of statement",
+          "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-copied-conversions-r6",
+          "finding": "2",
+          "what": "the writer of the distilled notes and four readers each had their own text of the section headings and their own loop over the bullets",
+          "missed_by": "the copies used other names for the sections, so their steps differ",
+          "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-copied-conversions-r6",
+          "finding": "3",
+          "what": "rule distillation and contract extraction each built their own model client and request for JSON that follows a schema",
+          "missed_by": "each literal has its own role name and concurrency",
           "status": "fixed"
         }
       ]

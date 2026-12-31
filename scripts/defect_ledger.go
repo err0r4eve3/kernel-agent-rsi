@@ -451,6 +451,7 @@ func runClassSelftest() int {
 		"D12 lib.saveDoc",
 		"D13 lib.ratio -> sumWeighted",
 		"D13 lib.scoreOf ~ lib.sumWeighted",
+		"D13 lib.spanOf ~ lib.spanSize",
 		"D14 lib.grid(dense)",
 		"D14 lib.share(strict)",
 		"D2 lib.PersistReview -> InsertReview",
@@ -915,6 +916,19 @@ func grid(costs []int, dense bool) int {
 
 func ratio(costs, weights []int) int { return ` + pick("", "1 + ") + `sumWeighted(costs, weights) }
 
+type span struct{ Lo, Hi, Step, Base, Size, Unit, Skip, Pad int }
+
+type window struct{ Lo, Hi, Step, Base, Size, Unit, Skip, Pad int }
+
+func spanOf(w window) span {
+	return span{Lo: w.Lo, Hi: w.Hi, Step: w.Step, Base: w.Base, Size: w.Size, Unit: w.Unit, Skip: w.Skip, Pad: w.Pad}
+}
+
+func spanSize(v window) int {
+	s := ` + pick("span{Lo: v.Lo, Hi: v.Hi, Step: v.Step, Base: v.Base, Size: v.Size, Unit: v.Unit, Skip: v.Skip, Pad: v.Pad}", "spanOf(v)") + `
+	return s.Hi - s.Lo + s.Step + s.Base + s.Size + s.Unit + s.Skip + s.Pad
+}
+
 func isWrong(v string) bool {
 ` + pick(`	switch v {
 	case "WRONG":
@@ -929,7 +943,7 @@ func isWrong(v string) bool {
 	return n == "WRONG" || v == "FAIL_A" || v == "FAIL_B" || v == "WRONG" || v == "OTHER"
 `) + `}
 
-func Screen(c ScreenConfig) int { if judge(c.Path).Verdict == judge("").ErrorStage || isWrong(c.Path) || isLowered(c.Path) || clip(c.Path, 9, box{max: 9}) == "" || clipHead(c.Path, 1) == "" || countLines(c.Path) < 0 || countReviews() < 0 { return 1 }; saveState(); if Wait(Clock{}) != 0 || openChildLog() != nil || logLine(nil) != nil || saveDoc(nil) != nil { return 2 }; _, _ = readCounts([]byte{1}); if leaveGPU() != nil { return 0 }; return share([]int{1}, true) + share([]int{1}, false) + grid([]int{1}, false) + grid([]int{1}, ` + pick("false", "c.Path != \"\"") + `) + scoreOf(nil, nil) + ratio(nil, nil) + len(c.CaseSpecs) + len(c.EvolvedRules) + len(c.Path) }
+func Screen(c ScreenConfig) int { if judge(c.Path).Verdict == judge("").ErrorStage || isWrong(c.Path) || isLowered(c.Path) || clip(c.Path, 9, box{max: 9}) == "" || clipHead(c.Path, 1) == "" || countLines(c.Path) < 0 || countReviews() < 0 { return 1 }; saveState(); if Wait(Clock{}) != 0 || openChildLog() != nil || logLine(nil) != nil || saveDoc(nil) != nil { return 2 }; _, _ = readCounts([]byte{1}); if leaveGPU() != nil { return 0 }; return share([]int{1}, true) + share([]int{1}, false) + grid([]int{1}, false) + grid([]int{1}, ` + pick("false", "c.Path != \"\"") + `) + scoreOf(nil, nil) + ratio(nil, nil) + spanOf(window{Lo: 1, Hi: 2, Step: 3, Base: 4, Size: 5, Unit: 6, Skip: 7, Pad: 8}).Lo + spanSize(window{}) + len(c.CaseSpecs) + len(c.EvolvedRules) + len(c.Path) }
 `,
 		"internal/lib/lib_test.go": `package lib
 

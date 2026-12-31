@@ -714,14 +714,15 @@ func SynthesizePythonBucketRouter(
 	for i, sp := range chosen {
 		ids[i] = sp.ID
 	}
-	if err := certifyPythonRoute(src, winPlan, orderedCases, wlByCase, caseToID, ids); err != nil {
+	route, err := certifyPythonRoute(src, winPlan, orderedCases, wlByCase, caseToID, ids)
+	if err != nil {
 		return PythonRouterResult{}, false, fmt.Errorf("python bucket router: %w", err)
 	}
-	return newBucketRouterResult(src, ids, caseToID, chosen[0].ID, expectedGeo, bestSingle.GeomeanSpeedup, bestSingle.ID), true, nil
+	return newBucketRouterResult(route, ids, caseToID, chosen[0].ID, expectedGeo, bestSingle.GeomeanSpeedup, bestSingle.ID), true, nil
 }
 
 func newBucketRouterResult(
-	src string,
+	route certifiedRoute,
 	selectedIDs []string,
 	routing map[int]string,
 	defaultID string,
@@ -734,7 +735,7 @@ func newBucketRouterResult(
 		gainOverSinglePct = 100.0 * (1.0 - bestSingleGeo/expectedGeo)
 	}
 	return PythonRouterResult{
-		Source:          src,
+		Source:          route.source,
 		SelectedIDs:     selectedIDs,
 		CaseToVariantID: routing,
 		DefaultID:       defaultID,

@@ -52,7 +52,7 @@ func TestRouterCertificateReadsTheGeneratedSource(t *testing.T) {
 	slots := []string{"large", "small"}
 	want := map[int]string{1: "small", 2: "large"}
 	src := renderPythonRouterSource([]PythonSpecialist{specs[1], specs[0]}, plan, map[int]int{0: 0, 1: 1}, cases, wl, false)
-	if err := certifyPythonRoute(src, plan, cases, wl, want, slots); err != nil {
+	if _, err := certifyPythonRoute(src, plan, cases, wl, want, slots); err != nil {
 		t.Fatal(err)
 	}
 	for _, m := range [][2]string{
@@ -65,7 +65,7 @@ func TestRouterCertificateReadsTheGeneratedSource(t *testing.T) {
 		if bad == src {
 			t.Fatalf("the source has no %q:\n%s", m[0], src)
 		}
-		if err := certifyPythonRoute(bad, plan, cases, wl, want, slots); err == nil {
+		if _, err := certifyPythonRoute(bad, plan, cases, wl, want, slots); err == nil {
 			t.Errorf("%q -> %q was accepted", m[0], m[1])
 		}
 	}
@@ -73,11 +73,11 @@ func TestRouterCertificateReadsTheGeneratedSource(t *testing.T) {
 	entry := "int run(int n) {\n    if ((long long)(n) <= 100LL) {\n        return _karsi_sp0_run(n);\n    }\n    if ((long long)(n) <= 200LL) {\n        return _karsi_sp1_run(n);\n    }\n    return _karsi_sp0_run(n);\n}\n"
 	scales := map[int]int64{1: 50, 2: 150, 3: 900}
 	ids := map[int]string{1: "a", 2: "b", 3: "a"}
-	if err := certifyNativeRoute(entry, 3, []int{1, 2, 3}, scales, ids, []string{"a", "b"}); err != nil {
+	if _, err := certifyNativeRoute(entry, 0, 3, []int{1, 2, 3}, scales, ids, []string{"a", "b"}); err != nil {
 		t.Fatal(err)
 	}
 	for _, m := range [][2]string{{"200LL", "100LL"}, {"200LL", "120LL"}, {"    return _karsi_sp0_run(n);\n}", "}"}} {
-		if err := certifyNativeRoute(strings.Replace(entry, m[0], m[1], 1), 3, []int{1, 2, 3}, scales, ids, []string{"a", "b"}); err == nil {
+		if _, err := certifyNativeRoute(strings.Replace(entry, m[0], m[1], 1), 0, 3, []int{1, 2, 3}, scales, ids, []string{"a", "b"}); err == nil {
 			t.Errorf("native %q -> %q was accepted", m[0], m[1])
 		}
 	}

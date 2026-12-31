@@ -2,7 +2,9 @@ package harness
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -111,6 +113,14 @@ func TestCEGISProbesTheLargeShapeBranch(t *testing.T) {
 	rep, err := SynthesizeAndPromoteCEGIS(t.Context(), opts)
 	if err != nil || !rep.Promoted || !strings.Contains(rep.ShrunkDimension, "->[[100, 1], [1]]") {
 		t.Fatalf("report %+v err=%v, want a probe of 100 rows by 1 column", rep, err)
+	}
+	// A probe that also refutes a confirmed champion is a false alarm. It must leave no contract behind.
+	flagged := opts
+	flagged.ContractPath = filepath.Join(dir, "flagged", "row_scale.json")
+	flagged.ChampionPaths = append(slices.Clone(opts.ChampionPaths), writeFile(t, filepath.Join(dir, "champ2.py"), rowScaleKernel("2.0")))
+	rep, err = SynthesizeAndPromoteCEGIS(t.Context(), flagged)
+	if _, serr := os.Stat(flagged.ContractPath); err != nil || rep.Promoted || !strings.Contains(rep.SkipReason, "zero-FP gate") || !os.IsNotExist(serr) {
+		t.Errorf("report %+v err=%v stat=%v, want the probe refused", rep, err, serr)
 	}
 	saved, err := LoadOperatorContract(opts.ContractPath)
 	if err != nil {

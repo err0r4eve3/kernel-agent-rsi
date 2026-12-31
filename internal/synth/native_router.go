@@ -652,7 +652,8 @@ func SynthesizeNativeBucketRouter(
 	}
 	sb.WriteString("}\n")
 
-	if err := certifyNativeRoute(sb.String()[entryStart:], len(winRegimes), cases, winScales, winRouting, selectedIDs); err != nil {
+	route, err := certifyNativeRoute(sb.String(), entryStart, len(winRegimes), cases, winScales, winRouting, selectedIDs)
+	if err != nil {
 		return PythonRouterResult{}, false, fmt.Errorf("native bucket router: %w", err)
 	}
 
@@ -660,5 +661,5 @@ func SynthesizeNativeBucketRouter(
 	if len(selectedIDs) > 0 {
 		defaultID = selectedIDs[0]
 	}
-	return newBucketRouterResult(sb.String(), selectedIDs, winRouting, defaultID, winGeo, bestSingleGeo, bestSingleID), true, nil
+	return newBucketRouterResult(route, selectedIDs, winRouting, defaultID, winGeo, bestSingleGeo, bestSingleID), true, nil
 }

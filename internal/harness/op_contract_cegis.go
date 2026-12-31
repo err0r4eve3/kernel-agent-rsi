@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
@@ -237,7 +238,7 @@ func SynthesizeAndPromoteCEGIS(ctx context.Context, opts CEGISPromoteOptions) (C
 	// Every probe in the contract passed this kernel, so only the new probe needs runs to extend the kill sets.
 	killCache := ""
 	if strings.TrimSpace(opts.ContractPath) != "" {
-		killCache = filepath.Join(filepath.Dir(opts.ContractPath), ".kill-cache")
+		killCache = store.ContractKillCacheDir(opts.ContractPath)
 		if err := proc.WriteFileAtomic(filepath.Join(killCache, candSHA+".py"), candBytes, 0o644); err != nil {
 			return rep, err
 		}

@@ -173,6 +173,11 @@ func ContractPath(root, task string) string {
 	return filepath.Join(ContractsDir(root), slug+".json")
 }
 
+// ContractKillCacheDir holds the sources of the escaped kernels that generated probes refute, next to their contract.
+func ContractKillCacheDir(contractPath string) string {
+	return filepath.Join(filepath.Dir(contractPath), ".kill-cache")
+}
+
 // IndexDir returns the canonical centralized rebuildable search index cache root under <root>/index.
 func IndexDir(root string) string {
 	return filepath.Join(ResolveRoot(root), "index")

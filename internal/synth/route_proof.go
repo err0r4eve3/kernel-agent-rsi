@@ -127,17 +127,21 @@ func tensorShapeNumel(t adapter.WorkloadTensor) int64 {
 	return n
 }
 
+// certifiedRoute is generated source whose routing was proved. Only the two certify functions make one, and a router
+// result takes nothing else, so no router leaves this package without the proof.
+type certifiedRoute struct{ source string }
+
 // certifyPythonRoute reads the router back from the generated source. It proves the branches, and checks that every
 // measured case reaches the specialist that the plan gave it, for positional and for keyword calls.
-func certifyPythonRoute(src string, plan *physicalRoutePlan, cases []int, wlByCase map[int]adapter.WorkloadCase, wantID map[int]string, slotIDs []string) error {
+func certifyPythonRoute(src string, plan *physicalRoutePlan, cases []int, wlByCase map[int]adapter.WorkloadCase, wantID map[int]string, slotIDs []string) (certifiedRoute, error) {
 	_, body, ok := strings.Cut(src, "def select_bucket_slot(args, kwargs) -> int:\n")
 	if !ok {
-		return fmt.Errorf("the generated router has no select_bucket_slot")
+		return certifiedRoute{}, fmt.Errorf("the generated router has no select_bucket_slot")
 	}
 	body, _, _ = strings.Cut(body, "\n\n")
 	def := pyDefaultRe.FindStringSubmatch(body)
 	if def == nil {
-		return fmt.Errorf("the generated router has no default slot")
+		return certifiedRoute{}, fmt.Errorf("the generated router has no default slot")
 	}
 	domain := routeVar + " >= 0"
 	var branches []routeBranch
@@ -146,20 +150,20 @@ func certifyPythonRoute(src string, plan *physicalRoutePlan, cases []int, wlByCa
 	case routeByNumel, routeByDim0:
 		matches := pyThresholdRe.FindAllStringSubmatch(body, -1)
 		if len(matches) != len(plan.thresholds) {
-			return fmt.Errorf("the generated router has %d thresholds, the plan has %d", len(matches), len(plan.thresholds))
+			return certifiedRoute{}, fmt.Errorf("the generated router has %d thresholds, the plan has %d", len(matches), len(plan.thresholds))
 		}
 		branches = thresholdBranches(matches, def[1])
 	case routeByAlign:
 		m := pyAlignRe.FindStringSubmatch(body)
 		if m == nil || m[1] != m[2] || m[1] != strconv.Itoa(plan.alignAxis) || m[3] != strconv.FormatInt(plan.alignMod, 10) {
-			return fmt.Errorf("the generated router does not test axis %d modulo %d", plan.alignAxis, plan.alignMod)
+			return certifiedRoute{}, fmt.Errorf("the generated router does not test axis %d modulo %d", plan.alignAxis, plan.alignMod)
 		}
 		tensorIdx = plan.alignTensor
 		domain += fmt.Sprintf(" && %s < %d", routeVar, plan.alignMod)
 		branches = firstMatch(domain, []string{routeVar + " == 0", ""}, []string{m[4], def[1]})
 	}
 	if err := proveRoute(domain, branches); err != nil {
-		return err
+		return certifiedRoute{}, err
 	}
 
 	var kwOrder []string
@@ -201,37 +205,38 @@ func certifyPythonRoute(src string, plan *physicalRoutePlan, cases []int, wlByCa
 				if usable {
 					var err error
 					if slot, err = routeTarget(branches, value); err != nil {
-						return fmt.Errorf("case %d: %w", cid, err)
+						return certifiedRoute{}, fmt.Errorf("case %d: %w", cid, err)
 					}
 				}
 			}
 			if n, err := strconv.Atoi(slot); err != nil || n >= len(slotIDs) || slotIDs[n] != wantID[cid] {
-				return fmt.Errorf("case %d reaches slot %s, the plan gives it %s", cid, slot, wantID[cid])
+				return certifiedRoute{}, fmt.Errorf("case %d reaches slot %s, the plan gives it %s", cid, slot, wantID[cid])
 			}
 		}
 	}
-	return nil
+	return certifiedRoute{src}, nil
 }
 
-// certifyNativeRoute does the same for the C, CUDA, HIP, and MACA router. entry is the text of the dispatch function.
-func certifyNativeRoute(entry string, regimes int, cases []int, scales map[int]int64, wantID map[int]string, localIDs []string) error {
+// certifyNativeRoute does the same for the C, CUDA, HIP, and MACA router. src holds the dispatch function from entryStart on.
+func certifyNativeRoute(src string, entryStart int, regimes int, cases []int, scales map[int]int64, wantID map[int]string, localIDs []string) (certifiedRoute, error) {
+	entry := src[entryStart:]
 	matches := nativeIfRe.FindAllStringSubmatch(entry, -1)
 	def := nativeElseRe.FindStringSubmatch(entry)
 	if len(matches) != regimes-1 || def == nil {
-		return fmt.Errorf("the generated router has %d thresholds and default %v, the plan has %d regimes", len(matches), def, regimes)
+		return certifiedRoute{}, fmt.Errorf("the generated router has %d thresholds and default %v, the plan has %d regimes", len(matches), def, regimes)
 	}
 	branches := thresholdBranches(matches, def[1])
 	if err := proveRoute(routeVar+" >= 0", branches); err != nil {
-		return err
+		return certifiedRoute{}, err
 	}
 	for _, cid := range cases {
 		slot, err := routeTarget(branches, scales[cid])
 		if err != nil {
-			return fmt.Errorf("case %d: %w", cid, err)
+			return certifiedRoute{}, fmt.Errorf("case %d: %w", cid, err)
 		}
 		if n, err := strconv.Atoi(slot); err != nil || n >= len(localIDs) || localIDs[n] != wantID[cid] {
-			return fmt.Errorf("case %d reaches specialist %s, the plan gives it %s", cid, slot, wantID[cid])
+			return certifiedRoute{}, fmt.Errorf("case %d reaches specialist %s, the plan gives it %s", cid, slot, wantID[cid])
 		}
 	}
-	return nil
+	return certifiedRoute{src}, nil
 }

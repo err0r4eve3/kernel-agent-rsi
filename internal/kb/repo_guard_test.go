@@ -22,12 +22,14 @@ func TestRepositoryCardGuards(t *testing.T) {
 		t.Fatalf("loaded only %d cards", len(st.Cards))
 	}
 	var items []verify.GuardedActionItem
+	unguarded := 0
 	for _, c := range st.Cards {
 		if c.WhenGuard == "" && c.BoundaryGuard == "" {
-			if len(c.Arch) > 0 {
-				t.Errorf("%s lists chips %v and has no when_guard; write at least its backend", c.ID, c.Arch)
+			if len(c.Arch) > 0 || unguardedCards[c.ID] == "" {
+				t.Errorf("%s (chips %v) has no when_guard; write one, or state in unguardedCards why it fits every chip and operator class", c.ID, c.Arch)
 			}
-			continue // a card for every chip and operator has nothing to exclude
+			unguarded++
+			continue
 		}
 		if sat, _, err := verify.ValidateEffectiveGuardLocal(c.WhenGuard, c.BoundaryGuard); err != nil || !sat {
 			t.Errorf("%s: guard %q / %q: satisfiable=%t err=%v", c.ID, c.WhenGuard, c.BoundaryGuard, sat, err)
@@ -49,6 +51,9 @@ func TestRepositoryCardGuards(t *testing.T) {
 		if c.ActionKey != "" {
 			items = append(items, verify.GuardedActionItem{ID: c.ID, WhenGuard: c.WhenGuard, BoundaryGuard: c.BoundaryGuard, ActionKey: c.ActionKey, Polarity: c.CardType})
 		}
+	}
+	if unguarded != len(unguardedCards) {
+		t.Errorf("%d cards have no guard, unguardedCards lists %d; remove the stale entries", unguarded, len(unguardedCards))
 	}
 	rep, err := verify.CheckGuardConflictsLocal(items)
 	if err != nil {
@@ -120,4 +125,37 @@ func TestSpillCardFollowsMeasuredSpills(t *testing.T) {
 			t.Errorf("%s: found=%t, want %t", c.name, got, c.want)
 		}
 	}
+}
+
+const (
+	technique = "a technique that is not tied to one operator class"
+	process   = "a rule for running or judging experiments"
+	survey    = "describes operators of several classes"
+)
+
+// unguardedCards states why a card without a guard fits every chip and operator class.
+var unguardedCards = map[string]string{
+	"direct-fragment-and-branchless-guard":                    technique,
+	"lds-residency-and-output-reuse":                          technique,
+	"memory-coalescing-vec4":                                  technique,
+	"register-pressure-occupancy":                             technique,
+	"shared-memory-swizzling":                                 technique,
+	"software-pipelining-double-buffer":                       technique,
+	"karsi::generic.native-cpp.triton-ceiling-escalation":     technique,
+	"experiment-hygiene-and-stacking":                         process,
+	"flash-mla-etap-and-anti-cheat":                           process,
+	"mir-ceiling-and-proxy-calibration":                       process,
+	"slow-llm-kernel-workflow":                                process,
+	"karsi::generic.triton.dual-bf16-residual-mma":            survey,
+	"karsi::generic.triton.fused-moe-norm":                    survey,
+	"karsi::generic.triton.high-leverage-structural-laws":     survey,
+	"karsi::generic.triton.mla-16head-mqa-shared-ckv-prefill": survey,
+	"karsi::generic.triton.recurrent-column-slice-deltanet":   survey,
+	"zoo-compressed-sparse-attention-v4":                      survey,
+	"zoo-fused-rmsnorm-reduction":                             survey,
+	"zoo-linear-attention-and-routing":                        survey,
+	"zoo-sparse-attention-dsa":                                survey,
+	"zoo-tiled-gemm-mma":                                      survey,
+	"zoo-triton-fused-ops":                                    survey,
+	"karsi::generic.triton.gdn-klast-decode-and-mtp-inreg":    "op_class has no value for gated delta net kernels named gdn",
 }

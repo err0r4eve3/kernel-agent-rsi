@@ -8,6 +8,7 @@ status: measured
 verified: 2026-12-26
 portable_scope: dsl_portable
 boundary: "Do not apply online softmax rescaling when attention logits are masked entirely to -inf without an empty-row guard."
+when_guard: "op_class in ['attention', 'other']"
 ---
 
 # Kernel Zoo: Online Softmax Attention

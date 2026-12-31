@@ -337,12 +337,13 @@
       "id": "2026-12-31-formal-lint",
       "date": "2026-12-31",
       "commit": "2d199c6",
-      "findings": 8,
+      "findings": 9,
       "complete": true,
       "one_offs": [
         "1",
         "3",
-        "6"
+        "6",
+        "9"
       ]
     }
   ],

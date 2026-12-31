@@ -190,11 +190,7 @@ func (g *GPUProbe) ReadUsage(ctx context.Context) (int, error) {
 		if err != nil {
 			return 0, fmt.Errorf("mx-smi failed: %w (stderr=%s)", err, strings.TrimSpace(string(res.Stderr)))
 		}
-		sec := mxSmiDeviceSection(string(res.Stdout), g.Config.DeviceIndex)
-		if sec == "" {
-			sec = string(res.Stdout)
-		}
-		return parseLastPercent("mx-smi", sec)
+		return parseMxSmiUsage(string(res.Stdout), g.Config.DeviceIndex)
 	default:
 		return 0, fmt.Errorf("unsupported GPU monitor backend %q", g.Config.Backend)
 	}
@@ -321,6 +317,34 @@ func parseLastPercent(backend, raw string) (int, error) {
 		}
 	}
 	return 0, fmt.Errorf("could not parse utilization percent from %s output %q", backend, raw)
+}
+
+// parseMxSmiUsage reads the compute utilization of deviceIdx from `mx-smi --show-usage` output.
+// Real output lists the video engines (VPUE, VPUD) after the GPU line, so the last percentage is not the GPU's.
+func parseMxSmiUsage(stdout string, deviceIdx int) (int, error) {
+	sec := mxSmiDeviceSection(stdout, deviceIdx)
+	if sec == "" {
+		return 0, fmt.Errorf("mx-smi usage output has no section for device %d: %q", deviceIdx, strings.TrimSpace(stdout))
+	}
+	var rest []string
+	for _, line := range strings.Split(sec, "\n") {
+		key, val, ok := strings.Cut(line, ":")
+		low := strings.ToLower(strings.TrimSpace(key))
+		if ok && strings.HasPrefix(low, "gpu") && !strings.Contains(low, "mem") {
+			v, known, err := parsePercentCell(val)
+			if err != nil {
+				return 0, fmt.Errorf("mx-smi: %w", err)
+			}
+			if !known {
+				return 0, fmt.Errorf("mx-smi reports no GPU utilization: %q", strings.TrimSpace(line))
+			}
+			return v, nil
+		}
+		if !strings.HasPrefix(low, "vpu") {
+			rest = append(rest, line)
+		}
+	}
+	return parseLastPercent("mx-smi", strings.Join(rest, "\n"))
 }
 
 // ReadTelemetryBestEffort queries extended clock/temp/throttle on nvidia-smi
@@ -653,9 +677,14 @@ func ParseMxSmiPIDList(stdout, stderr string) ([]int, error) {
 	if len(ordered) > 0 {
 		return ordered, nil
 	}
+	inTable, unreadRow := false, ""
 	for _, rawLine := range strings.Split(stdout, "\n") {
 		line := strings.TrimSpace(rawLine)
 		if line == "" || strings.HasPrefix(line, "+") || strings.HasPrefix(line, "-") || strings.HasPrefix(line, "=") {
+			continue
+		}
+		if strings.HasPrefix(line, "|==") {
+			inTable = true // process rows follow the header rule
 			continue
 		}
 		low := strings.ToLower(line)
@@ -678,9 +707,21 @@ func ParseMxSmiPIDList(stdout, stderr string) ([]int, error) {
 					continue
 				}
 			}
+			if len(vals) == 1 {
+				// Real mx-smi rows only have outer bars: |  0      2079252      llama-server      58066  |
+				if f := strings.Fields(vals[0]); len(f) >= 2 {
+					_, gpuErr := strconv.Atoi(f[0])
+					if pid, err := strconv.Atoi(f[1]); gpuErr == nil && err == nil && pid > 0 {
+						add(pid)
+						continue
+					}
+				}
+			}
 			if len(vals) >= 1 {
 				if pid, err := strconv.Atoi(vals[0]); err == nil && pid > 0 {
 					add(pid)
+				} else if inTable && unreadRow == "" {
+					unreadRow = line
 				}
 			}
 			continue
@@ -699,6 +740,9 @@ func ParseMxSmiPIDList(stdout, stderr string) ([]int, error) {
 				add(pid)
 			}
 		}
+	}
+	if len(ordered) == 0 && unreadRow != "" {
+		return nil, fmt.Errorf("mx-smi process table has a row without a readable PID: %q", unreadRow)
 	}
 	return ordered, nil
 }

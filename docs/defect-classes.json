@@ -294,6 +294,16 @@
       "one_offs": [
         "2"
       ]
+    },
+    {
+      "id": "2026-12-31-goal-r19-review",
+      "date": "2026-12-31",
+      "commit": "37d6b7c",
+      "findings": 4,
+      "complete": true,
+      "one_offs": [
+        "2"
+      ]
     }
   ],
   "classes": [
@@ -361,7 +371,8 @@
         "internal/gateway/audit_gateway_test.go#TestGatewayReportsALostAuditLog",
         "internal/search/profile_gate_test.go#TestProfileSaysWhyTheSchedulerRefusedIt",
         "internal/adapter/resident_test.go#TestResidentWorkerCrashNamesItsReason",
-        "internal/queue/queue_test.go#TestQueueKeepsTheReasonOfAFailedStart"
+        "internal/queue/queue_test.go#TestQueueKeepsTheReasonOfAFailedStart",
+        "internal/profiler/capture_loss_test.go#TestProfileArchiveFailureIsReported"
       ],
       "occurrences": [
         {
@@ -488,6 +499,13 @@
           "finding": "2",
           "what": "the queue marked a job that could not start as failed and did not keep the error",
           "missed_by": "D2 does not see an error that is read and then ignored",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-goal-r19-review",
+          "finding": "4",
+          "what": "a profile episode that could not be archived left no message",
+          "missed_by": "no test made the archive write fail",
           "status": "fixed"
         }
       ]
@@ -739,7 +757,10 @@
         "internal/gateway/partial_data_test.go#TestStreamWithADamagedEventIsRetried",
         "internal/patch/silent_damage_test.go#TestBalanceFollowsPreprocessorBranches",
         "internal/patch/silent_damage_test.go#TestOverrideChangesCodeOrFails",
-        "internal/patch/lock_and_identity_test.go#TestDamagedMarkersInTheParentAreReported"
+        "internal/patch/lock_and_identity_test.go#TestDamagedMarkersInTheParentAreReported",
+        "internal/probe/mxsmi_real_output_test.go#TestMxSmiRealProcessTableListsPIDs",
+        "internal/probe/mxsmi_real_output_test.go#TestGPUProbeRejectsBusyMxSmiCard",
+        "internal/profiler/capture_loss_test.go#TestRocprofWithoutDispatchReportsNoKernels"
       ],
       "occurrences": [
         {
@@ -1104,6 +1125,20 @@
           "finding": "3",
           "what": "damaged lock markers in the parent switched the lock check off without a message",
           "missed_by": "no test had a parent with damaged markers",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-goal-r19-review",
+          "finding": "1",
+          "what": "rows of the real mx-smi process table gave no PID, so a card used by another process counted as exclusive",
+          "missed_by": "the test table was invented with inner column bars; real rows only have outer bars",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-goal-r19-review",
+          "finding": "3",
+          "what": "rocprofv3 without a kernel dispatch had its agent_info.csv read as kernel statistics, so host CPUs and GPUs were listed as kernels",
+          "missed_by": "no test ran the live rocprofv3 path without a dispatch",
           "status": "fixed"
         }
       ]

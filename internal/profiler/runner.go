@@ -253,10 +253,9 @@ func captureLive(cfg RunConfig) (RawProfile, error) {
 		}
 		matches, _ := filepath.Glob(filepath.Join(outDir, "*kernel_stats.csv"))
 		if len(matches) == 0 {
-			matches, _ = filepath.Glob(filepath.Join(outDir, "*.csv"))
-		}
-		if len(matches) == 0 {
-			return RawProfile{}, fmt.Errorf("rocprofv3 produced no CSV stats in %q", outDir)
+			// rocprofv3 writes no kernel_stats.csv when nothing was dispatched, but always writes agent_info.csv,
+			// whose Name column lists the CPUs and GPUs of the host.
+			return RawProfile{}, fmt.Errorf("rocprofv3 wrote no kernel_stats.csv: no kernel dispatch was captured")
 		}
 		raw, err := os.ReadFile(matches[0])
 		if err != nil {
@@ -382,7 +381,9 @@ func runWithRaw(cfg RunConfig) (verify.ProfileAnalysisReport, RawProfile, error)
 			Content:    string(compactJSON),
 			ProfileRaw: rawProf.RawBytes,
 		})
-		if merr == nil {
+		if merr != nil {
+			rep.Warnings = append(rep.Warnings, fmt.Sprintf("profile episode %q was not archived: %v", id, merr))
+		} else {
 			rep.EpisodeID = ep.ID
 		}
 	}

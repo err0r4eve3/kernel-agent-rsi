@@ -10,6 +10,7 @@ import (
 	"os"
 	"strings"
 
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/datarsi"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/tools"
@@ -24,7 +25,7 @@ const (
 	attemptErrorBytes   = 1500
 )
 
-// attempt is a judged submission of any campaign in the run root.
+// attempt is a judged submission of any campaign in the run root or the shared dataset.
 type attempt struct {
 	store.Submission
 	arch, task string
@@ -32,10 +33,31 @@ type attempt struct {
 	verdict    string
 	diagnostic string // what the compiler or the check said
 	confirmed  bool
+
+	datasetDir string // "" when the attempt is in the ledger
+	blob, diff string // where the dataset keeps the source
 }
 
-// attempts lists the submissions that q permits, oldest first. onlyID limits it to one submission.
-func (s *CampaignService) attempts(ctx context.Context, db *store.DB, onlyID string, q tools.AttemptQuery) ([]attempt, error) {
+// attempts lists the attempts that q permits, those of the ledger first. onlyID limits it to one attempt.
+// A broken dataset gives an error next to the attempts of the ledger.
+func (s *CampaignService) attempts(ctx context.Context, onlyID string, q tools.AttemptQuery) ([]attempt, error) {
+	if s == nil {
+		return nil, nil
+	}
+	var list []attempt
+	inLedger := make(map[string]bool)
+	if err := s.withLedgers(func(db *store.DB) (err error) {
+		list, err = s.ledgerAttempts(ctx, db, onlyID, q, inLedger)
+		return err
+	}); err != nil {
+		return nil, err // without the ledger, nothing tells which dataset rows are copies of hidden submissions
+	}
+	shared, err := s.datasetAttempts(onlyID, q, inLedger)
+	return append(list, shared...), err
+}
+
+// ledgerAttempts lists the submissions that q permits, oldest first, and adds every submission ID to seen.
+func (s *CampaignService) ledgerAttempts(ctx context.Context, db *store.DB, onlyID string, q tools.AttemptQuery, seen map[string]bool) ([]attempt, error) {
 	subs, err := db.ListSubmissions(ctx, "", "")
 	if err != nil {
 		return nil, err
@@ -46,6 +68,7 @@ func (s *CampaignService) attempts(ctx context.Context, db *store.DB, onlyID str
 	}
 	confirmed := make(map[string]bool) // campaign and source
 	for _, sub := range subs {
+		seen[sub.ID] = true
 		if resultVerdict(sub) == "CONFIRMED" {
 			confirmed[sub.CampaignID+"\x00"+sub.SourceSHA256] = true
 		}
@@ -153,6 +176,9 @@ func (a attempt) text() string {
 			parts = append(parts, label+s)
 		}
 	}
+	if a.datasetDir != "" {
+		add("dataset: ", a.task+" on "+a.arch)
+	}
 	add("hypothesis: ", a.Hypothesis)
 	add("reason: ", a.view.Reason)
 	add("diagnostic: ", a.diagnostic)
@@ -160,8 +186,16 @@ func (a attempt) text() string {
 	return strings.Join(parts, " | ")
 }
 
+// origin says where the attempt comes from, for the sources of a hit.
+func (a attempt) origin() string {
+	if a.datasetDir != "" {
+		return "dataset:" + a.CampaignID
+	}
+	return "campaign:" + a.CampaignID
+}
+
 func (s *CampaignService) withLedgers(fn func(*store.DB) error) error {
-	if s == nil || s.Root == "" {
+	if s.Root == "" {
 		return nil
 	}
 	path := store.CampaignsDBPath(s.Root)
@@ -176,62 +210,83 @@ func (s *CampaignService) withLedgers(fn func(*store.DB) error) error {
 	return fn(db)
 }
 
-// SearchAttempts finds submissions by hypothesis, mechanism, reason, verdict, operator and campaign.
+// SearchAttempts finds submissions by hypothesis, mechanism, reason, verdict, operator and campaign. With an
+// error it still gives the hits of the sources that it could read.
 func (s *CampaignService) SearchAttempts(ctx context.Context, q tools.AttemptQuery) ([]memory.RecallHit, error) {
-	var hits []memory.RecallHit
-	err := s.withLedgers(func(db *store.DB) error {
-		list, err := s.attempts(ctx, db, "", q)
-		if err != nil {
-			return err
-		}
-		docs := make([]memory.Document, 0, len(list))
-		byID := make(map[string]attempt, len(list))
-		for _, a := range list {
-			byID[a.ID] = a
-			docs = append(docs, memory.Document{Layer: attemptLayer, ID: a.ID, Title: a.title(),
-				Text: strings.Join([]string{a.text(), a.outcomeWords(), a.task, a.CampaignID}, " | ")})
-		}
-		hits = memory.RankDocuments(q.Query, docs, cmp.Or(max(q.Options.Limit, 0), memory.DefaultRecallK))
-		for i := range hits {
-			a := byID[hits[i].ID]
-			hits[i].Snippet = verify.ClipHead(a.text(), attemptSnippetBytes)
-			hits[i].AsOf, _, _ = strings.Cut(a.CreatedAt, "T")
-			hits[i].Sources = []string{"campaign:" + a.CampaignID}
-		}
-		return nil
-	})
+	list, err := s.attempts(ctx, "", q)
+	docs := make([]memory.Document, 0, len(list))
+	byID := make(map[string]attempt, len(list))
+	for _, a := range list {
+		byID[a.ID] = a
+		docs = append(docs, memory.Document{Layer: attemptLayer, ID: a.ID, Title: a.title(),
+			Text: strings.Join([]string{a.text(), a.outcomeWords(), a.task, a.CampaignID}, " | ")})
+	}
+	hits := memory.RankDocuments(q.Query, docs, cmp.Or(max(q.Options.Limit, 0), memory.DefaultRecallK))
+	for i := range hits {
+		a := byID[hits[i].ID]
+		hits[i].Snippet = verify.ClipHead(a.text(), attemptSnippetBytes)
+		hits[i].AsOf, _, _ = strings.Cut(a.CreatedAt, "T")
+		hits[i].Sources = []string{a.origin()}
+	}
 	return hits, err
 }
 
 // ReadAttempt gives the facts of one submission and then its source.
 func (s *CampaignService) ReadAttempt(ctx context.Context, id string, lineOffset, maxLines int, q tools.AttemptQuery) (*memory.MemoryReadResult, error) {
-	var out *memory.MemoryReadResult
-	err := s.withLedgers(func(db *store.DB) error {
-		list, err := s.attempts(ctx, db, id, q)
-		if err != nil || len(list) == 0 {
+	list, err := s.attempts(ctx, id, q)
+	if len(list) == 0 {
+		return nil, err
+	}
+	a := list[0] // what the caller asked for is here, so a broken second dataset does not matter
+	var machine string
+	if a.datasetDir != "" {
+		if machine, err = datasetMachine(a.datasetDir, a.CampaignID); err != nil {
+			return nil, err
+		}
+	}
+	source, err := s.attemptSource(ctx, a)
+	if err != nil {
+		return nil, err
+	}
+	var b strings.Builder
+	for _, f := range [][2]string{{"campaign", a.CampaignID}, {"operator", a.task}, {"arch", a.arch}, {"machine", machine}, {"purpose", a.Purpose},
+		{"family", a.Family}, {"parent", a.ParentID}, {"verdict", a.outcome()}, {"hypothesis", a.Hypothesis},
+		{"reason", a.Reason}, {"diagnostic", a.diagnostic}, {"result", string(a.view.Result)}} {
+		if v := strings.Join(strings.Fields(f[1]), " "); v != "" {
+			fmt.Fprintf(&b, "%s: %s\n", f[0], v)
+		}
+	}
+	b.WriteString(source)
+	item := memory.ReadText(attemptLayer, a.ID, a.title(), b.String(), lineOffset, maxLines)
+	item.AsOf, _, _ = strings.Cut(a.CreatedAt, "T")
+	item.Sources = []string{a.origin()}
+	return &item, nil
+}
+
+// attemptSource gives the source under a heading. A dataset row without its source gives the diff to the parent.
+func (s *CampaignService) attemptSource(ctx context.Context, a attempt) (string, error) {
+	var content string
+	switch {
+	case a.datasetDir == "":
+		if err := s.withLedgers(func(db *store.DB) error {
+			src, _, err := db.GetCampaignSource(ctx, a.CampaignID, a.SourceSHA256)
+			content = src.Content
 			return err
+		}); err != nil {
+			return "", err
 		}
-		a := list[0]
-		var b strings.Builder
-		for _, f := range [][2]string{{"campaign", a.CampaignID}, {"operator", a.task}, {"arch", a.arch}, {"purpose", a.Purpose},
-			{"family", a.Family}, {"parent", a.ParentID}, {"verdict", a.outcome()}, {"hypothesis", a.Hypothesis},
-			{"reason", a.Reason}, {"diagnostic", a.diagnostic}, {"result", string(a.view.Result)}} {
-			if v := strings.Join(strings.Fields(f[1]), " "); v != "" {
-				fmt.Fprintf(&b, "%s: %s\n", f[0], v)
-			}
+	case a.blob != "":
+		raw, err := datarsi.ReadCorpusBlob(a.datasetDir, datarsi.VisibilityPublic, a.blob, a.SourceSHA256)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return "", fmt.Errorf("dataset: source of %s: %w", a.ID, err)
 		}
-		src, ok, err := db.GetCampaignSource(ctx, a.CampaignID, a.SourceSHA256)
-		if err != nil {
-			return err
-		}
-		if ok && src.Content != "" {
-			fmt.Fprintf(&b, "source (%s):\n%s", cmp.Or(strings.TrimPrefix(a.SourceExt, "."), "text"), src.Content)
-		}
-		item := memory.ReadText(attemptLayer, a.ID, a.title(), b.String(), lineOffset, maxLines)
-		item.AsOf, _, _ = strings.Cut(a.CreatedAt, "T")
-		item.Sources = []string{"campaign:" + a.CampaignID}
-		out = &item
-		return nil
-	})
-	return out, err
+		content = string(raw)
+	}
+	switch {
+	case content != "":
+		return fmt.Sprintf("source (%s):\n%s", cmp.Or(strings.TrimPrefix(a.SourceExt, "."), "text"), content), nil
+	case a.diff != "":
+		return "diff to the parent:\n" + a.diff, nil
+	}
+	return "", nil
 }

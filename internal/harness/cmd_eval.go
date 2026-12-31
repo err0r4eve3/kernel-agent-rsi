@@ -14,6 +14,7 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/datarsi"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 )
 
 // ShadowCampaignConfig configures a real weak-model micro-campaign replay evaluator
@@ -150,6 +151,8 @@ func NewShadowCampaignEvaluator(
 				kbDir = strings.TrimSpace(cfg.KBDir)
 			}
 			campID := fmt.Sprintf("sh-%s-%d", sanitizeRuleSlug(tk.ID), idx)
+			// The arms must not find earlier solutions of the same task in the shared dataset.
+			shadowEnv := []string{"KARSI_KB_DIR=" + kbDir, store.SharedDatasetEnv + "=none"}
 			startArgs := []string{
 				bin, "campaign", "start",
 				"--root", shadowRoot,
@@ -169,7 +172,7 @@ func NewShadowCampaignEvaluator(
 			if res, err := proc.RunIsolated(ctx, proc.RunOptions{
 				Command:        startArgs,
 				Dir:            shadowWS,
-				Env:            []string{"KARSI_KB_DIR=" + kbDir},
+				Env:            shadowEnv,
 				Timeout:        2 * time.Minute,
 				TermGrace:      5 * time.Second,
 				InheritSecrets: true,
@@ -204,7 +207,7 @@ func NewShadowCampaignEvaluator(
 			runRes, runErr := proc.RunIsolated(ctx, proc.RunOptions{
 				Command:        runArgs,
 				Dir:            shadowWS,
-				Env:            []string{"KARSI_KB_DIR=" + kbDir},
+				Env:            shadowEnv,
 				Timeout:        opTimeout,
 				TermGrace:      10 * time.Second,
 				InheritSecrets: true,
@@ -231,7 +234,7 @@ func NewShadowCampaignEvaluator(
 						"--stop",
 					},
 					Dir:            shadowWS,
-					Env:            []string{"KARSI_KB_DIR=" + kbDir},
+					Env:            shadowEnv,
 					Timeout:        3 * time.Minute,
 					TermGrace:      10 * time.Second,
 					InheritSecrets: true,

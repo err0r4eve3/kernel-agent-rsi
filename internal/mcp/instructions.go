@@ -16,7 +16,7 @@ var instructionLines = []instructionLine{
 	{nil, "kernel-agent-rsi judges GPU kernels and keeps every result in a ledger. Only ledger numbers count."},
 	{[]string{"campaign_start"}, "Start: campaign_start(baseline, adapter_spec, cases) locks the baseline and the judge. Use campaign_next to go on with a campaign that is already active."},
 	{[]string{"campaign_next"}, "Overview: campaign_next gives the parent source, hardware_facts, recommended_kb_cards, prior_experience and failed_directions. Read these before the first edit."},
-	{[]string{"recall"}, "Before a new idea: recall(query=<mechanism>) finds notes, episodes and past attempts of this run root, quick tests that failed included. recall(id=...) opens one."},
+	{[]string{"recall"}, "Before a new idea: recall(query=<mechanism>) finds notes, episodes and past attempts of this run root and other machines, quick tests that failed included. recall(id=...) opens one."},
 	{[]string{"kb_search", "kb_get"}, "Technique and chip limits: kb_search, then kb_get(id)."},
 	{[]string{"hw_get"}, "Measured limits and cliffs of the campaign's chip: hw_get() without arguments."},
 	{[]string{"campaign_submit"}, "Loop: campaign_submit(path, parent, edits, hypothesis, family, purpose=\"quick\", auto_promote=true), then use next_state of the reply. Put the IDs of what you applied in evidence_refs."},

@@ -210,6 +210,14 @@
       "findings": 3,
       "complete": true,
       "one_offs": []
+    },
+    {
+      "id": "2026-12-31-goal-r10-review",
+      "date": "2026-12-31",
+      "commit": "513e009",
+      "findings": 3,
+      "complete": true,
+      "one_offs": []
     }
   ],
   "classes": [
@@ -598,7 +606,9 @@
         "internal/datarsi/complete_reads_test.go#TestHarvestReadsRecordsWithNonFiniteNumbers",
         "cmd/kernel-agent-rsi/cmd_dataset_test.go#TestCampaignFinishAutoArchivesToDatasetAndCLIHarvestSuite",
         "internal/memory/memory_test.go#TestSyncNotesFailsWhenItCannotAudit",
-        "internal/memory/memory_test.go#TestNewPolicyReachesOldNotesAfterAWrite"
+        "internal/memory/memory_test.go#TestNewPolicyReachesOldNotesAfterAWrite",
+        "cmd/kernel-agent-rsi/cmd_hw_test.go#TestCmdHWProbeImportShowExportList",
+        "internal/search/hardware_setup_test.go#TestDamagedHardwareProfileStopsTheRun"
       ],
       "occurrences": [
         {
@@ -809,6 +819,27 @@
           "finding": "3",
           "what": "lint memory on the command line left out the check of the sources when it could not open the memory, and the MCP tool did not",
           "missed_by": "the errors of reads are outside the scope of D2",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-goal-r10-review",
+          "finding": "1",
+          "what": "hw probe took a profile that it could not read for a missing one and replaced its measured metrics with an empty set",
+          "missed_by": "the errors of reads are outside the scope of D2, and no test damaged the file",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-goal-r10-review",
+          "finding": "2",
+          "what": "a campaign with a damaged hardware profile went on with default hardware data, which can change the flush size between two evaluations",
+          "missed_by": "the errors of reads are outside the scope of D2, and no test damaged the file",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-goal-r10-review",
+          "finding": "3",
+          "what": "a campaign whose knowledge base could not be loaded went on without one and did not say so",
+          "missed_by": "the errors of reads are outside the scope of D2, and no test damaged the file",
           "status": "fixed"
         }
       ]

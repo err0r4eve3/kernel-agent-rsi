@@ -837,8 +837,11 @@ func (s *Store) ListHardwareProfiles(publicDirs ...string) ([]HardwareProfile, e
 				continue
 			}
 			p, err := loadHardwareProfileFile(filepath.Join(s.hardwareDir(), ent.Name()), false)
-			if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
 				continue
+			}
+			if err != nil {
+				return nil, err
 			}
 			byID[p.ID] = p
 		}

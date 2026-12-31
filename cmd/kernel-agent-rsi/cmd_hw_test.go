@@ -45,6 +45,34 @@ func TestCmdHWProbeImportShowExportList(t *testing.T) {
 		t.Fatalf("hw list: %v", err)
 	}
 
+	// A damaged profile holds metrics that a repair can bring back, so no command may replace or hide it.
+	profiles, err := filepath.Glob(filepath.Join(tmp, "*", "rx-local.json"))
+	if err != nil || len(profiles) != 1 {
+		if profiles, err = filepath.Glob(filepath.Join(tmp, "*", "*", "rx-local.json")); err != nil || len(profiles) != 1 {
+			t.Fatalf("find the saved profile: %v %v", profiles, err)
+		}
+	}
+	good, err := os.ReadFile(profiles[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	damaged := good[:len(good)-3]
+	if err := os.WriteFile(profiles[0], damaged, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmdHW([]string{"probe", "--gpu", "mock", "--id", "rx-local", "--memory-root", memRoot, "--public-dir", pubDir}); err == nil {
+		t.Error("hw probe passed with a damaged profile")
+	}
+	if now, err := os.ReadFile(profiles[0]); err != nil || string(now) != string(damaged) {
+		t.Errorf("hw probe replaced the damaged profile (%v)", err)
+	}
+	if err := cmdHW([]string{"list", "--memory-root", memRoot, "--public-dir", pubDir}); err == nil {
+		t.Error("hw list left out the damaged profile without an error")
+	}
+	if err := os.WriteFile(profiles[0], good, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
 	exportPath := filepath.Join(pubDir, "rx-local.json")
 	if err := cmdHW([]string{"export", "--id", "rx-local", "--out", exportPath, "--memory-root", memRoot, "--public-dir", pubDir}); err != nil {
 		t.Fatalf("hw export: %v", err)

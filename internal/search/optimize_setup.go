@@ -712,15 +712,16 @@ func (r *optimizeRun) profileSearchRoots(srcPath string) []string {
 
 // resolveHardwareProfile loads an explicit or auto-matched hardware profile (from MemoryStore
 // and public hardware/profiles/) and merges verified metrics into ArchSpec.
-func (r *optimizeRun) resolveHardwareProfile(ctx context.Context) {
+func (r *optimizeRun) resolveHardwareProfile(ctx context.Context) error {
 	if r.cfg.MemoryStore == nil && strings.TrimSpace(r.cfg.HardwareDir) == "" && strings.TrimSpace(r.cfg.HardwareProfileID) == "" {
-		return
+		return nil
 	}
 	pubDir := memory.DiscoverPublicHardwareDir(r.cfg.HardwareDir)
 	var prof memory.HardwareProfile
 	var found bool
+	var err error
 	if strings.TrimSpace(r.cfg.HardwareProfileID) != "" {
-		prof, found, _ = r.cfg.MemoryStore.GetHardwareProfile(r.cfg.HardwareProfileID, pubDir)
+		prof, found, err = r.cfg.MemoryStore.GetHardwareProfile(r.cfg.HardwareProfileID, pubDir)
 	} else {
 		mon := strings.ToLower(strings.TrimSpace(r.cfg.Monitor))
 		var fp memory.EnvFingerprint
@@ -754,11 +755,14 @@ func (r *optimizeRun) resolveHardwareProfile(ctx context.Context) {
 			fp.Hardware.DeviceName = r.cfg.ArchSpec.Name
 		}
 		if fp.Hardware.DeviceName != "" || fp.Hardware.Arch != "" {
-			prof, found, _ = r.cfg.MemoryStore.MatchHardwareProfile(fp, pubDir)
+			prof, found, err = r.cfg.MemoryStore.MatchHardwareProfile(fp, pubDir)
 		}
 	}
+	if err != nil {
+		return err // the default hardware data could change the flush size between two evaluations
+	}
 	if !found {
-		return
+		return nil
 	}
 	r.cfg.ArchSpec = prof.MergeArchSpec(r.cfg.ArchSpec)
 	if r.cfg.LintPolicy == nil && !r.cfg.SkipT0 {
@@ -769,6 +773,7 @@ func (r *optimizeRun) resolveHardwareProfile(ctx context.Context) {
 	r.hardwareSummary = prof.CompactSummary(1000)
 	r.sum.HardwareSummary = r.hardwareSummary
 	r.applyAdaptiveFlushBytes()
+	return nil
 }
 
 func (r *optimizeRun) applyAdaptiveFlushBytes() {

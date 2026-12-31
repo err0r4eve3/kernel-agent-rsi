@@ -209,7 +209,9 @@ func connectCampaign(spec search.CampaignSpec) (search.OptimizeConfig, func(), e
 		closers = append(closers, func() { st.Close() })
 		cfg.MemoryStore = st
 	}
-	cfg.KBStore = loadOptimizeKB(kb.DiscoverDir(spec.KBDir))
+	if cfg.KBStore, err = loadOptimizeKB(kb.DiscoverDir(spec.KBDir)); err != nil {
+		return fail(fmt.Errorf("load the knowledge base: %w", err))
+	}
 	if len(cfg.ResidentCmd) > 0 {
 		var rwTimeout time.Duration
 		if spec.AdapterSpec != "" {

@@ -41,14 +41,15 @@ func openStoreDB(path string) (*store.DB, error) {
 	return store.Open(p)
 }
 
-func loadOptimizeKB(kbDir string) *kb.Store {
-	var kbs *kb.Store
-	if resolvedKB := kb.DiscoverDir(kbDir); resolvedKB != "" {
-		if _, serr := os.Stat(resolvedKB); serr == nil {
-			kbs, _ = kb.Load(resolvedKB)
-		}
+func loadOptimizeKB(kbDir string) (*kb.Store, error) {
+	resolvedKB := kb.DiscoverDir(kbDir)
+	if resolvedKB == "" {
+		return nil, nil
 	}
-	return kbs
+	if _, err := os.Stat(resolvedKB); err != nil {
+		return nil, nil
+	}
+	return kb.Load(resolvedKB)
 }
 
 func expandProfileCmdVars(cmd []string, specDir, configDir string) []string {

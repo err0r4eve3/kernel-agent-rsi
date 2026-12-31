@@ -242,7 +242,11 @@ func resolveCampaignArch(ctx context.Context, opt *OptimizeConfig, connected Opt
 	}
 	pubDir := memory.DiscoverPublicHardwareDir(opt.HardwareDir)
 	if strings.TrimSpace(opt.HardwareProfileID) != "" && connected.MemoryStore != nil {
-		if prof, ok, _ := connected.MemoryStore.GetHardwareProfile(opt.HardwareProfileID, pubDir); ok {
+		prof, ok, err := connected.MemoryStore.GetHardwareProfile(opt.HardwareProfileID, pubDir)
+		if err != nil {
+			return err
+		}
+		if ok {
 			merged := prof.MergeArchSpec(opt.ArchSpec)
 			if hwArch := strings.TrimSpace(prof.Fingerprint.Hardware.Arch); verify.IsConcreteArchTag(hwArch) {
 				merged.Name = hwArch

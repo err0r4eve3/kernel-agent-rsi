@@ -114,7 +114,10 @@ func cmdHW(args []string) error {
 		if id == "" {
 			id = memory.CanonicalProfileID(fp)
 		}
-		existing, ok, _ := st.GetHardwareProfile(id, pubDir)
+		existing, ok, err := st.GetHardwareProfile(id, pubDir)
+		if err != nil {
+			return err // saving now would replace the metrics of a profile that is there but cannot be read
+		}
 		if !ok {
 			existing = memory.HardwareProfile{
 				Schema:      memory.HardwareProfileSchema,

@@ -160,7 +160,9 @@ func openCampaignRun(ctx context.Context, cfg OptimizeConfig, measure bool) (*op
 	if err := r.applyLedger(ctx); err != nil {
 		return nil, err
 	}
-	r.resolveHardwareProfile(ctx)
+	if err := r.resolveHardwareProfile(ctx); err != nil {
+		return nil, err
+	}
 	r.computeHeadroom()
 	r.loadBaselineProfile(ctx, measure)
 	r.initLongHorizon(ctx)

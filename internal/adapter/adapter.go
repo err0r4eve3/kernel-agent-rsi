@@ -2,6 +2,7 @@ package adapter
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -173,21 +174,23 @@ func (r *Runner) runMultiJSON(action string, req MultiMeasureRequest, extra []st
 	if err := json.Unmarshal(bytes.TrimSpace(stdout), &env); err != nil {
 		return nil, fmt.Errorf("adapter %s invalid JSON: %w (raw=%s)", action, err, tailDiag(stdout))
 	}
-	out := make(map[int]MeasureResult, len(env.Results))
-	for k, v := range env.Results {
-		cid, cerr := strconv.Atoi(k)
-		if cerr != nil {
+	return resultsByCase(env.Results, sha, cacheDir)
+}
+
+// resultsByCase reads the replies of one multi-case call. A reply without a source hash or a cache folder gets
+// those of the call.
+func resultsByCase(replies map[string]MeasureResult, sha, cacheDir string) (map[int]MeasureResult, error) {
+	out := make(map[int]MeasureResult, len(replies))
+	for k, v := range replies {
+		cid, err := strconv.Atoi(k)
+		if err != nil {
 			continue
 		}
 		if err := replyFault(v.ErrorStage, v.CheckStderr); err != nil {
 			return nil, err
 		}
-		if v.SourceSHA256 == "" {
-			v.SourceSHA256 = sha
-		}
-		if v.CacheDir == "" {
-			v.CacheDir = cacheDir
-		}
+		v.SourceSHA256 = cmp.Or(v.SourceSHA256, sha)
+		v.CacheDir = cmp.Or(v.CacheDir, cacheDir)
 		out[cid] = v
 	}
 	return out, nil

@@ -91,6 +91,9 @@ func mergeBenchStateful(dst *benchOutput, src benchOutput) {
 	takeSet(&dst.NRegs, src.NRegs)
 	takeSet(&dst.NSpills, src.NSpills)
 	takeSet(&dst.SharedBytes, src.SharedBytes)
+	if src.HotPathAllocs != nil && (dst.HotPathAllocs == nil || *src.HotPathAllocs > *dst.HotPathAllocs) {
+		dst.HotPathAllocs = src.HotPathAllocs // one round that allocates is enough
+	}
 	takeSet(&dst.PreCallFlushes, src.PreCallFlushes)
 	if dst.NativeSignature == nil && src.NativeSignature != nil {
 		dst.NativeSignature = src.NativeSignature

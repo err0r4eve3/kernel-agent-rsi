@@ -45,7 +45,8 @@ type ShadowTaskSpec struct {
 
 // NewCommandArmEvaluator builds a real sandbox arm evaluator that executes cmdTemplate inside
 // each arm's $HOME-isolated materialized directory via internal/proc.RunIsolated.
-// Placeholders {arm_dir}, {label}, {task_id}, and {query} are expanded per task, and stdout JSON
+// Placeholders {arm_dir}, {label}, {task_id}, and {query} become references to KARSI_EVAL_* variables, so the shell
+// never reads a value as code: an agent chose the text of a query. Stdout JSON
 // {"score": ..., "speedup": ..., "input_tokens": ..., "output_tokens": ..., "calls": ...} feeds CheckCandidateEfficiencyGate.
 func NewCommandArmEvaluator(
 	cmdTemplate string,
@@ -59,16 +60,19 @@ func NewCommandArmEvaluator(
 			return nil, fmt.Errorf("empty command template for sandbox arm evaluator")
 		}
 		out := make(map[int]HarnessCaseMetric, len(tasks))
+		script := strings.NewReplacer(
+			"{arm_dir}", "${KARSI_EVAL_ARM_DIR}",
+			"{label}", "${KARSI_EVAL_LABEL}",
+			"{task_id}", "${KARSI_EVAL_TASK_ID}",
+			"{query}", "${KARSI_EVAL_QUERY}",
+		).Replace(cmdTemplate)
 		for idx, tk := range tasks {
-			repl := strings.NewReplacer(
-				"{arm_dir}", sandboxDir,
-				"{label}", label,
-				"{task_id}", tk.ID,
-				"{query}", tk.Query,
-			)
-			expanded := repl.Replace(cmdTemplate)
 			res, err := proc.RunIsolated(ctx, proc.RunOptions{
-				Command:        []string{"/bin/sh", "-c", expanded},
+				Command: []string{"/bin/sh", "-c", script},
+				Env: []string{
+					"KARSI_EVAL_ARM_DIR=" + sandboxDir, "KARSI_EVAL_LABEL=" + label,
+					"KARSI_EVAL_TASK_ID=" + tk.ID, "KARSI_EVAL_QUERY=" + tk.Query,
+				},
 				Dir:            sandboxDir,
 				Timeout:        timeout,
 				TermGrace:      5 * time.Second,

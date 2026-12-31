@@ -3,11 +3,8 @@ package search
 import (
 	"cmp"
 	"context"
-	"encoding/json"
 	"fmt"
-	"github.com/err0r4eve3/kernel-agent-rsi/internal/patch"
 	"math"
-	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -16,6 +13,8 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/funnel"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/patch"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
@@ -703,11 +702,9 @@ func (r *optimizeRun) quickEvalReport(draftPath string, cases []int, m caseMeasu
 		}
 	}
 	if draftPath != "" && (len(cases) > 3 || len(full) > 2) {
-		if b, err := json.MarshalIndent(map[string]any{"verdict": res["verdict"], "cases": receipts, "errors": full}, "", "  "); err == nil {
-			path := draftPath + ".eval.json"
-			if os.WriteFile(path, b, 0o644) == nil {
-				res["full_report_path"] = path
-			}
+		path := draftPath + ".eval.json"
+		if proc.WriteJSON(path, map[string]any{"verdict": res["verdict"], "cases": receipts, "errors": full}, 0o644) == nil {
+			res["full_report_path"] = path
 		}
 	}
 	return res

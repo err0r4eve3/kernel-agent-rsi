@@ -184,18 +184,11 @@ const recentSubmissions = 5
 
 // Next suggests a parent and a direction from the current ledger, pumping queued work and updating hint/attribution watermarks.
 func (s *CampaignService) Next(ctx context.Context, a tools.CampaignNextArgs) (any, error) {
-	o, closeDB, err := s.open(ctx, a.Campaign)
+	o, c, closeDB, err := s.openPumped(ctx, a.Campaign)
 	if err != nil {
 		return nil, err
 	}
 	defer closeDB()
-	if err := o.Pump(ctx); err != nil {
-		return nil, err
-	}
-	c, err := o.DB.GetCampaign(ctx, o.ID)
-	if err != nil {
-		return nil, err
-	}
 	budget, err := o.budget(ctx)
 	if err != nil {
 		return nil, err

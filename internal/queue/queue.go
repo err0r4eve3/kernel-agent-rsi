@@ -90,11 +90,7 @@ func (q *Queue) withLock(fn func(jobs *[]Job) error) error {
 	if err := fn(&jobs); err != nil {
 		return err
 	}
-	b, err = json.MarshalIndent(jobs, "", "  ")
-	if err != nil {
-		return err
-	}
-	return proc.WriteFileAtomic(q.statePath(), append(b, '\n'), 0o600)
+	return proc.WriteJSON(q.statePath(), jobs, 0o600)
 }
 
 func (q *Queue) Enqueue(req EnqueueRequest) (Job, error) {

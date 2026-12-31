@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"strings"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
@@ -123,7 +122,7 @@ func guardAmbiguousHoldoutCampaign(cmdLabel string) error {
 
 // cliLintScope returns the policy, hardware spec and evolved rules for a source that a command screens.
 // The settings of the command's own config win over those of the active campaign.
-func cliLintScope(cfg search.OptimizeConfig, cfgPath string) (*verify.PreflightPolicy, *verify.ArchSpec, []harness.VerifierRule, error) {
+func cliLintScope(cfg search.OptimizeConfig) (*verify.PreflightPolicy, *verify.ArchSpec, []harness.VerifierRule, error) {
 	cctx, ok, err := resolveCLIActiveCampaign()
 	if err != nil {
 		return nil, nil, nil, err
@@ -135,9 +134,6 @@ func cliLintScope(cfg search.OptimizeConfig, cfgPath string) (*verify.PreflightP
 	if dir := cfg.VerifierRulesDir; dir != "" {
 		rules = nil
 		if !store.IsDisabledPath(dir) {
-			if !filepath.IsAbs(dir) {
-				dir = filepath.Join(filepath.Dir(cfgPath), dir)
-			}
 			if rules, err = harness.LoadVerifierRules(dir); err != nil {
 				return nil, nil, nil, fmt.Errorf("verifier_rules_dir %s: %w", dir, err)
 			}

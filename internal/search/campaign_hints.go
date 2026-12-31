@@ -256,13 +256,17 @@ func throttleNextHints(dir string, v CampaignNextView) []string {
 		))
 	}
 	if dirty {
-		if b, err := json.Marshal(wm); err == nil {
-			if werr := proc.WriteFileAtomic(wmPath, b, 0o644); werr != nil {
-				fmt.Fprintf(os.Stderr, "warning: write hint watermarks %s: %v\n", wmPath, werr)
-			}
-		}
+		saveWatermarks(wmPath, wm)
 	}
 	return tools.ClampHints(hints)
+}
+
+// saveWatermarks keeps which hints the agent has seen. Without them it gets the same hints again, so a failed write
+// only warns.
+func saveWatermarks(path string, wm map[string]watermarkEntry) {
+	if err := proc.WriteJSON(path, wm, 0o644); err != nil {
+		fmt.Fprintf(os.Stderr, "warning: write hint watermarks: %v\n", err)
+	}
 }
 
 func budgetNearLimit(b CampaignBudget) bool {
@@ -565,11 +569,7 @@ func throttleSubmitRubricHints(dir, file, parent string, rubrics []rsi.Behaviora
 		}
 	}
 	if dirty {
-		if b, err := json.Marshal(wm); err == nil {
-			if werr := proc.WriteFileAtomic(wmPath, b, 0o644); werr != nil {
-				fmt.Fprintf(os.Stderr, "warning: write hint watermarks %s: %v\n", wmPath, werr)
-			}
-		}
+		saveWatermarks(wmPath, wm)
 	}
 	return hints
 }

@@ -334,11 +334,7 @@ func readRatchetFile(path string) ([]rsi.RatchetItem, error) {
 }
 
 func writeRatchetFile(path string, items []rsi.RatchetItem) error {
-	b, err := json.MarshalIndent(items, "", "  ")
-	if err != nil {
-		return err
-	}
-	return proc.WriteFileAtomic(path, append(b, '\n'), 0o644)
+	return proc.WriteJSON(path, items, 0o644)
 }
 
 func updateRatchetFiles(rsiDir, delivery string, ids []string, passed bool) ([]string, error) {

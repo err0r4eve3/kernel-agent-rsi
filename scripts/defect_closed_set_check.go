@@ -177,3 +177,64 @@ func namesAppend(call *ast.CallExpr) bool {
 	})
 	return found
 }
+
+// scanOwnDocumentWriters is the second half of D12. Only package proc encodes a JSON document for a file. A copy of
+// these steps drops the error of the encoder, and then the file is empty, or a reader can see half a document.
+func (s *classScan) scanOwnDocumentWriters() {
+	s.eachFile(func(pi *pkgInfo, f *ast.File) {
+		if pi.pkg.Name() == "proc" {
+			return
+		}
+		for _, d := range f.Decls {
+			fd, ok := d.(*ast.FuncDecl)
+			if !ok || fd.Body == nil {
+				continue
+			}
+			docs := map[types.Object]token.Pos{}
+			ast.Inspect(fd.Body, func(n ast.Node) bool {
+				if as, ok := n.(*ast.AssignStmt); ok && len(as.Rhs) == 1 {
+					call, isCall := as.Rhs[0].(*ast.CallExpr)
+					if id, isID := as.Lhs[0].(*ast.Ident); isCall && isID {
+						if fn := calleeOf(pi.info, call); fn != nil && fn.Pkg() != nil && fn.Pkg().Path() == "encoding/json" && strings.HasPrefix(fn.Name(), "Marshal") {
+							s.checked["D12"]++
+							docs[pi.info.ObjectOf(id)] = as.Pos()
+						}
+					}
+				}
+				return true
+			})
+			written := map[types.Object]int{}
+			ast.Inspect(fd.Body, func(n ast.Node) bool {
+				call, ok := n.(*ast.CallExpr)
+				if !ok {
+					return true
+				}
+				if fn := calleeOf(pi.info, call); fn == nil || !strings.HasPrefix(fn.Name(), "WriteFile") {
+					return true
+				}
+				for o := range docs {
+					written[o] += countUses(pi.info, call, o)
+				}
+				return true
+			})
+			for o, at := range docs {
+				// Bytes that the function also hashes, checks or sends are more than a file.
+				if n := written[o]; o != nil && n > 0 && n == countUses(pi.info, fd.Body, o) {
+					s.add("D12", pi.pkg.Name()+"."+funcLabel(fd), at, "the function writes a JSON document with its own steps")
+				}
+			}
+		}
+	})
+}
+
+// countUses counts where n reads o. A definition of o is no use.
+func countUses(info *types.Info, n ast.Node, o types.Object) int {
+	uses := 0
+	ast.Inspect(n, func(n ast.Node) bool {
+		if id, ok := n.(*ast.Ident); ok && o != nil && info.Uses[id] == o {
+			uses++
+		}
+		return true
+	})
+	return uses
+}

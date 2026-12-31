@@ -103,11 +103,7 @@ func saveVerifierRules(stateDir string, rules []VerifierRule) (string, error) {
 		return "", err
 	}
 	p := store.VerifierRulesPathInDir(stateDir)
-	b, err := json.MarshalIndent(rules, "", "  ")
-	if err != nil {
-		return "", err
-	}
-	if err := proc.WriteFileAtomic(p, append(b, '\n'), 0o644); err != nil {
+	if err := proc.WriteJSON(p, rules, 0o644); err != nil {
 		return "", err
 	}
 	return p, nil
@@ -124,8 +120,7 @@ func backupVerifierRules(stateDir, runID string) error {
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	meta, _ := json.Marshal(map[string]any{"existed": existed})
-	if err := proc.WriteFileAtomic(filepath.Join(bdir, "manifest.json"), meta, 0o644); err != nil {
+	if err := proc.WriteJSON(filepath.Join(bdir, "manifest.json"), map[string]any{"existed": existed}, 0o644); err != nil {
 		return err
 	}
 	if existed {

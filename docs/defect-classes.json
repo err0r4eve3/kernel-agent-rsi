@@ -356,6 +356,16 @@
       "findings": 12,
       "complete": true,
       "one_offs": []
+    },
+    {
+      "id": "2027-01-01-twin-steps-r4",
+      "date": "2027-01-01",
+      "commit": "c78a10c",
+      "findings": 6,
+      "one_offs": [
+        "6"
+      ],
+      "complete": true
     }
   ],
   "classes": [
@@ -445,7 +455,7 @@
       "id": "lost-error",
       "property": "When a call that changes stored state fails, the failure reaches the caller, a log, or the friction ledger.",
       "layer": "check",
-      "since": "2026-12-31",
+      "since": "2027-01-01",
       "enforcers": [
         "scripts/defect_class_check.go#scanLostErrors",
         "internal/search/campaign_autonomy_test.go#TestCloseReceiptAcceptsOnlyACompleteClose",
@@ -458,7 +468,8 @@
         "internal/queue/queue_test.go#TestQueueKeepsTheReasonOfAFailedStart",
         "internal/profiler/capture_loss_test.go#TestProfileArchiveFailureIsReported",
         "internal/store/friction_store_test.go#TestNoteFrictionOutlivesItsWorkAndReportsARefusal",
-        "internal/campaign/ledger_test.go#TestPumpStopsWithoutItsLock"
+        "internal/campaign/ledger_test.go#TestPumpStopsWithoutItsLock",
+        "internal/proc/json_test.go#TestWriteJSONKeepsTheOldDocumentWhenItCannotEncode"
       ],
       "occurrences": [
         {
@@ -627,6 +638,13 @@
           "finding": "7",
           "what": "a local job without job.cmd ran on, and the probe could then take a reused PID for that job",
           "missed_by": "the line was in the baseline of D2",
+          "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-twin-steps-r4",
+          "finding": "5",
+          "what": "eight writers threw away the error of the JSON encoder; a value that has no JSON form then left an empty paired.json or report without an error",
+          "missed_by": "D2 follows errors of writes, not of encoders",
           "status": "fixed"
         }
       ]
@@ -1361,7 +1379,7 @@
       "id": "divergent-copies",
       "property": "One rule has one implementation, and all entries call it.",
       "layer": "check",
-      "since": "2026-12-31",
+      "since": "2027-01-01",
       "enforcers": [
         "scripts/defect_class_check.go#scanCanonicalBuilders",
         "internal/verify/physics_parity_test.go#TestPhysicsSpecMatchesRustAttentionRoofline",
@@ -1384,7 +1402,9 @@
         "internal/verify/verdict_names_test.go#TestWorstVerdictPrefersAWrongResult",
         "scripts/defect_closed_set_check.go#scanOwnLogWriters",
         "internal/proc/atomicfile_test.go#TestAppendLineKeepsEveryLineWhole",
-        "scripts/defect_twin_code_check.go#scanTwinCode"
+        "scripts/defect_twin_code_check.go#scanTwinCode",
+        "internal/search/optimize_config_test.go#TestConfigPathsStartAtTheConfig",
+        "internal/adapter/bench_rounds_test.go#TestBenchRoundsKeepTheHotPathAllocations"
       ],
       "occurrences": [
         {
@@ -1624,6 +1644,27 @@
           "what": "doctor listed profiler tools from its own list, not from the probe that finds them",
           "missed_by": "the lists were in the baseline of D6",
           "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-twin-steps-r4",
+          "finding": "1",
+          "what": "screen read a relative memory_root and hardware_dir of the config from the current folder, but campaign start and autotune read them from the folder of the config",
+          "missed_by": "D13 compared only runs of at least 60 nodes",
+          "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-twin-steps-r4",
+          "finding": "2",
+          "what": "the merge of cold bench rounds left out hot_path_allocs, which the sibling copy for the result takes, so an allocation in the hot path that the bench reported was lost",
+          "missed_by": "D13 compared only runs of at least 60 nodes",
+          "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-twin-steps-r4",
+          "finding": "3",
+          "what": "about forty functions encoded a JSON document and wrote it with their own steps, and more than twenty other pairs repeated the same steps",
+          "missed_by": "D12 knew only logs, and D13 compared only runs of at least 60 nodes",
+          "status": "fixed"
         }
       ]
     },
@@ -1631,14 +1672,15 @@
       "id": "interrupted-write",
       "property": "A change that spans several stores is complete or resumable after a stop at any point, and resuming it applies each part once.",
       "layer": "property-test",
-      "since": "2026-12-31",
+      "since": "2027-01-01",
       "enforcers": [
         "internal/search/attribution_settlement_test.go#TestInterruptedSettlementIsDeliveredOnce",
         "internal/search/attribution_settlement_test.go#TestRepeatedDeliveryLeavesARestartedCardAlone",
         "internal/search/attribution_settlement_test.go#TestInterruptedEvictionIsFinishedByAnyDelivery",
         "cmd/kernel-agent-rsi/attribution_resume_test.go#TestSubmitAfterAnInterruptedSettlement",
         "cmd/kernel-agent-rsi/live_gpu_breaks_test.go#TestAsyncAutoPromoteSurvivesWaitTimeout",
-        "internal/search/round1_lifecycle_breaks_test.go#TestStopSearchPreservesActiveConfirmSubmission"
+        "internal/search/round1_lifecycle_breaks_test.go#TestStopSearchPreservesActiveConfirmSubmission",
+        "scripts/defect_closed_set_check.go#scanOwnDocumentWriters"
       ],
       "occurrences": [
         {
@@ -1681,6 +1723,13 @@
           "finding": "4",
           "what": "campaign_finish with stop=true voided an already-running PurposeConfirm re-test and restarted confirmation from scratch when confirmation exceeded one wait window",
           "missed_by": "finish tests ran fast synthetic re-tests that completed inside the first Finish call",
+          "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-twin-steps-r4",
+          "finding": "4",
+          "what": "the setup command wrote the MCP config of the user in place, so a crash could leave half of the file; run specs, reports and compile results had the same writer",
+          "missed_by": "no check read who writes a document",
           "status": "fixed"
         }
       ]

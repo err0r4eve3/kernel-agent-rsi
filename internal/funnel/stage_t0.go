@@ -1,7 +1,6 @@
 package funnel
 
 import (
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -9,6 +8,7 @@ import (
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/harness"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 )
 
 func (s *screenRun) readSources() (bool, error) {
@@ -142,8 +142,7 @@ func (s *screenRun) compileImpact() (bool, error) {
 		mdLines = append(mdLines, fmt.Sprintf("| %d | `%s` | %t | %t | `%s` | `%s` |",
 			caseID, status, pre[0].Correct, pre[1].Correct, shortSig(pre[0].NativeSignature), shortSig(pre[1].NativeSignature)))
 	}
-	impactJSON, _ := json.MarshalIndent(rep.CompileImpact, "", "  ")
-	if err := os.WriteFile(filepath.Join(cfg.OutputDir, "compile_impact.json"), append(impactJSON, '\n'), 0o644); err != nil {
+	if err := proc.WriteJSON(filepath.Join(cfg.OutputDir, "compile_impact.json"), rep.CompileImpact, 0o644); err != nil {
 		return false, err
 	}
 	mdPath := filepath.Join(cfg.OutputDir, "COMPILE_IMPACT.md")

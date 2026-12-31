@@ -602,6 +602,14 @@ func (c *Client) ByteFloorDirectional(measuredUs float64, requiredBytes uint64, 
 		"launch_floor_us":     launchUs,
 		"tolerance":           tolerance,
 	}
+	addDirections(payload, readBytes, writeBytes, readBwGbps, writeBwGbps)
+	var out ByteFloorResult
+	err := c.Call("byte_floor", payload, &out)
+	return out, err
+}
+
+// addDirections adds what is known about reads and writes apart.
+func addDirections[T uint64 | float64](payload map[string]any, readBytes, writeBytes *T, readBwGbps, writeBwGbps float64) {
 	if readBytes != nil {
 		payload["read_bytes"] = *readBytes
 	}
@@ -614,9 +622,6 @@ func (c *Client) ByteFloorDirectional(measuredUs float64, requiredBytes uint64, 
 	if writeBwGbps > 0 {
 		payload["pure_write_bandwidth_gbps"] = writeBwGbps
 	}
-	var out ByteFloorResult
-	err := c.Call("byte_floor", payload, &out)
-	return out, err
 }
 
 func (c *Client) Roofline(measuredUs, flops, bytesVal, peakGflops, bandwidthGbps, launchUs float64) (RooflineResult, error) {
@@ -632,18 +637,7 @@ func (c *Client) RooflineDirectional(measuredUs, flops, bytesVal float64, readBy
 		"bandwidth_gbps": copyBwGbps,
 		"launch_us":      launchUs,
 	}
-	if readBytes != nil {
-		payload["read_bytes"] = *readBytes
-	}
-	if writeBytes != nil {
-		payload["write_bytes"] = *writeBytes
-	}
-	if readBwGbps > 0 {
-		payload["pure_read_bandwidth_gbps"] = readBwGbps
-	}
-	if writeBwGbps > 0 {
-		payload["pure_write_bandwidth_gbps"] = writeBwGbps
-	}
+	addDirections(payload, readBytes, writeBytes, readBwGbps, writeBwGbps)
 	var out RooflineResult
 	err := c.Call("roofline", payload, &out)
 	return out, err

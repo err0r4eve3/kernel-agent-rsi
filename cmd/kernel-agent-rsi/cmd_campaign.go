@@ -109,11 +109,6 @@ func prepareCampaign(root string, judge campaignJudge, a tools.CampaignStartArgs
 	if cfg.ControlPath == "" {
 		return fail(errors.New("name the baseline kernel: pass baseline, or a config with control_path"))
 	}
-	for _, p := range []*string{&cfg.ControlPath, &cfg.VerifierRulesDir, &cfg.HardwareDir, &cfg.IRFilePath, &cfg.MemoryRoot} {
-		if *p != "" && !filepath.IsAbs(*p) && !store.IsDisabledPath(*p) {
-			*p = filepath.Join(configDir, *p)
-		}
-	}
 	if cfg.MemoryRoot == "" {
 		cfg.MemoryRoot = store.MemoryDir(root)
 	}

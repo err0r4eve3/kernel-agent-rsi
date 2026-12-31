@@ -214,7 +214,7 @@ func autofixWarp64Masks(src string) (string, []AutofixAction) {
 			continue
 		}
 		// Do not rewrite inside trailing line comments.
-		codePart, commentPart := splitCLineComment(line)
+		codePart, commentPart := cutLineComment(line, "//")
 		updated := reShflSyncCall.ReplaceAllStringFunc(codePart, func(call string) string {
 			return reMask32Lit.ReplaceAllString(call, "0xffffffffffffffffULL")
 		})
@@ -285,7 +285,13 @@ func autofixWarp64ShuffleOffset32(src string) (string, []AutofixAction) {
 	return joinSourceLines(out, hasNL), actions
 }
 
-func splitCLineComment(line string) (code, comment string) {
+func cutPyComment(line string) string {
+	code, _ := cutLineComment(line, "#")
+	return code
+}
+
+// cutLineComment splits a line at the first marker outside a string.
+func cutLineComment(line, marker string) (code, comment string) {
 	inStr := byte(0)
 	for i := 0; i < len(line); i++ {
 		c := line[i]
@@ -301,7 +307,7 @@ func splitCLineComment(line string) (code, comment string) {
 			inStr = c
 			continue
 		}
-		if c == '/' && i+1 < len(line) && line[i+1] == '/' {
+		if strings.HasPrefix(line[i:], marker) {
 			return line[:i], line[i:]
 		}
 	}
@@ -636,7 +642,7 @@ func autofixPythonIndent(src, diag string) (string, []AutofixAction) {
 			switch {
 			case strings.Contains(diagLower, "expected an indented block"):
 				headerIdx := prevIdx
-				if headerIdx >= 0 && strings.HasSuffix(strings.TrimSpace(stripPyComment(lines[headerIdx])), ":") {
+				if headerIdx >= 0 && strings.HasSuffix(strings.TrimSpace(cutPyComment(lines[headerIdx])), ":") {
 					want := leadingSpaces(lines[headerIdx]) + 4
 					if curIndent <= leadingSpaces(lines[headerIdx]) {
 						newLine := strings.Repeat(" ", want) + trimmed
@@ -652,7 +658,7 @@ func autofixPythonIndent(src, diag string) (string, []AutofixAction) {
 				}
 			case strings.Contains(diagLower, "unexpected indent"):
 				if prevIdx >= 0 {
-					prevCode := strings.TrimSpace(stripPyComment(lines[prevIdx]))
+					prevCode := strings.TrimSpace(cutPyComment(lines[prevIdx]))
 					want := leadingSpaces(lines[prevIdx])
 					if strings.HasSuffix(prevCode, ":") {
 						want += 4
@@ -700,29 +706,6 @@ func prevCodeLine(lines []string, idx int) int {
 		}
 	}
 	return -1
-}
-
-func stripPyComment(line string) string {
-	inQ := byte(0)
-	for i := 0; i < len(line); i++ {
-		c := line[i]
-		if inQ != 0 {
-			if c == '\\' && i+1 < len(line) {
-				i++
-			} else if c == inQ {
-				inQ = 0
-			}
-			continue
-		}
-		if c == '"' || c == '\'' {
-			inQ = c
-			continue
-		}
-		if c == '#' {
-			return line[:i]
-		}
-	}
-	return line
 }
 
 func leadingWS(line string) string {
@@ -933,7 +916,7 @@ func annotateTritonParams(paramText string, explicitNames map[string]bool, wantC
 			}
 			break
 		}
-		if strings.Contains(stripPyComment(tail), ":") {
+		if strings.Contains(cutPyComment(tail), ":") {
 			continue
 		}
 		m := reParamToken.FindStringSubmatch(tail)

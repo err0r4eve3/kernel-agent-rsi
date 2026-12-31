@@ -92,11 +92,7 @@ func (b *bm25Index) Backend() string { return "bm25-pure-go" }
 func (b *bm25Index) Close() error { return nil }
 
 func (b *bm25Index) persistLocked() error {
-	data, err := json.Marshal(b.docs)
-	if err != nil {
-		return err
-	}
-	if err := proc.WriteFileAtomic(b.path, data, 0o644); err != nil {
+	if err := proc.WriteCompactJSON(b.path, b.docs, 0o644); err != nil {
 		return err
 	}
 	b.seen, _ = os.Stat(b.path)

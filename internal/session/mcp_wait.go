@@ -1,7 +1,6 @@
 package session
 
 import (
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -59,17 +58,14 @@ func (l *Launcher) writeWorkerMCPConfig(dir string) (string, error) {
 			mcpEnv[k] = v
 		}
 	}
-	b, err := json.MarshalIndent(map[string]any{"mcpServers": map[string]any{
+	err := proc.WriteJSON(mcpConfig, map[string]any{"mcpServers": map[string]any{
 		MCPServerName: map[string]any{
 			"command": l.Service.WorkerCmd[0],
 			"args":    l.MCPArgs(),
 			"env":     mcpEnv,
 		},
-	}}, "", "  ")
+	}}, 0o644)
 	if err != nil {
-		return "", err
-	}
-	if err := proc.WriteFileAtomic(mcpConfig, b, 0o644); err != nil {
 		return "", err
 	}
 	return mcpConfig, nil

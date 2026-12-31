@@ -21,7 +21,7 @@ func TestUpsertMCPServersJSONPreservesKeysAndSymlink(t *testing.T) {
 	dir := t.TempDir()
 	dotfile := filepath.Join(dir, "dotfile.json")
 	initial := `{"theme":"dark","mcpServers":{"other":{"command":"other-mcp"}}}`
-	if err := os.WriteFile(dotfile, []byte(initial), 0o644); err != nil {
+	if err := os.WriteFile(dotfile, []byte(initial), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	link := filepath.Join(dir, "settings.json")
@@ -43,6 +43,9 @@ func TestUpsertMCPServersJSONPreservesKeysAndSymlink(t *testing.T) {
 	}
 	if _, err := os.Stat(link + ".bak.karsi"); err != nil {
 		t.Fatalf("expected backup file: %v", err)
+	}
+	if info, err := os.Stat(dotfile); err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("the file of the user has a new mode: %v, %v", info, err)
 	}
 	raw, err := os.ReadFile(dotfile)
 	if err != nil {

@@ -31,11 +31,7 @@ func (s *Store) ExportHardwareProfile(id, outPath string, publicDirs ...string) 
 		return err
 	}
 	syncArchSpecFromMetrics(&p)
-	raw, err := json.MarshalIndent(p, "", "  ")
-	if err != nil {
-		return err
-	}
-	return proc.WriteFileAtomic(outPath, append(raw, '\n'), 0o644)
+	return proc.WriteJSON(outPath, p, 0o644)
 }
 
 var (

@@ -1,12 +1,13 @@
 package codeslice
 
 import (
+	"cmp"
 	"fmt"
-	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 
@@ -70,42 +71,14 @@ func Build(target string) (*Graph, error) {
 		return BuildFromSources(root, sources)
 	}
 
-	count := 0
-	err = filepath.WalkDir(abs, func(p string, d fs.DirEntry, werr error) error {
-		if werr != nil {
-			return nil
+	err = walkKernelSources(abs, func() bool { return len(sources) >= maxIndexedFiles }, func(p string) {
+		rel, err := filepath.Rel(abs, p)
+		if err != nil {
+			return
 		}
-		if d.IsDir() {
-			if p != abs && skipDirs[d.Name()] {
-				return filepath.SkipDir
-			}
-			return nil
+		if b, err := os.ReadFile(p); err == nil {
+			sources[filepath.ToSlash(rel)] = string(b)
 		}
-		if d.Type()&os.ModeSymlink != 0 {
-			return nil
-		}
-		ext := strings.ToLower(filepath.Ext(d.Name()))
-		if !verify.IsKernelSourceExt(ext) {
-			return nil
-		}
-		if count >= maxIndexedFiles {
-			return filepath.SkipAll
-		}
-		info, ierr := d.Info()
-		if ierr != nil || info.Size() > maxFileBytes {
-			return nil
-		}
-		b, rerr := os.ReadFile(p)
-		if rerr != nil {
-			return nil
-		}
-		rel, rerr := filepath.Rel(abs, p)
-		if rerr != nil {
-			return nil
-		}
-		sources[filepath.ToSlash(rel)] = string(b)
-		count++
-		return nil
 	})
 	if err != nil {
 		return nil, err
@@ -508,13 +481,14 @@ func parseCLike(file, src string, lines []string, fileSet map[string]bool) ([]Sy
 		}
 	}
 
-	sort.SliceStable(syms, func(a, b int) bool {
-		if syms[a].StartLine != syms[b].StartLine {
-			return syms[a].StartLine < syms[b].StartLine
-		}
-		return syms[a].Name < syms[b].Name
-	})
+	sortByLine(syms)
 	return syms, incs
+}
+
+func sortByLine(syms []Symbol) {
+	slices.SortStableFunc(syms, func(a, b Symbol) int {
+		return cmp.Or(cmp.Compare(a.StartLine, b.StartLine), cmp.Compare(a.Name, b.Name))
+	})
 }
 
 func findMatchingBraceLine(cleanLines []string, startLine int) (int, bool) {
@@ -898,12 +872,7 @@ func parsePython(file, src string, lines []string, fileSet map[string]bool) ([]S
 		decIndent = -1
 	}
 
-	sort.SliceStable(syms, func(a, b int) bool {
-		if syms[a].StartLine != syms[b].StartLine {
-			return syms[a].StartLine < syms[b].StartLine
-		}
-		return syms[a].Name < syms[b].Name
-	})
+	sortByLine(syms)
 	return syms, incs
 }
 

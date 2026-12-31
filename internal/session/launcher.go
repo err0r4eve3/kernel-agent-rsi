@@ -557,10 +557,8 @@ func (l *Launcher) RunSingleWorker(ctx context.Context, totalWorkers int) error 
 			activeName = fmt.Sprintf("active-session-w%d.json", l.WorkerID)
 		}
 		activePath := filepath.Join(dir, activeName)
-		if ab, merr := json.Marshal(rec); merr == nil {
-			// best-effort: live TUI session status file is advisory
-			_ = proc.WriteFileAtomic(activePath, append(ab, '\n'), 0o644)
-		}
+		// best-effort: live TUI session status file is advisory
+		_ = proc.WriteJSON(activePath, rec, 0o644)
 		fmt.Fprintf(os.Stderr, "session %d: %s, log %s\n", rec.Session, l.Agent, rec.Log)
 		before := st.Budget.Progress()
 		runErr, rolledOver := l.sessionWithRollover(ctx, command, limit, &rec, proxyEnv, before)
@@ -676,17 +674,9 @@ func (l *Launcher) ExecuteUnattended(ctx context.Context) (rep *search.CampaignR
 	if b := st.Budget; b.MaxSubmissions == nil && b.MaxGPUSeconds == nil && b.MaxWallSeconds == nil && l.MaxSessions == 0 {
 		return nil, errors.New("this campaign has no budget, so the launcher would never stop; pass --max-sessions")
 	}
-	var released bool
-	rawRelease, _, prepErr := l.Service.PrepareAutonomousRun(ctx, l.Campaign, l.ProxyUpstream, l.Model)
-	if prepErr != nil {
-		return nil, prepErr
-	}
-	releaseOnce := func() error {
-		if released {
-			return nil
-		}
-		released = true
-		return rawRelease()
+	releaseOnce, err := l.prepareRun(ctx, l.Campaign)
+	if err != nil {
+		return nil, err
 	}
 	defer func() { retErr = errors.Join(retErr, releaseOnce()) }()
 

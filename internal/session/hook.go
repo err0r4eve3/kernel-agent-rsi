@@ -55,10 +55,8 @@ func setStopHookRollover(ctx context.Context, campaignDir string, workerID int, 
 		return
 	}
 	st.Rollover = rollover
-	if b, err := json.Marshal(st); err == nil {
-		// best-effort: advisory stop-hook rollover signal
-		_ = proc.WriteFileAtomic(path, b, 0o644)
-	}
+	// best-effort: advisory stop-hook rollover signal
+	_ = proc.WriteJSON(path, st, 0o644)
 }
 
 // RemainingWallAllowsRollover reports whether enough wall-clock budget remains (>=120s) to justify session rollover.
@@ -408,10 +406,8 @@ func RunHook(ctx context.Context, s *search.CampaignService, id string, cacheWri
 	}
 	if st.Rollover {
 		st.Rollover = false
-		if b, err := json.Marshal(st); err == nil {
-			// best-effort: clear rollover flag after hook permits stop
-			_ = proc.WriteFileAtomic(path, b, 0o644)
-		}
+		// best-effort: clear rollover flag after hook permits stop
+		_ = proc.WriteJSON(path, st, 0o644)
 		return nil, nil
 	}
 	done := next.Budget.Progress()
@@ -420,11 +416,7 @@ func RunHook(ctx context.Context, s *search.CampaignService, id string, cacheWri
 		st = stopHookState{Submissions: done}
 	}
 	st.Idle++
-	b, err := json.Marshal(st)
-	if err != nil {
-		return nil, err
-	}
-	if err := proc.WriteFileAtomic(path, b, 0o644); err != nil {
+	if err := proc.WriteJSON(path, st, 0o644); err != nil {
 		return nil, err
 	}
 	if st.Idle > maxIdleStops {

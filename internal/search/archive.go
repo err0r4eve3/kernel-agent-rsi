@@ -1,6 +1,7 @@
 package search
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -8,6 +9,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/funnel"
@@ -214,15 +216,18 @@ func (a *Archive) updateSpecialists(node *Candidate) {
 		} else if !node.Valid {
 			continue
 		}
-		prev, ok := a.PerCaseBest[cid]
-		if !ok || prev == nil {
-			a.PerCaseBest[cid] = node
-			continue
-		}
-		if prevLat, pok := prev.CaseLatenciesUs[cid]; !pok || lat < prevLat {
-			a.PerCaseBest[cid] = node
+		a.offerCaseBest(cid, node)
+	}
+}
+
+// offerCaseBest keeps node as the best of case cid when it is faster there than the kept one.
+func (a *Archive) offerCaseBest(cid int, node *Candidate) {
+	if prev := a.PerCaseBest[cid]; prev != nil {
+		if lat, ok := prev.CaseLatenciesUs[cid]; ok && node.CaseLatenciesUs[cid] >= lat {
+			return
 		}
 	}
+	a.PerCaseBest[cid] = node
 }
 
 // rebuildDerived recomputes the island grids and the per-case bests after a candidate lost its place.
@@ -320,14 +325,7 @@ func (a *Archive) RebuildPerCaseBest() {
 			if v, hasV := node.CaseVerdicts[cid]; hasV && (verify.CanonicalVerdict(v, "") == "INCORRECT" || v == "CHECK_MEASUREMENT" || v == "NOISY") {
 				continue
 			}
-			prev, ok := a.PerCaseBest[cid]
-			if !ok || prev == nil {
-				a.PerCaseBest[cid] = node
-				continue
-			}
-			if prevLat, pok := prev.CaseLatenciesUs[cid]; !pok || lat < prevLat {
-				a.PerCaseBest[cid] = node
-			}
+			a.offerCaseBest(cid, node)
 		}
 	}
 }
@@ -421,6 +419,11 @@ func (a *Archive) hasPositiveNonRoot() bool {
 	return false
 }
 
+// fasterFirst sorts candidates by speedup, the highest first. Equal ones keep the order of their IDs.
+func fasterFirst(x, y *Candidate) int {
+	return cmp.Or(cmp.Compare(y.SpeedupPct, x.SpeedupPct), cmp.Compare(x.ID, y.ID))
+}
+
 // BeamFrontier returns the top BeamWidth valid candidates sorted by speedup descending.
 func (a *Archive) BeamFrontier() []*Candidate {
 	skipRoot := a.hasPositiveNonRoot()
@@ -431,12 +434,7 @@ func (a *Archive) BeamFrontier() []*Candidate {
 		}
 		valid = append(valid, c)
 	}
-	sort.Slice(valid, func(i, j int) bool {
-		if valid[i].SpeedupPct != valid[j].SpeedupPct {
-			return valid[i].SpeedupPct > valid[j].SpeedupPct
-		}
-		return valid[i].ID < valid[j].ID
-	})
+	slices.SortFunc(valid, fasterFirst)
 	if len(valid) > a.BeamWidth {
 		valid = valid[:a.BeamWidth]
 	}
@@ -512,16 +510,9 @@ func (a *Archive) SelectParent(iter int) *Candidate {
 		if len(eligible) == 0 {
 			return best
 		}
-		sort.Slice(eligible, func(i, j int) bool {
-			if eligible[i].Visits != eligible[j].Visits {
-				return eligible[i].Visits < eligible[j].Visits
-			}
-			if eligible[i].SpeedupPct != eligible[j].SpeedupPct {
-				return eligible[i].SpeedupPct > eligible[j].SpeedupPct
-			}
-			return eligible[i].ID < eligible[j].ID
+		return slices.MinFunc(eligible, func(x, y *Candidate) int {
+			return cmp.Or(cmp.Compare(x.Visits, y.Visits), fasterFirst(x, y))
 		})
-		return eligible[0]
 	case StrategyMAPElites:
 		if best := a.Best(); best != nil && best.ID != "root" && best.SpeedupPct > 0 && best.Visits <= 2 {
 			// Exploit hold window: push a freshly discovered champion before rotating across islands.
@@ -530,14 +521,6 @@ func (a *Archive) SelectParent(iter int) *Candidate {
 		isl := iter % a.NumIslands
 		grid := a.islands[isl]
 		if skipRoot {
-			sortElites := func(list []*Candidate) {
-				sort.Slice(list, func(i, j int) bool {
-					if list[i].SpeedupPct != list[j].SpeedupPct {
-						return list[i].SpeedupPct > list[j].SpeedupPct
-					}
-					return list[i].ID < list[j].ID
-				})
-			}
 			var elites []*Candidate
 			seen := make(map[string]bool)
 			for _, c := range grid {
@@ -546,7 +529,7 @@ func (a *Archive) SelectParent(iter int) *Candidate {
 					elites = append(elites, c)
 				}
 			}
-			sortElites(elites)
+			slices.SortFunc(elites, fasterFirst)
 			globalBest := a.Best()
 			minFloor := 0.0
 			if globalBest != nil {
@@ -563,7 +546,7 @@ func (a *Archive) SelectParent(iter int) *Candidate {
 						}
 					}
 				}
-				sortElites(elites)
+				slices.SortFunc(elites, fasterFirst)
 			} else if globalBest != nil {
 				filtered := elites[:0]
 				for _, c := range elites {

@@ -57,15 +57,20 @@ func PolicyWithControlContext(pol *verify.PreflightPolicy, controlPath string, c
 	return pol
 }
 
+// readSiblingFile reads a file next to the control kernel, if there is one of a plausible size.
+func readSiblingFile(path string) ([]byte, bool) {
+	info, err := os.Stat(path)
+	if err != nil || info.IsDir() || info.Size() <= 0 || info.Size() > maxOperatorContractBytes {
+		return nil, false
+	}
+	raw, err := os.ReadFile(path)
+	return raw, err == nil
+}
+
 func discoverFlashInferDefinition(dirs []string, controlBytes []byte) (string, bool, bool) {
 	for _, d := range dirs {
-		p := filepath.Join(d, "definition.json")
-		info, err := os.Stat(p)
-		if err != nil || info.IsDir() || info.Size() <= 0 || info.Size() > maxOperatorContractBytes {
-			continue
-		}
-		raw, err := os.ReadFile(p)
-		if err != nil {
+		raw, ok := readSiblingFile(filepath.Join(d, "definition.json"))
+		if !ok {
 			continue
 		}
 		var doc struct {
@@ -152,12 +157,8 @@ func discoverAtrexReference(dirs []string, absCtrl string) (string, bool) {
 		if filepath.Clean(p) == filepath.Clean(absCtrl) {
 			continue
 		}
-		info, err := os.Stat(p)
-		if err != nil || info.IsDir() || info.Size() <= 0 || info.Size() > maxOperatorContractBytes {
-			continue
-		}
-		raw, err := os.ReadFile(p)
-		if err != nil {
+		raw, ok := readSiblingFile(p)
+		if !ok {
 			continue
 		}
 		txt := string(raw)

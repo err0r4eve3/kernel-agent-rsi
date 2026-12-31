@@ -119,8 +119,6 @@ func (s *screenRun) storeResult() {
 		ID: id, SourceSHA: sha, Verdicts: rep.Verdicts, Aggregate: *rep.Aggregate, Passed: rep.Passed, Reason: rep.Reason,
 		PhysicsCheckStatus: rep.PhysicsCheckStatus, ByteFloorReports: rep.ByteFloorReports, RooflineReports: rep.RooflineReports,
 	}
-	if b, err := json.Marshal(entries); err == nil {
-		// best-effort: the next screen of this source measures again
-		_ = atomicLockedWrite(cfg.ResultCacheFile, b)
-	}
+	// best-effort: the next screen of this source measures again
+	_ = writeSharedJSON(cfg.ResultCacheFile, entries)
 }

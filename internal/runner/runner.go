@@ -179,12 +179,10 @@ func Prepare(attemptDir, jobID string, command []string, files map[string]string
 		JobID:  jobID,
 		Files:  manifestFiles,
 	}
-	sb, _ := json.MarshalIndent(spec, "", "  ")
-	mb, _ := json.MarshalIndent(manifest, "", "  ")
-	if err := os.WriteFile(filepath.Join(attemptDir, "run-spec.json"), append(sb, '\n'), 0o644); err != nil {
+	if err := proc.WriteJSON(filepath.Join(attemptDir, "run-spec.json"), spec, 0o644); err != nil {
 		return Spec{}, err
 	}
-	if err := os.WriteFile(filepath.Join(attemptDir, "source-manifest.json"), append(mb, '\n'), 0o644); err != nil {
+	if err := proc.WriteJSON(filepath.Join(attemptDir, "source-manifest.json"), manifest, 0o644); err != nil {
 		return Spec{}, err
 	}
 	return spec, nil
@@ -531,11 +529,7 @@ func Collect(attemptDir, destDir string) (CollectSummary, error) {
 		InputIssues:  issues,
 		Verified:     st.State == "SUCCEEDED" && len(issues) == 0,
 	}
-	sb, err := json.MarshalIndent(summary, "", "  ")
-	if err != nil {
-		return CollectSummary{}, err
-	}
-	if err := os.WriteFile(filepath.Join(destDir, "collect-summary.json"), append(sb, '\n'), 0o644); err != nil {
+	if err := proc.WriteJSON(filepath.Join(destDir, "collect-summary.json"), summary, 0o644); err != nil {
 		return CollectSummary{}, err
 	}
 	return summary, nil

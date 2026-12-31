@@ -129,7 +129,7 @@ func checkNoteProvenance(name, content string, epMap map[string]Episode, peers m
 		return nil
 	}
 	var out []verify.LintDiagnostic
-	srcs := parseSourcesFrontmatter(content)
+	srcs := parseFrontmatterList(content, "sources")
 	if len(srcs) > 0 {
 		allTainted := true
 		srcTerms := map[string]bool{}

@@ -71,11 +71,7 @@ func (r *EnforcerRegistry) Save() error {
 	if err := os.MkdirAll(filepath.Dir(r.path), 0o755); err != nil {
 		return err
 	}
-	b, err := json.MarshalIndent(r.Entries, "", "  ")
-	if err != nil {
-		return err
-	}
-	return proc.WriteFileAtomic(r.path, append(b, '\n'), 0o644)
+	return proc.WriteJSON(r.path, r.Entries, 0o644)
 }
 
 // Upsert registers or promotes a rule. Demoting a rule to a weaker tier requires allowDemote=true.

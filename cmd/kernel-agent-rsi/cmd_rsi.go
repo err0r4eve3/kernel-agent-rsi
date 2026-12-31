@@ -224,16 +224,11 @@ func cmdRSIEnforcers(o *rsiOptions, stateDirExplicit bool) error {
 }
 
 func cmdRSIDream(o *rsiOptions) error {
-	c, err := verify.NewClient("")
+	st, _, closeAll, err := openCLIMemory(o.root)
 	if err != nil {
 		return err
 	}
-	defer c.Close()
-	st, err := memory.Open(o.root, c)
-	if err != nil {
-		return err
-	}
-	defer st.Close()
+	defer closeAll()
 	var cases []rsi.ReplayCase
 	if o.casesFile != "" {
 		b, err := os.ReadFile(o.casesFile)
@@ -301,16 +296,11 @@ func warnRSIHistory(err error) {
 func cmdRSIRollback(o *rsiOptions) error {
 	switch strings.ToLower(strings.TrimSpace(o.kind)) {
 	case "memory", "":
-		c, err := verify.NewClient("")
+		st, _, closeAll, err := openCLIMemory(o.root)
 		if err != nil {
 			return err
 		}
-		defer c.Close()
-		st, err := memory.Open(o.root, c)
-		if err != nil {
-			return err
-		}
-		defer st.Close()
+		defer closeAll()
 		if err := rsi.Rollback(st, o.runID); err != nil {
 			return err
 		}
@@ -764,15 +754,7 @@ func cmdRSIEvolveHarness(ctx context.Context, o *rsiOptions) error {
 	if o.corpusOnly && (strings.TrimSpace(o.cleanDir) == "" || strings.TrimSpace(o.advDir) == "") {
 		return errors.New("--corpus-only requires both --clean-dir and --adversarial-dir for Stage A zero-FP verification")
 	}
-	tasks, err := loadHarnessTasks(o.tasksFile)
-	if err != nil {
-		return err
-	}
-	shadowCfg, err := loadShadowCampaignConfig(o.shadowCfgPath)
-	if err != nil {
-		return err
-	}
-	db, err := openStoreDB(o.dbPath)
+	tasks, shadowCfg, db, err := openHarnessInputs(o)
 	if err != nil {
 		return err
 	}
@@ -802,6 +784,20 @@ func cmdRSIEvolveHarness(ctx context.Context, o *rsiOptions) error {
 		return err
 	}
 	return printJSON(rec)
+}
+
+// openHarnessInputs reads the files that --tasks and --shadow-config name, and opens the ledger.
+func openHarnessInputs(o *rsiOptions) ([]harness.HarnessEvalTask, *harness.ShadowCampaignConfig, *store.DB, error) {
+	tasks, err := loadHarnessTasks(o.tasksFile)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	shadowCfg, err := loadShadowCampaignConfig(o.shadowCfgPath)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	db, err := openStoreDB(o.dbPath)
+	return tasks, shadowCfg, db, err
 }
 
 // loadHarnessTasks reads the --tasks file. An empty path gives no tasks.
@@ -836,15 +832,7 @@ func loadShadowCampaignConfig(path string) (*harness.ShadowCampaignConfig, error
 }
 
 func cmdRSIFlywheel(ctx context.Context, o *rsiOptions) error {
-	tasks, err := loadHarnessTasks(o.tasksFile)
-	if err != nil {
-		return err
-	}
-	shadowCfg, err := loadShadowCampaignConfig(o.shadowCfgPath)
-	if err != nil {
-		return err
-	}
-	db, err := openStoreDB(o.dbPath)
+	tasks, shadowCfg, db, err := openHarnessInputs(o)
 	if err != nil {
 		return err
 	}

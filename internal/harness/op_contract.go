@@ -273,14 +273,7 @@ func SaveOperatorContract(path string, c OperatorContract) (OperatorContract, er
 	}
 	c.SHA256 = sum
 	c.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return OperatorContract{}, err
-	}
-	b, err := json.MarshalIndent(c, "", "  ")
-	if err != nil {
-		return OperatorContract{}, err
-	}
-	if err := proc.WriteFileAtomic(path, append(b, '\n'), 0o644); err != nil {
+	if err := proc.WriteJSON(path, c, 0o644); err != nil {
 		return OperatorContract{}, err
 	}
 	return c, nil
@@ -291,10 +284,10 @@ func SaveOperatorContract(path string, c OperatorContract) (OperatorContract, er
 // or by 64-hex SHA-256 when explicitTask is a contract digest (or "sha256:<hex>").
 func DiscoverOperatorContract(runtimeRoot, controlPath, explicitTask string) (*OperatorContract, string, error) {
 	rawExplicit := strings.TrimSpace(explicitTask)
-	if hexPart, ok := strings.CutPrefix(strings.ToLower(rawExplicit), "sha256:"); ok && len(hexPart) == 64 && isHexString(hexPart) {
+	if hexPart, ok := strings.CutPrefix(strings.ToLower(rawExplicit), "sha256:"); ok && len(hexPart) == 64 && proc.IsHex(hexPart) {
 		return LoadOperatorContractBySHA(runtimeRoot, hexPart)
 	}
-	if len(rawExplicit) == 64 && isHexString(rawExplicit) {
+	if len(rawExplicit) == 64 && proc.IsHex(rawExplicit) {
 		if bySHA, p, err := LoadOperatorContractBySHA(runtimeRoot, rawExplicit); err == nil && bySHA != nil {
 			return bySHA, p, nil
 		}
@@ -302,7 +295,7 @@ func DiscoverOperatorContract(runtimeRoot, controlPath, explicitTask string) (*O
 	task := verify.CanonicalTaskName(explicitTask)
 	if task == "" && strings.TrimSpace(controlPath) != "" {
 		base := verify.CanonicalTaskName(controlPath)
-		if len(base) != 64 || !isHexString(base) {
+		if len(base) != 64 || !proc.IsHex(base) {
 			task = base
 		}
 	}
@@ -366,16 +359,6 @@ func contractSearchRoots() []string {
 		roots = append(roots, ed, filepath.Join(ed, ".."))
 	}
 	return roots
-}
-
-func isHexString(s string) bool {
-	for i := 0; i < len(s); i++ {
-		ch := s[i]
-		if !((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F')) {
-			return false
-		}
-	}
-	return len(s) > 0
 }
 
 func (c *OperatorContract) preconditionStatement(id string) string {

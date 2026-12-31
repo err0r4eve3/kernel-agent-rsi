@@ -81,11 +81,7 @@ func (s *screenRun) screenMicroT1() (bool, error) {
 		return true, nil
 	}
 	if stampPath != "" && mrep.Unverified == "" && mrep.Stage != "skipped_incompatible_control" {
-		b, merr := json.Marshal(mrep)
-		if merr != nil {
-			return false, fmt.Errorf("marshal micro-pass stamp: %w", merr)
-		}
-		if werr := proc.WriteFileAtomic(stampPath, b, 0o644); werr != nil {
+		if werr := proc.WriteJSON(stampPath, mrep, 0o644); werr != nil {
 			return false, fmt.Errorf("persist micro-pass stamp: %w", werr)
 		}
 	}

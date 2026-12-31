@@ -51,11 +51,7 @@ func WriteDreamWatermark(root string, wm DreamWatermark) error {
 	if strings.TrimSpace(wm.LastConsolidatedAt) == "" {
 		wm.LastConsolidatedAt = time.Now().UTC().Format(time.RFC3339)
 	}
-	b, err := json.MarshalIndent(wm, "", "  ")
-	if err != nil {
-		return err
-	}
-	return proc.WriteFileAtomic(path, append(b, '\n'), 0o644)
+	return proc.WriteJSON(path, wm, 0o644)
 }
 
 // TryAcquireDreamLock attempts a non-blocking cross-process flock on cache/consolidate.lock.

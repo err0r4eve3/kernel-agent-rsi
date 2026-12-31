@@ -3,7 +3,6 @@ package datarsi
 import (
 	"encoding/json"
 	"fmt"
-	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -72,19 +71,8 @@ func loadExistingCardGuards(dir string) []verify.GuardedActionItem {
 	if dir == "" {
 		return nil
 	}
-	ents, err := os.ReadDir(dir)
-	if err != nil {
-		return nil
-	}
 	var out []verify.GuardedActionItem
-	for _, e := range ents {
-		if e.IsDir() || !strings.HasSuffix(strings.ToLower(e.Name()), ".json") {
-			continue
-		}
-		raw, rerr := os.ReadFile(filepath.Join(dir, e.Name()))
-		if rerr != nil {
-			continue
-		}
+	eachCardFile(dir, func(path string, raw []byte) {
 		var doc struct {
 			WikiID         string `json:"wiki_id"`
 			ID             string `json:"id"`
@@ -99,21 +87,21 @@ func loadExistingCardGuards(dir string) []verify.GuardedActionItem {
 			} `json:"when_conditions"`
 		}
 		if json.Unmarshal(raw, &doc) != nil {
-			continue
+			return
 		}
 		wg := firstNonEmpty(doc.WhenConditions.WhenGuard, doc.WhenGuard)
 		bg := firstNonEmpty(doc.WhenConditions.BoundaryGuard, doc.BoundaryGuard)
 		ak := firstNonEmpty(doc.WhenConditions.ActionKey, doc.ActionKey)
 		if wg == "" && bg == "" && ak == "" {
-			continue
+			return
 		}
 		out = append(out, verify.GuardedActionItem{
-			ID:            firstNonEmpty(doc.WikiID, doc.ID, e.Name()),
+			ID:            firstNonEmpty(doc.WikiID, doc.ID, filepath.Base(path)),
 			WhenGuard:     wg,
 			BoundaryGuard: bg,
 			ActionKey:     ak,
 			Polarity:      doc.Type,
 		})
-	}
+	})
 	return out
 }

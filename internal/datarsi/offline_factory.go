@@ -730,11 +730,7 @@ func exportArm(ctx context.Context, db *store.DB, opts ExportArmOptions, vc *ver
 		return DatasetManifest{}, err
 	}
 
-	mb, err := json.MarshalIndent(manifest, "", "  ")
-	if err != nil {
-		return manifest, err
-	}
-	return manifest, proc.WriteFileDurable(opts.OutPath+".manifest.json", append(mb, '\n'), 0o644)
+	return manifest, proc.WriteJSONDurable(opts.OutPath+".manifest.json", manifest, 0o644)
 }
 
 // RegradeRebuildConfig triggers non-destructive oracle regrading and chained A/B/C/D dataset rebuild.

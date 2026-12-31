@@ -2,6 +2,7 @@ package search
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -127,11 +128,7 @@ func recordRejectedContract(campDir string, c *harness.OperatorContract) error {
 		keys = append(keys, k)
 	}
 	keys = append(keys, key)
-	b, err := json.MarshalIndent(keys, "", "  ")
-	if err != nil {
-		return err
-	}
-	return proc.WriteFileAtomic(filepath.Join(campDir, rejectedContractsFilename), append(b, '\n'), 0o644)
+	return proc.WriteJSON(filepath.Join(campDir, rejectedContractsFilename), keys, 0o644)
 }
 
 // contractTask names the operator whose contract the campaign looks for.
@@ -367,14 +364,13 @@ func shouldEnsureCampaignContract(root string, cfg OptimizeConfig) bool {
 	return err == nil && shipped != nil
 }
 
+// contractTask names the task that owns the operator contract, or is "".
+func (o *openCampaign) contractTask() string {
+	return cmp.Or(holdoutTask(o.spec.Optimize), verify.CanonicalTaskName(o.spec.Optimize.ControlPath), verify.CanonicalTaskName(o.baseline))
+}
+
 func (o *openCampaign) contractTaskAndControlPath() (string, string) {
-	task := holdoutTask(o.spec.Optimize)
-	if task == "" {
-		task = verify.CanonicalTaskName(o.spec.Optimize.ControlPath)
-	}
-	if task == "" {
-		task = verify.CanonicalTaskName(o.baseline)
-	}
+	task := o.contractTask()
 	if task == "" {
 		return "", ""
 	}
@@ -656,7 +652,7 @@ func (s *CampaignService) settleCampaignContractOnClose(ctx context.Context, o *
 		champs = append(champs, champPath)
 	}
 
-	contract = promoteCloseEpochCEGIS(ctx, o, cPath, task, ctrlPath, escapedPaths, champs, contract)
+	contract = promoteEscapes(ctx, o, "contract:cegis_close_failed", cPath, task, ctrlPath, escapedPaths, champs, contract)
 
 	// Optional S1 evolution via internal/gateway when FAIL_CHECK escapes remain and gateway env is configured.
 	baseURL := strings.TrimSpace(os.Getenv("KARSI_LLM_BASE_URL"))

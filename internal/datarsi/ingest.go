@@ -224,15 +224,23 @@ func isSourceFilenameRef(id string) bool {
 	return verify.IsKernelSourceExt(filepath.Ext(s))
 }
 
-// inferChainAndTurn groups multi-turn repair trajectories deterministically.
-func inferChainAndTurn(t Trajectory) (chainID string, turnIdx int) {
+// statedTurn returns the chain and the turn that the trajectory itself states, in its fields or in its episode ID.
+func statedTurn(t Trajectory) (chainID string, turn int, ok bool) {
 	if t.ChainID != "" {
-		return t.ChainID, t.TurnIndex
+		return t.ChainID, t.TurnIndex, true
 	}
 	if m := turnSuffixRe.FindStringSubmatch(t.EpisodeID); len(m) == 3 {
 		if idx, err := strconv.Atoi(m[2]); err == nil {
-			return m[1], idx
+			return m[1], idx, true
 		}
+	}
+	return "", 0, false
+}
+
+// inferChainAndTurn groups multi-turn repair trajectories deterministically.
+func inferChainAndTurn(t Trajectory) (chainID string, turnIdx int) {
+	if chain, turn, ok := statedTurn(t); ok {
+		return chain, turn
 	}
 	if t.ParentID != "" && t.ParentID != "root" && !isSourceFilenameRef(t.ParentID) {
 		return t.ParentID, 1
@@ -300,13 +308,8 @@ func computeChainReturns(trajs []Trajectory, gamma float64) (chainsLinked, compi
 		}
 	}
 	resolveTreeChain := func(t Trajectory) (string, int) {
-		if t.ChainID != "" {
-			return t.ChainID, t.TurnIndex
-		}
-		if m := turnSuffixRe.FindStringSubmatch(t.EpisodeID); len(m) == 3 {
-			if idx, err := strconv.Atoi(m[2]); err == nil {
-				return m[1], idx
-			}
+		if chain, turn, ok := statedTurn(t); ok {
+			return chain, turn
 		}
 		if isRootRow[t.EpisodeID] || t.ParentID == "" {
 			return t.EpisodeID, 0

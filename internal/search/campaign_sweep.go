@@ -97,18 +97,11 @@ func (s *CampaignService) Sweep(ctx context.Context, a tools.CampaignSweepArgs) 
 func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSweepArgs, origin sweepOrigin) (any, error) {
 	internalPreFinish := origin == sweepPreFinish
 	internalAutoBucket := origin == sweepAutoBucket
-	o, closeDB, err := s.open(ctx, a.Campaign)
+	o, c, closeDB, err := s.openPumped(ctx, a.Campaign)
 	if err != nil {
 		return nil, err
 	}
 	defer closeDB()
-	if err := o.Pump(ctx); err != nil {
-		return nil, err
-	}
-	c, err := o.DB.GetCampaign(ctx, o.ID)
-	if err != nil {
-		return nil, err
-	}
 	if c.State != "active" {
 		return nil, fmt.Errorf("campaign %q is %s (must be active)", o.ID, c.State)
 	}

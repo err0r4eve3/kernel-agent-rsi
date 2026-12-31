@@ -2,15 +2,14 @@ package harness
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/datarsi"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 )
 
@@ -226,11 +225,7 @@ func RunFlywheelCycle(ctx context.Context, db *store.DB, cfg FlywheelConfig) (Fl
 		rep.ActiveCtxSample = act.Rendered
 	}
 
-	if err := os.MkdirAll(cfg.OutDir, 0o755); err != nil {
-		return rep, err
-	}
-	b, _ := json.MarshalIndent(rep, "", "  ")
-	if err := os.WriteFile(filepath.Join(cfg.OutDir, "flywheel-report.json"), append(b, '\n'), 0o644); err != nil {
+	if err := proc.WriteJSON(filepath.Join(cfg.OutDir, "flywheel-report.json"), rep, 0o644); err != nil {
 		return rep, err
 	}
 	return rep, nil

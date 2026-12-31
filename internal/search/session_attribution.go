@@ -113,11 +113,7 @@ func updateSessionAttribution(ctx context.Context, campaignDir string, fn func(s
 			return err
 		}
 		fn(&st)
-		b, err := json.Marshal(st)
-		if err != nil {
-			return err
-		}
-		return proc.WriteFileAtomic(p, b, 0o644)
+		return proc.WriteJSON(p, st, 0o644)
 	})
 }
 

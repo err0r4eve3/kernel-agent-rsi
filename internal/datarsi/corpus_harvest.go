@@ -3,7 +3,6 @@ package datarsi
 import (
 	"archive/tar"
 	"archive/zip"
-	"bytes"
 	"compress/gzip"
 	"context"
 	"database/sql"
@@ -101,7 +100,7 @@ func (c *corpusCollector) addSourceBytes(originPath, ext string, raw []byte) str
 	base := filepath.Base(slashed)
 	// If filename itself is a 64-hex sha256, index that too.
 	stem := strings.TrimSuffix(base, filepath.Ext(base))
-	if len(stem) == 64 && isHexString(stem) && strings.EqualFold(stem, sha) {
+	if len(stem) == 64 && proc.IsHex(stem) && strings.EqualFold(stem, sha) {
 		c.fileToSHA[strings.ToLower(stem)] = sha
 	}
 	c.fileToSHA[slashed] = sha
@@ -113,16 +112,6 @@ func (c *corpusCollector) addSourceBytes(originPath, ext string, raw []byte) str
 		c.fileToSHA["base:"+base] = sha
 	}
 	return sha
-}
-
-func isHexString(s string) bool {
-	for i := 0; i < len(s); i++ {
-		ch := s[i]
-		if !((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F')) {
-			return false
-		}
-	}
-	return len(s) > 0
 }
 
 func (c *corpusCollector) lookupBlob(sha string) (casBlob, bool) {
@@ -846,7 +835,7 @@ func (c *corpusCollector) scanZipArchive(archivePath string, pass int) error {
 }
 
 func sqliteTableSet(ctx context.Context, raw *sql.DB) (map[string]bool, error) {
-	names, err := queryStrings(ctx, raw, `SELECT name FROM sqlite_master WHERE type='table'`)
+	names, err := store.QueryStrings(ctx, raw, `SELECT name FROM sqlite_master WHERE type='table'`)
 	out := make(map[string]bool, len(names))
 	for _, n := range names {
 		out[n] = true
@@ -855,30 +844,12 @@ func sqliteTableSet(ctx context.Context, raw *sql.DB) (map[string]bool, error) {
 }
 
 func sqliteColumnSet(ctx context.Context, raw *sql.DB, table string) (map[string]bool, error) {
-	names, err := queryStrings(ctx, raw, `SELECT name FROM pragma_table_info(?)`, table)
+	names, err := store.QueryStrings(ctx, raw, `SELECT name FROM pragma_table_info(?)`, table)
 	cols := make(map[string]bool, len(names))
 	for _, n := range names {
 		cols[n] = true
 	}
 	return cols, err
-}
-
-// queryStrings returns the first column of every row, or fails.
-func queryStrings(ctx context.Context, raw *sql.DB, query string, args ...any) ([]string, error) {
-	rows, err := raw.QueryContext(ctx, query, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []string
-	for rows.Next() {
-		var v string
-		if err := rows.Scan(&v); err != nil {
-			return nil, err
-		}
-		out = append(out, v)
-	}
-	return out, rows.Err()
 }
 
 func (c *corpusCollector) harvestSQLiteFile(ctx context.Context, dbDiskPath, originPath string) {
@@ -897,7 +868,7 @@ func (c *corpusCollector) harvestSQLiteFile(ctx context.Context, dbDiskPath, ori
 
 	hasCampaigns := false
 	if tabs["campaign_contracts"] {
-		cids, qerr := queryStrings(ctx, ro.Raw(), `SELECT campaign_id FROM campaign_contracts ORDER BY started_at ASC, campaign_id ASC`)
+		cids, qerr := store.QueryStrings(ctx, ro.Raw(), `SELECT campaign_id FROM campaign_contracts ORDER BY started_at ASC, campaign_id ASC`)
 		c.miss(originPath, "list campaigns", qerr)
 		for _, cid := range cids {
 			if strings.TrimSpace(cid) == "" {
@@ -1594,14 +1565,7 @@ func (c *corpusCollector) finalizeAndWrite(scannedRoots []string) (CorpusCatalog
 	cat.PrivateSourceBlobs = len(privBlobs)
 	cat.TotalSourceBlobs = len(pubBlobs) + len(privBlobs)
 
-	var catBuf bytes.Buffer
-	enc := json.NewEncoder(&catBuf)
-	enc.SetEscapeHTML(false)
-	enc.SetIndent("", "  ")
-	if err := enc.Encode(cat); err != nil {
-		return cat, err
-	}
-	if err := proc.WriteFileAtomic(filepath.Join(c.datasetAbs, CorpusCatalogFile), catBuf.Bytes(), 0o644); err != nil {
+	if err := proc.WriteJSON(filepath.Join(c.datasetAbs, CorpusCatalogFile), cat, 0o644); err != nil {
 		return cat, err
 	}
 	return cat, nil

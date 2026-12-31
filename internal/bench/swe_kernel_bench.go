@@ -9,6 +9,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 )
 
 // SWEOutputLayout mirrors swe_kernel_bench.output_layout.OutputLayout.
@@ -419,8 +421,7 @@ func exportSKBTaskBundle(task *SWEKernelTask, outRoot, pyBin string) error {
 		"workload_names": task.WorkloadNames,
 		"num_workloads":  task.NumWorkloads,
 	}
-	mb, _ := json.MarshalIndent(metaDoc, "", "  ")
-	if err := os.WriteFile(filepath.Join(tdir, "task_meta.json"), append(mb, '\n'), 0o644); err != nil {
+	if err := proc.WriteJSON(filepath.Join(tdir, "task_meta.json"), metaDoc, 0o644); err != nil {
 		return err
 	}
 
@@ -437,9 +438,8 @@ func exportSKBTaskBundle(task *SWEKernelTask, outRoot, pyBin string) error {
 		"timeout_sec":       600,
 		"isolate_env":       []string{"PYTHONDONTWRITEBYTECODE=1"},
 	}
-	sb, _ := json.MarshalIndent(specDoc, "", "  ")
 	specPath := filepath.Join(tdir, "adapter-spec.json")
-	if err := os.WriteFile(specPath, append(sb, '\n'), 0o644); err != nil {
+	if err := proc.WriteJSON(specPath, specDoc, 0o644); err != nil {
 		return err
 	}
 
@@ -458,9 +458,8 @@ func exportSKBTaskBundle(task *SWEKernelTask, outRoot, pyBin string) error {
 		"flush_bytes":    268435456,
 		"profile_cmd":    []string{pyBin, adapterRel, "profile", "--task-dir", "{spec_dir}", "--source", "{source}", "--case", "{case}", "--cache-dir", "{cache_dir}"},
 	}
-	ob, _ := json.MarshalIndent(optDoc, "", "  ")
 	optPath := filepath.Join(tdir, "optimize-config.json")
-	if err := os.WriteFile(optPath, append(ob, '\n'), 0o644); err != nil {
+	if err := proc.WriteJSON(optPath, optDoc, 0o644); err != nil {
 		return err
 	}
 

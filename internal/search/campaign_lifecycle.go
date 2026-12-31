@@ -14,6 +14,7 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/campaign"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/probe"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/rsi"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/scheduler"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
@@ -68,11 +69,7 @@ func inspectOnceWithTimeout(ctx context.Context, db *store.DB, campaignID string
 			inspectWarn = err
 			rep = adapter.WorkloadReport{Note: adapter.NoWorkloadData + ": " + err.Error()}
 		}
-		b, merr := json.MarshalIndent(rep, "", "  ")
-		if merr != nil {
-			return merr
-		}
-		if werr := os.WriteFile(path, b, 0o644); werr != nil {
+		if werr := proc.WriteJSON(path, rep, 0o644); werr != nil {
 			return werr
 		}
 		if rep.Available && db != nil && campaignID != "" {

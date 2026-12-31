@@ -425,11 +425,7 @@ func WriteReceipt(dir, runID string, receipt any) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	b, err := json.MarshalIndent(receipt, "", "  ")
-	if err != nil {
-		return err
-	}
-	return proc.WriteFileAtomic(filepath.Join(dir, runID+".json"), append(b, '\n'), 0o644)
+	return proc.WriteJSON(filepath.Join(dir, runID+".json"), receipt, 0o644)
 }
 
 // isSafeRunID rejects path separators and dot-traversal segments in run IDs and filenames.
@@ -538,12 +534,7 @@ func applyLocked(live *memory.Store, runID string) error {
 			return err
 		}
 	}
-	eb, err := json.Marshal(existed)
-	if err != nil {
-		_ = os.RemoveAll(backupRoot)
-		return err
-	}
-	if err := proc.WriteFileAtomic(filepath.Join(backupRoot, "manifest.json"), eb, 0o644); err != nil {
+	if err := proc.WriteJSON(filepath.Join(backupRoot, "manifest.json"), existed, 0o644); err != nil {
 		_ = os.RemoveAll(backupRoot)
 		return err
 	}

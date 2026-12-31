@@ -63,11 +63,7 @@ func writePendingAutoPromoteRequest(campaignDir, subID string, req pendingAutoPr
 	if p == "" {
 		return nil
 	}
-	b, err := json.Marshal(req)
-	if err != nil {
-		return err
-	}
-	return proc.WriteFileAtomic(p, append(b, '\n'), 0o644)
+	return proc.WriteJSON(p, req, 0o644)
 }
 
 func claimPendingAutoPromoteRequest(campaignDir, subID string) (pendingAutoPromoteRequest, bool) {

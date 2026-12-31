@@ -349,11 +349,7 @@ func saveTeamInboxLocked(campaignDir string, st teamInboxState) {
 	if campaignDir == "" {
 		return
 	}
-	b, err := json.Marshal(st)
-	if err != nil {
-		return
-	}
-	if werr := proc.WriteFileAtomic(filepath.Join(campaignDir, teamInboxFilename), b, 0o644); werr != nil {
+	if werr := proc.WriteJSON(filepath.Join(campaignDir, teamInboxFilename), st, 0o644); werr != nil {
 		fmt.Fprintf(os.Stderr, "warning: save team inbox %s: %v\n", campaignDir, werr)
 	}
 }

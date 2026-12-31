@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -114,14 +113,7 @@ func readUsageStatsFile(path string) (map[string]UsageStat, error) {
 }
 
 func writeUsageStatsFile(path string, stats map[string]UsageStat) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return err
-	}
-	b, err := json.MarshalIndent(stats, "", "  ")
-	if err != nil {
-		return err
-	}
-	return proc.WriteFileAtomic(path, append(b, '\n'), 0o644)
+	return proc.WriteJSON(path, stats, 0o644)
 }
 
 // UsageStats reads the persisted usage and outcome attribution statistics.
@@ -188,9 +180,6 @@ func updateUsageStatsFile(path string, keys []string, apply func(st *UsageStat, 
 	}
 	if len(uniq) == 0 {
 		return nil
-	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return err
 	}
 	unlock, err := proc.LockFile(context.Background(), path+".lock")
 	if err != nil {

@@ -335,8 +335,7 @@ func backupAndApplyLive(stateDir, liveDir, versionID string, next Tree) error {
 			existed[norm] = false
 		}
 	}
-	mb, _ := json.MarshalIndent(existed, "", "  ")
-	if err := proc.WriteFileAtomic(filepath.Join(bdir, "manifest.json"), mb, 0o644); err != nil {
+	if err := proc.WriteJSON(filepath.Join(bdir, "manifest.json"), existed, 0o644); err != nil {
 		return err
 	}
 	return materializeTree(liveDir, next)
@@ -900,12 +899,8 @@ func runHarnessRSI(ctx context.Context, db *store.DB, cfg HarnessRSIConfig) (Har
 		if err := os.MkdirAll(rdir, 0o755); err != nil {
 			return rollbackOnPersistErr(err)
 		}
-		rb, err := json.MarshalIndent(rec, "", "  ")
-		if err != nil {
-			return rollbackOnPersistErr(err)
-		}
 		rp := filepath.Join(rdir, cfg.VersionID+".json")
-		if err := proc.WriteFileAtomic(rp, append(rb, '\n'), 0o644); err != nil {
+		if err := proc.WriteJSON(rp, rec, 0o644); err != nil {
 			return rollbackOnPersistErr(err)
 		}
 		receiptPath = rp

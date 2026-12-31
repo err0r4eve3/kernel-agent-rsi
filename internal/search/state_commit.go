@@ -33,11 +33,7 @@ func (r *optimizeRun) writePendingState() error {
 	if err != nil {
 		return err
 	}
-	b, err := json.Marshal(pendingState{SubmissionID: r.activeSubID, Archive: arch, Bandit: bandit})
-	if err != nil {
-		return err
-	}
-	return proc.WriteFileAtomic(pendingStatePath(r.archPath), b, 0o644)
+	return proc.WriteCompactJSON(pendingStatePath(r.archPath), pendingState{SubmissionID: r.activeSubID, Archive: arch, Bandit: bandit}, 0o644)
 }
 
 // commitPendingState settles the pending state of the campaign, if there is one, by the ledger's decision.

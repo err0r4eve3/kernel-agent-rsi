@@ -65,11 +65,7 @@ func WriteRouteStateFile(path string, st RouteState) error {
 	if st.UpdatedAt == "" {
 		st.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
 	}
-	b, err := json.MarshalIndent(st, "", "  ")
-	if err != nil {
-		return err
-	}
-	return proc.WriteFileAtomic(path, append(b, '\n'), 0o644)
+	return proc.WriteJSON(path, st, 0o644)
 }
 
 // ReadRouteState reads RouteState from path, returning false if absent or unreadable.

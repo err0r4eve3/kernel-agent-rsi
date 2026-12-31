@@ -461,23 +461,29 @@ func assignCardID(c rsi.CandidateCard, dk string) string {
 	return fmt.Sprintf("distilled::%s.%s.%s", arch, c.Type, dk)
 }
 
-func loadExistingDedupHashes(dir string) map[string]bool {
-	out := make(map[string]bool)
-	if dir == "" {
-		return out
-	}
+// eachCardFile calls visit with each JSON file in dir. It passes over what it cannot read.
+func eachCardFile(dir string, visit func(path string, raw []byte)) {
 	ents, err := os.ReadDir(dir)
 	if err != nil {
-		return out
+		return
 	}
 	for _, e := range ents {
 		if e.IsDir() || !strings.HasSuffix(strings.ToLower(e.Name()), ".json") {
 			continue
 		}
-		raw, err := os.ReadFile(filepath.Join(dir, e.Name()))
-		if err != nil {
-			continue
+		path := filepath.Join(dir, e.Name())
+		if raw, err := os.ReadFile(path); err == nil {
+			visit(path, raw)
 		}
+	}
+}
+
+func loadExistingDedupHashes(dir string) map[string]bool {
+	out := make(map[string]bool)
+	if dir == "" {
+		return out
+	}
+	eachCardFile(dir, func(_ string, raw []byte) {
 		var doc struct {
 			Type         string `json:"type"`
 			IndexSummary string `json:"index_summary"`
@@ -488,7 +494,7 @@ func loadExistingDedupHashes(dir string) map[string]bool {
 		if json.Unmarshal(raw, &doc) == nil && doc.Type != "" {
 			out[cardDedupKey(rsi.CandidateCard{Arch: doc.AppliesTo.Arch, Type: doc.Type, IndexSummary: doc.IndexSummary})] = true
 		}
-	}
+	})
 	return out
 }
 
@@ -533,11 +539,7 @@ func reconcileExistingDir(dir string, env rsi.RuntimeEnv) (int, error) {
 		newStatus := rsi.ReconcileToolchainLineage(cc, env)
 		if newStatus != cc.Status {
 			doc["status"] = newStatus
-			b, merr := json.MarshalIndent(doc, "", "  ")
-			if merr != nil {
-				return changed, merr
-			}
-			if werr := proc.WriteFileAtomic(p, append(b, '\n'), 0o644); werr != nil {
+			if werr := proc.WriteJSON(p, doc, 0o644); werr != nil {
 				return changed, werr
 			}
 			changed++

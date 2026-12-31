@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"math"
 	"os"
-	"path/filepath"
 	"sort"
 	"strings"
 
@@ -116,14 +115,7 @@ func (b *Bandit) Observe(family string, rewardPct float64, gained bool) {
 }
 
 func (b *Bandit) Save(path string) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return err
-	}
-	raw, err := json.MarshalIndent(b, "", "  ")
-	if err != nil {
-		return err
-	}
-	return proc.WriteFileAtomic(path, append(raw, '\n'), 0o644)
+	return proc.WriteJSON(path, b, 0o644)
 }
 
 func LoadBandit(path string) (*Bandit, error) {

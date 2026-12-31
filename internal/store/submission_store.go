@@ -654,19 +654,24 @@ func (d *DB) ListQueuedByPriority(ctx context.Context, campaignID string) ([]Sub
 
 // ActiveCampaigns lists the externally driven campaigns that still accept work, newest first.
 func (d *DB) ActiveCampaigns(ctx context.Context) ([]string, error) {
-	rows, err := d.sql.QueryContext(ctx, `SELECT c.id FROM campaigns c JOIN campaign_contracts k ON k.campaign_id = c.id
+	return QueryStrings(ctx, d.sql, `SELECT c.id FROM campaigns c JOIN campaign_contracts k ON k.campaign_id = c.id
 		WHERE c.state = 'active' ORDER BY c.created_at DESC, c.id`)
+}
+
+// QueryStrings returns the first column of every row, or fails.
+func QueryStrings(ctx context.Context, raw *sql.DB, query string, args ...any) ([]string, error) {
+	rows, err := raw.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	var out []string
 	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
+		var v string
+		if err := rows.Scan(&v); err != nil {
 			return nil, err
 		}
-		out = append(out, id)
+		out = append(out, v)
 	}
 	return out, rows.Err()
 }

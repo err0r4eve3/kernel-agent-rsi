@@ -851,6 +851,27 @@ func (s *CampaignService) refuseSealedWrite(ctx context.Context, o *openCampaign
 	return nil
 }
 
+// openPumped opens a campaign, settles its finished work, and then reads its record.
+func (s *CampaignService) openPumped(ctx context.Context, id string) (*openCampaign, store.Campaign, func(), error) {
+	o, closeDB, err := s.open(ctx, id)
+	if err != nil {
+		return nil, store.Campaign{}, nil, err
+	}
+	c, err := o.pumpedRecord(ctx)
+	if err != nil {
+		closeDB()
+		return nil, store.Campaign{}, nil, err
+	}
+	return o, c, closeDB, nil
+}
+
+func (o *openCampaign) pumpedRecord(ctx context.Context) (store.Campaign, error) {
+	if err := o.Pump(ctx); err != nil {
+		return store.Campaign{}, err
+	}
+	return o.DB.GetCampaign(ctx, o.ID)
+}
+
 // RestoreParent atomically overwrites a working kernel file with the baseline ("root"),
 // current best/recommended parent ("best" or ""), or a specific archived candidate ID (0 quota).
 func (s *CampaignService) RestoreParent(ctx context.Context, a tools.CampaignRestoreArgs) (any, error) {
@@ -860,18 +881,11 @@ func (s *CampaignService) RestoreParent(ctx context.Context, a tools.CampaignRes
 	if info, err := os.Lstat(a.Path); err == nil && info.Mode()&os.ModeSymlink != 0 {
 		return nil, fmt.Errorf("refusing to overwrite symlink %q", a.Path)
 	}
-	o, closeDB, err := s.open(ctx, a.Campaign)
+	o, c, closeDB, err := s.openPumped(ctx, a.Campaign)
 	if err != nil {
 		return nil, err
 	}
 	defer closeDB()
-	if err := o.Pump(ctx); err != nil {
-		return nil, err
-	}
-	c, err := o.DB.GetCampaign(ctx, o.ID)
-	if err != nil {
-		return nil, err
-	}
 	if c.State != "active" {
 		return nil, fmt.Errorf("campaign %q is %s (must be active to restore workspace)", o.ID, c.State)
 	}

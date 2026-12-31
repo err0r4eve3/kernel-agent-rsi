@@ -10,7 +10,6 @@ import (
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/campaign"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/patch"
-	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/profiler"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 )
@@ -57,11 +56,7 @@ func throttleKnobSweepHint(o *openCampaign, s store.Submission, hasSpill bool, b
 		return ""
 	}
 	wm[key] = watermarkEntry{LastCount: 1, Step: 1}
-	if b, merr := json.Marshal(wm); merr == nil {
-		if werr := proc.WriteFileAtomic(wmPath, b, 0o644); werr != nil {
-			fmt.Fprintf(os.Stderr, "warning: write hint watermarks %s: %v\n", wmPath, werr)
-		}
-	}
+	saveWatermarks(wmPath, wm)
 	return fmt.Sprintf(
 		"New champion %s has tunable compile/launch knobs and 0 register spills. Sweep tile/warp knobs without spending LLM turns on demand: campaign_sweep(parent=%q, mode=\"knobs\", promote=true)",
 		s.ID, s.ID,

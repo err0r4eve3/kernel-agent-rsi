@@ -174,25 +174,33 @@ func (w *ResidentWorker) startResidentEnvLocked(backend string, dev int) (Monito
 	return mon, envProto, nil
 }
 
-// Measure sends one T1/T2 request to the persistent worker, restarting on crash or timeout.
-// It acquires the per-device GPU lock BEFORE w.mu to keep lock ordering consistent with funnel.RunScreen.
-func (w *ResidentWorker) Measure(req MeasureRequest) (MeasureResult, error) {
-	ctx := req.Ctx
+// lockForCall takes the lock of the device and then the lock of the worker. The order is that of funnel.RunScreen.
+// Device 0 of a request means the device of the worker.
+func (w *ResidentWorker) lockForCall(ctx context.Context, dev int) (context.Context, int, func(), error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	dev := req.DeviceIndex
-	if dev == 0 && w.DeviceIndex != 0 {
+	if dev == 0 {
 		dev = w.DeviceIndex
 	}
-	ctx, unlock, err := LockDevice(ctx, dev)
+	ctx, unlockDevice, err := LockDevice(ctx, dev)
+	if err != nil {
+		return nil, 0, nil, err
+	}
+	w.mu.Lock()
+	return ctx, dev, func() {
+		w.mu.Unlock()
+		unlockDevice()
+	}, nil
+}
+
+// Measure sends one T1/T2 request to the persistent worker, restarting on crash or timeout.
+func (w *ResidentWorker) Measure(req MeasureRequest) (MeasureResult, error) {
+	ctx, dev, unlock, err := w.lockForCall(req.Ctx, req.DeviceIndex)
 	if err != nil {
 		return MeasureResult{}, err
 	}
 	defer unlock()
-
-	w.mu.Lock()
-	defer w.mu.Unlock()
 
 	mon, envProto, err := w.startResidentEnvLocked(req.Monitor, dev)
 	if err != nil {
@@ -236,24 +244,12 @@ func (w *ResidentWorker) Measure(req MeasureRequest) (MeasureResult, error) {
 
 // MeasureMulti sends a single batched multi-case T1/T2 request to the persistent worker.
 // Callers fall back to per-case Measure if the worker does not support batched replies.
-// It acquires the per-device GPU lock BEFORE w.mu to keep lock ordering consistent with funnel.RunScreen.
 func (w *ResidentWorker) MeasureMulti(req MultiMeasureRequest) (map[int]MeasureResult, error) {
-	ctx := req.Ctx
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	dev := req.DeviceIndex
-	if dev == 0 && w.DeviceIndex != 0 {
-		dev = w.DeviceIndex
-	}
-	ctx, unlock, err := LockDevice(ctx, dev)
+	ctx, dev, unlock, err := w.lockForCall(req.Ctx, req.DeviceIndex)
 	if err != nil {
 		return nil, err
 	}
 	defer unlock()
-
-	w.mu.Lock()
-	defer w.mu.Unlock()
 
 	if len(req.Cases) == 0 {
 		return nil, fmt.Errorf("resident worker MeasureMulti: empty cases")
@@ -287,21 +283,11 @@ func (w *ResidentWorker) MeasureMulti(req MultiMeasureRequest) (map[int]MeasureR
 		}
 		return nil, fmt.Errorf("resident worker multi-case unsupported or failed: %s", resp.Error)
 	}
-	out := make(map[int]MeasureResult, len(resp.Results))
-	for k, v := range resp.Results {
-		cid, cerr := strconv.Atoi(k)
-		if cerr != nil {
-			continue
-		}
-		if err := replyFault(v.ErrorStage, v.CheckStderr); err != nil {
-			return nil, err
-		}
-		if v.SourceSHA256 == "" {
-			v.SourceSHA256 = sha
-		}
-		if v.CacheDir == "" {
-			v.CacheDir = cacheDir
-		}
+	out, err := resultsByCase(resp.Results, sha, cacheDir)
+	if err != nil {
+		return nil, err
+	}
+	for cid, v := range out {
 		if envProto != nil {
 			v.EnvironmentProtocol = envProto
 		}
@@ -312,19 +298,12 @@ func (w *ResidentWorker) MeasureMulti(req MultiMeasureRequest) (map[int]MeasureR
 }
 
 // Profile runs multi-case profiling inside the persistent worker when supported.
-// It acquires the per-device GPU lock BEFORE w.mu to keep lock ordering consistent with funnel.RunScreen.
 func (w *ResidentWorker) Profile(ctx context.Context, sourcePath string, cases []int, seed int, cacheRoot string) (string, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	ctx, unlock, err := LockDevice(ctx, w.DeviceIndex)
+	ctx, _, unlock, err := w.lockForCall(ctx, 0)
 	if err != nil {
 		return "", err
 	}
 	defer unlock()
-
-	w.mu.Lock()
-	defer w.mu.Unlock()
 
 	_, cacheDir := residentCache(cacheRoot, sourcePath)
 	resp, err := w.exchangeLocked(ctx, 120*time.Second, residentRequest{

@@ -236,11 +236,7 @@ func saveBucketShardsLocked(campaignDir string, m BucketShardManifest) error {
 		m.Schema = "karsi-bucket-shards/v1"
 	}
 	m.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
-	b, err := json.MarshalIndent(m, "", "  ")
-	if err != nil {
-		return err
-	}
-	return proc.WriteFileAtomic(filepath.Join(campaignDir, bucketShardsFilename), append(b, '\n'), 0o644)
+	return proc.WriteJSON(filepath.Join(campaignDir, bucketShardsFilename), m, 0o644)
 }
 
 // SaveBucketShards atomically persists the sharded worker ownership manifest under flock.

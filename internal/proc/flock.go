@@ -289,6 +289,11 @@ func NormalizeSlotToken(slot string) string {
 	return SafeToken(s)
 }
 
+// IsHex reports whether s has only hexadecimal digits, and at least one.
+func IsHex(s string) bool {
+	return s != "" && strings.Trim(s, "0123456789abcdefABCDEF") == ""
+}
+
 // SafeToken replaces every character that is not an ASCII letter, a digit, "-" or "_", so s can name a file.
 func SafeToken(s string) string {
 	return strings.Map(func(r rune) rune {
@@ -360,6 +365,9 @@ func LockFile(ctx context.Context, path string) (func(), error) {
 func lockFileWithTick(ctx context.Context, path string, onTick func()) (func(), error) {
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return nil, err
 	}
 	for {
 		f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o644)

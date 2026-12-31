@@ -154,12 +154,8 @@ func WriteRetroState(dir string, pkt RetroPacket) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	b, err := json.MarshalIndent(pkt, "", "  ")
-	if err != nil {
-		return err
-	}
 	target := filepath.Join(dir, RetroStateFile)
-	return proc.WriteFileAtomic(target, append(b, '\n'), 0o644)
+	return proc.WriteJSON(target, pkt, 0o644)
 }
 
 // ReadRetroState loads retro_state.json from dir when present.
@@ -442,11 +438,7 @@ func RunRetroPipeline(ctx context.Context, cfg RetroPipelineConfig) (RetroPacket
 		if err := os.MkdirAll(cfg.OutDir, 0o755); err != nil {
 			return pkt, md, err
 		}
-		jb, err := json.MarshalIndent(pkt, "", "  ")
-		if err != nil {
-			return pkt, md, err
-		}
-		if err := proc.WriteFileAtomic(filepath.Join(cfg.OutDir, "retro-packet.json"), append(jb, '\n'), 0o644); err != nil {
+		if err := proc.WriteJSON(filepath.Join(cfg.OutDir, "retro-packet.json"), pkt, 0o644); err != nil {
 			return pkt, md, err
 		}
 		if err := proc.WriteFileAtomic(filepath.Join(cfg.OutDir, "retro-report.md"), []byte(md), 0o644); err != nil {

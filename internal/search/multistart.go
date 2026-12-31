@@ -96,11 +96,7 @@ func saveMultiStartPlan(root string, plan MultiStartPlan) error {
 	}
 	plan.Schema = "karsi-multi-start-plan/v1"
 	plan.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
-	b, err := json.MarshalIndent(plan, "", "  ")
-	if err != nil {
-		return err
-	}
-	return proc.WriteFileAtomic(multiStartPlanPath(root, plan.ParentCampaign), append(b, '\n'), 0o644)
+	return proc.WriteJSON(multiStartPlanPath(root, plan.ParentCampaign), plan, 0o644)
 }
 
 func saveMultiStartPlanMirrors(root string, plan MultiStartPlan) error {
@@ -112,11 +108,7 @@ func saveMultiStartPlanMirrors(root string, plan MultiStartPlan) error {
 	}
 	plan.Schema = "karsi-multi-start-plan/v1"
 	plan.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
-	b, err := json.MarshalIndent(plan, "", "  ")
-	if err != nil {
-		return err
-	}
-	return proc.WriteFileAtomic(multiStartPlanPath(root, plan.WinnerCampaign), append(b, '\n'), 0o644)
+	return proc.WriteJSON(multiStartPlanPath(root, plan.WinnerCampaign), plan, 0o644)
 }
 
 type salvagedSiblingSpecialist struct {

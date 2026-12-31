@@ -205,13 +205,7 @@ func (s *CampaignService) SettleAutonomousClose(ctx context.Context, campaignID 
 	}
 	campDir := o.Dir
 	arch := campaignArchName(o.spec.Optimize)
-	task := holdoutTask(o.spec.Optimize)
-	if task == "" {
-		task = verify.CanonicalTaskName(o.spec.Optimize.ControlPath)
-	}
-	if task == "" {
-		task = verify.CanonicalTaskName(o.baseline)
-	}
+	task := o.contractTask()
 	if _, serr := os.Stat(filepath.Join(campDir, closeEpochMarker)); serr == nil {
 		rec.CloseEpochSettled = true
 	} else {
@@ -284,15 +278,7 @@ func (s *CampaignService) SettleAutonomousClose(ctx context.Context, campaignID 
 		}
 	}
 	if strings.TrimSpace(campDir) != "" {
-		raw, werr := json.MarshalIndent(rec, "", "  ")
-		receiptDir := filepath.Join(campDir, "retro")
-		if werr == nil {
-			werr = os.MkdirAll(receiptDir, 0o755)
-		}
-		if werr == nil {
-			werr = proc.WriteFileAtomic(filepath.Join(receiptDir, "autonomy-receipt.json"), append(raw, '\n'), 0o644)
-		}
-		if werr != nil {
+		if werr := proc.WriteJSON(filepath.Join(campDir, "retro", "autonomy-receipt.json"), rec, 0o644); werr != nil {
 			rec.Warnings = append(rec.Warnings, "autonomy_receipt_write: "+werr.Error())
 		}
 	}

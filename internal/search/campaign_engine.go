@@ -180,26 +180,9 @@ func (r *optimizeRun) applyLedger(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	vouched := make(map[string]bool, len(done))
-	retests := make(map[string]RetestedCandidate)
-	for _, s := range done {
-		vouched[s.ID] = true
-		if s.Purpose != store.PurposeConfirm {
-			continue
-		}
-		var out ConfirmOutcome
-		if err := json.Unmarshal([]byte(s.ResultJSON), &out); err != nil {
-			return fmt.Errorf("submission %s has an unreadable result: %w", s.ID, err)
-		}
-		for _, t := range out.Retested {
-			retests[t.ID] = t
-		}
-		// A confirmed pruned variant takes the place of its original, which was not re-tested itself.
-		for _, t := range out.Retested {
-			if _, own := retests[t.PrunedFrom]; t.PrunedFrom != "" && t.Confirmed && !own {
-				retests[t.PrunedFrom] = RetestedCandidate{ID: t.PrunedFrom, Reason: "replaced by its pruned variant " + t.ID}
-			}
-		}
+	vouched, retests, err := collectAcceptedSubmissions(done)
+	if err != nil {
+		return err
 	}
 	for _, t := range retests {
 		if t.PrunedFrom == "" || !t.Confirmed || !vouched[t.PrunedFrom] {
@@ -210,22 +193,7 @@ func (r *optimizeRun) applyLedger(ctx context.Context) error {
 		}
 		vouched[t.ID] = true
 	}
-	for _, c := range r.arch.All {
-		if c.ID != "root" && !vouched[c.ID] {
-			c.StaleSource = "the ledger has no accepted result for it"
-			c.Valid, c.Confirmed, c.CaseVerdicts = false, nil, nil
-			continue
-		}
-		t, ok := retests[c.ID]
-		if !ok {
-			continue
-		}
-		c.Confirmed, c.ConfirmGainPct, c.ConfirmReason, c.ConfirmEvidence = &t.Confirmed, &t.GainPct, t.Reason, t.Evidence
-		if t.Confirmed && !c.Valid { // a runner-up that only the re-test accepted
-			c.Verdict, c.SpeedupPct = "GAIN", t.GainPct
-		}
-		c.Valid = t.Confirmed
-	}
+	reconcileArchiveCandidates(r.arch, vouched, retests)
 	r.arch.rebuildDerived()
 	r.arch.RebuildPerCaseBest()
 	return nil

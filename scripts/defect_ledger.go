@@ -385,7 +385,7 @@ var classNames = map[string]string{
 	"D9":  "D9 unread-error",
 	"D10": "D10 half-outcome",
 	"D11": "D11 unknown-name",
-	"D12": "D12 own-log-writer",
+	"D12": "D12 own-file-writer",
 	"D13": "D13 twin-code",
 }
 
@@ -400,7 +400,7 @@ var classAdvice = map[string]string{
 	"D8":  "After the loop, read x.Err() and report it; for lines in memory use bytes.Lines, which has no line limit and no error",
 	"D9":  "Return or report the error; if the empty result is correct, put \"" + waiverPrefix + "<reason>\" on the line above",
 	"D10": "Ask verify.OutcomeOf or a function that uses it, or name every verdict of the outcome",
-	"D12": "Call proc.AppendLine",
+	"D12": "Call proc.AppendLine for a log, and proc.WriteJSON for a document",
 	"D13": "Move the steps to one function that both call; if the copies must be free to differ, add the line to " + defectBaselinePath + " in a new block under a comment with the reason",
 	"D11": "Use a name of the set, or add the name to its table (verdicts: internal/verify/verdict_names.go); if it is no verdict of a candidate, add the line to " + defectBaselinePath + " in a new block under a comment with the reason",
 }
@@ -446,6 +446,7 @@ func runClassSelftest() int {
 		"D11 stage link",
 		"D11 verdict LOST_BADLY",
 		"D12 lib.logLine",
+		"D12 lib.saveDoc",
 		"D13 lib.scoreOf ~ lib.sumWeighted",
 		"D2 lib.PersistReview -> InsertReview",
 		"D2 lib.leaveGPU -> Run",
@@ -681,6 +682,16 @@ func openChildLog() error { // the output of a child is no copy
 	return cmd.Run()
 }
 
+func saveDoc(v any) error {
+` + pick(`	b, _ := json.Marshal(v)
+	return os.WriteFile("doc", append(b, '\n'), 0o644)
+`, `	b, err := json.Marshal(v)
+	if err != nil || len(b) > 9 {
+		return err
+	}
+	return os.WriteFile("doc", b, 0o644)
+`) + `}
+
 func logLine(b []byte) error {
 ` + pick(`	f, err := os.OpenFile("log", os.O_APPEND|os.O_WRONLY, 0o644)
 	if err != nil {
@@ -902,7 +913,7 @@ func isWrong(v string) bool {
 	return n == "WRONG" || v == "FAIL_A" || v == "FAIL_B" || v == "WRONG" || v == "OTHER"
 `) + `}
 
-func Screen(c ScreenConfig) int { if judge(c.Path).Verdict == judge("").ErrorStage || isWrong(c.Path) || isLowered(c.Path) || clip(c.Path, 9, box{max: 9}) == "" || clipHead(c.Path, 1) == "" || countLines(c.Path) < 0 || countReviews() < 0 { return 1 }; saveState(); if Wait(Clock{}) != 0 || openChildLog() != nil || logLine(nil) != nil { return 2 }; _, _ = readCounts(nil); if leaveGPU() != nil { return 0 }; return scoreOf(nil, nil) + len(c.CaseSpecs) + len(c.EvolvedRules) + len(c.Path) }
+func Screen(c ScreenConfig) int { if judge(c.Path).Verdict == judge("").ErrorStage || isWrong(c.Path) || isLowered(c.Path) || clip(c.Path, 9, box{max: 9}) == "" || clipHead(c.Path, 1) == "" || countLines(c.Path) < 0 || countReviews() < 0 { return 1 }; saveState(); if Wait(Clock{}) != 0 || openChildLog() != nil || logLine(nil) != nil || saveDoc(nil) != nil { return 2 }; _, _ = readCounts(nil); if leaveGPU() != nil { return 0 }; return scoreOf(nil, nil) + len(c.CaseSpecs) + len(c.EvolvedRules) + len(c.Path) }
 `,
 		"internal/lib/lib_test.go": `package lib
 

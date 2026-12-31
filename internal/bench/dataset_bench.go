@@ -1,7 +1,6 @@
 package bench
 
 import (
-	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -306,14 +305,7 @@ func BuildBenchmarkSuite(cfg BenchmarkSuiteConfig) (BenchmarkSuiteManifest, erro
 		EvolBySplit:        evolSplits,
 		TrackChecksums:     checksums,
 	}
-	var mbuf bytes.Buffer
-	enc := json.NewEncoder(&mbuf)
-	enc.SetEscapeHTML(false)
-	enc.SetIndent("", "  ")
-	if err := enc.Encode(manifest); err != nil {
-		return manifest, err
-	}
-	if err := proc.WriteFileAtomic(filepath.Join(outDir, BenchManifestFile), mbuf.Bytes(), 0o644); err != nil {
+	if err := proc.WriteJSON(filepath.Join(outDir, BenchManifestFile), manifest, 0o644); err != nil {
 		return manifest, err
 	}
 	return manifest, nil
@@ -777,14 +769,7 @@ func ExportPublicCatalogDoc(datasetDir, suiteDir, outDocPath string) (PublicData
 		Core8TaskIDs:              core8IDs,
 	}
 	if strings.TrimSpace(outDocPath) != "" {
-		var buf bytes.Buffer
-		enc := json.NewEncoder(&buf)
-		enc.SetEscapeHTML(false)
-		enc.SetIndent("", "  ")
-		if err := enc.Encode(doc); err != nil {
-			return doc, err
-		}
-		if err := proc.WriteFileAtomic(outDocPath, buf.Bytes(), 0o644); err != nil {
+		if err := proc.WriteJSON(outDocPath, doc, 0o644); err != nil {
 			return doc, err
 		}
 	}

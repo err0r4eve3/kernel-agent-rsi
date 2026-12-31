@@ -11,7 +11,7 @@ import (
 )
 
 // twinCodeMin is the number of syntax nodes that two functions may share by chance or by idiom.
-const twinCodeMin = 60
+const twinCodeMin = 40
 
 // scanTwinCode is D13. Two functions that run the same steps over at least twinCodeMin syntax nodes are copies, also
 // when a copy uses other names for its variables. A fix in one copy does not reach the other one.

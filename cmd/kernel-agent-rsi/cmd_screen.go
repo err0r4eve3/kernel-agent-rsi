@@ -40,27 +40,9 @@ func cmdScreen(args []string) error {
 	if err != nil {
 		return err
 	}
-	visited := map[string]bool{}
-	fs.Visit(func(f *flag.Flag) { visited[f.Name] = true })
-	if *cfgPath != "" {
-		cfgDir := filepath.Dir(*cfgPath)
-		if !visited["control"] && optCfg.ControlPath != "" {
-			if !filepath.IsAbs(optCfg.ControlPath) {
-				*ctrl = filepath.Join(cfgDir, optCfg.ControlPath)
-			} else {
-				*ctrl = optCfg.ControlPath
-			}
-		}
-		if !visited["skip-t0"] {
-			*skipT0 = optCfg.SkipT0
-		}
-		if !visited["cases"] && len(optCfg.Cases) > 0 {
-			parts := make([]string, len(optCfg.Cases))
-			for i, cid := range optCfg.Cases {
-				parts[i] = strconv.Itoa(cid)
-			}
-			*casesStr = strings.Join(parts, ",")
-		}
+	visited := configInputs(fs, optCfg, ctrl, casesStr)
+	if *cfgPath != "" && !visited["skip-t0"] {
+		*skipT0 = optCfg.SkipT0
 	}
 
 	cases, err := parseCaseList(*casesStr)
@@ -97,7 +79,7 @@ func cmdScreen(args []string) error {
 	if err != nil {
 		return err
 	}
-	policy, arch, rules, err := cliLintScope(optCfg, *cfgPath)
+	policy, arch, rules, err := cliLintScope(optCfg)
 	if err != nil {
 		return err
 	}
@@ -149,6 +131,24 @@ func cmdScreen(args []string) error {
 	})
 }
 
+// configInputs takes the control and the cases from the config where the command line does not name them. It returns
+// the flags that the command line sets.
+func configInputs(fs *flag.FlagSet, cfg search.OptimizeConfig, ctrl, cases *string) map[string]bool {
+	visited := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { visited[f.Name] = true })
+	if !visited["control"] && cfg.ControlPath != "" {
+		*ctrl = cfg.ControlPath
+	}
+	if !visited["cases"] && len(cfg.Cases) > 0 {
+		parts := make([]string, len(cfg.Cases))
+		for i, cid := range cfg.Cases {
+			parts[i] = strconv.Itoa(cid)
+		}
+		*cases = strings.Join(parts, ",")
+	}
+	return visited
+}
+
 func loadLintPolicy(path string) (*verify.PreflightPolicy, error) {
 	if path == "" {
 		return nil, nil
@@ -181,28 +181,7 @@ func cmdAutotune(args []string) error {
 	if err != nil {
 		return err
 	}
-	visited := map[string]bool{}
-	fs.Visit(func(f *flag.Flag) { visited[f.Name] = true })
-	if *cfgPath != "" {
-		cfgDir := filepath.Dir(*cfgPath)
-		if !visited["control"] && optCfg.ControlPath != "" {
-			if !filepath.IsAbs(optCfg.ControlPath) {
-				*ctrl = filepath.Join(cfgDir, optCfg.ControlPath)
-			} else {
-				*ctrl = optCfg.ControlPath
-			}
-		}
-		if !visited["cases"] && len(optCfg.Cases) > 0 {
-			parts := make([]string, len(optCfg.Cases))
-			for i, cid := range optCfg.Cases {
-				parts[i] = strconv.Itoa(cid)
-			}
-			*casesStr = strings.Join(parts, ",")
-		}
-		if optCfg.MemoryRoot != "" && !filepath.IsAbs(optCfg.MemoryRoot) && !store.IsDisabledPath(optCfg.MemoryRoot) {
-			optCfg.MemoryRoot = filepath.Join(cfgDir, optCfg.MemoryRoot)
-		}
-	}
+	configInputs(fs, optCfg, ctrl, casesStr)
 	sb, err := os.ReadFile(*spaceFile)
 	if err != nil {
 		return err
@@ -215,7 +194,7 @@ func cmdAutotune(args []string) error {
 	if err != nil {
 		return err
 	}
-	policy, scopeArch, rules, err := cliLintScope(optCfg, *cfgPath)
+	policy, scopeArch, rules, err := cliLintScope(optCfg)
 	if err != nil {
 		return err
 	}

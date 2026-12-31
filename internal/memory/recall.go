@@ -77,14 +77,10 @@ func parseFrontmatterList(content string, keyName string) []string {
 			val := strings.TrimSpace(t[len(target):])
 			if val == "" {
 				inList = true
-			} else if strings.HasPrefix(val, "[") && strings.HasSuffix(val, "]") {
-				for _, part := range strings.Split(val[1:len(val)-1], ",") {
-					item := strings.Trim(strings.TrimSpace(part), `"'`)
-					if item != "" {
-						out = append(out, item)
-					}
-				}
 			} else {
+				if strings.HasPrefix(val, "[") && strings.HasSuffix(val, "]") {
+					val = val[1 : len(val)-1]
+				}
 				for _, part := range strings.Split(val, ",") {
 					item := strings.Trim(strings.TrimSpace(part), `"'`)
 					if item != "" {
@@ -138,7 +134,7 @@ func collectNoteArches(name, raw string, epMap map[string]Episode) []string {
 	for _, m := range titleArchBracketRe.FindAllStringSubmatch(title, -1) {
 		add(m[1])
 	}
-	srcs := parseSourcesFrontmatter(raw)
+	srcs := parseFrontmatterList(raw, "sources")
 	for _, sid := range srcs {
 		if ep, ok := epMap[sid]; ok {
 			add(ep.Metadata[MetaArch])
@@ -171,7 +167,7 @@ func collectNoteTasks(raw string, epMap map[string]Episode, allowCamp string) []
 	for _, t := range parseFrontmatterList(raw, "derived_from") {
 		add(t)
 	}
-	srcs := parseSourcesFrontmatter(raw)
+	srcs := parseFrontmatterList(raw, "sources")
 	if allowCamp != "" && len(srcs) > 0 {
 		allSameCamp := true
 		for _, sid := range srcs {
@@ -316,10 +312,7 @@ func (s *Store) RecallWithOptions(query string, opts RecallOptions) ([]RecallHit
 		return nil, err
 	}
 	old := SupersededIDs(eps)
-	epMap := make(map[string]Episode, len(eps))
-	for _, ep := range eps {
-		epMap[ep.ID] = ep
-	}
+	epMap := episodesByID(eps)
 	_, noteContents, err := s.ListNotes()
 	if err != nil {
 		return nil, err
@@ -418,10 +411,7 @@ func (s *Store) ReadItem(id string, lineOffset, maxLines int, opts RecallOptions
 		return MemoryReadResult{}, err
 	}
 	old := SupersededIDs(eps)
-	epMap := make(map[string]Episode, len(eps))
-	for _, ep := range eps {
-		epMap[ep.ID] = ep
-	}
+	epMap := episodesByID(eps)
 
 	wantNoteOnly := strings.HasPrefix(reqID, "note:")
 	wantEpOnly := strings.HasPrefix(reqID, "ep:") || strings.HasPrefix(reqID, "exp:")
@@ -454,7 +444,7 @@ func (s *Store) ReadItem(id string, lineOffset, maxLines int, opts RecallOptions
 			if ok, reason := isItemAllowed("note", noteName, raw, epMap, old, opts); !ok {
 				return MemoryReadResult{}, fmt.Errorf("note %q blocked: %s", noteName, reason)
 			}
-			res := sliceMemoryLines("note", noteName, extractNoteTitle(noteName, raw), raw, parseSourcesFrontmatter(raw), lineOffset, maxLines)
+			res := sliceMemoryLines("note", noteName, extractNoteTitle(noteName, raw), raw, parseFrontmatterList(raw, "sources"), lineOffset, maxLines)
 			fm, _ := splitFrontmatterFields(raw)
 			res.AsOf = fm["verified"]
 			return res, nil
@@ -732,10 +722,7 @@ func (s *Store) rankedActiveNotes(opts RecallOptions, checkScope bool) ([]ranked
 		return nil, err
 	}
 	old := SupersededIDs(eps)
-	epMap := make(map[string]Episode, len(eps))
-	for _, ep := range eps {
-		epMap[ep.ID] = ep
-	}
+	epMap := episodesByID(eps)
 	// best-effort: the counts only order the notes, and the next write replaces a damaged file and keeps a copy
 	usageStats, _ := s.UsageStats()
 	now := time.Now()

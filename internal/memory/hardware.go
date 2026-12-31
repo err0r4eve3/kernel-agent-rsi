@@ -1,6 +1,7 @@
 package memory
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -452,15 +453,7 @@ func syncArchSpecFromMetrics(p *HardwareProfile) {
 	if spec == nil {
 		spec = &verify.ArchSpec{}
 	}
-	if spec.Name == "" {
-		if p.Fingerprint.Hardware.DeviceName != "" {
-			spec.Name = p.Fingerprint.Hardware.DeviceName
-		} else if p.Fingerprint.Hardware.Arch != "" {
-			spec.Name = p.Fingerprint.Hardware.Arch
-		} else {
-			spec.Name = p.ID
-		}
-	}
+	spec.Name = cmp.Or(spec.Name, p.Fingerprint.Hardware.DeviceName, p.Fingerprint.Hardware.Arch, p.ID)
 	changed := p.ArchSpec != nil
 	clearOrSetUint := func(key string, dst **uint64) {
 		m, ok := p.Metrics[key]
@@ -600,15 +593,7 @@ func (p HardwareProfile) MergeArchSpec(base *verify.ArchSpec) *verify.ArchSpec {
 			out.LaunchFloorUs = float64Ptr(m.Value)
 		}
 	}
-	if out.Name == "" {
-		if p.Fingerprint.Hardware.DeviceName != "" {
-			out.Name = p.Fingerprint.Hardware.DeviceName
-		} else if p.Fingerprint.Hardware.Arch != "" {
-			out.Name = p.Fingerprint.Hardware.Arch
-		} else {
-			out.Name = p.ID
-		}
-	}
+	out.Name = cmp.Or(out.Name, p.Fingerprint.Hardware.DeviceName, p.Fingerprint.Hardware.Arch, p.ID)
 	return out
 }
 
@@ -687,12 +672,8 @@ func (s *Store) saveHardwareProfileLocked(p HardwareProfile) (HardwareProfile, e
 	}
 	syncArchSpecFromMetrics(&p)
 
-	raw, err := json.MarshalIndent(p, "", "  ")
-	if err != nil {
-		return HardwareProfile{}, err
-	}
 	target := filepath.Join(s.hardwareDir(), p.ID+".json")
-	if err := proc.WriteFileAtomic(target, append(raw, '\n'), 0o644); err != nil {
+	if err := proc.WriteJSON(target, p, 0o644); err != nil {
 		return HardwareProfile{}, err
 	}
 	if s.index != nil {

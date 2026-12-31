@@ -1509,7 +1509,7 @@ func runAuditChainGates(root string) int {
 
 	for _, pf := range allFns {
 		isRead := pf.calls["ReadFile"] || pf.calls["Open"]
-		isWrit := pf.calls["WriteFile"] || pf.calls["WriteFileAtomic"] || pf.calls["WriteFileDurable"] || pf.calls["Rename"] || pf.calls["OpenFile"] || pf.calls["replaceFile"]
+		isWrit := pf.calls["WriteFile"] || pf.calls["WriteFileAtomic"] || pf.calls["WriteFileDurable"] || pf.calls["WriteJSON"] || pf.calls["WriteJSONDurable"] || pf.calls["WriteCompactJSON"] || pf.calls["WriteJSONL"] || pf.calls["Rename"] || pf.calls["OpenFile"] || pf.calls["replaceFile"]
 		for art := range trackedFiles {
 			mentioned := false
 			for _, l := range pf.lits {
@@ -1630,6 +1630,9 @@ func runAuditChainGates(root string) int {
 		"PromoteGain":               true,
 		"RevokeGains":               true,
 		"WriteFileAtomic":           true,
+		"WriteJSON":                 true,
+		"WriteJSONDurable":          true,
+		"WriteCompactJSON":          true,
 		"RatchetEvict":              true,
 		"RunGate":                   true,
 		"Apply":                     true,

@@ -209,6 +209,23 @@ func (l *Launcher) runParallelWorkers(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
+// prepareRun checks the host before the first session. The returned function releases the GPU once; a later call does
+// nothing.
+func (l *Launcher) prepareRun(ctx context.Context, campaign string) (func() error, error) {
+	release, _, err := l.Service.PrepareAutonomousRun(ctx, campaign, l.ProxyUpstream, l.Model)
+	if err != nil {
+		return nil, err
+	}
+	released := false
+	return func() error {
+		if released {
+			return nil
+		}
+		released = true
+		return release()
+	}, nil
+}
+
 func (l *Launcher) runMultiStart(ctx context.Context, plan search.MultiStartPlan) (rep *search.CampaignReport, retErr error) {
 	if len(plan.Campaigns) < 2 {
 		return nil, errors.New("multi-start plan needs at least 2 campaigns")
@@ -216,17 +233,9 @@ func (l *Launcher) runMultiStart(ctx context.Context, plan search.MultiStartPlan
 	if l.MaxSessions == 0 && plan.Stage1WallSeconds == 0 && plan.Stage1MaxSubmissions == nil && plan.Stage1MaxGPUSeconds == nil {
 		return nil, errors.New("this campaign has no budget, so the launcher would never stop; pass --max-sessions")
 	}
-	var released bool
-	rawRelease, _, prepErr := l.Service.PrepareAutonomousRun(ctx, plan.Campaigns[0], l.ProxyUpstream, l.Model)
-	if prepErr != nil {
-		return nil, prepErr
-	}
-	releaseOnce := func() error {
-		if released {
-			return nil
-		}
-		released = true
-		return rawRelease()
+	releaseOnce, err := l.prepareRun(ctx, plan.Campaigns[0])
+	if err != nil {
+		return nil, err
 	}
 	defer func() { retErr = errors.Join(retErr, releaseOnce()) }()
 

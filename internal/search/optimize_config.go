@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -246,6 +247,12 @@ func LoadOptimizeConfigFile(path string) (OptimizeConfig, map[string]bool, error
 	}
 	if err := json.Unmarshal(raw, &cfg); err != nil {
 		return cfg, nil, fmt.Errorf("parse config %s: %w", path, err)
+	}
+	// A relative path in the config starts at the folder of the config, for each command that reads it.
+	for _, p := range []*string{&cfg.ControlPath, &cfg.VerifierRulesDir, &cfg.HardwareDir, &cfg.IRFilePath, &cfg.MemoryRoot} {
+		if *p != "" && !filepath.IsAbs(*p) && !store.IsDisabledPath(*p) {
+			*p = filepath.Join(filepath.Dir(path), *p)
+		}
 	}
 	return cfg, keys, nil
 }

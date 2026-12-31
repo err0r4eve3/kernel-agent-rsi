@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
@@ -208,9 +209,12 @@ func renderVerdictMarkdown(results []verify.VerdictResult, title string) string 
 func (s *screenRun) writeVerdict() error {
 	cfg, rep := &s.cfg, &s.rep
 	ctrlBytes, candBytes, rows, vres := s.ctrlBytes, s.candBytes, s.rows, s.vres
-	pairedDoc, _ := json.MarshalIndent(map[string]any{"rows": rows, "verdicts": vres.Verdicts, "options": s.usedOpts}, "", "  ")
+	pairedDoc, err := json.MarshalIndent(map[string]any{"rows": rows, "verdicts": vres.Verdicts, "options": s.usedOpts}, "", "  ")
+	if err != nil {
+		return fmt.Errorf("%w: encode the samples: %w", adapter.ErrInfra, err)
+	}
 	raw := append(pairedDoc, '\n')
-	if err := os.WriteFile(filepath.Join(cfg.OutputDir, "paired.json"), raw, 0o644); err != nil && cfg.Confirmation {
+	if err := proc.WriteFileAtomic(filepath.Join(cfg.OutputDir, "paired.json"), raw, 0o644); err != nil && cfg.Confirmation {
 		return fmt.Errorf("%w: keep the samples of the re-test: %w", adapter.ErrInfra, err)
 	}
 	if cfg.Confirmation {

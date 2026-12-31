@@ -265,12 +265,8 @@ func (s *CampaignService) close(ctx context.Context, o *openCampaign, reason str
 			}
 		}
 	}
-	b, err := json.MarshalIndent(rep, "", "  ")
-	if err != nil {
-		return nil, err
-	}
 	repPath := filepath.Join(o.Dir, "report.json")
-	if err := proc.WriteFileAtomic(repPath, append(b, '\n'), 0o644); err != nil {
+	if err := proc.WriteJSON(repPath, rep, 0o644); err != nil {
 		return nil, err
 	}
 	sealExtras := []string{repPath}
@@ -479,18 +475,10 @@ func buildClaimArtifactsWithPlan(pairedPath, outDir string, expectedCases []int,
 	}
 	refPath = filepath.Join(outDir, "claim_reference.json")
 	subPath = filepath.Join(outDir, "claim_subject.json")
-	rb, err := json.MarshalIndent(refArt, "", "  ")
-	if err != nil {
+	if err := proc.WriteJSON(refPath, refArt, 0o644); err != nil {
 		return "", "", store.Protocol{}, nil, err
 	}
-	sb, err := json.MarshalIndent(subArt, "", "  ")
-	if err != nil {
-		return "", "", store.Protocol{}, nil, err
-	}
-	if err := proc.WriteFileAtomic(refPath, append(rb, '\n'), 0o644); err != nil {
-		return "", "", store.Protocol{}, nil, err
-	}
-	if err := proc.WriteFileAtomic(subPath, append(sb, '\n'), 0o644); err != nil {
+	if err := proc.WriteJSON(subPath, subArt, 0o644); err != nil {
 		return "", "", store.Protocol{}, nil, err
 	}
 	proto = store.Protocol{

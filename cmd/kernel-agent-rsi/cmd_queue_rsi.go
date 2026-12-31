@@ -16,6 +16,7 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/kb"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/mcp"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/queue"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/runner"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/session"
@@ -316,11 +317,18 @@ func upsertMCPServersJSON(cfgPath, serverName string, entry map[string]any) (str
 	if err != nil {
 		return "", err
 	}
-	if err := os.MkdirAll(filepath.Dir(absCfg), 0o755); err != nil {
-		return "", err
-	}
+	// The file belongs to the user. Follow a link to it, and keep its mode: it can hold keys.
+	target, mode := absCfg, os.FileMode(0o644)
 	doc := map[string]any{}
 	if _, lerr := os.Lstat(absCfg); lerr == nil {
+		if target, err = filepath.EvalSymlinks(absCfg); err != nil {
+			return "", err
+		}
+		info, serr := os.Stat(target)
+		if serr != nil {
+			return "", serr
+		}
+		mode = info.Mode().Perm()
 		raw, rerr := os.ReadFile(absCfg)
 		if rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
 			return "", rerr
@@ -348,11 +356,7 @@ func upsertMCPServersJSON(cfgPath, serverName string, entry map[string]any) (str
 	}
 	servers[serverName] = entry
 	doc["mcpServers"] = servers
-	out, err := json.MarshalIndent(doc, "", "  ")
-	if err != nil {
-		return "", err
-	}
-	if err := os.WriteFile(absCfg, append(out, '\n'), 0o644); err != nil {
+	if err := proc.WriteJSON(target, doc, mode); err != nil {
 		return "", err
 	}
 	return absCfg, nil

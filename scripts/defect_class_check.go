@@ -12,7 +12,7 @@
 //   - D10: a decision that names some verdicts of an outcome names all of them, or asks for the outcome
 //   - D11: every verdict and error stage that a producer writes is in the vocabulary, and a constant in a field with
 //     a closed set of values is in the set
-//   - D12: only package proc opens a file for append and writes to it
+//   - D12: only package proc opens a file for append and writes to it, or encodes a JSON document for a file
 //   - D13: two functions run the same long sequence of steps
 //
 // docs/defect-classes.json records the classes, their occurrences, and the known violations.
@@ -114,6 +114,7 @@ func runClassScan(rt *repoTypes) *classScan {
 	s.scanUnknownNames()
 	s.scanClosedSets()
 	s.scanOwnLogWriters()
+	s.scanOwnDocumentWriters()
 	s.scanTwinCode()
 	sort.SliceStable(s.hits, func(i, j int) bool {
 		a, b := s.hits[i], s.hits[j]

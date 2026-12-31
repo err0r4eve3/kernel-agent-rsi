@@ -7,21 +7,17 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"path/filepath"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 )
 
-func atomicLockedWrite(path string, data []byte) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return err
-	}
+func writeSharedJSON(path string, v any) error {
 	unlock, err := proc.LockFile(context.Background(), path+".lock")
 	if err != nil {
 		return err
 	}
 	defer unlock()
-	return proc.WriteFileDurable(path, data, 0o600)
+	return proc.WriteJSONDurable(path, v, 0o600)
 }
 
 // BaselineEntry caches a T1 fast-screen control measurement ONLY (never used for T2).
@@ -63,11 +59,7 @@ func (c *BaselineCache) Save() error {
 	if c.path == "" {
 		return nil
 	}
-	b, err := json.MarshalIndent(c.Entries, "", "  ")
-	if err != nil {
-		return err
-	}
-	return atomicLockedWrite(c.path, append(b, '\n'))
+	return writeSharedJSON(c.path, c.Entries)
 }
 
 func CacheKey(sourceSHA string, caseID int, mode string, seed int, timingMode string, flushBytes int64, envFP string) string {

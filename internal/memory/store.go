@@ -8,9 +8,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -732,6 +734,14 @@ func (s *Store) DiffEpisodes(idA, idB string) (string, error) {
 	return UnifiedDiff(idA, idB, a, b), nil
 }
 
+func episodesByID(eps []Episode) map[string]Episode {
+	out := make(map[string]Episode, len(eps))
+	for _, ep := range eps {
+		out[ep.ID] = ep
+	}
+	return out
+}
+
 // WriteNote validates an L1 Markdown note through Rust `memlint` and provenance
 // warnings before writing. Any error-level diagnostic blocks the write and
 // returns both the LintReport and an error.
@@ -740,12 +750,8 @@ func (s *Store) WriteNote(slug, content string, strictSources bool) (verify.Lint
 	if err != nil {
 		return verify.LintReport{}, err
 	}
-	epMap := make(map[string]Episode, len(eps))
-	ids := make([]string, 0, len(eps))
-	for _, ep := range eps {
-		epMap[ep.ID] = ep
-		ids = append(ids, ep.ID)
-	}
+	epMap := episodesByID(eps)
+	ids := slices.Sorted(maps.Keys(epMap))
 
 	report, err := s.Verifier.LintMemory(content, verify.MemoryLintConfig{
 		StrictSources: strictSources, KnownEpisodeIDs: ids, CheckKnownEpisodes: true,
@@ -779,7 +785,7 @@ func (s *Store) WriteNote(slug, content string, strictSources bool) (verify.Lint
 		return report, err
 	}
 	if s.index != nil {
-		srcs := parseSourcesFrontmatter(content)
+		srcs := parseFrontmatterList(content, "sources")
 		title := extractNoteTitle(name, content)
 		if err := s.index.Upsert("note", name, title, content, srcs); err != nil {
 			return report, err
@@ -788,15 +794,7 @@ func (s *Store) WriteNote(slug, content string, strictSources bool) (verify.Lint
 	tainted := hasRule(extra, RuleSourceTaint)
 	fi, statErr := os.Stat(target)
 	s.mu.Lock()
-	if s.noteCache == nil {
-		s.noteCache = make(map[string]noteState)
-	}
-	if s.quarantined == nil {
-		s.quarantined = make(map[string][]verify.LintDiagnostic)
-	}
-	if s.tainted == nil {
-		s.tainted = make(map[string]bool)
-	}
+	s.initNoteStateLocked()
 	delete(s.quarantined, name)
 	if tainted {
 		s.tainted[name] = true
@@ -816,13 +814,7 @@ func (s *Store) WriteNote(slug, content string, strictSources bool) (verify.Lint
 	return report, nil
 }
 
-// SyncNotes audits new, changed, previously flagged, or policy/episode-affected
-// notes on disk. Invalid notes stay on disk but are quarantined (removed from
-// the search index and excluded from index.md) until repaired.
-func (s *Store) SyncNotes() ([]NoteAudit, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
+func (s *Store) initNoteStateLocked() {
 	if s.noteCache == nil {
 		s.noteCache = make(map[string]noteState)
 	}
@@ -832,6 +824,16 @@ func (s *Store) SyncNotes() ([]NoteAudit, error) {
 	if s.tainted == nil {
 		s.tainted = make(map[string]bool)
 	}
+}
+
+// SyncNotes audits new, changed, previously flagged, or policy/episode-affected
+// notes on disk. Invalid notes stay on disk but are quarantined (removed from
+// the search index and excluded from index.md) until repaired.
+func (s *Store) SyncNotes() ([]NoteAudit, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.initNoteStateLocked()
 
 	eps, err := s.ListEpisodes()
 	if err != nil {
@@ -878,12 +880,8 @@ func (s *Store) SyncNotes() ([]NoteAudit, error) {
 
 	var audits []NoteAudit
 	if len(toCheck) > 0 {
-		epMap := make(map[string]Episode, len(eps))
-		ids := make([]string, 0, len(eps))
-		for _, ep := range eps {
-			epMap[ep.ID] = ep
-			ids = append(ids, ep.ID)
-		}
+		epMap := episodesByID(eps)
+		ids := slices.Sorted(maps.Keys(epMap))
 		// Without the policy or a lint result, a note would keep the trust of its last audit, so stop instead.
 		policy, err := s.Policy()
 		if err != nil {
@@ -932,7 +930,7 @@ func (s *Store) SyncNotes() ([]NoteAudit, error) {
 					delete(s.tainted, dn.name)
 				}
 				if s.index != nil {
-					srcs := parseSourcesFrontmatter(raw)
+					srcs := parseFrontmatterList(raw, "sources")
 					title := extractNoteTitle(dn.name, raw)
 					_ = s.index.Upsert("note", dn.name, title, raw, srcs)
 				}

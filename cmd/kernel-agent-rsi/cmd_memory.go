@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
@@ -130,16 +131,11 @@ func cmdMemory(args []string) error {
 		return errors.New("memory store is disabled")
 	}
 
-	c, err := verify.NewClient("")
+	st, c, closeAll, err := openCLIMemory(o.root)
 	if err != nil {
 		return err
 	}
-	defer c.Close()
-	st, err := memory.Open(o.root, c)
-	if err != nil {
-		return err
-	}
-	defer st.Close()
+	defer closeAll()
 	switch sub {
 	case "set-policy":
 		if err := st.SetPolicy(memory.Policy{NoteWriter: o.noteWriter}); err != nil {
@@ -387,11 +383,7 @@ func memoryAnalysisCmd(st *memory.Store, sub string, o *memoryOptions) error {
 			return err
 		}
 		if o.file != "" {
-			raw, merr := json.MarshalIndent(bundle, "", "  ")
-			if merr != nil {
-				return merr
-			}
-			if werr := os.WriteFile(o.file, append(raw, '\n'), 0o644); werr != nil {
+			if werr := proc.WriteJSON(o.file, bundle, 0o644); werr != nil {
 				return werr
 			}
 			return printJSON(map[string]any{
@@ -408,4 +400,21 @@ func memoryAnalysisCmd(st *memory.Store, sub string, o *memoryOptions) error {
 	default:
 		return fmt.Errorf("unknown memory subcommand %q", sub)
 	}
+}
+
+// openCLIMemory opens the memory store at root with a verifier of its own.
+func openCLIMemory(root string) (*memory.Store, *verify.Client, func(), error) {
+	c, err := verify.NewClient("")
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	st, err := memory.Open(root, c)
+	if err != nil {
+		c.Close()
+		return nil, nil, nil, err
+	}
+	return st, c, func() {
+		st.Close()
+		c.Close()
+	}, nil
 }

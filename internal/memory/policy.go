@@ -75,11 +75,7 @@ func (s *Store) Policy() (Policy, error) {
 
 // SetPolicy atomically writes policy.json to the store root.
 func (s *Store) SetPolicy(p Policy) error {
-	b, err := json.MarshalIndent(p, "", "  ")
-	if err != nil {
-		return err
-	}
-	return proc.WriteFileAtomic(filepath.Join(s.Root, PolicyFile), append(b, '\n'), 0o644)
+	return proc.WriteJSON(filepath.Join(s.Root, PolicyFile), p, 0o644)
 }
 
 // DreamOnlyNotes returns whether store policy restricts note authoring to dream passes.

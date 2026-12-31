@@ -143,7 +143,6 @@ D3 memory.RecallOptions.ExcludedIDs @ memory.Store.RecallForArch
 # Env adds variables to the inherited environment. These commands need none: a disassembler, version checks, and an evaluator
 # that gets its values through the command template.
 D3 proc.RunOptions.Env @ funnel.runDisasm
-D3 proc.RunOptions.Env @ harness.NewCommandArmEvaluator
 D3 proc.RunOptions.Env @ main.cmdDoctor
 D3 proc.RunOptions.Env @ probe.CheckAgentCLIReadiness
 
@@ -159,3 +158,6 @@ D3 verify.MemoryLintConfig.KnownEpisodeIDs @ memory.Store.WriteL0Index
 
 # Regrade takes the permitted identical cases from the record of each episode (VerdictOptions.OrRecorded).
 D3 verify.VerdictOptions.AllowIdenticalCases @ main.memoryAnalysisCmd
+
+# The two functions copy five counters into two types. One merges the rounds of a bench, the other fills the result. The rules of the other fields differ.
+D13 adapter.applyMeasureExtras ~ adapter.mergeBenchStateful

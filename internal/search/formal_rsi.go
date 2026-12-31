@@ -106,27 +106,7 @@ func (s *CampaignService) maybePromoteCEGISCounterexample(ctx context.Context, o
 		recordEngineRSIFailure(ctx, o.DB, o.ID, "contract:cegis_collect_champions_failed", cerr)
 		return
 	}
-	cPath := store.ContractPath(s.Root, task)
-	for _, escPath := range escapedPaths {
-		cegisRep, perr := harness.SynthesizeAndPromoteCEGIS(ctx, harness.CEGISPromoteOptions{
-			ContractPath:         cPath,
-			Task:                 task,
-			ControlPath:          ctrlPath,
-			EscapedCandidatePath: escPath,
-			ChampionPaths:        champs,
-			ExistingContract:     existing,
-			Python:               o.spec.judgePython(),
-			WorkDir:              filepath.Join(o.Dir, "eval"),
-		})
-		if perr != nil {
-			recordEngineRSIFailure(ctx, o.DB, o.ID, "contract:cegis_promote_failed", perr)
-			continue
-		}
-		if cegisRep.Promoted {
-			updated := cegisRep.Contract
-			existing = &updated
-		}
-	}
+	promoteEscapes(ctx, o, "contract:cegis_promote_failed", store.ContractPath(s.Root, task), task, ctrlPath, escapedPaths, champs, existing)
 }
 
 func isConfirmRetestCorrectnessEscape(reason string) bool {
@@ -263,10 +243,12 @@ func collectCloseEscapedCandidates(ctx context.Context, o *openCampaign, subs []
 	return escapedSeeds, escapedPaths
 }
 
-func promoteCloseEpochCEGIS(
+// promoteEscapes adds a check to the operator contract for each source that escaped the present checks, and returns
+// the last contract. A source that gives no check leaves a friction under failSignature.
+func promoteEscapes(
 	ctx context.Context,
 	o *openCampaign,
-	cPath, task, ctrlPath string,
+	failSignature, cPath, task, ctrlPath string,
 	escapedPaths, champs []string,
 	contract *harness.OperatorContract,
 ) *harness.OperatorContract {
@@ -282,7 +264,7 @@ func promoteCloseEpochCEGIS(
 			WorkDir:              filepath.Join(o.Dir, "eval"),
 		})
 		if perr != nil {
-			recordEngineRSIFailure(ctx, o.DB, o.ID, "contract:cegis_close_failed", perr)
+			recordEngineRSIFailure(ctx, o.DB, o.ID, failSignature, perr)
 			continue
 		}
 		if cegisRep.Promoted {

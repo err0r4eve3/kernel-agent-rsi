@@ -98,6 +98,7 @@ func collectAcceptedSubmissions(done []store.Submission) (map[string]bool, map[s
 	return vouched, retests, nil
 }
 
+// recordPrunedReplacements lets a confirmed pruned variant take the place of its original, which was not re-tested itself.
 func recordPrunedReplacements(retests map[string]RetestedCandidate, retested []RetestedCandidate) {
 	for _, t := range retested {
 		if _, own := retests[t.PrunedFrom]; t.PrunedFrom != "" && t.Confirmed && !own {

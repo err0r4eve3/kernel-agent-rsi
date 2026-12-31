@@ -67,6 +67,9 @@ type VerifierRule struct {
 	// On an unknown target a limited rule only warns.
 	Backends   []string `json:"backends,omitempty"`
 	WaveWidths []int    `json:"wave_widths,omitempty"`
+	// APIName is the name that a name rule is about, as apiNames writes it. It decides instead of Pattern, which
+	// also matches comments and names that the kernel defines itself.
+	APIName string `json:"api_name,omitempty"`
 }
 
 // RuleReplayCase is a labeled positive/negative fixture for two-sided rule promotion gating.

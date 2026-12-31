@@ -55,7 +55,7 @@ flowchart LR
 | 记忆与硬件 | `memory/`、`hardware/` | `kb/`（含 `evidence.jsonl`）、`hardware/profiles/` | L2→L1→L0 溯源记忆、本机私有硬件实测画像、静态知识卡与公开硬件画像 |
 | 微反例契约 | `contracts/<op>.json` | `examples/*/contracts/*.json` | 算子形式化前置条件与毫秒级 `T1-micro` 反例套件（`karsi-op-contract/v1`） |
 | 索引 | `index/memory/`、`dataset/CATALOG.json` | `docs/arch-contract.json`、`docs/defect-classes.json` | 集中管理可删可重建的 BM25 倒排缓存（`gc` 一键重建）与受控清单索引 |
-| Lint 与演化 | `rsi/{verifier_rules,enforcers,ratchet_*}.json`、`queue/` | `crates/karsi-core/src/lint/`、`hardware/policies/`、`scripts/` | 静态机械 Linter、硬件预检策略、动态演化 T0 规则、执行者表与作业队列 |
+| Lint 与演化 | `rsi/{verifier_rules,enforcers,ratchet_*}.json`、`queue/` | `crates/karsi-core/src/lint/`、`hardware/policies/`、`scripts/` | 静态机械 Linter、硬件预检策略、动态演化 T0 规则（战役启动时，还从全部公开数据集推出本后端不认识的 API 名，与共享规则一起封存进战役目录）、执行者表与作业队列 |
 
 GPU 文件锁在运行时根目录之外，默认目录是 `/tmp/karsi-gpu-locks-<uid>`。显卡由整机共用，所以不同根目录的战役必须用同一组锁。多个容器共用一张卡时，把 `KARSI_GPU_LOCK_DIR` 指到它们都能看到的目录。
 

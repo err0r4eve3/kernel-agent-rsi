@@ -29,6 +29,7 @@ case "$1" in
 compile) echo "$src" >> "$(dirname "$0")/compiles.log"
   if grep -q SYNTAX_ERROR "$src"; then echo "k.c:1:1: error: expected ';'" >&2; exit 1; fi
   if grep -q TOO_MANY_REGISTERS "$src"; then echo "k.c:1:1: error: ran out of registers" >&2; exit 1; fi
+  if grep -v "^#" "$src" | grep -q ", maxnreg="; then echo "KeyError: 'Keyword argument maxnreg was specified but unrecognised'" >&2; exit 1; fi
   cp "$src" "$3" ;;
 check) if grep -q wrong_result "$src"; then echo "mismatch at index 3: got 1 want 2" >&2; exit 1; fi ;;
 bench) if grep -q slow_bench "$src"; then sleep 1; elif [ -e "$(dirname "$0")/hold_bench" ]; then sleep 0.25; fi

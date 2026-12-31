@@ -381,6 +381,9 @@ func buildT0Redlines(cfg OptimizeConfig) []string {
 	if problem := cfg.operatorContractProblem(); problem != nil {
 		lines = append(lines, fmt.Sprintf("[T1-micro] The operator contract is invalid and is NOT enforced: %v. Fix the file (schema karsi-op-contract/v1 with task and micro_cases) and start a new campaign to get its checks.", problem))
 	}
+	if rules, err := harness.LoadVerifierRules(cfg.VerifierRulesDir); err == nil { // T0 reports a damaged file
+		lines = append(lines, harness.NameRuleLines(rules, campaignArchName(cfg), 5)...)
+	}
 	if oc := cfg.resolveOperatorContract(); oc != nil {
 		lines = append(lines, fmt.Sprintf("[T1-micro/%s] Formal operator contract active (%d precondition(s), %d micro-counterexample probe(s)) — candidates violating invariants short-circuit before full T1/T2.", oc.Task, len(oc.Preconditions), len(oc.MicroCases)))
 	}
@@ -432,47 +435,27 @@ func (s *CampaignService) Start(ctx context.Context, a tools.CampaignStartArgs) 
 		a.Campaign = campaignSlug(stem) + "-" + time.Now().Format("20060102-150405")
 	}
 	campDir := filepath.Join(s.Root, a.Campaign)
-	// Snapshot shared RSI verifier_rules.json in memory only; StartLedger writes snapshots only AFTER
-	// atomically claiming the campaign ID so duplicate starts never clobber an existing campaign's rules.
-	var verifierRulesSHA string
-	var snapshotFiles map[string][]byte
-	rulesDir, rulesFile, _, err := harness.ResolveVerifierRules(s.Root, spec.Optimize.VerifierRulesDir)
+	rules, err := s.rulesAtStart(spec.Optimize)
 	if err != nil {
 		return nil, err
 	}
-	if rulesFile != "" {
-		rb, rerr := os.ReadFile(rulesFile)
-		if rerr != nil {
-			return nil, rerr
+	// StartLedger writes the copy of the rules after it has claimed the campaign ID, so that a second start with the
+	// same ID cannot replace the rules of a campaign that runs.
+	var verifierRulesSHA string
+	var snapshotFiles map[string][]byte
+	if rules.content != nil {
+		verifierRulesSHA = hashContent(string(rules.content))
+	}
+	if rules.own {
+		dir, aerr := filepath.Abs(campDir)
+		if aerr != nil {
+			return nil, aerr
 		}
-		verifierRulesSHA = hashContent(string(rb))
-		cleanDir := filepath.Clean(rulesDir)
-		sharedRSI1 := filepath.Clean(store.RSIDir(s.Root))
-		if abs1, aerr := filepath.Abs(sharedRSI1); aerr == nil {
-			sharedRSI1 = filepath.Clean(abs1)
-		}
-		if absR, aerr := filepath.Abs(cleanDir); aerr == nil {
-			cleanDir = filepath.Clean(absR)
-		}
-		isSharedRSIRules := strings.TrimSpace(spec.Optimize.VerifierRulesDir) == "" || cleanDir == sharedRSI1
-		if isSharedRSIRules {
-			localRules := filepath.Join(campDir, filepath.Base(rulesFile))
-			if absCampDir, aerr1 := filepath.Abs(campDir); aerr1 == nil {
-				if absLocalRules, aerr2 := filepath.Abs(localRules); aerr2 == nil {
-					snapshotFiles = map[string][]byte{absLocalRules: rb}
-					spec.Optimize.VerifierRulesDir = absCampDir
-					cfg.VerifierRulesDir = absCampDir
-					filtered := seal[:0]
-					for _, sf := range seal {
-						if sf != rulesFile {
-							filtered = append(filtered, sf)
-						}
-					}
-					seal = append(filtered, absLocalRules)
-					slices.Sort(seal)
-				}
-			}
-		}
+		copied := store.VerifierRulesPathInDir(dir)
+		snapshotFiles = map[string][]byte{copied: rules.content}
+		spec.Optimize.VerifierRulesDir, cfg.VerifierRulesDir = dir, dir
+		seal = append(slices.DeleteFunc(seal, func(f string) bool { return f == rules.file }), copied)
+		slices.Sort(seal)
 	}
 	// The campaign keeps its own copy of the baseline IR, so that every tool may read the path it is given.
 	if irPath := strings.TrimSpace(spec.Optimize.IRFilePath); irPath != "" {
@@ -521,6 +504,7 @@ func (s *CampaignService) Start(ctx context.Context, a tools.CampaignStartArgs) 
 			}
 		}
 	}
+	recordEngineRSIFailure(ctx, db, a.Campaign, "rsi:name_rules_failed", rules.problem)
 	l, err := campaign.StartLedger(ctx, db, campaign.StartOptions{
 		ID: a.Campaign, Dir: campDir, BaselinePath: spec.Optimize.ControlPath,
 		ConfigJSON: string(specJSON), SealFiles: seal, SnapshotFiles: snapshotFiles,
@@ -573,6 +557,51 @@ func (s *CampaignService) Start(ctx context.Context, a tools.CampaignStartArgs) 
 		view.hints = tools.ClampHints(append([]string{redlineHint}, view.hints...))
 	}
 	return view, nil
+}
+
+// startRules are the verifier rules of a new campaign.
+type startRules struct {
+	file    string // where they come from; "" when no file has rules
+	content []byte // nil without rules
+	own     bool   // the campaign needs a copy in its folder, because the file does not hold them or others may change it
+	problem error  // why the datasets gave no name rules
+}
+
+// rulesAtStart returns the rules in the folder that cfg names. Without one, or with the shared folder of the root,
+// they are the shared rules and the API names that earlier campaigns showed to be unknown to the backend.
+func (s *CampaignService) rulesAtStart(cfg OptimizeConfig) (startRules, error) {
+	if store.IsDisabledPath(cfg.VerifierRulesDir) {
+		return startRules{}, nil
+	}
+	dir, file, rules, err := harness.ResolveVerifierRules(s.Root, cfg.VerifierRulesDir)
+	if err != nil {
+		return startRules{}, err
+	}
+	out := startRules{file: file}
+	if file != "" {
+		if out.content, err = os.ReadFile(file); err != nil {
+			return out, err
+		}
+		shared, err := filepath.Abs(store.RSIDir(s.Root))
+		if err != nil || dir != shared {
+			return out, err
+		}
+	}
+	var names []harness.VerifierRule
+	if holdoutTask(cfg) == "" { // many dataset rows name their campaign as the operator, so nothing tells which to hold out
+		control, err := os.ReadFile(cfg.ControlPath)
+		if err != nil {
+			return out, err
+		}
+		names, out.problem = harness.LearnNameRules(store.DatasetDirs(s.Root), campaignArchName(cfg), string(control), time.Now())
+	}
+	if len(names) > 0 {
+		if out.content, err = json.MarshalIndent(append(rules, names...), "", "  "); err != nil {
+			return out, err
+		}
+	}
+	out.own = out.content != nil
+	return out, nil
 }
 
 // readBaselineIR returns the configured IR file and the absolute path of its copy in campDir.

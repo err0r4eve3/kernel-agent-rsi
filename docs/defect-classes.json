@@ -1151,7 +1151,7 @@
         "internal/rsi/absence_gate_test.go#TestGatesRejectEmptyAndPartialEvidence",
         "internal/adapter/polymorphic_bridge_test.go#TestPolymorphicBridgeSpeaksTheAdapterProtocol",
         "internal/harness/op_contract_test.go#TestUncheckedContractIsNeverRecordedAsVerified",
-        "internal/harness/op_contract_test.go#TestShippedContractsRunEveryProbeWithItsStrides",
+        "internal/harness/op_contract_test.go#TestShippedContractsRunEveryProbeWithTheSharedSuite",
         "internal/search/verdict_vocabulary_test.go#TestInvalidOperatorContractIsReported",
         "cmd/kernel-agent-rsi/agent_breaks_test.go#TestAToolNamesItsMissingArguments",
         "internal/search/live_phase_and_t0_lock_test.go#TestLiveSubmissionPhaseReportsWaitingGPU",

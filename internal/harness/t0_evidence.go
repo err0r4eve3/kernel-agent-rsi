@@ -186,18 +186,26 @@ func AuditT0(client *verify.Client, datasetDir, hardwareDir string) (T0Audit, er
 	return audit, nil
 }
 
-// locateTestdata finds a file or folder of the repository's testdata from the working directory upwards.
+// locateTestdata finds a file or folder of the repository's testdata from the working directory upwards, then from the
+// program upwards: most campaigns run in the folder of another project.
 func locateTestdata(rel string) string {
-	dir, err := os.Getwd()
-	for i := 0; err == nil && i < 6; i++ {
-		path := filepath.Join(dir, "testdata", rel)
-		if _, serr := os.Stat(path); serr == nil {
-			return path
+	var starts []string
+	if dir, err := os.Getwd(); err == nil {
+		starts = append(starts, dir)
+	}
+	if exe, err := os.Executable(); err == nil {
+		if real, err := filepath.EvalSymlinks(exe); err == nil {
+			starts = append(starts, filepath.Dir(real))
 		}
-		if filepath.Dir(dir) == dir {
-			break
+	}
+	for _, dir := range starts {
+		for range 6 {
+			path := filepath.Join(dir, "testdata", rel)
+			if _, err := os.Stat(path); err == nil {
+				return path
+			}
+			dir = filepath.Dir(dir)
 		}
-		dir = filepath.Dir(dir)
 	}
 	return ""
 }

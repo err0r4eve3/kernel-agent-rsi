@@ -299,7 +299,7 @@ cd kernel-agent-rsi-<version>-linux-amd64
 - **单真值确定性核（`karsi-verify`）**：7 态判决、Bonferroni FWER 多重检验缩放、双向 Variant Zoo 与有符号/径向 ULP 偏置核验、UQ 原语、密钥脱敏、`leak-check` 及词法级机械 Linter（`KP01–KP28`、`ML01–ML10`、`LL01–LL05`）统一由 Rust 实现，Rust 与 Go 共用 `testdata/golden_vectors.json` 对拍。
 - **进程组与 GPU 互斥边界（`internal/proc`、`internal/verify`、`internal/adapter`、`internal/queue`）**：每个子进程运行在独立 POSIX 进程组（`Setpgid`），超时发送 `-pgid SIGKILL` 清理整棵进程树并自动剥离敏感环境变量；跨进程 `flock` 保护每张 GPU、L2 追加写、L1 笔记锁与队列状态。
 - **封存战役账本（`internal/search`、`internal/campaign`）**：战役启动即锁定基线、适配器、评测脚本、case 与预算。评测脱离代理会话在后台执行；任何封存文件在评测前后哈希不一致都会将结果置为 `void`（不扣预算），最终提速只采信全新随机种子下的冠军复测成绩。
-- **分级反馈漏斗（`internal/funnel`）**：`T0` 词法预检（`KP01–KP28`）与静态 ISA/资源检查在碰 GPU 前拦截作弊与常见隐患（字符串内注释截断、反射、高层库转发 `KP21`、Wave64 32 位掩码隐患 `KP11–KP14`、Triton 32 位 `pid * stride` 溢出 `KP27`、未配对异步块屏障 `KP28`）；`T1` 复用基线缓存并用 `ShapeEarlyStopper` 快速淘汰慢候选；`T2` 执行全新进程隔离的 ABBA/BAAB 配对测时与同进程不计时 `post_bench_replay`。
+- **分级反馈漏斗（`internal/funnel`）**：`T0` 词法预检（`KP01–KP28`）与静态 ISA/资源检查在碰 GPU 前拦截作弊与常见隐患（字符串内注释截断、反射、高层库转发与未定义名 `KP21`、Wave64 32 位掩码隐患 `KP11–KP14`、Triton 32 位 `pid * stride` 溢出 `KP27`、未配对异步块屏障 `KP28`）；`T1` 复用基线缓存并用 `ShapeEarlyStopper` 快速淘汰慢候选；`T2` 执行全新进程隔离的 ABBA/BAAB 配对测时与同进程不计时 `post_bench_replay`。
 - **三层可溯源记忆与双指纹硬件库（`internal/memory`、`hardware/profiles/`）**：只追加的 L2 `episodes/`（JSONL + 快照 + SHA-256 + 复测翻盘 `supersedes` 修正记录）支撑经 `memlint` 校验的 L1 `notes/` 与受字节预算约束的 L0 `index.md`。硬件档案将 `hardware` 拓扑属性与 `toolchain` 驱动/编译器属性分开指纹化，升级编译器只把 `toolchain` 条目标为 `stale`。
 - **RSI 执行阶梯与 `$HOME` 外沙箱验证（`internal/rsi`、`internal/harness`）**：规则优先落在最强执行层（`guard > lint > gate > prose`）。离线 `rsi dream` 与 `rsi evolve-*` 先写入暂存区，在 **`$HOME` 之外的隔离沙箱**内跑完含 `no_memory` 对照臂的三臂验证后才允许晋级，并保留一键 `rollback` 备份。
 

@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -193,5 +194,88 @@ func TestRecallFindsAttemptsOfTheSharedDataset(t *testing.T) {
 	}
 	if got := recall(map[string]any{"id": own}); !strings.Contains(got, "latency_us = 140") {
 		t.Errorf("recall by ID with a damaged dataset: %s", got)
+	}
+}
+
+// Two campaigns in two run roots fail to compile on the same option. The next one, in a third root, reads that on its
+// first screen, and T0 refuses the option before a compiler runs.
+func TestOptionsThatFailedToCompileReachTheNextCampaign(t *testing.T) {
+	t.Parallel()
+	f := newCampaignFixture(t)
+	kernel := func(latency int, option string) string {
+		return fmt.Sprintf("latency_us = %d\n\n\ndef run(kernel, x):\n    kernel[(1,)](x%s)\n    return x\n", latency, option)
+	}
+	start := func(id, extra string) string {
+		f.write("config.json", `{"cases":[1,2],"timing_mode":"warm","paired_procs":3,"paired_samples":2,"flush_bytes":1024,"adaptive_t2":false,"arch_spec":{"name":"gfx1100","warp_size":64}`+extra+`}`)
+		var next search.CampaignNextView
+		f.run(&next, "start", "--campaign", id, "--baseline", f.write("ring_shift.py", kernel(100, "")), "--adapter-spec", f.spec, "--config", f.cfg)
+		return strings.Join(next.T0Redlines, "\n")
+	}
+	quick := func(src string) string {
+		var rep search.SubmissionReply
+		f.run(&rep, "submit", "--path", f.write("cand.py", src), "--purpose", "quick", "--parent", "root", "--family", "launch", "--hypothesis", "fewer registers let more waves run", "--wait")
+		return string(rep.Result)
+	}
+	var rep search.CampaignReport
+	var datasets []string
+	for _, id := range []string{"one", "two"} {
+		f.root = filepath.Join(f.dir, id)
+		if lines := start(id, ""); strings.Contains(lines, "maxnreg") {
+			t.Fatalf("%s knows the option already: %s", id, lines)
+		}
+		if got := quick(kernel(80, ", maxnreg=64")); !strings.Contains(got, "COMPILE") || !strings.Contains(got, "unrecognised") {
+			t.Fatalf("%s: the option must fail to compile: %s", id, got)
+		}
+		f.run(&rep, "finish", "--abandon")
+		datasets = append(datasets, filepath.Join(f.root, "dataset"))
+	}
+
+	f.env = []string{store.SharedDatasetEnv + "=" + strings.Join(datasets, string(os.PathListSeparator))}
+	f.root = filepath.Join(f.dir, "three")
+	const rule = "ER-API-ROCM-ARG-MAXNREG"
+	if lines := start("no-corpora", ""); !strings.Contains(lines, "["+rule+"] Avoid this: ") {
+		t.Errorf("without good kernels to check it with, the rule only warns: %s", lines)
+	}
+	f.run(&rep, "finish", "--abandon")
+
+	// The program runs in the folder of another project, so these kernels are those of its installation.
+	inst := filepath.Join(f.dir, "installation")
+	testdata, err := filepath.Abs("../../testdata")
+	if err != nil {
+		t.Fatal(err)
+	}
+	program, err := os.ReadFile(f.bin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(inst, "bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(testdata, filepath.Join(inst, "testdata")); err != nil {
+		t.Fatal(err)
+	}
+	f.bin = filepath.Join(inst, "bin", "kernel-agent-rsi")
+	if err := os.WriteFile(f.bin, program, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if lines := start("three", ""); !strings.Contains(lines, "["+rule+"] T0 rejects this: `maxnreg=` failed to compile on rocm in 2 campaign(s)") {
+		t.Errorf("the first screen does not name the option: %s", lines)
+	}
+	if got := quick(kernel(80, ", maxnreg=64")); !strings.Contains(got, `"error_stage": "lint"`) || !strings.Contains(got, rule) {
+		t.Errorf("T0 lets the option pass: %s", got)
+	}
+	if got := quick("# kernel(x, maxnreg=64) does not compile\n" + kernel(80, "")); strings.Contains(got, rule) || !strings.Contains(got, "PASS") {
+		t.Errorf("a comment is no use of the option: %s", got)
+	}
+	f.run(&rep, "finish", "--abandon")
+
+	for id, extra := range map[string]string{"held-out": `,"kb_holdout_same_task":true`, "no-rules": `,"verifier_rules_dir":"none"`} {
+		if lines := start(id, extra); strings.Contains(lines, "maxnreg") {
+			t.Errorf("%s: the first screen names the option: %s", id, lines)
+		}
+		if got := quick(kernel(80, ", maxnreg=64")); strings.Contains(got, rule) || !strings.Contains(got, "COMPILE") {
+			t.Errorf("%s: %s", id, got)
+		}
+		f.run(&rep, "finish", "--abandon")
 	}
 }

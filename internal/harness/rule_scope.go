@@ -145,7 +145,7 @@ func newRulesForAnyTarget(t RuleTarget, rules, live []VerifierRule) []VerifierRu
 
 func isLiveRule(r VerifierRule, live []VerifierRule) bool {
 	return slices.ContainsFunc(live, func(l VerifierRule) bool {
-		return l.ID == r.ID && l.Pattern == r.Pattern && l.Severity == r.Severity &&
+		return l.ID == r.ID && l.Pattern == r.Pattern && l.APIName == r.APIName && l.Severity == r.Severity &&
 			slices.Equal(l.Backends, r.Backends) && slices.Equal(l.WaveWidths, r.WaveWidths)
 	})
 }
@@ -162,7 +162,7 @@ func (s scopedRegexp) hits(tc RuleReplayCase) bool {
 	if reach == ruleElsewhere || reach == ruleUnsure && s.live && !tc.ExpectHit {
 		return false
 	}
-	_, _, ok := matchRuleLines(s.re, tc.Source)
+	_, _, ok := s.rule.find(s.re, tc.Source)
 	return ok
 }
 

@@ -181,6 +181,18 @@ func LintKernelWithRules(v *verify.Client, src string, pol *verify.PreflightPoli
 	return rep, nil
 }
 
+// find returns the first line of a source that the rule is about.
+func (r VerifierRule) find(re *regexp.Regexp, src string) (lineNo int, excerpt string, ok bool) {
+	if r.APIName == "" {
+		return matchRuleLines(re, src)
+	}
+	if lineNo = apiNames(src)[r.APIName]; lineNo == 0 {
+		return 0, "", false
+	}
+	line := strings.Split(src, "\n")[lineNo-1]
+	return lineNo, verify.ClipHead(strings.TrimSpace(line), 160), true
+}
+
 func matchRuleLines(re *regexp.Regexp, src string) (lineNo int, excerpt string, ok bool) {
 	if re == nil || src == "" {
 		return 0, "", false
@@ -218,7 +230,7 @@ func CheckVerifierRules(src string, target RuleTarget, rules []VerifierRule) []v
 		if reach == ruleUnsure {
 			sev = "warning"
 		}
-		if lineNo, ex, ok := matchRuleLines(re, src); ok {
+		if lineNo, ex, ok := r.find(re, src); ok {
 			diags = append(diags, verify.LintDiagnostic{
 				RuleID:   r.ID,
 				Severity: sev,

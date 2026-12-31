@@ -8,6 +8,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
 var reFailedCaseID = regexp.MustCompile(`(?i)\bcase[_\s]*(\d+)\b`)
@@ -205,21 +207,19 @@ func parseBatchCheckPassedCases(stdout, stderr []byte, uncached []int) map[int]b
 	for _, cid := range uncached {
 		allow[cid] = true
 	}
-	nonFinite := strings.NewReplacer(": Infinity", ": null", ": -Infinity", ": null", ": NaN", ": null", ":Infinity", ":null", ":-Infinity", ":null", ":NaN", ":null")
 	for _, stream := range [][]byte{stdout, stderr} {
 		for _, ln := range strings.Split(strings.TrimSpace(string(stream)), "\n") {
 			ln = strings.TrimSpace(ln)
 			if !strings.HasPrefix(ln, "{") {
 				continue
 			}
-			ln = nonFinite.Replace(ln)
 			var doc struct {
 				Results []struct {
 					Case   int  `json:"case"`
 					Passed bool `json:"passed"`
 				} `json:"results"`
 			}
-			if json.Unmarshal([]byte(ln), &doc) == nil && len(doc.Results) > 0 {
+			if json.Unmarshal(verify.PlainJSON([]byte(ln)), &doc) == nil && len(doc.Results) > 0 {
 				for _, item := range doc.Results {
 					if allow[item.Case] && item.Passed {
 						out[item.Case] = true

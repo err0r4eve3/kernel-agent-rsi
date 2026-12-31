@@ -352,7 +352,7 @@ func isAntiHackVerdict(verdict, resReason, subReason string) bool {
 }
 
 func (c *corpusCollector) ingestTelemetryJSONL(originPath string, raw []byte) {
-	for line := range bytes.Lines(raw) {
+	for line := range bytes.Lines(verify.PlainJSON(raw)) {
 		line = bytes.TrimSpace(line)
 		if len(line) == 0 {
 			continue
@@ -562,7 +562,7 @@ func (c *corpusCollector) harvestJSONLBytes(originPath string, raw []byte) {
 	type rawObj = map[string]any
 	var objs []rawObj
 	lineNo := 0
-	for line := range bytes.Lines(raw) {
+	for line := range bytes.Lines(verify.PlainJSON(raw)) {
 		lineNo++
 		line = bytes.TrimSpace(line)
 		if len(line) == 0 {
@@ -570,6 +570,9 @@ func (c *corpusCollector) harvestJSONLBytes(originPath string, raw []byte) {
 		}
 		var obj rawObj
 		if err := json.Unmarshal(line, &obj); err != nil {
+			if len(objs) == 0 && isCallScriptRow(line) {
+				return
+			}
 			c.unparsed = append(c.unparsed, fmt.Sprintf("%s:%d: %v", sanitizePublicPath(c.wsRoot, originPath), lineNo, err))
 			return
 		}
@@ -600,6 +603,17 @@ func (c *corpusCollector) harvestJSONLBytes(originPath string, raw []byte) {
 		// Generic structured experiment telemetry JSONL (dialect, stall, lessons, attribution, e1_inscribe).
 		c.ingestGenericExperimentJSONL(originPath, objs)
 	}
+}
+
+// isCallScriptRow tells whether a line is a call for a replay script, ["tool", {arguments}], and not a record.
+func isCallScriptRow(line []byte) bool {
+	var row []any
+	if json.Unmarshal(line, &row) != nil || len(row) != 2 {
+		return false
+	}
+	_, isName := row[0].(string)
+	_, isArgs := row[1].(map[string]any)
+	return isName && isArgs
 }
 
 func hasKeys(m map[string]any, keys ...string) bool {
@@ -1202,6 +1216,7 @@ func (c *corpusCollector) harvestJSONBytes(originPath string, raw []byte) {
 		return
 	}
 
+	raw = bytes.TrimSpace(verify.PlainJSON(raw))
 	var generic map[string]any
 	if json.Unmarshal(raw, &generic) != nil {
 		var arr []any
@@ -1209,8 +1224,9 @@ func (c *corpusCollector) harvestJSONBytes(originPath string, raw []byte) {
 			c.harvestJSONArray(originPath, base, arr)
 			return
 		}
-		if strings.HasPrefix(base, "abba_") || base == "op_report.json" || base == "report.json" {
-			c.unparsed = append(c.unparsed, fmt.Sprintf("%s: invalid json object", sanitizePublicPath(c.wsRoot, originPath)))
+		// Other text under a .json name, such as the output of a monitor, is not a record.
+		if bytes.HasPrefix(raw, []byte("{")) || bytes.HasPrefix(raw, []byte("[")) || strings.HasPrefix(base, "abba_") || base == "op_report.json" || base == "report.json" {
+			c.unparsed = append(c.unparsed, fmt.Sprintf("%s: invalid json", sanitizePublicPath(c.wsRoot, originPath)))
 		}
 		return
 	}

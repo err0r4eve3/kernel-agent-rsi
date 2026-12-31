@@ -170,6 +170,14 @@
       "findings": 5,
       "complete": true,
       "one_offs": []
+    },
+    {
+      "id": "2026-12-31-goal-r5-review",
+      "date": "2026-12-31",
+      "commit": "01a7db2",
+      "findings": 3,
+      "complete": true,
+      "one_offs": []
     }
   ],
   "classes": [
@@ -530,7 +538,8 @@
         "internal/datarsi/complete_reads_test.go#TestLogReadersPassAVeryLongLine",
         "internal/store/trace_export_test.go#TestCampaignTraceReadsTheWholeGatewayLog",
         "internal/datarsi/complete_reads_test.go#TestHarvestNamesEveryInputThatItLeavesOut",
-        "internal/datarsi/complete_reads_test.go#TestIngestAndBoardFailWhenFrictionsCannotBeRead"
+        "internal/datarsi/complete_reads_test.go#TestIngestAndBoardFailWhenFrictionsCannotBeRead",
+        "internal/datarsi/complete_reads_test.go#TestHarvestReadsRecordsWithNonFiniteNumbers"
       ],
       "occurrences": [
         {
@@ -700,6 +709,20 @@
           "what": "the ledger ingest and the board ignored a failed read of the frictions and showed none",
           "missed_by": "the errors of reads are outside the scope of D2",
           "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-goal-r5-review",
+          "finding": "2",
+          "what": "a .json record that could not be parsed was reported only under three file names",
+          "missed_by": "the test of unparsed errors used one of those names",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-goal-r5-review",
+          "finding": "3",
+          "what": "a replay script of tool calls counted as a damaged record, so the strict harvest failed on a workspace with no damaged record",
+          "missed_by": "no test had a JSONL file that is not a list of records",
+          "status": "fixed"
         }
       ]
     },
@@ -714,7 +737,9 @@
         "examples/_shared/test_single_definition.py",
         "scripts/defect_twin_lists_check.go#scanTwinLists",
         "cmd/kernel-agent-rsi/agent_breaks_test.go#TestABuildSlipTeachesNothingAndIsNoParent",
-        "cmd/kernel-agent-rsi/live_gpu_breaks_test.go#TestPassingQuickDraftWorksAsParentWithEditsRestoreAndSweep"
+        "cmd/kernel-agent-rsi/live_gpu_breaks_test.go#TestPassingQuickDraftWorksAsParentWithEditsRestoreAndSweep",
+        "internal/verify/plain_json_test.go#TestPlainJSONReplacesOnlyBareNonFiniteNumbers",
+        "internal/datarsi/complete_reads_test.go#TestHarvestReadsRecordsWithNonFiniteNumbers"
       ],
       "occurrences": [
         {
@@ -848,6 +873,13 @@
           "finding": "3",
           "what": "campaign_sweep mixed warm T1 and paired-T2 latencies across specialists and multistart.go rejected mixed GAIN+NOISY score cases that its own top-level check allowed",
           "missed_by": "sweep tests used synthetic single-route latencies without NOISY cases",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-goal-r5-review",
+          "finding": "1",
+          "what": "the batch checker accepted the bare NaN and Infinity that Python writes, but only after a colon, and the harvest did not accept them, so twelve experiment files stayed out of the dataset",
+          "missed_by": "the tests had only finite numbers",
           "status": "fixed"
         }
       ]

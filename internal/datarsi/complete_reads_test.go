@@ -183,3 +183,38 @@ func TestPublicMapKeepsEveryEntry(t *testing.T) {
 		}
 	}
 }
+
+// Python writes NaN and Infinity as bare words. A replay script of tool calls is not a record.
+func TestHarvestReadsRecordsWithNonFiniteNumbers(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	for name, text := range map[string]string{
+		"cert.jsonl":     `{"op": "a", "ratio": Infinity}` + "\n" + `{"op": "b", "ratio": [NaN, 1]}` + "\n",
+		"abba_x.json":    `{"speedup": 1.2, "worst": -Infinity}`,
+		"calls-1.jsonl":  `["LIST", {}]` + "\n" + `["kb_get", {"id": "x"}]` + "\n",
+		"rows.jsonl":     `[1, 2]` + "\n",
+		"cut.json":       `{"op": "a", "rat`,
+		"monitor-1.json": "monitor version: 2\n{}\n",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(text), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c := newCorpusCollector(dir, filepath.Join(dir, "dataset"))
+	if err := c.walkRoot(context.Background(), dir, 2); err != nil {
+		t.Fatal(err)
+	}
+	origins := map[string]bool{}
+	for _, rb := range c.runs {
+		for _, src := range rb.run.ProvenanceSources {
+			origins[filepath.Base(src)] = true
+		}
+	}
+	if !origins["cert.jsonl"] || !origins["abba_x.json"] {
+		t.Errorf("records with non-finite numbers were left out, got %v", origins)
+	}
+	got := strings.Join(c.unparsed, "\n")
+	if len(c.unparsed) != 2 || !strings.Contains(got, "rows.jsonl:1") || !strings.Contains(got, "cut.json: invalid json") {
+		t.Errorf("want only rows.jsonl and cut.json, got:\n%s", got)
+	}
+}

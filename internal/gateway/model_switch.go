@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -212,67 +211,7 @@ func (g *Gateway) applyModelSwitch(r *http.Request) (bodyBytes []byte, body io.R
 		doc["reasoning_effort"] = "medium"
 		changed = true
 	}
-	// After a turn that spent max_tokens without a tool call, and close to the
-	// campaign deadline, only the effort of this one request goes down to medium.
-	if lower != "" {
-		if isMessagesPath {
-			fillEmptyContent(doc) // Claude Code can resume a truncated turn with an empty assistant message
-			lowered.reason, lowered.original = lower, raw
-			if kept, merr := json.Marshal(doc); merr == nil {
-				lowered.original = kept
-			}
-			oc, _ := doc["output_config"].(map[string]any)
-			if oc == nil {
-				oc = map[string]any{}
-			}
-			oc["effort"] = "medium"
-			doc["output_config"] = oc
-			changed = true
-		} else if isChatCompletionsPath {
-			if cur, _ := doc["reasoning_effort"].(string); strings.EqualFold(cur, "high") || strings.EqualFold(cur, "xhigh") {
-				pre := raw
-				if changed {
-					if kept, merr := json.Marshal(doc); merr == nil {
-						pre = kept
-					}
-				}
-				lowered.reason, lowered.original = lower, pre
-				doc["reasoning_effort"] = "medium"
-				changed = true
-			}
-		} else if isResponsesPath {
-			if rm, ok := doc["reasoning"].(map[string]any); ok {
-				if cur, _ := rm["effort"].(string); strings.EqualFold(cur, "high") || strings.EqualFold(cur, "xhigh") {
-					pre := raw
-					if changed {
-						if kept, merr := json.Marshal(doc); merr == nil {
-							pre = kept
-						}
-					}
-					lowered.reason, lowered.original = lower, pre
-					rmCopy := maps.Clone(rm)
-					rmCopy["effort"] = "medium"
-					doc["reasoning"] = rmCopy
-					changed = true
-				}
-			}
-		}
-	}
-	// Ensure proxied streaming /chat/completions requests ask OpenAI-compatible upstreams for a final
-	// usage chunk so MeterGatewayEvents and campaign audit receive exact token counts.
-	if isChatCompletionsPath && !g.noStreamOptions.Load() {
-		if stream, _ := doc["stream"].(bool); stream && doc["stream_options"] == nil {
-			pre := raw
-			if changed {
-				if kept, merr := json.Marshal(doc); merr == nil {
-					pre = kept
-				}
-			}
-			lowered.streamOptionsFallback = pre
-			doc["stream_options"] = map[string]any{"include_usage": true}
-			changed = true
-		}
-	}
+	lowered, changed = g.applyEffortAndStreamOptions(doc, raw, lower, isMessagesPath, isChatCompletionsPath, isResponsesPath, changed)
 	if !changed {
 		return raw, bytes.NewReader(raw), int64(len(raw)), origModel, isMessagesPath, lowered, nil
 	}

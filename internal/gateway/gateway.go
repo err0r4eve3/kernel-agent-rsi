@@ -253,15 +253,6 @@ func (g *Gateway) ResetRolloverDrain() {
 	g.mu.Unlock()
 }
 
-// SetDeadline updates the campaign wall-clock deadline used by tailWindow to downgrade trailing
-// generation turns to medium effort before hard wall-clock cancellation.
-func (g *Gateway) SetDeadline(d time.Time) {
-	if g == nil {
-		return
-	}
-	g.tail.setDeadline(d)
-}
-
 // LastReplyUsage returns a copy of the token usage from the most recent complete generation reply.
 func (g *Gateway) LastReplyUsage() map[string]int {
 	g.mu.Lock()
@@ -1095,72 +1086,4 @@ func (g *Gateway) clientUpstreamViolation(rule *EgressRule, up *url.URL) string 
 		}
 	}
 	return "cleartext http requires allow_http on the rule"
-}
-
-func effectivePort(u *url.URL) string {
-	if p := u.Port(); p != "" {
-		return p
-	}
-	if u.Scheme == "http" {
-		return "80"
-	}
-	return "443"
-}
-
-func isTransientPreHeaderStatus(status int) bool {
-	switch status {
-	case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout, 529:
-		return true
-	}
-	return false
-}
-
-func isTransientPreHeaderErr(err error) bool {
-	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		return false
-	}
-	low := strings.ToLower(err.Error())
-	if strings.Contains(low, "awaiting response headers") {
-		return false
-	}
-	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-		return true
-	}
-	return strings.Contains(low, "eof") ||
-		strings.Contains(low, "connection reset") ||
-		strings.Contains(low, "broken pipe") ||
-		strings.Contains(low, "server closed idle connection") ||
-		strings.Contains(low, "use of closed network connection") ||
-		strings.Contains(low, "http2: client connection lost") ||
-		strings.Contains(low, "http2: server sent goaway") ||
-		strings.Contains(low, "bad record mac") ||
-		strings.Contains(low, "tls handshake timeout")
-}
-
-// redactErr drops the request URL query/userinfo secrets from client errors.
-func redactErr(err error) string {
-	var ue *url.Error
-	if errors.As(err, &ue) {
-		if ue.Err != nil {
-			return ue.Op + ": " + RedactErrorString(ue.Err.Error())
-		}
-		return ue.Op
-	}
-	return RedactErrorString(err.Error())
-}
-
-func singleJoiningSlash(a, b string) string {
-	aslash := strings.HasSuffix(a, "/")
-	bslash := strings.HasPrefix(b, "/")
-	switch {
-	case aslash && bslash:
-		return a + b[1:]
-	case !aslash && !bslash:
-		if a == "" {
-			return b
-		}
-		return a + "/" + b
-	default:
-		return a + b
-	}
 }

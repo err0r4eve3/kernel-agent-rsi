@@ -74,14 +74,8 @@ func (s *CampaignService) Finish(ctx context.Context, a tools.CampaignFinishArgs
 		}
 		return rep, nil
 	}
-	if a.Abandon {
-		if err := o.Stop(ctx, "stopped by campaign_finish"); err != nil {
-			return nil, err
-		}
-	} else if a.Stop {
-		if err := o.StopSearch(ctx, "stopped by campaign_finish"); err != nil {
-			return nil, err
-		}
+	if err := stopCampaignBeforeFinish(ctx, o, a.Abandon, a.Stop); err != nil {
+		return nil, err
 	}
 	if a.Abandon {
 		abandonReason := "abandoned without a re-test"

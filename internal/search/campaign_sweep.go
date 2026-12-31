@@ -8,7 +8,6 @@ import (
 	"math"
 	"os"
 	"path/filepath"
-	"slices"
 	"sort"
 	"strings"
 	"sync/atomic"
@@ -777,19 +776,8 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 				}
 				if item.fromScore && len(item.cachedLats) == len(cases) && len(rootBase) == len(cases) && r.rejectDraft(item.src) == nil {
 					latsForSynth := item.cachedLats
-					// In auto/knobs mode, rootBase and knob trials are measured on the T1 route while item.cachedLats
-					// come from paired-T2 scoring. Project paired-T2 specialist latencies onto rootBase using each
-					// case's paired-T2 speedup ratio so T1 vs T2 route offset never skews per-case argmin.
-					if mode != "synthesize" && len(pairedRootBase) == len(cases) {
-						projected := make(map[int]float64, len(cases))
-						for _, cid := range cases {
-							if pairedRootBase[cid] > 0 && rootBase[cid] > 0 && item.cachedLats[cid] > 0 {
-								projected[cid] = rootBase[cid] * (item.cachedLats[cid] / pairedRootBase[cid])
-							} else {
-								projected[cid] = item.cachedLats[cid]
-							}
-						}
-						latsForSynth = projected
+					if mode != "synthesize" {
+						latsForSynth = projectSpecialistRouteLatencies(cases, rootBase, pairedRootBase, item.cachedLats)
 					}
 					geo := computeCachedGeomean(cases, rootBase, latsForSynth)
 					recordVerified(item.id, item.src, item.path, specialistCompiledSig(r.sourceCacheDir(item.path), nil), latsForSynth, geo)
@@ -804,30 +792,15 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 				reply.Trials = append(reply.Trials, tr)
 				if ok {
 					latsForSynth := lats
-					// Symmetrically, in synthesize mode rootBase is paired-T2 while a non-scored quick specialist
-					// was just measured on T1; project its T1 speedup ratio onto rootBase so routes are never mixed.
 					if mode == "synthesize" && len(rootBase) == len(cases) {
 						if synthT1Root == nil {
 							if prefRoute, hasPref := r.preferredMeasureRoute(); hasPref {
 								synthT1Root = r.baselineFor(lctx, prefRoute, cases)
 							}
 						}
-						if len(synthT1Root) == len(cases) {
-							projected := make(map[int]float64, len(cases))
-							for _, cid := range cases {
-								if synthT1Root[cid] > 0 && rootBase[cid] > 0 && lats[cid] > 0 {
-									projected[cid] = rootBase[cid] * (lats[cid] / synthT1Root[cid])
-								} else {
-									projected[cid] = lats[cid]
-								}
-							}
-							latsForSynth = projected
-						}
+						latsForSynth = projectSpecialistRouteLatencies(cases, rootBase, synthT1Root, lats)
 					}
-					geo := computeCachedGeomean(cases, rootBase, latsForSynth)
-					if geo <= 0 {
-						geo = tr.GeomeanSpeedup
-					}
+					geo := max(computeCachedGeomean(cases, rootBase, latsForSynth), tr.GeomeanSpeedup)
 					recordVerified(item.id, item.src, tr.SourcePath, nsig, latsForSynth, geo)
 				}
 			}
@@ -1001,43 +974,14 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 		var cParents []store.ConstituentParent
 		var evRefs []string
 		if reply.Synthesized {
-			fam = "bucket_router_synthesis"
-			hyp = fmt.Sprintf("Zero-LLM Python per-bucket static router over %v (%.3fx geomean)", reply.SelectedVariants, bestGeo)
-			casesByVar := make(map[string][]int)
-			for cid, vid := range reply.RoutingTable {
-				casesByVar[vid] = append(casesByVar[vid], cid)
-			}
-			for _, vid := range reply.SelectedVariants {
-				cs := casesByVar[vid]
-				slices.Sort(cs)
-				cParents = append(cParents, store.ConstituentParent{
-					ParentID:     vid,
-					SourceSHA256: specialistSHA[vid],
-					Cases:        cs,
-				})
-				evRefs = append(evRefs, "synth_parent:"+vid)
-			}
+			fam, hyp, cParents, evRefs = buildSynthPromotionMeta(reply.RoutingTable, reply.SelectedVariants, specialistSHA, bestGeo)
 		}
 		var waitPtr *int
 		if a.WaitSeconds != nil && *a.WaitSeconds > 0 {
-			scoreWaitSec := max(30, int(time.Until(effectiveSweepDeadline())/time.Second))
-			if capSec := int(s.wait(nil) / time.Second); capSec > 0 && scoreWaitSec > capSec {
-				scoreWaitSec = capSec
-			}
+			scoreWaitSec := min(max(30, int(time.Until(effectiveSweepDeadline())/time.Second)), max(30, int(s.wait(nil)/time.Second)))
 			waitPtr = &scoreWaitSec
 		}
-		internalOpts := submitInternalOpts{
-			constituentParents:    cParents,
-			workspacePath:         strings.TrimSpace(a.Path),
-			skipWorkspaceRegister: strings.TrimSpace(a.Path) == "",
-		}
-		if internalPreFinish && reply.Synthesized {
-			internalOpts.quotaExempt = true
-			internalOpts.exemptReason = store.ExemptPreFinishSynth
-		} else if internalAutoBucket && reply.Synthesized {
-			internalOpts.quotaExempt = true
-			internalOpts.exemptReason = store.ExemptAutoBucketSynth
-		}
+		internalOpts := buildSweepSubmitInternalOpts(a.Path, cParents, reply.Synthesized, internalPreFinish, internalAutoBucket)
 		subRaw, serr := s.submitWithOpts(ctx, tools.CampaignSubmitArgs{
 			Campaign:     o.ID,
 			Path:         bestPath,

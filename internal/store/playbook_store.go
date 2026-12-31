@@ -451,18 +451,7 @@ func (d *DB) AssembleActiveContext(ctx context.Context, req ActiveContextRequest
 	if err != nil {
 		return out, err
 	}
-	rawPitfalls := append(fails, losses...)
-	var pitfalls []ExperienceEdge
-	for _, e := range rawPitfalls {
-		if heldOut[e.CampaignID] || (holdCanon != "" && e.CampaignID != "" && verify.CanonicalTaskName(e.CampaignID) == holdCanon) ||
-			(e.EvidenceNodeID != "" && (req.ExcludedExperienceIDs[e.EvidenceNodeID] || req.ExcludedExperienceIDs["ep:"+e.EvidenceNodeID])) {
-			continue
-		}
-		pitfalls = append(pitfalls, e)
-		if req.MaxPitfalls > 0 && len(pitfalls) >= req.MaxPitfalls {
-			break
-		}
-	}
+	pitfalls := selectHeldOutPitfalls(append(fails, losses...), heldOut, holdCanon, req.ExcludedExperienceIDs, req.MaxPitfalls)
 	for _, e := range pitfalls {
 		chunk := fmt.Sprintf("[AVOID %s] strategy=%s outcome=%s class=%s delta=%+.3f\n", e.BottleneckTag, e.Strategy, e.Outcome, e.FailClass, e.SOLDelta)
 		if tryAppend(chunk) {
@@ -1108,17 +1097,11 @@ func (d *DB) MigrateUnknownArch(ctx context.Context, archTag string) (ArchMigrat
 			rep.TrajectoriesUpdated = int(n)
 		}
 
-		var remPB, remPairs, remTraj int
-		if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM playbook_bullets WHERE content LIKE '%[unknown-arch]%'`).Scan(&remPB); err != nil {
+		remTotal, err := countRemainingUnknownArch(ctx, conn)
+		if err != nil {
 			return err
 		}
-		if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM slow_fast_pairs WHERE arch_tag = '' OR LOWER(arch_tag) IN ('unknown', 'unknown-arch')`).Scan(&remPairs); err != nil {
-			return err
-		}
-		if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM datarsi_trajectories WHERE arch_tag = '' OR LOWER(arch_tag) IN ('unknown', 'unknown-arch')`).Scan(&remTraj); err != nil {
-			return err
-		}
-		rep.RemainingUnknownArch = remPB + remPairs + remTraj
+		rep.RemainingUnknownArch = remTotal
 		return nil
 	})
 	return rep, err

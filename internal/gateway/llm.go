@@ -492,65 +492,6 @@ func payloadConstrainedMode(payload map[string]any) string {
 	return "none"
 }
 
-func detectRejectedParam(errBody string, payload map[string]any) string {
-	low := strings.ToLower(errBody)
-	// Match explicitly named optional parameters first so a 400 naming e.g. "stream_options" or
-	// "reasoning_effort" on a request that also carries json_schema never falsely disables json_schema.
-	if _, ok := payload["structured_outputs"]; ok && (strings.Contains(low, "structured_outputs") || strings.Contains(low, "structural_tag")) {
-		return "structured_outputs"
-	}
-	if _, ok := payload["cache_salt"]; ok && strings.Contains(low, "cache_salt") {
-		return "cache_salt"
-	}
-	for _, p := range optionalStripOrder {
-		if p == "response_format" || p == "guided_json" {
-			continue
-		}
-		if _, present := payload[p]; present && strings.Contains(low, p) {
-			return p
-		}
-	}
-	if rf, ok := payload["response_format"].(map[string]any); ok {
-		if t, _ := rf["type"].(string); t == "json_schema" {
-			if strings.Contains(low, "json_schema") || strings.Contains(low, "response_format") || strings.Contains(low, "schema") {
-				return "response_format_schema"
-			}
-		}
-	}
-	if _, present := payload["response_format"]; present && strings.Contains(low, "response_format") {
-		return "response_format"
-	}
-	if _, ok := payload["guided_json"]; ok && strings.Contains(low, "guided_json") {
-		return "guided_json"
-	}
-	// Generic fallback when upstream 400 did not explicitly name another present optional field.
-	if rf, ok := payload["response_format"].(map[string]any); ok {
-		if t, _ := rf["type"].(string); t == "json_schema" {
-			if strings.Contains(low, "unsupported") || strings.Contains(low, "invalid") || strings.Contains(low, "unknown") {
-				return "response_format_schema"
-			}
-		}
-	}
-	if _, ok := payload["guided_json"]; ok {
-		if strings.Contains(low, "extra") || strings.Contains(low, "unsupported") || strings.Contains(low, "unknown") {
-			return "guided_json"
-		}
-	}
-	// If error is generic unknown/unsupported param, strip highest-priority optional present field,
-	// never silently stripping thinking controls unless the error explicitly named them above.
-	if strings.Contains(low, "unsupported") || strings.Contains(low, "unknown") || strings.Contains(low, "unrecognized") || strings.Contains(low, "extra inputs") || strings.Contains(low, "not permitted") {
-		for _, p := range optionalStripOrder {
-			if p == "thinking" || p == "chat_template_kwargs" || p == "reasoning_effort" {
-				continue
-			}
-			if _, present := payload[p]; present {
-				return p
-			}
-		}
-	}
-	return ""
-}
-
 func (c *LLMClient) executeOnceWithStrip(ctx context.Context, profile RoleProfile, req ChatRequest, mode ThinkingMode) (ChatResponse, error) {
 	release, err := c.acquire(ctx, profile)
 	if err != nil {
@@ -1064,37 +1005,4 @@ type llmUsageWire struct {
 	CompletionTokensDetails struct {
 		ReasoningTokens int `json:"reasoning_tokens"`
 	} `json:"completion_tokens_details"`
-}
-
-func hasJSONError(raw json.RawMessage) bool {
-	s := string(raw)
-	return s != "" && s != "null" && s != `""`
-}
-
-// detectRepetition returns true when a >=32-byte substring repeats >=4 times inside
-// the trailing 512 bytes of s (catching runaway reasoning loops).
-func detectRepetition(s string, minWindow int) bool {
-	if len(s) > 512 {
-		s = s[len(s)-512:]
-	}
-	if minWindow < 32 {
-		minWindow = 32
-	}
-	if len(s) < minWindow*4 {
-		return false
-	}
-	// Sample candidate chunks from the tail.
-	tail := s[len(s)-minWindow:]
-	if strings.Count(s, tail) >= 4 {
-		return true
-	}
-	chunk := s[len(s)-48 : len(s)-16]
-	return strings.Count(s, chunk) >= 4
-}
-
-func clipErr(s string, n int) string {
-	if len(s) <= n {
-		return s
-	}
-	return s[:n] + "..."
 }

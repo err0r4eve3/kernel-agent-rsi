@@ -331,46 +331,6 @@ func LintAndCheckPatch(verifier *verify.Client, req LintPatchRequest) LintPatchR
 	return res
 }
 
-func applyCandidateAll(base string, hashlineEdits []patch.HashlineOp, edits []patch.EditOp, overrides map[string]string) (string, bool, error) {
-	exactOK := true
-	cur := base
-	if len(hashlineEdits) > 0 {
-		var err error
-		cur, err = patch.ApplyHashlineEdits(cur, hashlineEdits)
-		if err != nil {
-			return "", false, err
-		}
-	}
-	if len(edits) > 0 {
-		// Probe exact single-hit match independently from patch.ApplyEdits' ws fallback.
-		probe := cur
-		for _, e := range edits {
-			want := e.ExpectCount
-			if want <= 0 {
-				want = 1
-			}
-			if e.Search == "" || strings.Count(probe, e.Search) != want {
-				exactOK = false
-				break
-			}
-			probe = strings.Replace(probe, e.Search, e.Replace, want)
-		}
-		var err error
-		cur, err = patch.ApplyEdits(cur, edits)
-		if err != nil {
-			return "", false, err
-		}
-	}
-	if len(overrides) > 0 {
-		var err error
-		cur, _, err = patch.ApplyParamOverrides(cur, overrides)
-		if err != nil {
-			return "", exactOK, err
-		}
-	}
-	return cur, exactOK, nil
-}
-
 // CheckProtectedDiff verifies that marker regions (KARSI-PROTECTED/EDITABLE) remain verbatim
 // and that no line matching protected patterns (tolerance/timing/IO/exec) was altered, removed, or added.
 func CheckProtectedDiff(before, after string, patterns []string) string {

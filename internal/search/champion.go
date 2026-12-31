@@ -7,12 +7,10 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/funnel"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
-	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 )
 
 // confirmSeedOffset shifts the adapter seed so the confirmation run uses fresh inputs
@@ -343,69 +341,4 @@ func runProfileCases(ctx context.Context, tmpl []string, source string, cases []
 		joined = joined[:4000] + " ...[truncated]"
 	}
 	return joined
-}
-
-// expandProfileCmd fills the {source}, {case}, {cache_dir}, {artifact} and {device_index} placeholders.
-func expandProfileCmd(tmpl []string, source string, caseID int, cacheDir string, device ...int) []string {
-	devStr := "0"
-	if len(device) > 0 {
-		devStr = strconv.Itoa(device[0])
-	}
-	args := make([]string, len(tmpl))
-	for i, a := range tmpl {
-		a = strings.ReplaceAll(a, "{source}", source)
-		a = strings.ReplaceAll(a, "{case}", strconv.Itoa(caseID))
-		a = strings.ReplaceAll(a, "{device_index}", devStr)
-		if cacheDir != "" {
-			if strings.Contains(a, "{artifact}") {
-				a = strings.ReplaceAll(a, "{artifact}", resolveProfileArtifactPath(cacheDir, caseID))
-			}
-			a = strings.ReplaceAll(a, "{cache_dir}", cacheDir)
-		}
-		args[i] = a
-	}
-	return args
-}
-
-func resolveProfileArtifactPath(cacheDir string, caseID int) string {
-	for _, cand := range []string{
-		fmt.Sprintf("kernel_case_%d", caseID),
-		"kernel_shared",
-	} {
-		matches, _ := filepath.Glob(filepath.Join(cacheDir, cand+"*"))
-		if len(matches) > 0 {
-			return matches[0]
-		}
-	}
-	return filepath.Join(cacheDir, "kernel_shared")
-}
-
-// runProfileCmd runs the optional per-candidate profiler and returns a bounded summary. It holds the
-// GPU, because a profiler would disturb the measurements of another run on the same device.
-func runProfileCmd(ctx context.Context, tmpl []string, source string, caseID int, cacheDir string, device int, extraEnv ...string) string {
-	if len(tmpl) == 0 {
-		return ""
-	}
-	args := expandProfileCmd(tmpl, source, caseID, cacheDir, device)
-	ctx, unlock, err := adapter.LockDevice(ctx, device)
-	if err != nil {
-		return ""
-	}
-	defer unlock()
-	env := append([]string{}, extraEnv...)
-	env = append(env, adapter.HeldEnv(ctx)...)
-	res, err := proc.RunIsolated(ctx, proc.RunOptions{
-		Command:      args,
-		Env:          env,
-		Timeout:      300 * time.Second,
-		GuardOrphans: true,
-	})
-	if err != nil {
-		return ""
-	}
-	s := strings.TrimSpace(string(res.Stdout))
-	if len(s) > 2000 {
-		s = s[:2000] + " ...[truncated]"
-	}
-	return s
 }

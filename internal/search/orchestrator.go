@@ -138,10 +138,9 @@ func hostGuardFault(err error) error {
 // retrying when transient infrastructure faults occur.
 func (r *optimizeRun) screen(ctx context.Context, cfg funnel.ScreenConfig) (funnel.ScreenReport, error) {
 	var rep funnel.ScreenReport
-	withDev := r.deviceSlotWrapper(cfg)
 	err := retryInfra(ctx, func() (err error) {
 		cfg.Ctx = ctx
-		rep, err = funnel.RunScreenWithDevice(cfg, withDev)
+		rep, err = funnel.RunScreenWithScheduler(cfg, r.sched, r.preflightIDs...)
 		return err
 	})
 	if r.probeReg != nil && r.cfg.Store != nil {

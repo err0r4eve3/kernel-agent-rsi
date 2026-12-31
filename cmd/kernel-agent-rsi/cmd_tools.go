@@ -12,7 +12,9 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/probe"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/profiler"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/scheduler"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/tools"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
@@ -65,7 +67,23 @@ func cmdProfile(args []string) error {
 		observeCLIError(cctx, hasCamp, "profile_analyze", perr)
 		return perr
 	}
+	devIdx := 0
+	profCtx := context.Background()
+	if hasCamp {
+		devIdx = cctx.scope.DeviceIndex
+		if resolvedParseFile == "" && cctx.scope.CampaignDBPath != "" && cctx.campaignID != "" {
+			db, derr := store.Open(cctx.scope.CampaignDBPath)
+			if derr != nil {
+				observeCLIError(cctx, hasCamp, "profile_analyze", derr)
+				return derr
+			}
+			defer db.Close()
+			sched, pre := scheduler.NewCampaignJobScheduler(db, cctx.campaignID, devIdx)
+			profCtx = profiler.WithScheduler(profCtx, sched, cctx.campaignID, pre...)
+		}
+	}
 	runCfg := profiler.RunConfig{
+		Ctx:         profCtx,
 		Backend:     *backend,
 		ProfilerBin: *profilerBin,
 		ParseFile:   resolvedParseFile,
@@ -76,10 +94,14 @@ func cmdProfile(args []string) error {
 		Metrics:     *metrics,
 		KernelName:  *kernelName,
 		TimeoutSec:  *timeoutSec,
+		DeviceIndex: devIdx,
 		MemoryStore: st,
 		Verifier:    c,
 	}
-	if strings.EqualFold(strings.TrimSpace(*backend), "auto") {
+	if resolvedParseFile != "" && (strings.TrimSpace(*backend) == "" || strings.EqualFold(strings.TrimSpace(*backend), "auto")) {
+		runCfg.Backend = tools.InferOfflineProfileBackend(resolvedParseFile)
+	}
+	if resolvedParseFile == "" && strings.EqualFold(strings.TrimSpace(*backend), "auto") {
 		if *archSpec != "" {
 			arch, aerr := profiler.LoadArchSpec(*archSpec)
 			if aerr != nil {
@@ -183,17 +205,57 @@ func cmdKB(args []string) error {
 		if want == "" {
 			return fmt.Errorf("kb get requires --id or a positional card ID")
 		}
-		c, ok := st.Get(want)
-		if ok && st.HeldOut(scope.HoldoutTask)(c) {
-			return fmt.Errorf("kb card %q is about this campaign's own operator, and kb_holdout_same_task hides it", want)
+		var memStore *memory.Store
+		if strings.HasPrefix(want, "opt-") {
+			memRoot := store.MemoryDir("")
+			if hasCamp && strings.TrimSpace(cctx.scope.MemoryRoot) != "" {
+				memRoot = cctx.scope.MemoryRoot
+			}
+			if !store.IsDisabledPath(memRoot) {
+				if vc, verr := verify.NewClient(""); verr == nil {
+					defer vc.Close()
+					if opened, merr := memory.Open(memRoot, vc); merr == nil {
+						memStore = opened
+						defer memStore.Close()
+					}
+				}
+			}
 		}
-		if !ok {
-			err := fmt.Errorf("kb card %q not found", want)
+		sopts := scope
+		if len(sopts.ExcludeCardIDs) == 0 && len(sopts.RatchetMultipliers) == 0 {
+			rsiRoot := defaultCampaignRoot()
+			if hasCamp && cctx.svc != nil {
+				rsiRoot = cctx.svc.Root
+			}
+			sopts.ExcludeCardIDs, sopts.RatchetMultipliers = kb.LoadRatchetFilter(store.RSIDir(rsiRoot))
+		}
+		if strings.TrimSpace(*arch) != "" {
+			sopts.RequireArch = strings.TrimSpace(*arch)
+		}
+		payload, found, lerr := tools.LookupKBCardOrEpisode(st, want, sopts, cctx.campaignID, memStore, false)
+		if lerr != nil {
+			observeCLIError(cctx, hasCamp, "kb_get", lerr)
+			return lerr
+		}
+		if !found {
+			msg := fmt.Sprintf("kb card %q not found", want)
+			if m, ok := payload.(map[string]any); ok {
+				if eText, _ := m["error"].(string); eText != "" {
+					msg = eText
+				}
+			}
+			err := fmt.Errorf("%s", msg)
 			observeCLIError(cctx, hasCamp, "kb_get", err)
 			return err
 		}
-		observeCLIRead(cctx, hasCamp, "kb_get", map[string]any{"id": want}, c)
-		return printJSON(c)
+		if m, ok := payload.(map[string]any); ok {
+			if ep, hasEp := m["episode"]; hasEp {
+				observeCLIRead(cctx, hasCamp, "kb_get", map[string]any{"id": want}, ep)
+				return printJSON(ep)
+			}
+		}
+		observeCLIRead(cctx, hasCamp, "kb_get", map[string]any{"id": want}, payload)
+		return printJSON(payload)
 	case "search":
 		q := strings.TrimSpace(*query)
 		if q == "" && len(posArgs) > 0 {

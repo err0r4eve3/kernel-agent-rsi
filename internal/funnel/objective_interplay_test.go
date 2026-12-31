@@ -84,8 +84,8 @@ func TestTopUpAfterResidentFallbackUsesFreshProcesses(t *testing.T) {
 	if err := cfg.withDefaults(); err != nil {
 		t.Fatal(err)
 	}
-	s := &screenRun{cfg: cfg, cacheRoot: t.TempDir(), unlock: func() {}, residentT2: true, multiT2: true, schedule: BalancedOrder(2)}
-	if err := s.pairedResidentMultiCase(); err != nil {
+	s := &screenRun{cfg: cfg, cacheRoot: t.TempDir(), residentT2: true, multiT2: true, schedule: BalancedOrder(2)}
+	if err := s.pairedBatchCase(); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.timeExtra(BalancedOrderOffset(2, 4)); err != nil {

@@ -2,31 +2,19 @@ package adapter
 
 import (
 	"context"
-	"errors"
-	"strconv"
-	"strings"
 
-	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/scheduler"
 )
 
-// HeldEnv tells child processes which devices are already locked on their behalf.
-func HeldEnv(ctx context.Context) []string {
-	return proc.HeldSlotsEnv(ctx)
-}
-
-// LockDevice gives the caller exclusive use of one GPU across goroutines and processes of
-// this user. The returned context must be used for work done under the lock, which makes
-// nested locking of the same device a no-op.
+// LockDevice delegates per-device GPU slot locking to the canonical L1 internal/scheduler
+// while classifying setup and lock errors into adapter fault categories.
 func LockDevice(ctx context.Context, device int) (context.Context, func(), error) {
-	lctx, unlock, err := proc.LockSlot(ctx, strconv.Itoa(device))
+	lctx, unlock, err := scheduler.LockDevice(ctx, device)
 	if err != nil {
-		if ctx != nil && ctx.Err() != nil {
-			return ctx, nil, err
-		}
-		if strings.Contains(err.Error(), "lock dir") {
+		if scheduler.IsSetupLockError(err) {
 			return ctx, nil, setupf("GPU %w", err)
 		}
-		if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+		if scheduler.IsSlotLockError(err) {
 			return ctx, nil, infraf("GPU lock: %w", err)
 		}
 		return ctx, nil, err

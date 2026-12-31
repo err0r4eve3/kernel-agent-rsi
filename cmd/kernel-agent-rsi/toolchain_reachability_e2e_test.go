@@ -12,6 +12,7 @@ import (
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/harness"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/search"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/session"
 )
 
 func sha256HexBytes(b []byte) string {
@@ -238,15 +239,15 @@ func TestOversizedParentSnapshotEmitsSymbolOutlineAndReconcilesPrompts(t *testin
 		"        return q",
 	)
 	bigSrc := strings.Join(lines, "\n") + "\n"
-	if len(bigSrc) <= maxInlineSnapshotSourceBytes {
-		t.Fatalf("fixture too small (%d bytes <= %d)", len(bigSrc), maxInlineSnapshotSourceBytes)
+	if len(bigSrc) <= session.MaxInlineSnapshotSourceBytes {
+		t.Fatalf("fixture too small (%d bytes <= %d)", len(bigSrc), session.MaxInlineSnapshotSourceBytes)
 	}
 	refPath := filepath.Join(t.TempDir(), "baseline.py")
 	if err := os.WriteFile(refPath, []byte(bigSrc), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	st1 := prestageWorkspaceBaseline(ws1, refPath)
-	st2 := prestageWorkspaceBaseline(ws2, refPath)
+	st1 := session.PrestageWorkspaceBaseline(ws1, refPath)
+	st2 := session.PrestageWorkspaceBaseline(ws2, refPath)
 
 	view := search.CampaignNextView{
 		Campaign:      "mla-oversized",
@@ -255,7 +256,7 @@ func TestOversizedParentSnapshotEmitsSymbolOutlineAndReconcilesPrompts(t *testin
 		Parent:        search.CampaignParent{ID: "root", SourcePath: refPath},
 		Workloads:     []string{"case 1: batch=32 seqlen=4096 heads=16 d=128"},
 	}
-	snap1, oversized := buildWorkerSessionSnapshot(ws1, view, st1, 1, 2, []int{1, 2}, "short-kv")
+	snap1, oversized := session.BuildWorkerSessionSnapshot(ws1, view, st1, 1, 2, []int{1, 2}, "short-kv")
 	if !oversized {
 		t.Fatalf("expected oversized=true for %d-byte kernel", len(bigSrc))
 	}
@@ -268,24 +269,24 @@ func TestOversizedParentSnapshotEmitsSymbolOutlineAndReconcilesPrompts(t *testin
 		t.Fatalf("oversized snapshot inlined middle body lines instead of symbol outline + head/tail preview")
 	}
 
-	l := &agentLauncher{
-		service:           &search.CampaignService{Root: "/tmp/karsi", WorkerCmd: []string{"/bin/karsi"}},
-		campaign:          "mla-oversized",
-		workspace:         ws1,
-		agent:             "claude",
-		toolPolicy:        "on_demand",
-		allowShell:        false,
-		snapshot:          snap1,
-		oversizedSnapshot: oversized,
+	l := &session.Launcher{
+		Service:           &search.CampaignService{Root: "/tmp/karsi", WorkerCmd: []string{"/bin/karsi"}},
+		Campaign:          "mla-oversized",
+		Workspace:         ws1,
+		Agent:             "claude",
+		ToolPolicy:        "on_demand",
+		AllowShell:        false,
+		Snapshot:          snap1,
+		OversizedSnapshot: oversized,
 	}
-	promptText := l.prompt()
+	promptText := l.Prompt()
 	if strings.Contains(promptText, "submit Turn 1 directly without calling Read") {
 		t.Fatalf("oversized prompt still commands skipping Read:\n%s", promptText)
 	}
 	if !strings.Contains(promptText, "inspect the symbol outline in the inline Campaign Snapshot below") {
 		t.Fatalf("oversized prompt missing outline-first Turn-1 rule:\n%s", promptText)
 	}
-	cmdNoShell, err := l.command(filepath.Join(ws1, "mcp.json"))
+	cmdNoShell, err := l.Command(filepath.Join(ws1, "mcp.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -295,8 +296,8 @@ func TestOversizedParentSnapshotEmitsSymbolOutlineAndReconcilesPrompts(t *testin
 	}
 
 	lShell := *l
-	lShell.allowShell = true
-	cmdShell, err := lShell.command(filepath.Join(ws1, "mcp.json"))
+	lShell.AllowShell = true
+	cmdShell, err := lShell.Command(filepath.Join(ws1, "mcp.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -305,8 +306,8 @@ func TestOversizedParentSnapshotEmitsSymbolOutlineAndReconcilesPrompts(t *testin
 	}
 
 	lForcedOversized := *l
-	lForcedOversized.toolPolicy = "forced"
-	forcedOversizedPrompt := lForcedOversized.prompt()
+	lForcedOversized.ToolPolicy = "forced"
+	forcedOversizedPrompt := lForcedOversized.Prompt()
 	if strings.Contains(forcedOversizedPrompt, "instead of calling Read on the pre-staged kernel") {
 		t.Fatalf("forced + oversized prompt contradicted symbol-outline read instruction:\n%s", forcedOversizedPrompt)
 	}
@@ -315,17 +316,96 @@ func TestOversizedParentSnapshotEmitsSymbolOutlineAndReconcilesPrompts(t *testin
 	}
 
 	// Verify parallel sharded KV-cache prefix ratio remains >= 92% even on oversized >6 KiB kernels.
-	snap2, _ := buildWorkerSessionSnapshot(ws2, view, st2, 2, 2, []int{3, 4}, "long-kv")
+	snap2, _ := session.BuildWorkerSessionSnapshot(ws2, view, st2, 2, 2, []int{3, 4}, "long-kv")
 	base := harness.RenderCampaignPrompt(harness.Tree{"campaign_prompt.md": harness.DefaultCampaignPromptTemplate}, harness.PromptRenderOptions{
 		CampaignID:        "mla-oversized",
 		WorkerBin:         "/bin/karsi",
 		Root:              "/tmp/karsi",
 		OversizedSnapshot: true,
 	})
-	p1 := assembleWorkerPrompt(base, snap1)
-	p2 := assembleWorkerPrompt(base, snap2)
+	p1 := session.AssembleWorkerPrompt(base, snap1)
+	p2 := session.AssembleWorkerPrompt(base, snap2)
 	ratio := float64(commonPrefixLen(p1, p2)) / float64(min(len(p1), len(p2)))
 	if ratio < 0.92 {
 		t.Fatalf("expected oversized sharded workers to share >=92%% static prefix, got %.1f%%", ratio*100)
+	}
+}
+
+func TestCLIAndMCPSharedToolsParityKBGetOptEpisodeAndProfileAuto(t *testing.T) {
+	t.Parallel()
+	f := newCampaignFixture(t)
+	f.start()
+
+	var score search.ScoreOutcome
+	rep := f.judged(&score, kernelSource(55, "int fast = 2;"), "score", "root", "tiling")
+	if !score.Accepted || rep.SourceSHA256 == "" {
+		t.Fatalf("expected accepted score submission, got %+v", score)
+	}
+
+	// Seed an L2 opt-* episode in the campaign's memory root and verify both CLI `kb get opt-*`
+	// and MCP `kb_get(id="opt-*")` resolve the exact same episode via internal/tools.LookupKBCardOrEpisode.
+	addEpCmd := f.command("memory", "append",
+		"--root", filepath.Join(f.root, "memory"),
+		"--id", "opt-parity-ep",
+		"--family", "tiling",
+		"--verdict", "GAIN",
+		"--summary", "Shared L2 opt episode resolved by both CLI kb get and MCP kb_get",
+	)
+	if out, err := addEpCmd.CombinedOutput(); err != nil {
+		t.Fatalf("memory append opt-parity-ep: %v\n%s", err, out)
+	}
+
+	kbDir, err := filepath.Abs(filepath.Join("..", "..", "kb"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cliKB := f.command("kb", "get", "opt-parity-ep")
+	cliKB.Env = append(cliKB.Env, "KARSI_CAMPAIGN=c1", "KARSI_CAMPAIGN_ROOT="+f.root, "KARSI_KB_DIR="+kbDir)
+	cliKBOut, err := cliKB.CombinedOutput()
+	if err != nil {
+		t.Fatalf("CLI kb get opt-parity-ep failed: %v\n%s", err, cliKBOut)
+	}
+	if !strings.Contains(string(cliKBOut), "opt-parity-ep") || !strings.Contains(string(cliKBOut), "Shared L2 opt episode") {
+		t.Fatalf("CLI kb get opt-parity-ep unexpected payload:\n%s", cliKBOut)
+	}
+
+	mc := f.mcp("--tools", "campaign", "--no-finish", "--kb-dir", kbDir, "c1")
+	var mcpKB map[string]any
+	if errTxt := mc.call("kb_get", map[string]any{"id": "opt-parity-ep"}, &mcpKB); errTxt != "" {
+		t.Fatalf("MCP kb_get opt-parity-ep failed: %s", errTxt)
+	}
+	rawMCPKB, _ := json.Marshal(mcpKB)
+	if !strings.Contains(string(rawMCPKB), "opt-parity-ep") || !strings.Contains(string(rawMCPKB), "Shared L2 opt episode") {
+		t.Fatalf("MCP kb_get opt-parity-ep unexpected payload:\n%s", rawMCPKB)
+	}
+
+	// Seed an offline profiler artifact on the winning candidate and verify CLI `profile --backend auto --parse-file best`
+	// and MCP `profile_analyze(backend="auto", parse_file="best")` resolve identically via tools.ArtifactResolver.
+	mcprofFixture, err := os.ReadFile(filepath.Join("..", "..", "testdata", "profilers", "mcprofiler_report.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedCandidateCacheArtifacts(t, filepath.Join(f.root, "c1"), rep.SourceSHA256, 32, 2048,
+		".version 8.0\n.target sm_89\n.visible .entry kernel_run() {\n  ret;\n}\n",
+		mcprofFixture,
+	)
+
+	cliProf := f.command("profile", "--backend", "auto", "--parse-file", "best")
+	cliProf.Env = append(cliProf.Env, "KARSI_CAMPAIGN=c1", "KARSI_CAMPAIGN_ROOT="+f.root)
+	cliProfOut, err := cliProf.CombinedOutput()
+	if err != nil {
+		t.Fatalf("CLI profile --backend auto --parse-file best failed: %v\n%s", err, cliProfOut)
+	}
+	if !strings.Contains(string(cliProfOut), "mcprofiler") {
+		t.Fatalf("expected CLI profile --backend auto to parse mcprofiler report, got:\n%s", cliProfOut)
+	}
+
+	var mcpProf map[string]any
+	if errTxt := mc.call("profile_analyze", map[string]any{"backend": "auto", "parse_file": "best"}, &mcpProf); errTxt != "" {
+		t.Fatalf("MCP profile_analyze(backend=auto, parse_file=best) failed: %s", errTxt)
+	}
+	rawMCPProf, _ := json.Marshal(mcpProf)
+	if !strings.Contains(string(rawMCPProf), "mcprofiler") {
+		t.Fatalf("expected MCP profile_analyze to parse mcprofiler report, got:\n%s", rawMCPProf)
 	}
 }

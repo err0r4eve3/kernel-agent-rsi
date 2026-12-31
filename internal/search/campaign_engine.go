@@ -638,35 +638,34 @@ func (r *optimizeRun) scoredTwin(ctx context.Context, s store.Submission, path, 
 	return "", nil
 }
 
-// withDevice runs fn under the unified scheduler (slot lock, probe preflight, and scheduler_jobs receipt)
-// plus the OS-level GPU file lock, repeating while transient environment faults occur.
+// withDevice runs fn under the unified scheduler (slot lock, probe preflight, and scheduler_jobs receipt),
+// repeating while transient environment faults occur.
 func (r *optimizeRun) withDevice(ctx context.Context, fn func(context.Context) error) error {
 	return retryInfra(ctx, func() error {
-		execLocked := func(sctx context.Context) error {
-			lctx, unlock, err := adapter.LockDevice(sctx, r.defaultDev)
-			if err != nil {
-				return fmt.Errorf("%w: GPU lock: %w", adapter.ErrInfra, err)
-			}
-			defer unlock()
-			return fn(lctx)
-		}
-		if r.sched == nil {
-			return execLocked(ctx)
+		effSched := r.sched
+		if effSched == nil {
+			effSched = scheduler.Default()
 		}
 		r.gpuJobSeq++
 		jobID := fmt.Sprintf("%s-gpu-%d", nonEmpty(r.activeSubID, nonEmpty(r.campaignID, "opt")), r.gpuJobSeq)
-		_, err := r.sched.Submit(ctx, scheduler.WorkItem{
+		_, err := effSched.Submit(ctx, scheduler.WorkItem{
 			ID:         jobID,
 			CampaignID: r.campaignID,
 			Kind:       scheduler.ResourceGPU,
-			Slot:       fmt.Sprintf("slot-%d", r.defaultDev),
+			Slot:       scheduler.SlotForDevice(r.defaultDev),
 			Preflight:  r.preflightIDs,
-			Execute:    execLocked,
+			Execute:    fn,
 		})
-		if err != nil && strings.Contains(err.Error(), "preflight probe") {
-			err = hostGuardFault(err)
+		switch {
+		case scheduler.IsPreflightError(err):
+			return hostGuardFault(err)
+		case scheduler.IsSetupLockError(err):
+			return fmt.Errorf("%w: GPU %w", adapter.ErrSetup, err)
+		case scheduler.IsSlotLockError(err):
+			return fmt.Errorf("%w: GPU lock: %w", adapter.ErrInfra, err)
+		default:
+			return err
 		}
-		return err
 	})
 }
 

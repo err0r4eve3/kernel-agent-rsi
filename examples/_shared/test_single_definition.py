@@ -26,9 +26,23 @@ def body_key(node):
 
 def violations(shared, adapters):
     """Both arguments map a file name to its source. Returns one line per duplicate or private primitive."""
-    owners = {n.name: name for name, src in shared.items() for n in ast.parse(src).body if isinstance(n, ast.FunctionDef)}
+    owners = {}
     found = []
-    bodies = {body_key(fn): (f"_shared/{name}", fn) for name, src in shared.items() for fn in functions(ast.parse(src))}
+    bodies = {}
+    for name, src in sorted(shared.items()):
+        tree = ast.parse(src)
+        for n in tree.body:
+            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                prev = owners.get(n.name)
+                if prev is not None:
+                    found.append(f"_shared/{name}:{n.lineno} redefines {n.name} already defined in _shared/{prev}")
+                else:
+                    owners[n.name] = name
+        for fn in functions(tree):
+            if fn.end_lineno - fn.lineno + 1 >= MIN_COPIED_LINES:
+                first = bodies.setdefault(body_key(fn), (f"_shared/{name}", fn))
+                if first != (f"_shared/{name}", fn):
+                    found.append(f"_shared/{name}:{fn.lineno} {fn.name} duplicates {first[1].name} in {first[0]}:{first[1].lineno}")
     for name, src in sorted(adapters.items()):
         tree = ast.parse(src)
         for fn in functions(tree):
@@ -93,6 +107,9 @@ class SingleDefinitionTest(unittest.TestCase):
                 got = violations(shared, {"a_adapter/x.py": copied.format("parse_case_ids"), "b_adapter/y.py": source})
                 self.assertEqual(len(got), 1, got)
                 self.assertIn(want, got[0])
+        dup_shared = {"karsi_certified_check.py": copied.format("build_views") + "\n" + copied.format("build_views")}
+        got_shared = violations(dup_shared, {})
+        self.assertTrue(any("redefines build_views" in item for item in got_shared), got_shared)
 
 
 if __name__ == "__main__":

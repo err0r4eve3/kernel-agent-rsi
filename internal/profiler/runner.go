@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -17,6 +18,7 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/probe"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/scheduler"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
@@ -109,15 +111,84 @@ func withCUDARange(cfg RunConfig, useRange bool) RunConfig {
 	return cfg
 }
 
+type scheduledProfileScope struct {
+	sched        *scheduler.Scheduler
+	campaignID   string
+	preflightIDs []string
+}
+
+type scheduledProfileScopeKey struct{}
+
+// WithScheduler attaches a Store-backed Scheduler, campaign ID, and preflight probe IDs to ctx
+// so live profiler captures (Run and RunCascade) persist scheduler_jobs receipts and non-zero
+// GPU lock-wait spans when contended.
+func WithScheduler(ctx context.Context, sched *scheduler.Scheduler, campaignID string, preflightIDs ...string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, scheduledProfileScopeKey{}, scheduledProfileScope{
+		sched:        sched,
+		campaignID:   campaignID,
+		preflightIDs: preflightIDs,
+	})
+}
+
 func captureLive(cfg RunConfig) (RawProfile, error) {
+	parentCtx := cfg.Ctx
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	scope, _ := parentCtx.Value(scheduledProfileScopeKey{}).(scheduledProfileScope)
+	pReg := probe.NewRegistry()
+	preflight := append([]string(nil), scope.preflightIDs...)
 	if cfg.HostGuard != nil && (cfg.HostGuard.MinFreeMemMB > 0 || cfg.HostGuard.MaxRunnableProcs > 0) {
-		if grep := probe.CheckHost(probe.HostConfig{
+		reg := pReg
+		if scope.sched != nil && scope.sched.Probes != nil {
+			reg = scope.sched.Probes
+		}
+		reg.Register(probe.HostProbe{Config: probe.HostConfig{
+			ID:               "host",
 			MinFreeMemMB:     cfg.HostGuard.MinFreeMemMB,
 			MaxRunnableProcs: cfg.HostGuard.MaxRunnableProcs,
-		}); !grep.Passed() {
-			return RawProfile{}, fmt.Errorf("host guard blocked profiler run: %s", strings.Join(grep.Reasons, "; "))
+		}})
+		if !slices.Contains(preflight, "host") {
+			preflight = append(preflight, "host")
 		}
 	}
+	effSched := scope.sched
+	if effSched == nil {
+		effSched = scheduler.New(pReg, nil)
+	}
+	waitPrefix := ""
+	if effSched.Store != nil && scope.campaignID != "" {
+		waitPrefix = fmt.Sprintf("profile-lock-%s-%d", scope.campaignID, time.Now().UTC().UnixNano())
+	}
+	var out RawProfile
+	_, serr := effSched.Submit(parentCtx, scheduler.WorkItem{
+		CampaignID:     scope.campaignID,
+		Kind:           scheduler.ResourceProfile,
+		Slot:           scheduler.SlotForDevice(cfg.DeviceIndex),
+		LockWaitPrefix: waitPrefix,
+		Preflight:      preflight,
+		Execute: func(lockedCtx context.Context) error {
+			lcfg := cfg
+			lcfg.Ctx = lockedCtx
+			lcfg.Env = append(append([]string(nil), cfg.Env...), proc.HeldSlotsEnv(lockedCtx)...)
+			var err error
+			out, err = captureLiveLocked(lcfg)
+			return err
+		},
+	})
+	if serr != nil {
+		if scheduler.IsPreflightError(serr) {
+			return RawProfile{}, fmt.Errorf("host guard blocked profiler run: %w", serr)
+		}
+		return RawProfile{}, serr
+	}
+	return out, nil
+}
+
+func captureLiveLocked(cfg RunConfig) (RawProfile, error) {
 	timeout := time.Duration(cfg.TimeoutSec) * time.Second
 	if timeout <= 0 {
 		if strings.EqualFold(strings.TrimSpace(cfg.Backend), BackendMcProfiler) {

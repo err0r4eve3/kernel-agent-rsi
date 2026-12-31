@@ -13,26 +13,28 @@
       "internal/probe"
     ],
     "L1": [
+      "internal/scheduler",
       "internal/adapter",
       "internal/runner",
       "internal/profiler",
       "internal/funnel",
-      "internal/tools",
       "internal/evo",
       "internal/campaign",
       "internal/datarsi",
       "internal/rsi",
       "internal/harness",
-      "internal/queue"
+      "internal/queue",
+      "internal/synth"
     ],
     "L2": [
       "internal/gateway",
-      "internal/scheduler"
+      "internal/tools"
     ],
     "L3": [
       "internal/search",
       "internal/mcp",
-      "internal/bench"
+      "internal/bench",
+      "internal/session"
     ],
     "L4": [
       "cmd/kernel-agent-rsi"

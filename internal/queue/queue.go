@@ -13,6 +13,7 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/probe"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/runner"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/scheduler"
 )
 
 const (
@@ -167,10 +168,13 @@ func (q *Queue) Tick() (StatusReport, error) {
 		if running == 0 {
 			canStart := true
 			if q.HostGuard != nil && (q.HostGuard.MinFreeMemMB > 0 || q.HostGuard.MaxRunnableProcs > 0) {
-				if !probe.CheckHost(probe.HostConfig{
+				pReg := probe.NewRegistry()
+				pReg.Register(probe.HostProbe{Config: probe.HostConfig{
+					ID:               "host",
 					MinFreeMemMB:     q.HostGuard.MinFreeMemMB,
 					MaxRunnableProcs: q.HostGuard.MaxRunnableProcs,
-				}).Passed() {
+				}})
+				if _, perr := scheduler.New(pReg, nil).Probes.Preflight(context.Background(), "host"); perr != nil {
 					canStart = false
 				}
 			}

@@ -3,7 +3,6 @@ package mcp
 import (
 	"bufio"
 	"bytes"
-	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -19,6 +18,7 @@ import (
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/harness"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/kb"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/tools"
@@ -206,26 +206,56 @@ func (s *Server) memoryFor(sc tools.CampaignScope) (*memory.Store, func(), error
 	return st, func() { _ = st.Close() }, nil
 }
 
-func (s *Server) sharedToolRegistry(parentSource, filePath string, sc tools.CampaignScope, mem *memory.Store) *tools.Registry {
-	hwDir := memory.DiscoverPublicHardwareDir(cmp.Or(sc.HardwareDir, s.HardwareDir))
+func (s *Server) kbScope(campaign string) (kb.SearchOptions, error) {
+	defaultRSIDir := store.RSIDir(store.DefaultRoot())
+	if s.Memory != nil && strings.TrimSpace(s.Memory.Root) != "" {
+		clean := filepath.Clean(s.Memory.Root)
+		if filepath.Base(clean) == "memory" {
+			defaultRSIDir = store.RSIDir(filepath.Dir(clean))
+		}
+	}
+	sp, ok := s.Campaigns.(tools.CampaignKBScopeProvider)
+	if !ok || sp == nil {
+		return kb.RatchetOnlyOptions(defaultRSIDir), nil
+	}
+	scope, err := sp.ActiveKBScope(context.Background(), campaign)
+	if errors.Is(err, tools.ErrNoCampaign) {
+		return kb.RatchetOnlyOptions(defaultRSIDir), nil
+	}
+	return scope, err
+}
+
+func (s *Server) sharedToolRegistry() *tools.Registry {
 	return tools.NewBuiltinRegistry(tools.BuiltinConfig{
-		Policy:               sc.LintPolicy,
-		ArchSpec:             sc.ArchSpec,
-		EvolvedRules:         sc.EvolvedRules,
-		ProtectedPatterns:    sc.ProtectedPatterns,
-		SkipT0:               sc.SkipT0,
-		LockKernelSignatures: sc.LockKernelSignatures,
-		// The judge takes whole files and any number of edits. A stricter check here would refuse legal drafts.
-		AllowWholeFile:     true,
-		MaxEdits:           math.MaxInt,
-		MaxReplaceBytes:    math.MaxInt,
 		Verifier:           s.Verifier,
-		Memory:             mem,
-		PublicHardwareDirs: []string{hwDir},
+		Memory:             s.Memory,
+		Adapter:            s.Adapter,
+		KBDir:              s.KBDir,
+		PublicHardwareDirs: []string{memory.DiscoverPublicHardwareDir(s.HardwareDir)},
+		// The judge takes whole files and any number of edits. A stricter check here would refuse legal drafts.
+		AllowWholeFile:    true,
+		MaxEdits:          math.MaxInt,
+		MaxReplaceBytes:   math.MaxInt,
+		OmitHashlineEdits: !s.offers("read_hashlines"),
 		SourceProvider: func() tools.SourceSnapshot {
-			return tools.SourceSnapshot{ParentSource: parentSource, FilePath: filePath}
+			return tools.SourceSnapshot{}
 		},
+		Campaigns:       s.Campaigns,
+		ResolvePath:     s.resolvePath,
+		ResolveReadPath: s.resolveReadPath,
+		Confine:         s.confine,
+		ScopeResolver:   s.scope,
+		KBScopeResolver: s.kbScope,
+		MemoryOpener:    s.memoryFor,
 	})
+}
+
+func (s *Server) toolShared(name string, argsRaw json.RawMessage) map[string]any {
+	tr := s.sharedToolRegistry().Dispatch(context.Background(), name, argsRaw)
+	if !tr.OK {
+		return wrapToolResult(map[string]any{"error": tr.Error}, true)
+	}
+	return wrapToolResultWithHints(json.RawMessage(tr.RawJSON), tr.Failed, tr.Hints)
 }
 
 func wrapToolResult(data any, isError bool) map[string]any {
@@ -378,26 +408,12 @@ func (s *Server) callTool(name string, argsRaw json.RawMessage) map[string]any {
 	switch name {
 	case "lint_and_check_patch", "read_hashlines", "hw_get", "hw_record":
 		return s.toolShared(name, argsRaw)
-	case "recall":
-		return s.toolRecall(argsRaw)
-	case "lint":
-		return s.toolLint(argsRaw)
-	case "screen":
-		return s.toolScreen(argsRaw)
-	case "profile_analyze":
-		return s.toolProfileAnalyze(argsRaw)
-	case "kb_search":
-		return s.toolKBSearch(argsRaw)
-	case "kb_get":
-		return s.toolKBGet(argsRaw)
-	case "diag_ptxas":
-		return s.toolDiagPtxas(argsRaw)
-	case "diag_compiler":
-		return s.toolDiagCompiler(argsRaw)
-	case "diag_resource_diff":
-		return s.toolDiagResourceDiff(argsRaw)
-	case "diag_ir":
-		return s.toolDiagIR(argsRaw)
+	case "recall", "kb_search", "kb_get":
+		return s.toolShared(name, argsRaw)
+	case "lint", "screen", "profile_analyze":
+		return s.toolShared(name, argsRaw)
+	case "diag_ptxas", "diag_compiler", "diag_resource_diff", "diag_ir":
+		return s.toolShared(name, argsRaw)
 	default:
 		return wrapToolResult(map[string]any{"error": fmt.Sprintf("unknown tool: %s", name)}, true)
 	}

@@ -1,4 +1,4 @@
-package main
+package session
 
 import (
 	"encoding/json"
@@ -18,7 +18,8 @@ const (
 	managedMCPToolTimeoutSec = 300
 )
 
-func resolveManagedMCPMaxWait() time.Duration {
+// ResolveManagedMCPMaxWait reads KARSI_MCP_MAX_WAIT_SEC for managed MCP servers.
+func ResolveManagedMCPMaxWait() time.Duration {
 	raw := strings.TrimSpace(os.Getenv(managedMCPMaxWaitEnv))
 	if raw == "" {
 		return 0
@@ -30,13 +31,13 @@ func resolveManagedMCPMaxWait() time.Duration {
 	return time.Duration(sec) * time.Second
 }
 
-func (l *agentLauncher) claudeSessionEnv() []string {
+func (l *Launcher) claudeSessionEnv() []string {
 	var env []string
-	if l.maxThinkingTokens > 0 && strings.TrimSpace(os.Getenv("MAX_THINKING_TOKENS")) == "" {
-		env = append(env, "MAX_THINKING_TOKENS="+strconv.Itoa(l.maxThinkingTokens))
+	if l.MaxThinkingTokens > 0 && strings.TrimSpace(os.Getenv("MAX_THINKING_TOKENS")) == "" {
+		env = append(env, "MAX_THINKING_TOKENS="+strconv.Itoa(l.MaxThinkingTokens))
 	}
-	if l.maxOutputTokens > 0 && strings.TrimSpace(os.Getenv("CLAUDE_CODE_MAX_OUTPUT_TOKENS")) == "" {
-		env = append(env, "CLAUDE_CODE_MAX_OUTPUT_TOKENS="+strconv.Itoa(l.maxOutputTokens))
+	if l.MaxOutputTokens > 0 && strings.TrimSpace(os.Getenv("CLAUDE_CODE_MAX_OUTPUT_TOKENS")) == "" {
+		env = append(env, "CLAUDE_CODE_MAX_OUTPUT_TOKENS="+strconv.Itoa(l.MaxOutputTokens))
 	}
 	if strings.TrimSpace(os.Getenv("MCP_TOOL_TIMEOUT")) == "" {
 		env = append(env, fmt.Sprintf("MCP_TOOL_TIMEOUT=%d", managedMCPToolTimeoutSec*1000))
@@ -44,24 +45,24 @@ func (l *agentLauncher) claudeSessionEnv() []string {
 	return env
 }
 
-func (l *agentLauncher) writeWorkerMCPConfig(dir string) (string, error) {
+func (l *Launcher) writeWorkerMCPConfig(dir string) (string, error) {
 	mcpFile := "mcp.json"
-	if l.workerID > 0 {
-		mcpFile = fmt.Sprintf("mcp-w%d.json", l.workerID)
+	if l.WorkerID > 0 {
+		mcpFile = fmt.Sprintf("mcp-w%d.json", l.WorkerID)
 	}
 	mcpConfig := filepath.Join(dir, mcpFile)
 	mcpEnv := map[string]string{
 		managedMCPMaxWaitEnv: strconv.Itoa(managedMCPMaxWaitSec),
 	}
-	if l.isolateAgentGPU {
+	if l.IsolateAgentGPU {
 		for k, v := range hostGPUEnv() {
 			mcpEnv[k] = v
 		}
 	}
 	b, err := json.MarshalIndent(map[string]any{"mcpServers": map[string]any{
-		mcpServerName: map[string]any{
-			"command": l.service.WorkerCmd[0],
-			"args":    l.mcpArgs(),
+		MCPServerName: map[string]any{
+			"command": l.Service.WorkerCmd[0],
+			"args":    l.MCPArgs(),
 			"env":     mcpEnv,
 		},
 	}}, "", "  ")

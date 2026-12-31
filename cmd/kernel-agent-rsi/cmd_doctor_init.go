@@ -16,6 +16,7 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/probe"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/scheduler"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
@@ -118,7 +119,7 @@ func cmdDoctor(args []string) error {
 
 	// 4. Cross-process GPU device flock directory check.
 	t0 = time.Now()
-	_, unlock, lerr := adapter.LockDevice(ctx, *device)
+	_, unlock, lerr := scheduler.LockDevice(ctx, *device)
 	if lerr != nil {
 		add(doctorCheck{Name: "gpu_device_flock", Status: "fail", Detail: lerr.Error(), DurationMs: time.Since(t0).Milliseconds()})
 	} else {

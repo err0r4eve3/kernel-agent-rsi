@@ -6,20 +6,21 @@ import (
 	"testing"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/search"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/session"
 )
 
 func TestForcedToolPolicyReconcilesPromptAndSystemPrompt(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
-	l := &agentLauncher{
-		service:    &search.CampaignService{Root: dir, WorkerCmd: []string{"/bin/karsi"}},
-		campaign:   "camp-forced",
-		workspace:  dir,
-		agent:      "claude",
-		toolPolicy: "forced",
-		allowShell: false,
+	l := &session.Launcher{
+		Service:    &search.CampaignService{Root: dir, WorkerCmd: []string{"/bin/karsi"}},
+		Campaign:   "camp-forced",
+		Workspace:  dir,
+		Agent:      "claude",
+		ToolPolicy: "forced",
+		AllowShell: false,
 	}
-	p := l.prompt()
+	p := l.Prompt()
 	if strings.Contains(p, "submit Turn 1 directly without calling Read") {
 		t.Fatalf("forced prompt still instructs Turn 1 direct submit:\n%s", p)
 	}
@@ -30,7 +31,7 @@ func TestForcedToolPolicyReconcilesPromptAndSystemPrompt(t *testing.T) {
 		t.Fatalf("forced prompt missing FORCED policy block:\n%s", p)
 	}
 
-	cmd, err := l.command(filepath.Join(dir, "mcp.json"))
+	cmd, err := l.Command(filepath.Join(dir, "mcp.json"))
 	if err != nil {
 		t.Fatalf("l.command: %v", err)
 	}
@@ -41,8 +42,8 @@ func TestForcedToolPolicyReconcilesPromptAndSystemPrompt(t *testing.T) {
 
 	// Default on_demand keeps fast Turn-1 direct submit guidance.
 	lOnDemand := *l
-	lOnDemand.toolPolicy = "on_demand"
-	if !strings.Contains(lOnDemand.prompt(), "submit Turn 1 directly") {
+	lOnDemand.ToolPolicy = "on_demand"
+	if !strings.Contains(lOnDemand.Prompt(), "submit Turn 1 directly") {
 		t.Fatalf("on_demand prompt lost Turn-1 direct submit guidance")
 	}
 }

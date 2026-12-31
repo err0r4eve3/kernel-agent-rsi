@@ -1,4 +1,4 @@
-package search
+package synth
 
 import (
 	"fmt"
@@ -13,7 +13,8 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
-func fallbackNativeWorkloadCases(cases []int, attn []verify.AttentionWorkloadSpec, feats [][]float64) []adapter.WorkloadCase {
+// FallbackNativeWorkloadCases builds physical scale axes from attention specs or feature rows when adapter workloads are absent.
+func FallbackNativeWorkloadCases(cases []int, attn []verify.AttentionWorkloadSpec, feats [][]float64) []adapter.WorkloadCase {
 	if len(cases) == 0 {
 		return nil
 	}
@@ -76,8 +77,16 @@ func fallbackNativeWorkloadCases(cases []int, attn []verify.AttentionWorkloadSpe
 	return nil
 }
 
-func isSynthesizableExt(ext string) bool {
+// IsSynthesizableExt reports whether ext supports static multi-specialist bucket router synthesis.
+func IsSynthesizableExt(ext string) bool {
 	return strings.EqualFold(strings.TrimSpace(ext), ".py") || verify.IsCompiledSourceExt(ext)
+}
+
+// SanitizeHeaderComment strips line breaks and C block-comment terminators from generated header metadata.
+func SanitizeHeaderComment(s string) string {
+	s = strings.ReplaceAll(s, "\r", " ")
+	s = strings.ReplaceAll(s, "\n", " ")
+	return strings.ReplaceAll(s, "*/", "* /")
 }
 
 var (
@@ -413,10 +422,10 @@ func buildNativeScaleCandidates(cases []int, workloads []adapter.WorkloadCase, c
 	return cands
 }
 
-// synthesizeNativeBucketRouter synthesizes a single standalone T0-compliant C/CUDA/HIP/MACA source
+// SynthesizeNativeBucketRouter synthesizes a single standalone T0-compliant C/CUDA/HIP/MACA source
 // that embeds complementary verified specialists and dispatches in O(1) via monotonic physical
 // scale thresholds (no exact-shape lookup tables).
-func synthesizeNativeBucketRouter(
+func SynthesizeNativeBucketRouter(
 	ext string,
 	cases []int,
 	baselineUs map[int]float64,
@@ -458,7 +467,7 @@ func synthesizeNativeBucketRouter(
 	bestSingleGeo := 0.0
 	bestSingleID := ""
 	for _, v := range valid {
-		g := computeCachedGeomean(cases, baselineUs, v.sp.CaseLatenciesUs)
+		g := CachedGeomean(cases, baselineUs, v.sp.CaseLatenciesUs)
 		if g > bestSingleGeo {
 			bestSingleGeo = g
 			bestSingleID = v.sp.ID
@@ -548,7 +557,7 @@ func synthesizeNativeBucketRouter(
 				routing[cid] = vid
 			}
 		}
-		compGeo := computeCachedGeomean(cases, baselineUs, compLats)
+		compGeo := CachedGeomean(cases, baselineUs, compLats)
 		if bestSingleGeo > 0 && compGeo <= bestSingleGeo*1.015 {
 			continue
 		}
@@ -589,7 +598,7 @@ func synthesizeNativeBucketRouter(
 				allIncludes = append(allIncludes, inc)
 			}
 		}
-		blocks = append(blocks, fmt.Sprintf("/* --- Specialist %d (%s) --- */\n%s", localIdx, sanitizeHeaderComment(v.sp.ID), strings.TrimSpace(body)))
+		blocks = append(blocks, fmt.Sprintf("/* --- Specialist %d (%s) --- */\n%s", localIdx, SanitizeHeaderComment(v.sp.ID), strings.TrimSpace(body)))
 	}
 
 	var argNames []string

@@ -12,6 +12,7 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/campaign"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/synth"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/tools"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
@@ -64,7 +65,7 @@ void kernel_run(const float *a, const float *b, float *out, size_t n) {
 }
 `
 
-	specialists := []PythonSpecialist{
+	specialists := []synth.PythonSpecialist{
 		{
 			ID:              "sub-small",
 			Source:          spSmall,
@@ -81,7 +82,7 @@ void kernel_run(const float *a, const float *b, float *out, size_t n) {
 		},
 	}
 
-	router, ok, err := synthesizeNativeBucketRouter(".c", cases, baselineUs, workloads, specialists)
+	router, ok, err := synth.SynthesizeNativeBucketRouter(".c", cases, baselineUs, workloads, specialists)
 	if err != nil || !ok {
 		t.Fatalf("expected native router synthesis to succeed, ok=%v err=%v", ok, err)
 	}
@@ -149,11 +150,11 @@ void kernel_run(const float *a, const float *b, float *out, size_t n) {
 	})
 
 	// Saw-tooth alternating assignments (1->A, 2->B, 3->A, 4->B = 4 regimes > 3) must be rejected.
-	sawTooth := []PythonSpecialist{
+	sawTooth := []synth.PythonSpecialist{
 		{ID: "A", Source: spSmall, NativeSignature: "s1", CaseLatenciesUs: map[int]float64{1: 50, 2: 250, 3: 150, 4: 900}},
 		{ID: "B", Source: spLarge, NativeSignature: "s2", CaseLatenciesUs: map[int]float64{1: 120, 2: 90, 3: 450, 4: 300}},
 	}
-	if _, okSaw, _ := synthesizeNativeBucketRouter(".c", cases, baselineUs, workloads, sawTooth); okSaw {
+	if _, okSaw, _ := synth.SynthesizeNativeBucketRouter(".c", cases, baselineUs, workloads, sawTooth); okSaw {
 		t.Fatalf("expected saw-tooth 4-regime native router to be rejected")
 	}
 }

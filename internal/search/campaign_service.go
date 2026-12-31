@@ -620,7 +620,7 @@ func (s *CampaignService) ActiveScope(ctx context.Context, campaignID string) (t
 		if len(ctrlBytes) == 0 {
 			ctrlBytes, _ = os.ReadFile(ctrlPath)
 		}
-		lintPol = verify.PolicyWithControlContext(lintPol, ctrlPath, ctrlBytes)
+		lintPol = harness.PolicyWithControlContext(lintPol, ctrlPath, ctrlBytes)
 	}
 	return tools.CampaignScope{
 		CampaignID:              o.ID,
@@ -653,6 +653,7 @@ func (s *CampaignService) ActiveScope(ctx context.Context, campaignID string) (t
 		KBDir:                   o.spec.KBDir,
 		HardwareDir:             cfg.HardwareDir,
 		TaskName:                nonEmpty(cfg.taskName, memory.CanonicalTaskName(nonEmpty(cfg.originControlPath, cfg.ControlPath))),
+		CampaignDBPath:          store.CampaignsDBPath(s.Root),
 	}, nil
 }
 

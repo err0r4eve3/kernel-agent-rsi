@@ -13,6 +13,7 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/campaign"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/kb"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/synth"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/tools"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
@@ -57,7 +58,7 @@ class Model(nn.Module):
 	// measure 6.1us on middle micro-shape 2 due to 0.3us timing quantum noise.
 	// Without <15 us 3-point median smoothing, DP either fragments into 4 segments (failing maxSegments=3 / switchPenalty)
 	// or misroutes case 2. With 3-point smoothing, cases {1,2,3} stay routed cleanly to A and {4,5,6} to B!
-	res, ok, err := SynthesizePythonBucketRouter(cases, baseUs, wls, []PythonSpecialist{
+	res, ok, err := synth.SynthesizePythonBucketRouter(cases, baseUs, wls, []synth.PythonSpecialist{
 		{
 			ID:              "small_fast",
 			Source:          makeKern("128"),

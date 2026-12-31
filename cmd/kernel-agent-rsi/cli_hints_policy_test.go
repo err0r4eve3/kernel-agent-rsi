@@ -11,6 +11,7 @@ import (
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/harness"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/search"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/session"
 )
 
 type fakeHintPayload struct {
@@ -74,7 +75,7 @@ func TestToolPolicyGuidanceModes(t *testing.T) {
 }
 
 func TestBuildWorkerSessionSnapshotSurfacesIRFailedAndRegressed(t *testing.T) {
-	snap, _ := buildWorkerSessionSnapshot("", search.CampaignNextView{
+	snap, _ := session.BuildWorkerSessionSnapshot("", search.CampaignNextView{
 		Campaign:       "c1",
 		Arch:           "xcore1020",
 		ObjectiveMode:  "geomean",
@@ -107,15 +108,15 @@ func TestStartModelSwitchProxySingleModelPreservesResolvedModelID(t *testing.T) 
 	}))
 	defer up.Close()
 
-	l := &agentLauncher{
-		service:       &search.CampaignService{Root: t.TempDir()},
-		campaign:      "c1",
-		agent:         "claude",
-		model:         "sonnet",
-		fastModel:     "",
-		proxyUpstream: up.URL,
+	l := &session.Launcher{
+		Service:       &search.CampaignService{Root: t.TempDir()},
+		Campaign:      "c1",
+		Agent:         "claude",
+		Model:         "sonnet",
+		FastModel:     "",
+		ProxyUpstream: up.URL,
 	}
-	gw, _, err := l.startModelSwitchProxy(t.Context())
+	gw, _, err := l.StartModelSwitchProxy(t.Context())
 	if err != nil {
 		t.Fatalf("startModelSwitchProxy: %v", err)
 	}

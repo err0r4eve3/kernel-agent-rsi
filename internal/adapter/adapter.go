@@ -219,7 +219,7 @@ func (r *Runner) invoke(ctx context.Context, requested time.Duration, call bridg
 	}
 	res, err := proc.RunIsolated(ctx, proc.RunOptions{
 		Command:      append([]string{r.BridgeCmd[0]}, args...),
-		Env:          HeldEnv(ctx),
+		Env:          proc.HeldSlotsEnv(ctx),
 		Timeout:      r.callTimeout(requested, call),
 		TermGrace:    bridgeTermGrace, // lets adapter-cmd kill its own step groups
 		GuardOrphans: true,

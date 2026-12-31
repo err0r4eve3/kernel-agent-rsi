@@ -1,4 +1,4 @@
-package main
+package session
 
 import (
 	"bytes"
@@ -21,21 +21,24 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 )
 
-func (l *agentLauncher) gatewayAuditPath() string {
-	return store.GatewayAuditPath(filepath.Join(l.service.Root, l.campaign), l.workerID)
+// GatewayAuditPath returns the per-worker gateway audit log path for this launcher.
+func (l *Launcher) GatewayAuditPath() string {
+	return store.GatewayAuditPath(filepath.Join(l.Service.Root, l.Campaign), l.WorkerID)
 }
 
-func (l *agentLauncher) gatewayRouteStatePath() string {
+// GatewayRouteStatePath returns the per-worker Model Switch route-state file path.
+func (l *Launcher) GatewayRouteStatePath() string {
 	widStr := ""
-	if l.workerID > 0 {
-		widStr = strconv.Itoa(l.workerID)
+	if l.WorkerID > 0 {
+		widStr = strconv.Itoa(l.WorkerID)
 	}
-	return search.WorkerRouteStatePath(filepath.Join(l.service.Root, l.campaign), widStr)
+	return search.WorkerRouteStatePath(filepath.Join(l.Service.Root, l.Campaign), widStr)
 }
 
-func (l *agentLauncher) startModelSwitchProxy(ctx context.Context) (*gateway.Gateway, []string, error) {
-	rawUp := strings.TrimSpace(l.proxyUpstream)
-	if rawUp == "" || l.service == nil || l.campaign == "" {
+// StartModelSwitchProxy launches the local loopback Model Switch gateway when ProxyUpstream is set.
+func (l *Launcher) StartModelSwitchProxy(ctx context.Context) (*gateway.Gateway, []string, error) {
+	rawUp := strings.TrimSpace(l.ProxyUpstream)
+	if rawUp == "" || l.Service == nil || l.Campaign == "" {
 		return nil, nil, nil
 	}
 	u, err := url.Parse(rawUp)
@@ -48,7 +51,7 @@ func (l *agentLauncher) startModelSwitchProxy(ctx context.Context) (*gateway.Gat
 		logicalHost = "model-switch.karsi.internal"
 	}
 	var injs []gateway.HeaderInjection
-	switch l.agent {
+	switch l.Agent {
 	case "claude":
 		if k := strings.TrimSpace(os.Getenv("ANTHROPIC_API_KEY")); k != "" {
 			injs = append(injs, gateway.HeaderInjection{Header: "x-api-key", SecretValue: k})
@@ -79,18 +82,16 @@ func (l *agentLauncher) startModelSwitchProxy(ctx context.Context) (*gateway.Gat
 			ReplaceHeaders: injs,
 		}},
 		DefaultUpstream: rawUp,
-		AuditLogPath:    l.gatewayAuditPath(),
-		CampaignID:      l.campaign,
+		AuditLogPath:    l.GatewayAuditPath(),
+		CampaignID:      l.Campaign,
 		ModelSwitch: func() gateway.ModelSwitchConfig {
-			// Only enable gateway-level model rewriting when a two-tier fast model is configured;
-			// single-model runs must preserve the agent CLI's resolved model ID (e.g. sonnet -> claude-sonnet-*).
-			if strings.TrimSpace(l.fastModel) == "" {
-				return gateway.ModelSwitchConfig{RouteStatePath: l.gatewayRouteStatePath()}
+			if strings.TrimSpace(l.FastModel) == "" {
+				return gateway.ModelSwitchConfig{RouteStatePath: l.GatewayRouteStatePath()}
 			}
 			return gateway.ModelSwitchConfig{
-				StrongModel:    l.model,
-				FastModel:      l.fastModel,
-				RouteStatePath: l.gatewayRouteStatePath(),
+				StrongModel:    l.Model,
+				FastModel:      l.FastModel,
+				RouteStatePath: l.GatewayRouteStatePath(),
 			}
 		}(),
 	})
@@ -103,7 +104,7 @@ func (l *agentLauncher) startModelSwitchProxy(ctx context.Context) (*gateway.Gat
 		l.activeGatewaysMu.Unlock()
 	}
 	var env []string
-	if l.agent == "claude" {
+	if l.Agent == "claude" {
 		env = append(env, "ANTHROPIC_BASE_URL="+gw.URL())
 		if strings.TrimSpace(os.Getenv("ANTHROPIC_API_KEY")) != "" {
 			env = append(env, "ANTHROPIC_API_KEY="+gw.PlaceholderToken())
@@ -111,7 +112,7 @@ func (l *agentLauncher) startModelSwitchProxy(ctx context.Context) (*gateway.Gat
 		if strings.TrimSpace(os.Getenv("ANTHROPIC_AUTH_TOKEN")) != "" {
 			env = append(env, "ANTHROPIC_AUTH_TOKEN="+gw.PlaceholderToken())
 		}
-	} else if l.agent == "codex" {
+	} else if l.Agent == "codex" {
 		env = append(env, "OPENAI_BASE_URL="+gw.URL()+"/v1")
 		if strings.TrimSpace(os.Getenv("OPENAI_API_KEY")) != "" {
 			env = append(env, "OPENAI_API_KEY="+gw.PlaceholderToken())
@@ -120,16 +121,16 @@ func (l *agentLauncher) startModelSwitchProxy(ctx context.Context) (*gateway.Gat
 	return gw, env, nil
 }
 
-func (l *agentLauncher) runParallelWorkers(ctx context.Context) error {
-	requested := min(maxParallelCampaignWorkers, max(1, l.workers))
-	if l.service != nil {
-		l.service.WarmBaselineProfile(ctx, l.campaign)
+func (l *Launcher) runParallelWorkers(ctx context.Context) error {
+	requested := min(maxParallelCampaignWorkers, max(1, l.Workers))
+	if l.Service != nil {
+		l.Service.WarmBaselineProfile(ctx, l.Campaign)
 	}
 	st, err := l.status(ctx)
 	if err != nil {
 		return err
 	}
-	campDir := filepath.Join(l.service.Root, l.campaign)
+	campDir := filepath.Join(l.Service.Root, l.Campaign)
 	var wlRep adapter.WorkloadReport
 	if wb, werr := os.ReadFile(filepath.Join(campDir, "workloads.json")); werr == nil {
 		_ = json.Unmarshal(wb, &wlRep)
@@ -143,15 +144,15 @@ func (l *agentLauncher) runParallelWorkers(ctx context.Context) error {
 	}
 	total := manifest.TotalWorkers
 	if total <= 1 {
-		l.workers = 1
+		l.Workers = 1
 		single := *l
-		single.workerID = 0
-		return single.runSingleWorker(ctx, 1)
+		single.WorkerID = 0
+		return single.RunSingleWorker(ctx, 1)
 	}
 	sessDir := filepath.Join(campDir, "sessions")
 	_ = os.MkdirAll(sessDir, 0o755)
 	var seq atomic.Int64
-	seq.Store(int64(nextSessionIndex(sessDir, filepath.Join(sessDir, "sessions.jsonl")) - 1))
+	seq.Store(int64(NextSessionIndex(sessDir, filepath.Join(sessDir, "sessions.jsonl")) - 1))
 
 	var jmu sync.Mutex
 	var wg sync.WaitGroup
@@ -164,22 +165,22 @@ func (l *agentLauncher) runParallelWorkers(ctx context.Context) error {
 	for i := 0; i < total; i++ {
 		shard := manifest.Shards[i]
 		child := *l
-		child.workers = 1
-		child.workerID = i + 1
+		child.Workers = 1
+		child.WorkerID = i + 1
 		child.earlyWinCancel = cancel
 		child.earlyWinHit = &earlyWinHit
 		child.prefixLead = i == 0
 		child.prefixLeadDone = leadDone
 		child.prefixLeadOnce = &leadOnce
-		service := *l.service // what the launcher shows this agent counts as read by it
-		service.WorkerID = strconv.Itoa(child.workerID)
-		child.service = &service
-		child.workspace = filepath.Join(l.workspace, fmt.Sprintf("worker-%d", i+1))
-		child.bucketFocusCases = shard.Cases
-		child.ownedBucketLabel = shard.Label
+		service := *l.Service
+		service.WorkerID = strconv.Itoa(child.WorkerID)
+		child.Service = &service
+		child.Workspace = filepath.Join(l.Workspace, fmt.Sprintf("worker-%d", i+1))
+		child.BucketFocusCases = shard.Cases
+		child.OwnedBucketLabel = shard.Label
 		child.journalMu = &jmu
 		child.nextSessionSeq = &seq
-		if err := os.MkdirAll(child.workspace, 0o755); err != nil {
+		if err := os.MkdirAll(child.Workspace, 0o755); err != nil {
 			return err
 		}
 		prestageSrc := st.Parent.SourcePath
@@ -193,48 +194,58 @@ func (l *agentLauncher) runParallelWorkers(ctx context.Context) error {
 				prestageSrc = candShardPath
 			}
 		}
-		prestageWorkspaceBaseline(child.workspace, prestageSrc)
+		PrestageWorkspaceBaseline(child.Workspace, prestageSrc)
 		idx := i
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if child.workerID == 1 {
+			if child.WorkerID == 1 {
 				defer leadOnce.Do(func() { close(leadDone) })
 			}
-			errs[idx] = child.runSingleWorker(pCtx, total)
+			errs[idx] = child.RunSingleWorker(pCtx, total)
 		}()
 	}
 	wg.Wait()
 	return errors.Join(errs...)
 }
 
-func (l *agentLauncher) runMultiStart(ctx context.Context, plan search.MultiStartPlan) (retErr error) {
+func (l *Launcher) runMultiStart(ctx context.Context, plan search.MultiStartPlan) (rep *search.CampaignReport, retErr error) {
 	if len(plan.Campaigns) < 2 {
-		return errors.New("multi-start plan needs at least 2 campaigns")
+		return nil, errors.New("multi-start plan needs at least 2 campaigns")
 	}
-	if l.maxSessions == 0 && plan.Stage1WallSeconds == 0 && plan.Stage1MaxSubmissions == nil && plan.Stage1MaxGPUSeconds == nil {
-		return errors.New("this campaign has no budget, so the launcher would never stop; pass --max-sessions")
+	if l.MaxSessions == 0 && plan.Stage1WallSeconds == 0 && plan.Stage1MaxSubmissions == nil && plan.Stage1MaxGPUSeconds == nil {
+		return nil, errors.New("this campaign has no budget, so the launcher would never stop; pass --max-sessions")
 	}
-	release, _, prepErr := l.service.PrepareAutonomousRun(ctx, plan.Campaigns[0], l.proxyUpstream, l.model)
+	var released bool
+	rawRelease, _, prepErr := l.Service.PrepareAutonomousRun(ctx, plan.Campaigns[0], l.ProxyUpstream, l.Model)
 	if prepErr != nil {
-		return prepErr
+		return nil, prepErr
 	}
-	defer func() { retErr = errors.Join(retErr, release()) }()
-	children := make([]*agentLauncher, len(plan.Campaigns))
+	releaseOnce := func() error {
+		if released {
+			return nil
+		}
+		released = true
+		return rawRelease()
+	}
+	defer func() { retErr = errors.Join(retErr, releaseOnce()) }()
+
+	children := make([]*Launcher, len(plan.Campaigns))
 	for i, cid := range plan.Campaigns {
 		child := *l
-		child.campaign = cid
-		child.workers = 1
-		child.workerID = 0
-		child.workspace = filepath.Join(l.workspace, fmt.Sprintf("start-%d", i+1))
+		child.Campaign = cid
+		child.Workers = 1
+		child.WorkerID = 0
+		child.Workspace = filepath.Join(l.Workspace, fmt.Sprintf("start-%d", i+1))
 		if i < len(plan.Structures) {
-			child.structureSeed = plan.Structures[i]
+			child.StructureSeed = plan.Structures[i]
 		}
-		if err := os.MkdirAll(child.workspace, 0o755); err != nil {
-			return err
+		if err := os.MkdirAll(child.Workspace, 0o755); err != nil {
+			return nil, err
 		}
+		// best-effort: prestage baseline when initial start status is readable
 		if st, serr := child.status(ctx); serr == nil {
-			prestageWorkspaceBaseline(child.workspace, st.Parent.SourcePath)
+			PrestageWorkspaceBaseline(child.Workspace, st.Parent.SourcePath)
 		}
 		children[i] = &child
 	}
@@ -261,12 +272,12 @@ func (l *agentLauncher) runMultiStart(ctx context.Context, plan search.MultiStar
 				if c.prefixLead {
 					defer leadOnce.Do(func() { close(leadDone) })
 				}
-				errs[idx] = c.run(ctx)
+				errs[idx] = c.Run(ctx)
 			}()
 		}
 		wg.Wait()
 		if ctx.Err() != nil {
-			return fmt.Errorf("interrupted during multi-start stage 1; campaigns %v remain active", plan.Campaigns)
+			return nil, fmt.Errorf("interrupted during multi-start stage 1; campaigns %v remain active", plan.Campaigns)
 		}
 		stage1Err := errors.Join(errs...)
 		allFailed := true
@@ -279,18 +290,19 @@ func (l *agentLauncher) runMultiStart(ctx context.Context, plan search.MultiStar
 		if allFailed {
 			var totalProgress int64
 			for _, ch := range children {
+				// best-effort: aggregate progress across surviving multi-start arms
 				if st, serr := ch.status(ctx); serr == nil {
 					totalProgress += st.Budget.Progress()
 				}
 			}
 			if totalProgress == 0 {
-				return fmt.Errorf("multi-start stage 1 aborted: all starts failed with zero evaluations: %w", stage1Err)
+				return nil, fmt.Errorf("multi-start stage 1 aborted: all starts failed with zero evaluations: %w", stage1Err)
 			}
 		}
 		var serr error
-		plan, serr = l.service.SettleStage1AndExtendWinner(ctx, plan)
+		plan, serr = l.Service.SettleStage1AndExtendWinner(ctx, plan)
 		if serr != nil {
-			return errors.Join(stage1Err, serr)
+			return nil, errors.Join(stage1Err, serr)
 		}
 		for _, st := range plan.Standings {
 			tag := "ABANDONED"
@@ -303,35 +315,35 @@ func (l *agentLauncher) runMultiStart(ctx context.Context, plan search.MultiStar
 		runErr = stage1Err
 	}
 
-	var winner *agentLauncher
+	var winner *Launcher
 	for _, ch := range children {
-		if ch.campaign == plan.WinnerCampaign {
+		if ch.Campaign == plan.WinnerCampaign {
 			winner = ch
 			break
 		}
 	}
 	if winner == nil {
-		return fmt.Errorf("multi-start winner %q not found in plan %v", plan.WinnerCampaign, plan.Campaigns)
+		return nil, fmt.Errorf("multi-start winner %q not found in plan %v", plan.WinnerCampaign, plan.Campaigns)
 	}
 	winner.prefixLead = false
 	winner.prefixLeadDone = nil
 	winner.prefixLeadOnce = nil
-	winner.structureSeed = strings.TrimSpace(winner.structureSeed + " [Stage 2 Concentrate] Keep the winning parallel layout, eliminate any remaining register spills (n_spills -> 0 via dynamic K/reduction tiling; never tl.static_range), optimize lagging shapes, and synthesize complementary specialists.")
-	fmt.Fprintf(os.Stderr, "multi-start stage 2: continuing winner %s in %s (+%ds wall)\n", winner.campaign, winner.workspace, plan.Stage2WallSeconds)
-	stage2Err := winner.run(ctx)
+	winner.StructureSeed = strings.TrimSpace(winner.StructureSeed + " [Stage 2 Concentrate] Keep the winning parallel layout, eliminate any remaining register spills (n_spills -> 0 via dynamic K/reduction tiling; never tl.static_range), optimize lagging shapes, and synthesize complementary specialists.")
+	fmt.Fprintf(os.Stderr, "multi-start stage 2: continuing winner %s in %s (+%ds wall)\n", winner.Campaign, winner.Workspace, plan.Stage2WallSeconds)
+	stage2Err := winner.Run(ctx)
 	runErr = errors.Join(runErr, stage2Err)
 	if ctx.Err() != nil {
-		return fmt.Errorf("interrupted during multi-start stage 2; winner %s is still active", winner.campaign)
+		return nil, fmt.Errorf("interrupted during multi-start stage 2; winner %s is still active", winner.Campaign)
 	}
 	st, err := winner.status(ctx)
 	if err != nil {
-		return errors.Join(runErr, err)
+		return nil, errors.Join(runErr, err)
 	}
 	if st.State == "active" && !st.Budget.Spent() {
-		fmt.Fprintf(os.Stderr, "multi-start winner %s is still active: run again to continue or campaign finish to close\n", winner.campaign)
-		return runErr
+		fmt.Fprintf(os.Stderr, "multi-start winner %s is still active: run again to continue or campaign finish to close\n", winner.Campaign)
+		return nil, runErr
 	}
-	return l.finishUnattended(ctx, winner.campaign, runErr, release)
+	return l.finishUnattended(ctx, winner.Campaign, runErr, releaseOnce)
 }
 
 var modelResponseStreamMarkers = [][]byte{
@@ -345,24 +357,26 @@ var modelResponseStreamMarkers = [][]byte{
 	[]byte(`"type":"result"`),
 }
 
-type prefixLeadWriter struct {
-	dst             *os.File
-	once            *sync.Once
-	done            chan struct{}
-	threshold       int
-	written         int
-	awaitModelEvent bool
-	streamChecked   bool
-	isJSONStream    bool
-	tail            []byte
+// PrefixLeadWriter signals follower workers once the lead worker's upstream KV-cache prefix has warmed.
+type PrefixLeadWriter struct {
+	Dst             *os.File
+	Once            *sync.Once
+	Done            chan struct{}
+	Threshold       int
+	AwaitModelEvent bool
+
+	written       int
+	streamChecked bool
+	isJSONStream  bool
+	tail          []byte
 }
 
-func (w *prefixLeadWriter) Write(p []byte) (int, error) {
-	n, err := w.dst.Write(p)
+func (w *PrefixLeadWriter) Write(p []byte) (int, error) {
+	n, err := w.Dst.Write(p)
 	w.written += n
-	if !w.awaitModelEvent {
-		if w.written >= w.threshold {
-			w.once.Do(func() { close(w.done) })
+	if !w.AwaitModelEvent {
+		if w.written >= w.Threshold {
+			w.Once.Do(func() { close(w.Done) })
 		}
 		return n, err
 	}
@@ -372,15 +386,15 @@ func (w *prefixLeadWriter) Write(p []byte) (int, error) {
 		w.isJSONStream = trimmed[0] == '{'
 	}
 	if !w.isJSONStream {
-		if w.streamChecked && w.written >= w.threshold {
-			w.once.Do(func() { close(w.done) })
+		if w.streamChecked && w.written >= w.Threshold {
+			w.Once.Do(func() { close(w.Done) })
 		}
 		return n, err
 	}
 	buf := append(append([]byte(nil), w.tail...), p...)
 	for _, marker := range modelResponseStreamMarkers {
 		if bytes.Contains(buf, marker) {
-			w.once.Do(func() { close(w.done) })
+			w.Once.Do(func() { close(w.Done) })
 			w.tail = nil
 			return n, err
 		}

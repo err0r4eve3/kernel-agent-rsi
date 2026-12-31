@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -162,6 +163,7 @@ func demoProfiler(c *verify.Client, tmp string) error {
 	demoArch := filepath.Join(tmp, "arch.json")
 	_ = os.WriteFile(demoArch, []byte(`{"name":"generic-demo-gpu","num_cus":100,"max_threads_per_cu":2048,"max_regs_per_cu":131072,"max_shared_mem_per_cu_bytes":65536,"max_blocks_per_cu":16}`), 0o644)
 	prep, err := profiler.Run(profiler.RunConfig{
+		Ctx:          context.Background(),
 		Backend:      profiler.BackendMcProfiler,
 		ParseFile:    demoProf,
 		ArchSpecPath: demoArch,

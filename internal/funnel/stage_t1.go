@@ -14,6 +14,13 @@ type t1Loop struct {
 	lastIdenticalSig string
 }
 
+func (s *screenRun) ensureT1Transport() *adapter.Transport {
+	if s.t1Trans == nil {
+		s.t1Trans = adapter.NewTransport(s.cfg.Adapter, s.cfg.T1Resident, s.cfg.T1Resident != nil)
+	}
+	return s.t1Trans
+}
+
 // screenT1 is the fast screen: baseline memoization, multi-case batching and UQ early stop.
 func (s *screenRun) screenT1() (bool, error) {
 	cfg, rep := &s.cfg, &s.rep
@@ -23,27 +30,21 @@ func (s *screenRun) screenT1() (bool, error) {
 		allSameNativeSig: !cfg.DisableIdenticalBinaryShortCircuit && len(cfg.Cases) > 0,
 	}
 
-	// Build case chunks for T1 multi-case batching when supported by the adapter.
-	useT1Multi := len(cfg.Cases) > 1 && (cfg.Adapter.SupportsMultiCase || cfg.T1Resident != nil)
+	tr := s.ensureT1Transport()
+	useT1Multi := tr.SupportsBatch(len(cfg.Cases))
 	chunkSize := len(cfg.Cases)
 	if useT1Multi && cfg.EarlyStopLambda != nil && len(cfg.Cases) > 8 {
-		chunkSize = cfg.EarlyStopKMin
-		if chunkSize < 4 {
-			chunkSize = 4
-		}
+		chunkSize = max(4, cfg.EarlyStopKMin)
 	}
 	if chunkSize <= 0 {
 		chunkSize = 1
 	}
 
 	for startIdx := 0; startIdx < len(cfg.Cases) && !s.t1Rejected; startIdx += chunkSize {
-		endIdx := startIdx + chunkSize
-		if endIdx > len(cfg.Cases) {
-			endIdx = len(cfg.Cases)
-		}
+		endIdx := min(startIdx+chunkSize, len(cfg.Cases))
 		chunk := cfg.Cases[startIdx:endIdx]
 
-		ctrlBatch, candBatch, err := s.t1Batches(chunk, useT1Multi)
+		ctrlBatch, candBatch, err := s.t1Batches(tr, chunk, useT1Multi)
 		if err != nil {
 			return false, err
 		}
@@ -78,118 +79,55 @@ func (s *screenRun) screenT1() (bool, error) {
 }
 
 func (s *screenRun) measureT1(req adapter.MeasureRequest) (adapter.MeasureResult, error) {
-	cfg := &s.cfg
-
-	if cfg.T1Resident != nil {
-		r, rerr := cfg.T1Resident.Measure(req)
-		if rerr == nil || cfg.Ctx.Err() != nil {
-			return r, rerr
-		}
-		// Graceful fallback to isolated Runner if resident worker crashes or errors:
-		// close T1Resident first so its cached GPU tensors & allocator blocks are freed.
-		_ = cfg.T1Resident.Close()
-	}
-	return cfg.Adapter.Measure(req)
+	return s.ensureT1Transport().MeasureOne(req)
 }
 
-// t1Batches measures one chunk in a single adapter call per side when supported.
-// A case missing from the returned map is measured on its own by the caller.
-func (s *screenRun) t1Batches(chunk []int, useT1Multi bool) (ctrlBatch, candBatch map[int]adapter.MeasureResult, err error) {
+func (s *screenRun) batchReq(source string, cases []int, samples int) adapter.MultiMeasureRequest {
+	cfg := &s.cfg
+	return adapter.MultiMeasureRequest{
+		Ctx:         cfg.Ctx,
+		SourcePath:  source,
+		Cases:       cases,
+		Mode:        cfg.Mode,
+		Seed:        cfg.Seed,
+		Samples:     samples,
+		TimingMode:  cfg.TimingMode,
+		FlushBytes:  cfg.FlushBytes,
+		Monitor:     cfg.Monitor,
+		DeviceIndex: cfg.DeviceIndex,
+		CacheRoot:   s.cacheRoot,
+	}
+}
+
+// t1Batches measures one chunk in a single adapter call per side via the unified Transport.
+// A case missing from the returned map is measured on its own by t1Case.
+func (s *screenRun) t1Batches(tr *adapter.Transport, chunk []int, useT1Multi bool) (ctrlBatch, candBatch map[int]adapter.MeasureResult, err error) {
 	cfg, rep := &s.cfg, &s.rep
-	cache, ctrlSHA, envFP, cacheRoot := s.cache, s.ctrlSHA, s.envFP, s.cacheRoot
-	if useT1Multi && len(chunk) > 1 {
-		var uncachedCtrl []int
-		for _, cid := range chunk {
-			key := CacheKey(ctrlSHA, cid, cfg.Mode, cfg.Seed+cid, cfg.TimingMode, cfg.FlushBytes, envFP)
-			if _, ok := cache.Entries[key]; !ok {
-				uncachedCtrl = append(uncachedCtrl, cid)
-			}
-		}
-		if len(uncachedCtrl) > 0 {
-			if cfg.T1Resident != nil {
-				if mres, merr := cfg.T1Resident.MeasureMulti(adapter.MultiMeasureRequest{
-					Ctx:         cfg.Ctx,
-					SourcePath:  cfg.ControlPath,
-					Cases:       uncachedCtrl,
-					Mode:        cfg.Mode,
-					Seed:        cfg.Seed,
-					Samples:     cfg.ScreenSamples,
-					TimingMode:  cfg.TimingMode,
-					FlushBytes:  cfg.FlushBytes,
-					Monitor:     cfg.Monitor,
-					DeviceIndex: cfg.DeviceIndex,
-					CacheRoot:   cacheRoot,
-				}); merr == nil {
-					ctrlBatch = mres
-					rep.AdapterCalls++
-					rep.PromotionStats.T1MultiBatches++
-				} else {
-					_ = cfg.T1Resident.Close()
-				}
-			} else if cfg.Adapter.SupportsMultiCase {
-				mres, merr := cfg.Adapter.MeasureMulti(adapter.MultiMeasureRequest{
-					Ctx:         cfg.Ctx,
-					SourcePath:  cfg.ControlPath,
-					Cases:       uncachedCtrl,
-					Mode:        cfg.Mode,
-					Seed:        cfg.Seed,
-					Samples:     cfg.ScreenSamples,
-					TimingMode:  cfg.TimingMode,
-					FlushBytes:  cfg.FlushBytes,
-					Monitor:     cfg.Monitor,
-					DeviceIndex: cfg.DeviceIndex,
-					CacheRoot:   cacheRoot,
-				})
-				if merr != nil {
-					return nil, nil, s.controlCall(merr)
-				}
-				ctrlBatch = mres
-				rep.AdapterCalls++
-				rep.PromotionStats.T1MultiBatches++
-			}
-		}
-		// Only run candidate batch if control cases succeeded or were cached.
-		if cfg.T1Resident != nil {
-			if mres, merr := cfg.T1Resident.MeasureMulti(adapter.MultiMeasureRequest{
-				Ctx:         cfg.Ctx,
-				SourcePath:  cfg.CandidatePath,
-				Cases:       chunk,
-				Mode:        cfg.Mode,
-				Seed:        cfg.Seed,
-				Samples:     cfg.ScreenSamples,
-				TimingMode:  cfg.TimingMode,
-				FlushBytes:  cfg.FlushBytes,
-				Monitor:     cfg.Monitor,
-				DeviceIndex: cfg.DeviceIndex,
-				CacheRoot:   cacheRoot,
-			}); merr == nil {
-				candBatch = mres
-				rep.AdapterCalls++
-				rep.PromotionStats.T1MultiBatches++
-			} else {
-				_ = cfg.T1Resident.Close()
-			}
-		} else if cfg.Adapter.SupportsMultiCase {
-			mres, merr := cfg.Adapter.MeasureMulti(adapter.MultiMeasureRequest{
-				Ctx:         cfg.Ctx,
-				SourcePath:  cfg.CandidatePath,
-				Cases:       chunk,
-				Mode:        cfg.Mode,
-				Seed:        cfg.Seed,
-				Samples:     cfg.ScreenSamples,
-				TimingMode:  cfg.TimingMode,
-				FlushBytes:  cfg.FlushBytes,
-				Monitor:     cfg.Monitor,
-				DeviceIndex: cfg.DeviceIndex,
-				CacheRoot:   cacheRoot,
-			})
-			if merr != nil {
-				return nil, nil, merr
-			}
-			candBatch = mres
-			rep.AdapterCalls++
-			rep.PromotionStats.T1MultiBatches++
+	if !useT1Multi || len(chunk) <= 1 {
+		return nil, nil, nil
+	}
+	var uncachedCtrl []int
+	for _, cid := range chunk {
+		key := CacheKey(s.ctrlSHA, cid, cfg.Mode, cfg.Seed+cid, cfg.TimingMode, cfg.FlushBytes, s.envFP)
+		if _, ok := s.cache.Entries[key]; !ok {
+			uncachedCtrl = append(uncachedCtrl, cid)
 		}
 	}
+	if len(uncachedCtrl) > 0 {
+		mres, calls, batches, merr := tr.TryBatchMeasure(s.batchReq(cfg.ControlPath, uncachedCtrl, cfg.ScreenSamples))
+		if merr != nil {
+			return nil, nil, s.controlCall(merr)
+		}
+		ctrlBatch = mres
+		rep.AdapterCalls += calls
+		rep.PromotionStats.T1MultiBatches += batches
+	}
+	mres, calls, batches, merr := tr.TryBatchMeasure(s.batchReq(cfg.CandidatePath, chunk, cfg.ScreenSamples))
+	if merr != nil {
+		return nil, nil, merr
+	}
+	candBatch = mres
+	rep.AdapterCalls += calls
+	rep.PromotionStats.T1MultiBatches += batches
 	return ctrlBatch, candBatch, nil
 }

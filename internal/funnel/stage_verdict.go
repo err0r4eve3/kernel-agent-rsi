@@ -455,11 +455,8 @@ func (s *screenRun) timeExtraSubset(schedule []int, targetCases []int) error {
 	if len(targetCases) == 0 {
 		return nil
 	}
-	if s.residentT2 {
-		return s.timeResidentMultiCase(schedule, targetCases)
-	}
-	if s.multiT2 {
-		return s.timeMultiCase(schedule, targetCases)
+	if s.residentT2 || s.multiT2 {
+		return s.timeBatchCase(schedule, targetCases)
 	}
 	want := make(map[int]bool, len(targetCases))
 	for _, cid := range targetCases {

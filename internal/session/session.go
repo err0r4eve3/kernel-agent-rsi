@@ -1,4 +1,4 @@
-package main
+package session
 
 import (
 	"bytes"
@@ -22,32 +22,35 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 )
 
-type sessionRecord struct {
+// Record captures one session row in sessions/sessions.jsonl.
+type Record struct {
 	Session     int             `json:"session"`
 	Agent       string          `json:"agent"`
-	ToolPolicy  string          `json:"tool_policy,omitempty"` // separates the arms of an A/B study
+	ToolPolicy  string          `json:"tool_policy,omitempty"`
 	Status      string          `json:"status,omitempty"`
 	StartedAt   string          `json:"started_at"`
 	Seconds     float64         `json:"seconds"`
 	ExitCode    int             `json:"exit_code"`
 	Error       string          `json:"error,omitempty"`
-	Submissions int             `json:"submissions"`     // made during this session
-	Usage       json.RawMessage `json:"usage,omitempty"` // tokens, from the agent or from the gateway
+	Submissions int             `json:"submissions"`
+	Usage       json.RawMessage `json:"usage,omitempty"`
 	UsageSource string          `json:"usage_source,omitempty"`
-	Requests    int             `json:"requests,omitempty"`             // model requests with known usage, seen by the gateway
-	Unmetered   int             `json:"unmetered_requests,omitempty"`   // complete replies without usage
-	Interrupted int             `json:"interrupted_requests,omitempty"` // replies cut off before their usage
+	Requests    int             `json:"requests,omitempty"`
+	Unmetered   int             `json:"unmetered_requests,omitempty"`
+	Interrupted int             `json:"interrupted_requests,omitempty"`
 	Log         string          `json:"log"`
 }
 
-func (l *agentLauncher) sessionEnv() []string {
-	if l.agent != "claude" {
+// SessionEnv returns extra environment variables injected into the coding-agent process.
+func (l *Launcher) SessionEnv() []string {
+	if l.Agent != "claude" {
 		return nil
 	}
 	return l.claudeSessionEnv()
 }
 
-func nextSessionIndex(dir, journal string) int {
+// NextSessionIndex returns 1 + the highest session index seen in journal or orphan *.log files.
+func NextSessionIndex(dir, journal string) int {
 	maxIdx := 0
 	if raw, err := os.ReadFile(journal); err == nil {
 		for _, line := range bytes.Split(raw, []byte("\n")) {
@@ -86,7 +89,8 @@ func nextSessionIndex(dir, journal string) int {
 	return maxIdx + 1
 }
 
-func uniqueWorkerSessionLogPath(dir string, workerID, sessionNum int) string {
+// UniqueWorkerSessionLogPath allocates a non-clobbering session log path under dir.
+func UniqueWorkerSessionLogPath(dir string, workerID, sessionNum int) string {
 	prefix := fmt.Sprintf("%03d", sessionNum)
 	if workerID > 0 {
 		prefix = fmt.Sprintf("w%d-%03d", workerID, sessionNum)
@@ -98,33 +102,29 @@ func uniqueWorkerSessionLogPath(dir string, workerID, sessionNum int) string {
 	return filepath.Join(dir, fmt.Sprintf("%s-%d.log", prefix, time.Now().UTC().Unix()))
 }
 
-func (l *agentLauncher) sessionWithRollover(ctx context.Context, command []string, limit time.Duration, rec *sessionRecord, extraEnv []string, beforeSubs int64) (error, bool) {
+func (l *Launcher) sessionWithRollover(ctx context.Context, command []string, limit time.Duration, rec *Record, extraEnv []string, beforeSubs int64) (error, bool) {
 	sessCtx, cancelSess := context.WithCancel(ctx)
 	defer cancelSess()
 	var rolledOver atomic.Bool
 	var wg sync.WaitGroup
 	done := make(chan struct{})
 	campDir := ""
-	if l.service != nil && l.campaign != "" {
-		campDir = filepath.Join(l.service.Root, l.campaign)
-		setStopHookRollover(ctx, campDir, l.workerID, false)
-		defer setStopHookRollover(context.WithoutCancel(ctx), campDir, l.workerID, false)
+	if l.Service != nil && l.Campaign != "" {
+		campDir = filepath.Join(l.Service.Root, l.Campaign)
+		setStopHookRollover(ctx, campDir, l.WorkerID, false)
+		defer setStopHookRollover(context.WithoutCancel(ctx), campDir, l.WorkerID, false)
 	}
-	if l.gateway != nil {
-		l.gateway.ResetRolloverDrain()
+	if l.Gateway != nil {
+		l.Gateway.ResetRolloverDrain()
 		defer func() {
 			if l.rolloverCheck != nil {
 				l.rolloverCheck.Store(nil)
 			}
-			l.gateway.ResetRolloverDrain()
+			l.Gateway.ResetRolloverDrain()
 		}()
 	}
-	// Monitor completed turns in both Codex and Claude JSONL streams so long tool_use chains
-	// (where Claude's Stop hook never fires mid-chain) roll over cleanly at turn boundaries.
-	// When running through our local Gateway, hand over synchronously on the next generation POST
-	// so no in-flight upstream stream is killed mid-request.
-	if (l.agent == "codex" || l.agent == "claude") && l.cacheWriteReadRatio > 0 && campDir != "" {
-		snapBytes := len(l.snapshot)
+	if (l.Agent == "codex" || l.Agent == "claude") && l.CacheWriteReadRatio > 0 && campDir != "" {
+		snapBytes := len(l.Snapshot)
 		var evalMu sync.Mutex
 		lastTurns := 0
 		evaluateRollover := func(rctx context.Context, requireTurnBoundary bool) (bool, string) {
@@ -134,7 +134,7 @@ func (l *agentLauncher) sessionWithRollover(ctx context.Context, command []strin
 				return true, ""
 			}
 			if requireTurnBoundary {
-				curTurns := countCompletedAgentTurns(l.agent, rec.Log)
+				curTurns := countCompletedAgentTurns(l.Agent, rec.Log)
 				if curTurns <= lastTurns {
 					return false, ""
 				}
@@ -144,24 +144,24 @@ func (l *agentLauncher) sessionWithRollover(ctx context.Context, command []strin
 			if serr != nil || stNow.Budget.Progress() <= beforeSubs || len(stNow.Pending) > 0 {
 				return false, ""
 			}
-			if !remainingWallAllowsRollover(rctx, stNow.Budget) {
+			if !RemainingWallAllowsRollover(rctx, stNow.Budget) {
 				return false, ""
 			}
 			ok, why := shouldEconomicallyRolloverWorkerSessionWithFallback(
-				campDir, l.workerID, true, l.cacheWriteReadRatio, snapBytes, gatewayPromptTokens(l.gateway),
+				campDir, l.WorkerID, true, l.CacheWriteReadRatio, snapBytes, gatewayPromptTokens(l.Gateway),
 			)
 			if !ok {
 				return false, ""
 			}
 			fmt.Fprintf(os.Stderr, "session %d: economic soft rollover (%s)\n", rec.Session, why)
 			rolledOver.Store(true)
-			setStopHookRollover(rctx, campDir, l.workerID, true)
-			if l.gateway != nil {
-				l.gateway.ArmRolloverDrain()
+			setStopHookRollover(rctx, campDir, l.WorkerID, true)
+			if l.Gateway != nil {
+				l.Gateway.ArmRolloverDrain()
 			}
 			return true, why
 		}
-		if l.gateway != nil {
+		if l.Gateway != nil {
 			fn := func(hctx context.Context) bool {
 				ok, _ := evaluateRollover(hctx, false)
 				return ok
@@ -185,16 +185,14 @@ func (l *agentLauncher) sessionWithRollover(ctx context.Context, command []strin
 					return
 				case <-ticker.C:
 					if !rolledOver.Load() {
-						ok, _ := evaluateRollover(sessCtx, l.gateway == nil)
-						if ok && l.gateway == nil {
+						ok, _ := evaluateRollover(sessCtx, l.Gateway == nil)
+						if ok && l.Gateway == nil {
 							cancelSess()
 							return
 						}
 						continue
 					}
-					// Gateway-backed rollover: never kill an in-flight upstream stream.
-					// Wait for the handover reply to drain and give the CLI a grace period to exit cleanly.
-					if l.gateway.RolloverDrained() {
+					if l.Gateway.RolloverDrained() {
 						if drainedAt.IsZero() {
 							drainedAt = time.Now()
 						}
@@ -202,7 +200,7 @@ func (l *agentLauncher) sessionWithRollover(ctx context.Context, command []strin
 							cancelSess()
 							return
 						}
-					} else if l.gateway.InFlight() == 0 {
+					} else if l.Gateway.InFlight() == 0 {
 						if idleSince.IsZero() {
 							idleSince = time.Now()
 						}
@@ -217,7 +215,7 @@ func (l *agentLauncher) sessionWithRollover(ctx context.Context, command []strin
 			}
 		}()
 	}
-	err := l.sessionWithExtraEnv(sessCtx, command, limit, rec, extraEnv)
+	err := l.SessionWithExtraEnv(sessCtx, command, limit, rec, extraEnv)
 	close(done)
 	wg.Wait()
 	return err, rolledOver.Load() && ctx.Err() == nil
@@ -225,12 +223,14 @@ func (l *agentLauncher) sessionWithRollover(ctx context.Context, command []strin
 
 func countCompletedAgentTurns(agent, logPath string) int {
 	if agent == "claude" {
-		return countClaudeCompletedToolResultBoundary(logPath)
+		return CountClaudeCompletedToolResultBoundary(logPath)
 	}
 	return countCodexCompletedTurns(logPath)
 }
 
-func countClaudeCompletedToolResultBoundary(logPath string) int {
+// CountClaudeCompletedToolResultBoundary counts completed tool_result turn boundaries in a Claude stream-json log,
+// returning 0 when an assistant tool_use is still in flight at EOF.
+func CountClaudeCompletedToolResultBoundary(logPath string) int {
 	raw, err := os.ReadFile(logPath)
 	if err != nil || len(raw) == 0 {
 		return 0
@@ -264,49 +264,49 @@ func countCodexCompletedTurns(logPath string) int {
 	return bytes.Count(raw, []byte(`"turn.completed"`)) + bytes.Count(raw, []byte(`"turn_completed"`))
 }
 
-func (l *agentLauncher) sessionWithExtraEnv(ctx context.Context, command []string, limit time.Duration, rec *sessionRecord, extraEnv []string) error {
+// SessionWithExtraEnv executes one isolated agent subprocess and meters both agent and gateway token usage.
+func (l *Launcher) SessionWithExtraEnv(ctx context.Context, command []string, limit time.Duration, rec *Record, extraEnv []string) error {
 	log, err := os.OpenFile(rec.Log, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 	if err != nil {
 		return err
 	}
 	defer log.Close()
-	isLead := (l.prefixLead || l.workerID == 1) && l.prefixLeadOnce != nil
+	isLead := (l.prefixLead || l.WorkerID == 1) && l.prefixLeadOnce != nil
 	if isLead {
 		defer l.prefixLeadOnce.Do(func() { close(l.prefixLeadDone) })
 	}
 	var teeWriter interface{ Write([]byte) (int, error) } = log
 	if isLead {
-		teeWriter = &prefixLeadWriter{dst: log, once: l.prefixLeadOnce, done: l.prefixLeadDone, threshold: 128, awaitModelEvent: true}
+		teeWriter = &PrefixLeadWriter{Dst: log, Once: l.prefixLeadOnce, Done: l.prefixLeadDone, Threshold: 128, AwaitModelEvent: true}
 	}
-	env := append(append([]string{}, l.sessionEnv()...), agentGPUIsolationEnv(l.isolateAgentGPU)...)
-	if l.workerID > 0 {
-		env = append(env, workerEnv+"="+strconv.Itoa(l.workerID))
+	env := append(append([]string{}, l.SessionEnv()...), AgentGPUIsolationEnv(l.IsolateAgentGPU)...)
+	if l.WorkerID > 0 {
+		env = append(env, WorkerEnv+"="+strconv.Itoa(l.WorkerID))
 	}
 	env = append(env, extraEnv...)
 	var gwAuditPath string
 	prevAuditEvents := 0
-	if l.service != nil && l.campaign != "" {
-		gwAuditPath = l.gatewayAuditPath()
+	if l.Service != nil && l.Campaign != "" {
+		gwAuditPath = l.GatewayAuditPath()
 		evs, _ := gateway.ReadAuditLog(gwAuditPath) // best-effort: the read after the session reports damage
 		prevAuditEvents = len(evs)
 	}
 	grace := 10 * time.Second
 	if deadline, ok := l.currentWallDeadline(ctx); ok {
-		// A process ignoring SIGTERM must not keep running past the campaign deadline.
 		if limit <= 0 || limit+grace >= time.Until(deadline) {
 			grace = 0
 		}
 	}
 	res, err := proc.RunIsolated(ctx, proc.RunOptions{
-		Command: command, Dir: l.workspace, Timeout: limit, TermGrace: grace,
+		Command: command, Dir: l.Workspace, Timeout: limit, TermGrace: grace,
 		Env:            env,
-		InheritSecrets: true, // the agent logs in to its own model
+		InheritSecrets: true,
 		GuardOrphans:   true, Tee: teeWriter,
 	})
-	rec.Seconds, rec.ExitCode, rec.Usage = res.Duration.Seconds(), res.ExitCode, normalizedSessionUsageJSON(rec.Log, res.Stdout)
-	malformed := hasMalformedToolJSONEvent(res.Stdout) || hasMalformedToolJSONEvent(res.Stderr)
+	rec.Seconds, rec.ExitCode, rec.Usage = res.Duration.Seconds(), res.ExitCode, NormalizedSessionUsageJSON(rec.Log, res.Stdout)
+	malformed := HasMalformedToolJSONEvent(res.Stdout) || HasMalformedToolJSONEvent(res.Stderr)
 	if gwAuditPath != "" {
-		if l.gateway != nil && !l.gateway.WaitIdle(5*time.Second) {
+		if l.Gateway != nil && !l.Gateway.WaitIdle(5*time.Second) {
 			fmt.Fprintf(os.Stderr, "session %d: a model request is still open; its tokens are not counted\n", rec.Session)
 		}
 		evs, gerr := gateway.ReadAuditLog(gwAuditPath)
@@ -320,10 +320,12 @@ func (l *agentLauncher) sessionWithExtraEnv(ctx context.Context, command []strin
 			})
 		}
 	}
-	if malformed && l.service != nil && l.campaign != "" {
-		if db, derr := store.Open(store.CampaignsDBPath(l.service.Root)); derr == nil {
+	if malformed && l.Service != nil && l.Campaign != "" {
+		// best-effort: open campaign DB to record malformed tool JSON friction
+		if db, derr := store.Open(store.CampaignsDBPath(l.Service.Root)); derr == nil {
+			// best-effort: friction logging does not alter session exit status
 			_, _, _ = db.RecordFriction(context.WithoutCancel(ctx), store.Friction{
-				CampaignID: l.campaign,
+				CampaignID: l.Campaign,
 				Source:     store.FrictionEngine,
 				Kind:       "tool-error",
 				PatternKey: "gateway.malformed_tool_json",
@@ -341,9 +343,7 @@ func (l *agentLauncher) sessionWithExtraEnv(ctx context.Context, command []strin
 	return err
 }
 
-// useGatewayUsage takes the gateway's token count unless the agent reported more. A killed agent
-// reports nothing, and some upstreams send zeros until the last event of a reply.
-func (r *sessionRecord) useGatewayUsage(m search.GatewayMeter) {
+func (r *Record) useGatewayUsage(m search.GatewayMeter) {
 	r.Requests, r.Unmetered, r.Interrupted = m.Tokens.APICalls, m.Unmetered, m.Interrupted
 	own := datarsi.ParseUsageJSON(r.Usage)
 	ownBilled := datarsi.BilledEquivalentTokens(own.UncachedInputTokens, own.CacheCreationTokens, own.CacheReadTokens, own.OutputTokens)
@@ -363,9 +363,8 @@ func usageJSON(led datarsi.SessionTokenLedger) json.RawMessage {
 	return b
 }
 
-// canCrossRelayEndpoints prevents private/custom endpoint runs (e.g. LiteLLM via
-// ANTHROPIC_BASE_URL) from jumping across providers to an external OAuth CLI.
-func canCrossRelayEndpoints(primaryAgent string) bool {
+// CanCrossRelayEndpoints reports whether cross-CLI relay is safe without leaking across private base URLs.
+func CanCrossRelayEndpoints(primaryAgent string) bool {
 	hasAnthBase := strings.TrimSpace(os.Getenv("ANTHROPIC_BASE_URL")) != ""
 	hasOAIBase := strings.TrimSpace(os.Getenv("OPENAI_BASE_URL")) != ""
 	if primaryAgent == "claude" && hasAnthBase && !hasOAIBase {
@@ -393,14 +392,15 @@ func modelMatchesAgent(model, agent string) bool {
 	}
 }
 
-func (l *agentLauncher) tryRelay(primaryAgent, primaryModel, primaryFast string, barrenSessions int, ready map[string]bool) bool {
-	if strings.TrimSpace(l.proxyUpstream) != "" {
+// TryRelay switches between claude and codex after barren sessions when no proxy upstream or extra args bind the CLI.
+func (l *Launcher) TryRelay(primaryAgent, primaryModel, primaryFast string, barrenSessions int, ready map[string]bool) bool {
+	if strings.TrimSpace(l.ProxyUpstream) != "" {
 		return false
 	}
-	next, model, switched := maybeRelayAgentHarness(primaryAgent, primaryModel, l.agent, l.model, l.extra, barrenSessions, ready)
+	next, model, switched := MaybeRelayAgentHarness(primaryAgent, primaryModel, l.Agent, l.Model, l.Extra, barrenSessions, ready)
 	if switched {
-		fmt.Fprintf(os.Stderr, "agent relay: switching %s -> %s after %d barren session(s)\n", l.agent, next, barrenSessions)
-		l.agent, l.model, l.fastModel = next, model, relayModel(primaryAgent, primaryFast, next)
+		fmt.Fprintf(os.Stderr, "agent relay: switching %s -> %s after %d barren session(s)\n", l.Agent, next, barrenSessions)
+		l.Agent, l.Model, l.FastModel = next, model, relayModel(primaryAgent, primaryFast, next)
 	}
 	return switched
 }
@@ -412,7 +412,8 @@ func relayModel(primaryAgent, primaryModel, target string) string {
 	return ""
 }
 
-func maybeRelayAgentHarness(primaryAgent, primaryModel, curAgent, curModel string, extra []string, barrenSessions int, ready map[string]bool) (nextAgent, nextModel string, switched bool) {
+// MaybeRelayAgentHarness decides whether to relay across claude and codex harnesses after barren sessions.
+func MaybeRelayAgentHarness(primaryAgent, primaryModel, curAgent, curModel string, extra []string, barrenSessions int, ready map[string]bool) (nextAgent, nextModel string, switched bool) {
 	if barrenSessions < 2 || len(extra) > 0 || (curAgent != "claude" && curAgent != "codex") {
 		return curAgent, curModel, false
 	}
@@ -426,8 +427,8 @@ func maybeRelayAgentHarness(primaryAgent, primaryModel, curAgent, curModel strin
 	return alt, relayModel(primaryAgent, primaryModel, alt), true
 }
 
-// normalizedSessionUsageJSON reads the agent's own token count from its log, or else from its output.
-func normalizedSessionUsageJSON(logPath string, stdout []byte) json.RawMessage {
+// NormalizedSessionUsageJSON reads the agent's normalized token count from its log or stdout fallback.
+func NormalizedSessionUsageJSON(logPath string, stdout []byte) json.RawMessage {
 	if logPath != "" {
 		if led, ok := datarsi.ParseSessionLogUsage(logPath); ok {
 			return usageJSON(led)
@@ -436,8 +437,6 @@ func normalizedSessionUsageJSON(logPath string, stdout []byte) json.RawMessage {
 	return reportedUsage(stdout)
 }
 
-// reportedUsage finds the latest normalized token count in JSON lines printed by codex/claude
-// as a fallback when no session log file was captured.
 func reportedUsage(stdout []byte) json.RawMessage {
 	lines := bytes.Split(stdout, []byte("\n"))
 	for i := len(lines) - 1; i >= 0; i-- {
@@ -466,7 +465,8 @@ func reportedUsage(stdout []byte) json.RawMessage {
 	return nil
 }
 
-func prestageWorkspaceBaseline(workspace, sourcePath string) string {
+// PrestageWorkspaceBaseline copies sourcePath to workspace/kernel.<ext> if not yet created.
+func PrestageWorkspaceBaseline(workspace, sourcePath string) string {
 	if workspace == "" || sourcePath == "" {
 		return ""
 	}
@@ -488,7 +488,8 @@ func prestageWorkspaceBaseline(workspace, sourcePath string) string {
 	return staged
 }
 
-func syncWorkspaceParent(workspace, staged, parentPath string) (string, error) {
+// SyncWorkspaceParent syncs staged to parentPath while backing up any modified draft to kernel.prev_session.<ext>.
+func SyncWorkspaceParent(workspace, staged, parentPath string) (string, error) {
 	if staged == "" || parentPath == "" {
 		return staged, nil
 	}

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/session"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 )
 
@@ -44,8 +45,8 @@ func TestM2SyncWorkspaceParentFailsClosedOnBackupOrWriteError(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(bakDir, "keep"), []byte("1"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := syncWorkspaceParent(ws, staged, parent); err == nil {
-		t.Fatalf("DA40: expected syncWorkspaceParent to fail when backup write fails")
+	if _, err := session.SyncWorkspaceParent(ws, staged, parent); err == nil {
+		t.Fatalf("DA40: expected session.SyncWorkspaceParent to fail when backup write fails")
 	}
 	got, _ := os.ReadFile(staged)
 	if string(got) != orig {
@@ -54,18 +55,18 @@ func TestM2SyncWorkspaceParentFailsClosedOnBackupOrWriteError(t *testing.T) {
 	_ = os.RemoveAll(bakDir)
 
 	// Missing parent must return error rather than silently returning staged.
-	if _, err := syncWorkspaceParent(ws, staged, filepath.Join(ws, "missing.py")); err == nil {
+	if _, err := session.SyncWorkspaceParent(ws, staged, filepath.Join(ws, "missing.py")); err == nil {
 		t.Fatalf("DA40: expected error when parent source cannot be read")
 	}
 
-	// Initial prestageWorkspaceBaseline must keep an existing workspace file intact (resume case).
+	// Initial session.PrestageWorkspaceBaseline must keep an existing workspace file intact (resume case).
 	if err := os.WriteFile(staged, []byte("# resume edit\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	prestageWorkspaceBaseline(ws, parent)
+	session.PrestageWorkspaceBaseline(ws, parent)
 	afterPrestage, _ := os.ReadFile(staged)
 	if string(afterPrestage) != "# resume edit\n" {
-		t.Fatalf("DA40: prestageWorkspaceBaseline overwrote existing file: %q", afterPrestage)
+		t.Fatalf("DA40: session.PrestageWorkspaceBaseline overwrote existing file: %q", afterPrestage)
 	}
 }
 

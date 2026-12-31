@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/search"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/session"
 )
 
 var cmdTestDir string
@@ -61,12 +62,12 @@ func TestMain(m *testing.M) {
 }
 
 func TestParallelLauncherNamesItsWorkerToTheServer(t *testing.T) {
-	l := agentLauncher{service: &search.CampaignService{Root: "/r"}}
-	if slices.Contains(l.mcpArgs(), "--worker") {
-		t.Fatalf("a single agent has no worker ID: %v", l.mcpArgs())
+	l := session.Launcher{Service: &search.CampaignService{Root: "/r"}}
+	if slices.Contains(l.MCPArgs(), "--worker") {
+		t.Fatalf("a single agent has no worker ID: %v", l.MCPArgs())
 	}
-	l.workerID = 2
-	args := l.mcpArgs()
+	l.WorkerID = 2
+	args := l.MCPArgs()
 	if i := slices.Index(args, "--worker"); i < 0 || args[i+1] != "2" {
 		t.Fatalf("the server of worker 2 must get --worker 2: %v", args)
 	}

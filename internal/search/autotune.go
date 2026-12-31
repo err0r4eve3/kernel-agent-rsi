@@ -225,22 +225,10 @@ func (t *tuner) eval(idx int, params map[string]string, t1Only bool, devIdx int)
 	}
 	var srep funnel.ScreenReport
 	sc := t.screenConfig(idx, candPath, t1Only, devIdx)
+	sc.EpisodeID = fmt.Sprintf("%s-tune-%03d", nonEmpty(t.cfg.StudyID, "autotune"), idx)
 	err = retryInfra(t.cfg.Ctx, func() (err error) {
-		if t.cfg.Scheduler == nil {
-			srep, err = funnel.RunScreen(sc)
-			return err
-		}
-		_, err = t.cfg.Scheduler.Submit(t.cfg.Ctx, scheduler.WorkItem{
-			ID:   fmt.Sprintf("%s-tune-%03d", nonEmpty(t.cfg.StudyID, "autotune"), idx),
-			Kind: scheduler.ResourceGPU,
-			Slot: fmt.Sprintf("slot-%d", devIdx),
-			Execute: func(sctx context.Context) error {
-				sc.Ctx = sctx
-				var ferr error
-				srep, ferr = funnel.RunScreen(sc)
-				return ferr
-			},
-		})
+		sc.Ctx = t.cfg.Ctx
+		srep, err = funnel.RunScreenWithScheduler(sc, t.cfg.Scheduler)
 		return err
 	})
 	if err != nil {

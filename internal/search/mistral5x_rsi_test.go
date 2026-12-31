@@ -13,6 +13,7 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/campaign"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/synth"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/tools"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
@@ -94,7 +95,7 @@ void launch_q8_0_mmvq_xcore(
 		{Case: 5, Axes: map[string]any{"n_mats": 3, "K": 3072, "ncols_dst": 8}},
 		{Case: 6, Axes: map[string]any{"n_mats": 3, "K": 3072, "ncols_dst": 16}},
 	}
-	specs := []PythonSpecialist{
+	specs := []synth.PythonSpecialist{
 		{
 			ID:              "neon-5x-q8-mmvq-s0009",
 			Source:          spSmall,
@@ -109,7 +110,7 @@ void launch_q8_0_mmvq_xcore(
 		},
 	}
 
-	router, ok, err := synthesizeNativeBucketRouter(".cu", cases, baseUs, workloads, specs)
+	router, ok, err := synth.SynthesizeNativeBucketRouter(".cu", cases, baseUs, workloads, specs)
 	if err != nil || !ok {
 		t.Fatalf("expected multi-axis native router synthesis to succeed on ncols_dst, ok=%v err=%v", ok, err)
 	}

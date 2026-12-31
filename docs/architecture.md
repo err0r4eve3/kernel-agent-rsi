@@ -1,6 +1,6 @@
-# 架构说明（L0 → L4 严格下三角与六大规范面）
+# 架构说明（L0 → L4 严格下三角与核心规范层）
 
-本仓库的控制面采用 Go（`CGO_ENABLED=0`，允许纯 Go `modernc.org/sqlite`）+ Rust 确定性验证核（`crates/karsi-core`）。机器可读的单一契约位于 [arch-contract.json](arch-contract.json)。
+本仓库的控制层采用 Go（`CGO_ENABLED=0`，允许纯 Go `modernc.org/sqlite`）+ Rust 确定性验证核（`crates/karsi-core`）。机器可读的单一契约位于 [arch-contract.json](arch-contract.json)。
 
 ## 分层依赖规则
 
@@ -8,22 +8,24 @@
 
 ```
 L0: verify, patch, codeslice, kb, proc, store, memory, probe
-L1: adapter, runner, profiler, funnel, tools, evo, campaign, datarsi, rsi, harness, queue
-L2: gateway, scheduler
-L3: search, mcp, bench
+L1: scheduler, adapter, runner, profiler, funnel, evo, campaign, datarsi, rsi, harness, queue, synth
+L2: gateway, tools
+L3: search, mcp, bench, session
 L4: cmd/kernel-agent-rsi
 ```
 
-## 六大规范面（Single Source of Truth）
+## 核心规范包（Single Source of Truth）
 
 | 领域 | 规范包 | 职责与约束 |
 |---|---|---|
-| 子进程隔离 | `internal/proc` | 统一 `Setpgid`、超时 `-pgid` `SIGKILL`、跨进程槽位 `flock`（`LockSlot`）与输出采集（`RunIsolated` / `KillGroup`） |
+| 子进程隔离 | `internal/proc` | 统一 `Setpgid`、超时 `-pgid` `SIGKILL`、跨进程槽位 `flock`（`LockSlot` / `LockSlotWithWaitLimit`）与输出采集（`RunIsolated` / `KillGroup`） |
 | 持久化存储 | `internal/store` | 统一 SQLite Schema 17（DSN `_pragma` 持久化 WAL/FK/busy_timeout）与运行时根路径解析（`.karsi/` / `KARSI_ROOT`） |
 | 探针与遥测 | `internal/probe` | 统一 `Probe` / `Report` / `Registry`；收编 Host、GPU（`nvidia-smi`/`rocm-smi`/`mx-smi`）、Profiler、Endpoint 与 Liveness 探活 |
-| 工具面 | `internal/tools` | 统一 `NewBuiltinRegistry` 与 `RegisterCampaignTools`，供 `internal/mcp` 与 CLI 共用 |
-| LLM 网关 | `internal/gateway` | `internal/` 唯一出站 LLM HTTP 入口（供离线 `rsi distill` 与 `gateway serve` 凭证代填网关使用） |
-| 资源调度 | `internal/scheduler` | 统一跨进程 POSIX `flock` GPU/Profile 槽位锁、自动 `probe.Registry.Preflight` 与 `scheduler_jobs` 收据落库 |
+| 资源调度 | `internal/scheduler` | L1 统一跨进程 POSIX `flock` GPU/Profile 槽位锁、内置锁等待追踪与 `LockTimeout`、自动 `probe.Registry.Preflight`、`RunExclusiveBatch` 与 `scheduler_jobs` 收据落库 |
+| 评测传输与合成 | `internal/adapter` · `internal/synth` | `adapter.Transport` 统一 `single`/`multi`/`resident` 传输；`internal/synth` 统一 Python/Triton 与 C/CUDA/HIP/MACA 静态单调桶路由合成 |
+| 统一工具层 | `internal/tools` | L2 统一 `NewBuiltinRegistry`（14 个验证/诊断/记忆/知识工具）、`RegisterCampaignTools`（8 个战役操作）、`ArtifactResolver` 与 `CampaignScope.ApplyToScreenConfig`，供 `internal/mcp` 与 CLI 共用 |
+| LLM 网关 | `internal/gateway` | `internal/` 唯一出站 LLM HTTP 入口（供离线 `rsi distill` 与会话内回环切模代理使用） |
+| 活体会话运行时 | `internal/session` | L3 统一代理会话循环、多桶分片 Worker、Multi-Start 锦标赛、经济软轮转、工作区沙箱 Hook 与 KV 缓存前缀对齐快照 |
 
 ## 战役服务：外部编码代理的入口
 
@@ -31,19 +33,19 @@ L4: cmd/kernel-agent-rsi
 
 ```mermaid
 flowchart LR
-  AG["编码代理<br/>Codex · Claude Code · 其他"] -->|MCP 或 CLI| OP["7 个战役操作<br/>internal/tools"]
-  RUN["启动器<br/>campaign run"] -->|会话结束就换新会话| AG
+  AG["编码代理<br/>Codex · Claude Code · 其他"] -->|MCP 或 CLI| OP["22 个统一工具<br/>internal/tools"]
+  RUN["会话运行时<br/>internal/session"] -->|轮转与分片调度| AG
   OP --> SV["CampaignService<br/>internal/search"]
   SV --> LG["账本与封存<br/>internal/campaign · internal/store"]
   LG -->|排队作业| Q["internal/queue"]
   Q -->|独立进程| W["campaign worker"]
-  W --> F["漏斗与诊断<br/>internal/funnel · internal/adapter"]
+  W --> F["统一调度与漏斗<br/>internal/scheduler · internal/funnel · internal/adapter"]
   W -->|结论| LG
 ```
 
 - 服务没有常驻进程。每次调用都从统一运行时根目录读状态，所以任何进程都能接着跑。
 - worker 按开始时锁定的设置重建评测器，走纯确定性 `judgeCandidate`（历史冻结的 `internal/orchestrate`、`internal/relay` 与内置慢模型 `optimize` 循环已彻底移除）。
-- `internal/tools` 只定义参数和 `CampaignOps` 接口，实现由 `internal/search` 提供，依赖方向保持 L0→L4。
+- `internal/tools`（L2）承载全部 22 个工具参数与处理器契约，`CampaignOps` 由 `internal/search`（L3）实现，`internal/mcp`（L3）仅做 JSON-RPC stdio 传输与根目录约束，依赖方向严格保持 L0→L4。
 
 统一运行时根目录默认是 `.karsi`（100% 本地运行时状态，不进 Git），用 `KARSI_ROOT` 或 `--root` 改，由 `internal/store/paths.go` 单一注册表按五域划分：
 

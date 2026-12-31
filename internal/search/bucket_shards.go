@@ -19,6 +19,7 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/synth"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/tools"
 )
 
@@ -578,7 +579,7 @@ func (s *CampaignService) tryAutoSynthesizeShardedTeam(ctx context.Context, o *o
 			out.NextState.ComplementaryWinCases = slices.Clone(owned.Cases)
 		}
 	}
-	if !ready || !isSynthesizableExt(filepath.Ext(o.baseline)) || ctx.Err() != nil {
+	if !ready || !synth.IsSynthesizableExt(filepath.Ext(o.baseline)) || ctx.Err() != nil {
 		return
 	}
 	release, claimed, cerr := claimAutoSynth(o.Dir, synthKey)

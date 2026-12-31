@@ -58,17 +58,17 @@ func TestKBGetOptEpisodeEnforcesHoldoutAndArchIsolation(t *testing.T) {
 		},
 	}
 	blockedRaw, _ := json.Marshal(map[string]any{"id": "opt-holdout-ep"})
-	blocked := srv.toolKBGet(blockedRaw)
+	blocked := srv.callTool("kb_get", blockedRaw)
 	if isErr, _ := blocked["isError"].(bool); !isErr {
 		t.Fatalf("expected kb_get(opt-holdout-ep) to be denied under holdout, got %+v", blocked)
 	}
 	wrongArchRaw, _ := json.Marshal(map[string]any{"id": "opt-wrong-arch-ep"})
-	wrongArch := srv.toolKBGet(wrongArchRaw)
+	wrongArch := srv.callTool("kb_get", wrongArchRaw)
 	if isErr, _ := wrongArch["isError"].(bool); !isErr {
 		t.Fatalf("expected kb_get(opt-wrong-arch-ep) to be denied under arch isolation, got %+v", wrongArch)
 	}
 	okRaw, _ := json.Marshal(map[string]any{"id": "opt-ok-ep"})
-	okRes := srv.toolKBGet(okRaw)
+	okRes := srv.callTool("kb_get", okRaw)
 	if isErr, _ := okRes["isError"].(bool); isErr {
 		t.Fatalf("expected kb_get(opt-ok-ep) to succeed, got %+v", okRes)
 	}

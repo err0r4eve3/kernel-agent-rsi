@@ -13,6 +13,7 @@ import (
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/datarsi"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/search"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/session"
 )
 
 // The wall budget kills claude in the middle of its second request. Its log then holds only zero token
@@ -52,7 +53,7 @@ exec curl -sN -d '{"model":"m","messages":[]}' "$ANTHROPIC_BASE_URL/v1/messages"
 	if err != nil {
 		t.Fatal(err)
 	}
-	var rec sessionRecord
+	var rec session.Record
 	if err := json.Unmarshal([]byte(strings.SplitN(string(raw), "\n", 2)[0]), &rec); err != nil {
 		t.Fatal(err)
 	}

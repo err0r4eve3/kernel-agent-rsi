@@ -363,6 +363,9 @@ func lockFileWithTick(ctx context.Context, path string, onTick func()) (func(), 
 // ErrLockHeld is returned by TryLockFile when another process already holds the lock.
 var ErrLockHeld = errors.New("lock already held")
 
+// ErrSlotWaitTimeout is returned by LockSlotWithWaitLimit when maxWait expires while acquiring a busy slot.
+var ErrSlotWaitTimeout = errors.New("slot lock wait timed out")
+
 // TryLockFile is LockFile without the wait: it returns an error wrapping ErrLockHeld when another
 // process holds the lock, and returns the raw error when the lock file cannot be opened.
 func TryLockFile(path string) (func(), error) {
@@ -410,6 +413,13 @@ func flockWait(ctx context.Context, f *os.File, onTick func()) error {
 // and in-process channel mutex for slot. Nested acquisitions of the same normalized token on
 // the returned context (or in child processes via HeldSlotsEnv) succeed immediately as a no-op.
 func LockSlot(ctx context.Context, slot string) (context.Context, func(), error) {
+	return LockSlotWithWaitLimit(ctx, slot, 0)
+}
+
+// LockSlotWithWaitLimit behaves like LockSlot, except when maxWait > 0 it bounds only the
+// lock-acquisition wait to maxWait (returning ErrSlotWaitTimeout if the slot stays busy) while
+// deriving the returned held-slot context from ctx without carrying the short wait deadline.
+func LockSlotWithWaitLimit(ctx context.Context, slot string, maxWait time.Duration) (context.Context, func(), error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -425,6 +435,18 @@ func LockSlot(ctx context.Context, slot string) (context.Context, func(), error)
 	if aerr != nil {
 		absDir = dir
 	}
+	waitCtx := ctx
+	var cancelWait context.CancelFunc
+	if maxWait > 0 {
+		waitCtx, cancelWait = context.WithTimeout(ctx, maxWait)
+		defer cancelWait()
+	}
+	classifyWaitErr := func(werr error) error {
+		if maxWait > 0 && ctx.Err() == nil && errors.Is(werr, context.DeadlineExceeded) {
+			return fmt.Errorf("%w: slot %s", ErrSlotWaitTimeout, token)
+		}
+		return werr
+	}
 	waitStart := time.Now()
 	endWait := beginLockWait(ctx, waitStart)
 	memKey := absDir + "::" + token
@@ -436,19 +458,19 @@ waitChLoop:
 		case ch <- struct{}{}:
 			endWait(false)
 			break waitChLoop
-		case <-ctx.Done():
+		case <-waitCtx.Done():
 			endWait(true)
-			return ctx, nil, ctx.Err()
+			return ctx, nil, classifyWaitErr(waitCtx.Err())
 		case <-time.After(lockPoll):
 			endWait(false)
 		}
 	}
 	lockPath := filepath.Join(absDir, "gpu-"+token+".lock")
-	unlockFile, err := lockFileWithTick(ctx, lockPath, func() { endWait(false) })
+	unlockFile, err := lockFileWithTick(waitCtx, lockPath, func() { endWait(false) })
 	if err != nil {
 		<-ch
 		endWait(true)
-		return ctx, nil, err
+		return ctx, nil, classifyWaitErr(err)
 	}
 	endWait(true)
 	now := time.Now()

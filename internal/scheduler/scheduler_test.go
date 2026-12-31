@@ -10,7 +10,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/probe"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 )
@@ -312,7 +311,7 @@ func TestSchedulerAndAdapterShareDefaultLockDir(t *testing.T) {
 		Slot:       defaultLockDirSlot,
 		Execute: func(lockedCtx context.Context) error {
 			// Nested re-entrant LockDevice on lockedCtx must succeed without deadlocking.
-			_, nestedUnlock, nerr := adapter.LockDevice(lockedCtx, defaultLockDirDevice)
+			_, nestedUnlock, nerr := LockDevice(lockedCtx, defaultLockDirDevice)
 			if nerr != nil {
 				return nerr
 			}
@@ -321,9 +320,9 @@ func TestSchedulerAndAdapterShareDefaultLockDir(t *testing.T) {
 			// Independent LockDevice with KARSI_ROOT="" must contend on the per-user lock file.
 			shortCtx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 			defer cancel()
-			if _, unlock2, berr := adapter.LockDevice(shortCtx, defaultLockDirDevice); berr == nil {
+			if _, unlock2, berr := LockDevice(shortCtx, defaultLockDirDevice); berr == nil {
 				unlock2()
-				t.Fatalf("expected independent adapter.LockDevice to block on the default lock file")
+				t.Fatalf("expected independent LockDevice to block on the default lock file")
 			}
 			return nil
 		},

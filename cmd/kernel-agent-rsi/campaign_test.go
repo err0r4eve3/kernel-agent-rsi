@@ -17,6 +17,7 @@ import (
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/search"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/session"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 )
 
@@ -538,9 +539,9 @@ func TestLauncherContinuesAfterADeadSession(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var recs []sessionRecord
+	var recs []session.Record
 	for line := range strings.Lines(string(b)) {
-		var r sessionRecord
+		var r session.Record
 		if err := json.Unmarshal([]byte(line), &r); err != nil {
 			t.Fatal(err)
 		}
@@ -692,8 +693,8 @@ func TestCampaignKeepsTheOptionalSettings(t *testing.T) {
 func TestCodexGetsTheEvaluationEnvironment(t *testing.T) {
 	t.Setenv("CUDA_VISIBLE_DEVICES", "3")
 	t.Setenv("SOME_API_KEY", "x")
-	l := &agentLauncher{agent: "codex", campaign: "c1", service: &search.CampaignService{Root: "/r", WorkerCmd: []string{"/karsi"}}}
-	cmd, err := l.command("")
+	l := &session.Launcher{Agent: "codex", Campaign: "c1", Service: &search.CampaignService{Root: "/r", WorkerCmd: []string{"/karsi"}}}
+	cmd, err := l.Command("")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -862,11 +863,11 @@ func TestLauncherSessionLockOpenErrorNotReportedAsHeld(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.Chmod(sessDir, 0o755) })
-	l := &agentLauncher{
-		service:  &search.CampaignService{Root: root},
-		campaign: "camp-ro",
+	l := &session.Launcher{
+		Service:  &search.CampaignService{Root: root},
+		Campaign: "camp-ro",
 	}
-	err := l.runSingleWorker(context.Background(), 1)
+	err := l.RunSingleWorker(context.Background(), 1)
 	if err == nil {
 		t.Fatal("expected error opening lock in read-only sessions dir")
 	}

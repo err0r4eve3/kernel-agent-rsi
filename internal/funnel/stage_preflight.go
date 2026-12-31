@@ -289,30 +289,129 @@ func firstCompilerLog(r adapter.MeasureResult) string {
 	return r.CompileStderr
 }
 
-func (s *screenRun) identicalMultiCase() (preflightCompare, error) {
-	cfg, rep := &s.cfg, &s.rep
-	cache, ctrlSHA, envFP, cacheRoot := s.cache, s.ctrlSHA, s.envFP, s.cacheRoot
-	out := preflightCompare{
+func (s *screenRun) newPreflightCompare() preflightCompare {
+	cfg := &s.cfg
+	return preflightCompare{
 		allBinarySame: len(cfg.Cases) > 0,
 		allISASame:    !cfg.DisableISAGate && len(cfg.Cases) > 0,
 		compileOKBoth: true,
 		ctrlLogs:      make(map[int]string, len(cfg.Cases)),
 		candLogs:      make(map[int]string, len(cfg.Cases)),
 	}
+}
+
+func (s *screenRun) lookupCachedControlSig(cid int, out *preflightCompare) (*string, string, bool) {
+	cfg := &s.cfg
+	key := CacheKey(s.ctrlSHA, cid, cfg.Mode, cfg.Seed+cid, cfg.TimingMode, cfg.FlushBytes, s.envFP)
+	ent, ok := s.cache.Entries[key]
+	if !ok || ent.NativeSignature == nil || *ent.NativeSignature == "" {
+		return nil, "", false
+	}
+	sig := *ent.NativeSignature
+	if ent.CompileLog != "" {
+		out.ctrlLogs[cid] = ent.CompileLog
+	}
+	ctrlDir := ""
+	if s.cacheRoot != "" && s.ctrlSHA != "" {
+		ctrlDir = filepath.Join(s.cacheRoot, "cache-"+s.ctrlSHA[:min(16, len(s.ctrlSHA))])
+	}
+	return &sig, ctrlDir, true
+}
+
+// recordPreflightCase compares one case's control and candidate signatures/ISA artifacts.
+// stopOnMismatch ends scanning early for per-case preflight; sharedCHK memoizes SharedArtifact ISA checks.
+func (s *screenRun) recordPreflightCase(
+	out *preflightCompare,
+	cid int,
+	ctrlSig *string,
+	ctrlDir string,
+	dr adapter.MeasureResult,
+	sharedCHK **ISACaseCheck,
+	stopOnMismatch bool,
+) bool {
+	cfg := &s.cfg
+	if dr.CompileOK != nil && !*dr.CompileOK {
+		out.compileOKBoth = false
+		out.allBinarySame = false
+		out.allISASame = false
+		return true
+	}
+	if log := firstCompilerLog(dr); log != "" {
+		out.candLogs[cid] = log
+	}
+	b := dr.NativeSignature
+	if ctrlSig != nil && b != nil && *ctrlSig != "" && *ctrlSig == *b {
+		out.sig = *ctrlSig
+		row := ISACaseCheck{
+			Case: cid, Comparable: true, CanonicalSame: true,
+			Method: "native_signature", ControlHash: *ctrlSig, CandidateHash: *b,
+		}
+		out.isaRows = append(out.isaRows, row)
+		if stopOnMismatch && dr.SharedArtifact {
+			for _, restID := range cfg.Cases {
+				if restID == cid {
+					continue
+				}
+				if log := firstCompilerLog(dr); log != "" {
+					out.candLogs[restID] = log
+				}
+				restRow := row
+				restRow.Case = restID
+				out.isaRows = append(out.isaRows, restRow)
+			}
+			return true
+		}
+		return false
+	}
+	out.allBinarySame = false
+	if cfg.DisableISAGate || ctrlDir == "" {
+		out.allISASame = false
+		return stopOnMismatch
+	}
+	var chk ISACaseCheck
+	if dr.SharedArtifact && sharedCHK != nil && *sharedCHK != nil {
+		chk = **sharedCHK
+		chk.Case = cid
+	} else {
+		chk = CompareCaseArtifacts(ctrlDir, dr.CacheDir, cid, cfg.ISAGate)
+		if dr.SharedArtifact && sharedCHK != nil {
+			chkCopy := chk
+			*sharedCHK = &chkCopy
+		}
+	}
+	out.isaRows = append(out.isaRows, chk)
+	if !chk.Comparable || !chk.CanonicalSame {
+		out.allISASame = false
+		return stopOnMismatch
+	}
+	out.isaHash = chk.CandidateHash
+	out.isaMethod = chk.Method
+	if stopOnMismatch && dr.SharedArtifact {
+		for _, restID := range cfg.Cases {
+			if restID == cid {
+				continue
+			}
+			if log := firstCompilerLog(dr); log != "" {
+				out.candLogs[restID] = log
+			}
+			restChk := chk
+			restChk.Case = restID
+			out.isaRows = append(out.isaRows, restChk)
+		}
+		return true
+	}
+	return false
+}
+
+func (s *screenRun) identicalMultiCase() (preflightCompare, error) {
+	cfg, rep := &s.cfg, &s.rep
+	out := s.newPreflightCompare()
 	var uncachedCtrl []int
 	ctrlSigs := make(map[int]*string, len(cfg.Cases))
 	ctrlDirs := make(map[int]string, len(cfg.Cases))
 	for _, cid := range cfg.Cases {
-		key := CacheKey(ctrlSHA, cid, cfg.Mode, cfg.Seed+cid, cfg.TimingMode, cfg.FlushBytes, envFP)
-		if ent, ok := cache.Entries[key]; ok && ent.NativeSignature != nil && *ent.NativeSignature != "" {
-			s := *ent.NativeSignature
-			ctrlSigs[cid] = &s
-			if ent.CompileLog != "" {
-				out.ctrlLogs[cid] = ent.CompileLog
-			}
-			if cacheRoot != "" && ctrlSHA != "" {
-				ctrlDirs[cid] = filepath.Join(cacheRoot, "cache-"+ctrlSHA[:min(16, len(ctrlSHA))])
-			}
+		if sig, dir, ok := s.lookupCachedControlSig(cid, &out); ok {
+			ctrlSigs[cid], ctrlDirs[cid] = sig, dir
 		} else {
 			uncachedCtrl = append(uncachedCtrl, cid)
 		}
@@ -327,7 +426,7 @@ func (s *screenRun) identicalMultiCase() (preflightCompare, error) {
 			Cases:       uncachedCtrl,
 			Mode:        cfg.Mode,
 			Seed:        cfg.Seed,
-			CacheRoot:   cacheRoot,
+			CacheRoot:   s.cacheRoot,
 		})
 		if cerr != nil {
 			return out, s.controlCall(cerr)
@@ -354,44 +453,14 @@ func (s *screenRun) identicalMultiCase() (preflightCompare, error) {
 		Cases:       cfg.Cases,
 		Mode:        cfg.Mode,
 		Seed:        cfg.Seed,
-		CacheRoot:   cacheRoot,
+		CacheRoot:   s.cacheRoot,
 	})
 	if derr != nil {
 		return out, derr
 	}
 	for _, cid := range cfg.Cases {
-		dr := dRes[cid]
-		if dr.CompileOK != nil && !*dr.CompileOK {
-			out.compileOKBoth = false
-			out.allBinarySame = false
-			out.allISASame = false
+		if s.recordPreflightCase(&out, cid, ctrlSigs[cid], ctrlDirs[cid], dRes[cid], nil, false) {
 			break
-		}
-		if log := firstCompilerLog(dr); log != "" {
-			out.candLogs[cid] = log
-		}
-		a := ctrlSigs[cid]
-		b := dr.NativeSignature
-		if a != nil && b != nil && *a != "" && *a == *b {
-			out.sig = *a
-			out.isaRows = append(out.isaRows, ISACaseCheck{
-				Case: cid, Comparable: true, CanonicalSame: true,
-				Method: "native_signature", ControlHash: *a, CandidateHash: *b,
-			})
-			continue
-		}
-		out.allBinarySame = false
-		if cfg.DisableISAGate || ctrlDirs[cid] == "" {
-			out.allISASame = false
-			continue
-		}
-		chk := CompareCaseArtifacts(ctrlDirs[cid], dr.CacheDir, cid, cfg.ISAGate)
-		out.isaRows = append(out.isaRows, chk)
-		if !chk.Comparable || !chk.CanonicalSame {
-			out.allISASame = false
-		} else {
-			out.isaHash = chk.CandidateHash
-			out.isaMethod = chk.Method
 		}
 	}
 	return out, nil
@@ -399,76 +468,21 @@ func (s *screenRun) identicalMultiCase() (preflightCompare, error) {
 
 func (s *screenRun) identicalFromPrecompiled() (preflightCompare, error) {
 	cfg := &s.cfg
-	cache, ctrlSHA, envFP, cacheRoot := s.cache, s.ctrlSHA, s.envFP, s.cacheRoot
-	out := preflightCompare{
-		allBinarySame: len(cfg.Cases) > 0,
-		allISASame:    !cfg.DisableISAGate && len(cfg.Cases) > 0,
-		compileOKBoth: true,
-		ctrlLogs:      make(map[int]string, len(cfg.Cases)),
-		candLogs:      make(map[int]string, len(cfg.Cases)),
-	}
+	out := s.newPreflightCompare()
 	var sharedCHK *ISACaseCheck
 	for _, cid := range cfg.Cases {
-		var a *string
-		var ctrlDir string
-		key := CacheKey(ctrlSHA, cid, cfg.Mode, cfg.Seed+cid, cfg.TimingMode, cfg.FlushBytes, envFP)
-		if ent, ok := cache.Entries[key]; ok && ent.NativeSignature != nil && *ent.NativeSignature != "" {
-			sig := *ent.NativeSignature
-			a = &sig
-			if ent.CompileLog != "" {
-				out.ctrlLogs[cid] = ent.CompileLog
-			}
-			if cacheRoot != "" && ctrlSHA != "" {
-				ctrlDir = filepath.Join(cacheRoot, "cache-"+ctrlSHA[:min(16, len(ctrlSHA))])
-			}
-		} else if cr, ok := s.precompiledCtrl[cid]; ok {
-			a = cr.NativeSignature
-			ctrlDir = cr.CacheDir
-			if log := firstCompilerLog(cr); log != "" {
-				out.ctrlLogs[cid] = log
+		a, ctrlDir, ok := s.lookupCachedControlSig(cid, &out)
+		if !ok {
+			if cr, pok := s.precompiledCtrl[cid]; pok {
+				a = cr.NativeSignature
+				ctrlDir = cr.CacheDir
+				if log := firstCompilerLog(cr); log != "" {
+					out.ctrlLogs[cid] = log
+				}
 			}
 		}
-		dr := s.precompiledCand[cid]
-		if dr.CompileOK != nil && !*dr.CompileOK {
-			out.compileOKBoth = false
-			out.allBinarySame = false
-			out.allISASame = false
+		if s.recordPreflightCase(&out, cid, a, ctrlDir, s.precompiledCand[cid], &sharedCHK, false) {
 			break
-		}
-		if log := firstCompilerLog(dr); log != "" {
-			out.candLogs[cid] = log
-		}
-		b := dr.NativeSignature
-		if a != nil && b != nil && *a != "" && *a == *b {
-			out.sig = *a
-			out.isaRows = append(out.isaRows, ISACaseCheck{
-				Case: cid, Comparable: true, CanonicalSame: true,
-				Method: "native_signature", ControlHash: *a, CandidateHash: *b,
-			})
-			continue
-		}
-		out.allBinarySame = false
-		if cfg.DisableISAGate || ctrlDir == "" {
-			out.allISASame = false
-			continue
-		}
-		var chk ISACaseCheck
-		if dr.SharedArtifact && sharedCHK != nil {
-			chk = *sharedCHK
-			chk.Case = cid
-		} else {
-			chk = CompareCaseArtifacts(ctrlDir, dr.CacheDir, cid, cfg.ISAGate)
-			if dr.SharedArtifact {
-				chkCopy := chk
-				sharedCHK = &chkCopy
-			}
-		}
-		out.isaRows = append(out.isaRows, chk)
-		if !chk.Comparable || !chk.CanonicalSame {
-			out.allISASame = false
-		} else {
-			out.isaHash = chk.CandidateHash
-			out.isaMethod = chk.Method
 		}
 	}
 	return out, nil
@@ -476,28 +490,10 @@ func (s *screenRun) identicalFromPrecompiled() (preflightCompare, error) {
 
 func (s *screenRun) identicalPerCase() (preflightCompare, error) {
 	cfg, rep := &s.cfg, &s.rep
-	cache, ctrlSHA, envFP, cacheRoot := s.cache, s.ctrlSHA, s.envFP, s.cacheRoot
-	out := preflightCompare{
-		allBinarySame: len(cfg.Cases) > 0,
-		allISASame:    !cfg.DisableISAGate && len(cfg.Cases) > 0,
-		compileOKBoth: true,
-		ctrlLogs:      make(map[int]string, len(cfg.Cases)),
-		candLogs:      make(map[int]string, len(cfg.Cases)),
-	}
+	out := s.newPreflightCompare()
 	for _, caseID := range cfg.Cases {
-		var a, b *string
-		var ctrlDir string
-		key := CacheKey(ctrlSHA, caseID, cfg.Mode, cfg.Seed+caseID, cfg.TimingMode, cfg.FlushBytes, envFP)
-		if ent, ok := cache.Entries[key]; ok && ent.NativeSignature != nil && *ent.NativeSignature != "" {
-			s := *ent.NativeSignature
-			a = &s
-			if ent.CompileLog != "" {
-				out.ctrlLogs[caseID] = ent.CompileLog
-			}
-			if cacheRoot != "" && ctrlSHA != "" {
-				ctrlDir = filepath.Join(cacheRoot, "cache-"+ctrlSHA[:min(16, len(ctrlSHA))])
-			}
-		} else {
+		a, ctrlDir, ok := s.lookupCachedControlSig(caseID, &out)
+		if !ok {
 			rep.AdapterCalls++
 			r, err := cfg.Adapter.Preflight(adapter.MeasureRequest{
 				Ctx:         cfg.Ctx,
@@ -506,7 +502,7 @@ func (s *screenRun) identicalPerCase() (preflightCompare, error) {
 				Case:        caseID,
 				Mode:        cfg.Mode,
 				Seed:        cfg.Seed + caseID,
-				CacheRoot:   cacheRoot,
+				CacheRoot:   s.cacheRoot,
 			})
 			if err != nil {
 				return out, s.controlCall(err)
@@ -528,69 +524,12 @@ func (s *screenRun) identicalPerCase() (preflightCompare, error) {
 			Case:        caseID,
 			Mode:        cfg.Mode,
 			Seed:        cfg.Seed + caseID,
-			CacheRoot:   cacheRoot,
+			CacheRoot:   s.cacheRoot,
 		})
 		if err != nil {
 			return out, err
 		}
-		if r.CompileOK != nil && !*r.CompileOK {
-			out.compileOKBoth = false
-			out.allBinarySame = false
-			out.allISASame = false
-			break
-		}
-		if log := firstCompilerLog(r); log != "" {
-			out.candLogs[caseID] = log
-		}
-		b = r.NativeSignature
-		if a != nil && b != nil && *a != "" && *a == *b {
-			out.sig = *a
-			out.isaRows = append(out.isaRows, ISACaseCheck{
-				Case: caseID, Comparable: true, CanonicalSame: true,
-				Method: "native_signature", ControlHash: *a, CandidateHash: *b,
-			})
-			if r.SharedArtifact {
-				for _, restID := range cfg.Cases {
-					if restID == caseID {
-						continue
-					}
-					if log := firstCompilerLog(r); log != "" {
-						out.candLogs[restID] = log
-					}
-					out.isaRows = append(out.isaRows, ISACaseCheck{
-						Case: restID, Comparable: true, CanonicalSame: true,
-						Method: "native_signature", ControlHash: *a, CandidateHash: *b,
-					})
-				}
-				break
-			}
-			continue
-		}
-		out.allBinarySame = false
-		if cfg.DisableISAGate || ctrlDir == "" {
-			out.allISASame = false
-			break
-		}
-		chk := CompareCaseArtifacts(ctrlDir, r.CacheDir, caseID, cfg.ISAGate)
-		out.isaRows = append(out.isaRows, chk)
-		if !chk.Comparable || !chk.CanonicalSame {
-			out.allISASame = false
-			break
-		}
-		out.isaHash = chk.CandidateHash
-		out.isaMethod = chk.Method
-		if r.SharedArtifact {
-			for _, restID := range cfg.Cases {
-				if restID == caseID {
-					continue
-				}
-				if log := firstCompilerLog(r); log != "" {
-					out.candLogs[restID] = log
-				}
-				restChk := chk
-				restChk.Case = restID
-				out.isaRows = append(out.isaRows, restChk)
-			}
+		if s.recordPreflightCase(&out, caseID, a, ctrlDir, r, nil, true) {
 			break
 		}
 	}

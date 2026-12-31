@@ -11,6 +11,7 @@ import (
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/harness"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/scheduler"
 )
 
 const maxParallelCompiles = 4
@@ -20,8 +21,8 @@ func (t *tuner) trialPath(idx int) string {
 }
 
 // precompile builds the trials that are certain to run, in parallel, before the first one is timed.
-// It holds the locks of all configured devices, so no timing there overlaps with the compiler load. It only fills
-// the shared cache: a trial that does not compile is reported by its own screen.
+// It holds the locks of all configured devices via the unified scheduler, so no timing there overlaps
+// with the compiler load. It only fills the shared cache: a trial that does not compile is reported by its own screen.
 func (t *tuner) precompile(firstIdx int, assignments []map[string]string) {
 	limit := min(maxParallelCompiles, runtime.NumCPU()/2)
 	if t.cfg.T1Resident != nil { // T1 runs in the resident worker, so most trials never need this binary
@@ -62,36 +63,19 @@ func (t *tuner) precompile(firstIdx int, assignments []map[string]string) {
 	if len(devices) == 0 {
 		devices = []int{t.defaultDev}
 	}
-	slices.Sort(devices) // one lock order for all processes
-	ctx := t.cfg.Ctx
-	for _, dev := range devices {
-		held, unlock, err := adapter.LockDevice(ctx, dev)
-		if err != nil {
-			return
-		}
-		defer unlock()
-		ctx = held
+	slots := make([]string, len(devices))
+	for i, dev := range devices {
+		slots[i] = scheduler.SlotForDevice(dev)
 	}
 	start := time.Now()
-	slots := make(chan struct{}, limit)
-	pending := make([]<-chan error, 0, len(paths))
-	for _, path := range paths {
-		slots <- struct{}{}
-		pending = append(pending, t.cfg.Scheduler.SubmitCompileAsync(context.WithoutCancel(ctx), func(context.Context) error {
-			defer func() { <-slots }()
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			return t.cfg.Adapter.Precompile(adapter.MultiMeasureRequest{
-				Ctx: ctx, SourcePath: path, Cases: t.cfg.Cases, Mode: "public", Seed: t.cfg.Seed,
-				DeviceIndex: t.defaultDev, CacheRoot: t.cfg.SharedCacheRoot,
-			})
-		}))
+	okCount, err := t.cfg.Scheduler.RunExclusiveBatch(t.cfg.Ctx, "", slots, limit, len(paths), func(bctx context.Context, idx int) error {
+		return t.cfg.Adapter.Precompile(adapter.MultiMeasureRequest{
+			Ctx: bctx, SourcePath: paths[idx], Cases: t.cfg.Cases, Mode: "public", Seed: t.cfg.Seed,
+			DeviceIndex: t.defaultDev, CacheRoot: t.cfg.SharedCacheRoot,
+		})
+	})
+	if err == nil || okCount > 0 {
+		t.rep.Precompiled += okCount
+		t.rep.PrecompileMs += time.Since(start).Milliseconds()
 	}
-	for _, done := range pending {
-		if <-done == nil {
-			t.rep.Precompiled++
-		}
-	}
-	t.rep.PrecompileMs += time.Since(start).Milliseconds()
 }

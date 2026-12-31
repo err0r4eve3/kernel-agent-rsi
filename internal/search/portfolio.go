@@ -11,6 +11,7 @@ import (
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/synth"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
@@ -385,12 +386,6 @@ type DispatchArtifact struct {
 	HeaderCode   string                   `json:"header_code"`
 }
 
-func sanitizeHeaderComment(s string) string {
-	s = strings.ReplaceAll(s, "\r", " ")
-	s = strings.ReplaceAll(s, "\n", " ")
-	return strings.ReplaceAll(s, "*/", "* /")
-}
-
 // RenderDispatchHeader generates a standalone, zero-dependency C/C++ header implementing
 // log1p inverse-distance-weighted shape routing with strict out-of-bounds fallback.
 func RenderDispatchHeader(r verify.ShapeRouterReport, featureNames, variantIDs []string) string {
@@ -404,12 +399,12 @@ func RenderDispatchHeader(r verify.ShapeRouterReport, featureNames, variantIDs [
 
 	sb.WriteString("// Variant index mapping:\n")
 	for i, name := range variantIDs {
-		sb.WriteString(fmt.Sprintf("//   %d -> %s\n", i, sanitizeHeaderComment(name)))
+		sb.WriteString(fmt.Sprintf("//   %d -> %s\n", i, synth.SanitizeHeaderComment(name)))
 	}
 	if len(featureNames) > 0 {
 		clean := make([]string, len(featureNames))
 		for i, fn := range featureNames {
-			clean[i] = sanitizeHeaderComment(fn)
+			clean[i] = synth.SanitizeHeaderComment(fn)
 		}
 		sb.WriteString(fmt.Sprintf("// Input features: [%s]\n", strings.Join(clean, ", ")))
 	}

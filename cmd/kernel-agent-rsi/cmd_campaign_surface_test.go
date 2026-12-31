@@ -19,6 +19,7 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/harness"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/search"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/session"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 )
 
@@ -41,19 +42,19 @@ func TestCampaignLauncherConsumesPromotedLiveHarnessSurface(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	l := &agentLauncher{
-		service:  &search.CampaignService{Root: root, WorkerCmd: []string{"/usr/local/bin/kernel-agent-rsi"}},
-		campaign: "mla-decode",
-		agent:    "claude",
+	l := &session.Launcher{
+		Service:  &search.CampaignService{Root: root, WorkerCmd: []string{"/usr/local/bin/kernel-agent-rsi"}},
+		Campaign: "mla-decode",
+		Agent:    "claude",
 	}
-	p := l.prompt()
+	p := l.Prompt()
 	if !strings.Contains(p, "Evolved prompt for mla-decode using /usr/local/bin/kernel-agent-rsi") {
 		t.Fatalf("launcher did not read promoted campaign_prompt.md:\n%s", p)
 	}
 	if !strings.Contains(p, "Always run ablate before multi-stage rewrite.") {
 		t.Fatalf("launcher did not read promoted brief.md:\n%s", p)
 	}
-	cmd, err := l.command(filepath.Join(root, "mcp.json"))
+	cmd, err := l.Command(filepath.Join(root, "mcp.json"))
 	if err != nil {
 		t.Fatalf("l.command: %v", err)
 	}
@@ -70,8 +71,8 @@ func TestCampaignLauncherConsumesPromotedLiveHarnessSurface(t *testing.T) {
 	if err := os.WriteFile(refFile, []byte("import torch\nclass Model(torch.nn.Module):\n    pass\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	staged := prestageWorkspaceBaseline(ws, refFile)
-	snap, _ := buildWorkerSessionSnapshot(ws, search.CampaignNextView{
+	staged := session.PrestageWorkspaceBaseline(ws, refFile)
+	snap, _ := session.BuildWorkerSessionSnapshot(ws, search.CampaignNextView{
 		Campaign:      "mla-decode",
 		Arch:          "rx7900xtx-gfx1100",
 		ObjectiveMode: "geomean",
@@ -88,24 +89,24 @@ func TestCampaignLauncherConsumesPromotedLiveHarnessSurface(t *testing.T) {
 	// Verify claude session env defaults (CLI default 32000, disabled 0, explicit 2048) & caller override respect.
 	t.Setenv("MAX_THINKING_TOKENS", "")
 	t.Setenv("CLAUDE_CODE_MAX_OUTPUT_TOKENS", "")
-	l.maxThinkingTokens = 32000
-	l.maxOutputTokens = 65536
-	envCLIDefault := strings.Join(l.sessionEnv(), "\n")
+	l.MaxThinkingTokens = 32000
+	l.MaxOutputTokens = 65536
+	envCLIDefault := strings.Join(l.SessionEnv(), "\n")
 	if !strings.Contains(envCLIDefault, "MAX_THINKING_TOKENS=32000") || !strings.Contains(envCLIDefault, "CLAUDE_CODE_MAX_OUTPUT_TOKENS=65536") {
 		t.Fatalf("expected CLI default claude sessionEnv to set MAX_THINKING_TOKENS=32000 and 65536 output cap, got %q", envCLIDefault)
 	}
-	l.maxThinkingTokens = 0
-	envDisabled := strings.Join(l.sessionEnv(), "\n")
+	l.MaxThinkingTokens = 0
+	envDisabled := strings.Join(l.SessionEnv(), "\n")
 	if strings.Contains(envDisabled, "MAX_THINKING_TOKENS=") || !strings.Contains(envDisabled, "CLAUDE_CODE_MAX_OUTPUT_TOKENS=65536") {
 		t.Fatalf("expected disabled maxThinkingTokens=0 to omit MAX_THINKING_TOKENS and keep 65536 output cap, got %q", envDisabled)
 	}
-	l.maxThinkingTokens = 2048
-	env := strings.Join(l.sessionEnv(), "\n")
+	l.MaxThinkingTokens = 2048
+	env := strings.Join(l.SessionEnv(), "\n")
 	if !strings.Contains(env, "MAX_THINKING_TOKENS=2048") || !strings.Contains(env, "CLAUDE_CODE_MAX_OUTPUT_TOKENS=65536") {
 		t.Fatalf("expected explicit maxThinkingTokens=2048 injected in sessionEnv, got %q", env)
 	}
 	t.Setenv("CLAUDE_CODE_MAX_OUTPUT_TOKENS", "4096")
-	env2 := strings.Join(l.sessionEnv(), "\n")
+	env2 := strings.Join(l.SessionEnv(), "\n")
 	if strings.Contains(env2, "CLAUDE_CODE_MAX_OUTPUT_TOKENS=65536") {
 		t.Fatalf("expected caller CLAUDE_CODE_MAX_OUTPUT_TOKENS override to be respected, got %q", env2)
 	}
@@ -120,13 +121,13 @@ func TestCampaignLauncherConsumesPromotedLiveHarnessSurface(t *testing.T) {
 	if err := os.WriteFile(champFile, championSrc, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := syncWorkspaceParent(ws, staged, champFile); err != nil {
-		t.Fatalf("syncWorkspaceParent: %v", err)
+	if _, err := session.SyncWorkspaceParent(ws, staged, champFile); err != nil {
+		t.Fatalf("session.SyncWorkspaceParent: %v", err)
 	}
 	gotCur, _ := os.ReadFile(staged)
 	gotBak, _ := os.ReadFile(filepath.Join(ws, "kernel.prev_session.py"))
 	if string(gotCur) != string(championSrc) || string(gotBak) != string(dirtyDraft) {
-		t.Fatalf("syncWorkspaceParent mismatch: cur=%q bak=%q", gotCur, gotBak)
+		t.Fatalf("session.SyncWorkspaceParent mismatch: cur=%q bak=%q", gotCur, gotBak)
 	}
 }
 
@@ -134,22 +135,22 @@ func TestAgentLauncherGPUIsolationAndMalformedToolFriction(t *testing.T) {
 	t.Setenv("MACA_VISIBLE_DEVICES", "8")
 	t.Setenv("LITELLM_API_KEY", "dummy-credential-for-unit-test")
 
-	masked := strings.Join(agentGPUIsolationEnv(true), " ")
+	masked := strings.Join(session.AgentGPUIsolationEnv(true), " ")
 	if !strings.Contains(masked, "MACA_VISIBLE_DEVICES=-1") {
-		t.Fatalf("missing MACA_VISIBLE_DEVICES=-1 in agentGPUIsolationEnv: %q", masked)
+		t.Fatalf("missing MACA_VISIBLE_DEVICES=-1 in session.AgentGPUIsolationEnv: %q", masked)
 	}
-	if len(agentGPUIsolationEnv(false)) != 0 {
+	if len(session.AgentGPUIsolationEnv(false)) != 0 {
 		t.Fatalf("expected empty env when isolateAgentGPU=false")
 	}
 
 	root := t.TempDir()
-	l := &agentLauncher{
-		service:         &search.CampaignService{Root: root, WorkerCmd: []string{"/usr/local/bin/kernel-agent-rsi"}},
-		campaign:        "c600-dense",
-		agent:           "codex",
-		isolateAgentGPU: true,
+	l := &session.Launcher{
+		Service:         &search.CampaignService{Root: root, WorkerCmd: []string{"/usr/local/bin/kernel-agent-rsi"}},
+		Campaign:        "c600-dense",
+		Agent:           "codex",
+		IsolateAgentGPU: true,
 	}
-	cmd, err := l.command(filepath.Join(root, "mcp.json"))
+	cmd, err := l.Command(filepath.Join(root, "mcp.json"))
 	if err != nil {
 		t.Fatalf("codex l.command: %v", err)
 	}
@@ -164,10 +165,10 @@ func TestAgentLauncherGPUIsolationAndMalformedToolFriction(t *testing.T) {
 		}
 	}
 
-	if !hasMalformedToolJSONEvent([]byte(`{"type":"error","message":"invalid_function_arguments"}`)) {
+	if !session.HasMalformedToolJSONEvent([]byte(`{"type":"error","message":"invalid_function_arguments"}`)) {
 		t.Fatalf("expected malformed tool JSON event detected")
 	}
-	if hasMalformedToolJSONEvent([]byte(`{"type":"turn.completed"}`)) {
+	if session.HasMalformedToolJSONEvent([]byte(`{"type":"turn.completed"}`)) {
 		t.Fatalf("unexpected malformed tool JSON false positive")
 	}
 
@@ -181,13 +182,13 @@ func TestAgentLauncherGPUIsolationAndMalformedToolFriction(t *testing.T) {
 		t.Fatal(err)
 	}
 	journal := filepath.Join(sessDir, "sessions.jsonl")
-	nextIdx := nextSessionIndex(sessDir, journal)
+	nextIdx := session.NextSessionIndex(sessDir, journal)
 	if nextIdx != 2 {
-		t.Fatalf("expected nextSessionIndex=2 when orphan 001.log exists without sessions.jsonl, got %d", nextIdx)
+		t.Fatalf("expected session.NextSessionIndex=2 when orphan 001.log exists without sessions.jsonl, got %d", nextIdx)
 	}
-	nonClobber := uniqueWorkerSessionLogPath(sessDir, 0, 1)
+	nonClobber := session.UniqueWorkerSessionLogPath(sessDir, 0, 1)
 	if nonClobber == orphanLog {
-		t.Fatalf("uniqueWorkerSessionLogPath must not return existing %s", orphanLog)
+		t.Fatalf("session.UniqueWorkerSessionLogPath must not return existing %s", orphanLog)
 	}
 }
 
@@ -204,10 +205,10 @@ func TestSoLPiEconomicRolloverModelSwitchAndParallelBucketSnapshots(t *testing.T
 	// or replay is below 350k (including Wave 3's 51k/121k plateau_escape hot sessions!).
 	logPath := filepath.Join(sessDir, "001.log")
 	_ = os.WriteFile(logPath, []byte(`{"type":"result","usage":{"input_tokens":4200,"cache_read_input_tokens":32000}}`+"\n"), 0o644)
-	if ok, _ := shouldEconomicallyRolloverWorkerSession(campDir, 0, false, defaultCacheWriteReadRatio); ok {
+	if ok, _ := session.ShouldEconomicallyRolloverWorkerSession(campDir, 0, false, session.DefaultCacheWriteReadRatio); ok {
 		t.Fatalf("must not rollover when session made 0 submission progress")
 	}
-	if ok, _ := shouldEconomicallyRolloverWorkerSession(campDir, 0, true, defaultCacheWriteReadRatio); ok {
+	if ok, _ := session.ShouldEconomicallyRolloverWorkerSession(campDir, 0, true, session.DefaultCacheWriteReadRatio); ok {
 		t.Fatalf("must not rollover when cached replay (36.2k) is below 350k threshold")
 	}
 
@@ -218,10 +219,10 @@ func TestSoLPiEconomicRolloverModelSwitchAndParallelBucketSnapshots(t *testing.T
 	w2Log := filepath.Join(sessDir, "w2-002.log")
 	_ = os.WriteFile(w1Log, []byte(`{"type":"assistant","message":{"usage":{"input_tokens":3000,"cache_read_input_tokens":357000}}}`+"\n"), 0o644)
 	_ = os.WriteFile(w2Log, []byte(`{"type":"assistant","message":{"usage":{"input_tokens":1500,"cache_read_input_tokens":120000}}}`+"\n"), 0o644)
-	if ok, why := shouldEconomicallyRolloverWorkerSession(campDir, 1, true, defaultCacheWriteReadRatio); !ok || !strings.Contains(why, "360000") {
+	if ok, why := session.ShouldEconomicallyRolloverWorkerSession(campDir, 1, true, session.DefaultCacheWriteReadRatio); !ok || !strings.Contains(why, "360000") {
 		t.Fatalf("expected worker 1 economic rollover from nested message.usage (3k uncached + 357k cache_read = 360k), got ok=%v why=%q", ok, why)
 	}
-	if ok, _ := shouldEconomicallyRolloverWorkerSession(campDir, 2, true, defaultCacheWriteReadRatio); ok {
+	if ok, _ := session.ShouldEconomicallyRolloverWorkerSession(campDir, 2, true, session.DefaultCacheWriteReadRatio); ok {
 		t.Fatalf("worker 2 (121.5k replay) must not rollover due to worker 1 (360k) log")
 	}
 
@@ -241,7 +242,7 @@ func TestSoLPiEconomicRolloverModelSwitchAndParallelBucketSnapshots(t *testing.T
 		{"121k_plateau", `{"type":"system","subtype":"init","model":"glm-5.3"}` + "\n" + `{"type":"assistant","message":{"usage":{"input_tokens":3000,"cache_read_input_tokens":118000}}}` + "\n"},
 	} {
 		_ = os.WriteFile(logPath, []byte(tc.line), 0o644)
-		if ok, why := shouldEconomicallyRolloverWorkerSession(campDir, 0, true, defaultCacheWriteReadRatio); ok {
+		if ok, why := session.ShouldEconomicallyRolloverWorkerSession(campDir, 0, true, session.DefaultCacheWriteReadRatio); ok {
 			t.Fatalf("%s: must NOT rollover hot session below 0.85*350k=297.5k even in plateau_escape: %s", tc.name, why)
 		}
 	}
@@ -254,11 +255,11 @@ func TestSoLPiEconomicRolloverModelSwitchAndParallelBucketSnapshots(t *testing.T
 		RecommendedTier: "fast",
 	})
 	_ = os.WriteFile(logPath, []byte(`{"type":"system","subtype":"init","model":"deepseek-v4.1-flash"}`+"\n"+`{"type":"assistant","message":{"usage":{"input_tokens":2000,"cache_read_input_tokens":118000}}}`+"\n"), 0o644)
-	if ok, why := shouldEconomicallyRolloverWorkerSession(campDir, 0, true, defaultCacheWriteReadRatio); !ok || !strings.Contains(why, "96000") {
+	if ok, why := session.ShouldEconomicallyRolloverWorkerSession(campDir, 0, true, session.DefaultCacheWriteReadRatio); !ok || !strings.Contains(why, "96000") {
 		t.Fatalf("expected deepseek 120k replay to rollover at 96k clamped ceiling, got ok=%v why=%q", ok, why)
 	}
 	_ = os.WriteFile(logPath, []byte(`{"type":"system","subtype":"init","model":"glm-5.3"}`+"\n"+`{"type":"assistant","message":{"usage":{"input_tokens":2000,"cache_read_input_tokens":118000}}}`+"\n"), 0o644)
-	if ok, why := shouldEconomicallyRolloverWorkerSession(campDir, 0, true, defaultCacheWriteReadRatio); ok {
+	if ok, why := session.ShouldEconomicallyRolloverWorkerSession(campDir, 0, true, session.DefaultCacheWriteReadRatio); ok {
 		t.Fatalf("expected glm-5.3 120k replay to stay hot, got %s", why)
 	}
 
@@ -272,14 +273,14 @@ func TestSoLPiEconomicRolloverModelSwitchAndParallelBucketSnapshots(t *testing.T
 	}
 
 	// 2. Session-level & loopback-proxy Model Switch selection.
-	l := &agentLauncher{
-		service:   &search.CampaignService{Root: root, WorkerCmd: []string{"/bin/karsi"}},
-		campaign:  campID,
-		agent:     "claude",
-		model:     "glm-5.3",
-		fastModel: "deepseek-v4.1-flash",
+	l := &session.Launcher{
+		Service:   &search.CampaignService{Root: root, WorkerCmd: []string{"/bin/karsi"}},
+		Campaign:  campID,
+		Agent:     "claude",
+		Model:     "glm-5.3",
+		FastModel: "deepseek-v4.1-flash",
 	}
-	if got := l.activeModel(); got != "glm-5.3" {
+	if got := l.ActiveModel(); got != "glm-5.3" {
 		t.Fatalf("expected strong model in plateau_escape, got %q", got)
 	}
 	if err := gateway.WriteRouteState(campDir, gateway.RouteState{
@@ -289,10 +290,10 @@ func TestSoLPiEconomicRolloverModelSwitchAndParallelBucketSnapshots(t *testing.T
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if got := l.activeModel(); got != "deepseek-v4.1-flash" {
+	if got := l.ActiveModel(); got != "deepseek-v4.1-flash" {
 		t.Fatalf("expected fast model in routine_repair, got %q", got)
 	}
-	cmd, err := l.command(filepath.Join(sessDir, "mcp.json"))
+	cmd, err := l.Command(filepath.Join(sessDir, "mcp.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -302,8 +303,8 @@ func TestSoLPiEconomicRolloverModelSwitchAndParallelBucketSnapshots(t *testing.T
 
 	// Loopback proxy startup injects ANTHROPIC_BASE_URL + placeholder key.
 	t.Setenv("ANTHROPIC_API_KEY", "dummy-key-for-proxy-test")
-	l.proxyUpstream = "http://127.0.0.1:18999"
-	gw, proxyEnv, err := l.startModelSwitchProxy(t.Context())
+	l.ProxyUpstream = "http://127.0.0.1:18999"
+	gw, proxyEnv, err := l.StartModelSwitchProxy(t.Context())
 	if err != nil || gw == nil {
 		t.Fatalf("startModelSwitchProxy: gw=%v err=%v", gw, err)
 	}
@@ -312,12 +313,12 @@ func TestSoLPiEconomicRolloverModelSwitchAndParallelBucketSnapshots(t *testing.T
 	if !strings.Contains(joinedEnv, "ANTHROPIC_BASE_URL="+gw.URL()) || !strings.Contains(joinedEnv, "ANTHROPIC_API_KEY="+gw.PlaceholderToken()) {
 		t.Fatalf("unexpected loopback proxy env:\n%s", joinedEnv)
 	}
-	l.gateway = gw
-	gwCmd, err := l.command(filepath.Join(sessDir, "mcp.json"))
+	l.Gateway = gw
+	gwCmd, err := l.Command(filepath.Join(sessDir, "mcp.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	l.gateway = nil
+	l.Gateway = nil
 	if !strings.Contains(strings.Join(gwCmd, " "), `"ANTHROPIC_BASE_URL":"`+gw.URL()+`"`) {
 		t.Fatalf("expected claude --settings to pin gateway ANTHROPIC_BASE_URL=%s, got:\n%s", gw.URL(), strings.Join(gwCmd, " "))
 	}
@@ -333,8 +334,8 @@ func TestSoLPiEconomicRolloverModelSwitchAndParallelBucketSnapshots(t *testing.T
 	ws := t.TempDir()
 	ref := filepath.Join(ws, "ref.py")
 	_ = os.WriteFile(ref, []byte("def f(x): return x\n"), 0o644)
-	staged := prestageWorkspaceBaseline(ws, ref)
-	wsnap, _ := buildWorkerSessionSnapshot(ws, search.CampaignNextView{
+	staged := session.PrestageWorkspaceBaseline(ws, ref)
+	wsnap, _ := session.BuildWorkerSessionSnapshot(ws, search.CampaignNextView{
 		Campaign:        campID,
 		Parent:          search.CampaignParent{ID: "root", SourcePath: ref},
 		BaselineProfile: "baseline (root) [tier=timeline_tracer+compiler_static backend=rocprofv3+profile_cmd+ir]:\nprofile: hotspots: _decode_stage1=74.2% (41.2us)",
@@ -356,7 +357,7 @@ func TestSoLPiEconomicRolloverModelSwitchAndParallelBucketSnapshots(t *testing.T
 	_ = os.MkdirAll(isoSess, 0o755)
 	_ = os.WriteFile(filepath.Join(isoSess, "001.log"),
 		[]byte(`{"type":"result","num_turns":6,"usage":{"input_tokens":6000,"cache_read_input_tokens":180000,"output_tokens":600}}`+"\n"), 0o644)
-	if ok, why := shouldEconomicallyRolloverWorkerSession(isoDir, 0, true, 12.5); ok {
+	if ok, why := session.ShouldEconomicallyRolloverWorkerSession(isoDir, 0, true, 12.5); ok {
 		t.Fatalf("cumulative Claude result (num_turns=6, avg 31k/turn) must NOT trigger false rollover: %s", why)
 	}
 	codexLog := filepath.Join(isoSess, "002.log")
@@ -366,10 +367,10 @@ func TestSoLPiEconomicRolloverModelSwitchAndParallelBucketSnapshots(t *testing.T
 	fixedTime := time.Unix(1700000000, 0)
 	_ = os.Chtimes(filepath.Join(isoSess, "001.log"), fixedTime, fixedTime)
 	_ = os.Chtimes(codexLog, fixedTime, fixedTime)
-	if ok, why := shouldEconomicallyRolloverWorkerSession(isoDir, 0, true, 12.5); !ok || !strings.Contains(why, "120000") {
+	if ok, why := session.ShouldEconomicallyRolloverWorkerSession(isoDir, 0, true, 12.5); !ok || !strings.Contains(why, "120000") {
 		t.Fatalf("expected Codex turn.completed (120k replay) to trigger unified rollover, got ok=%v why=%q", ok, why)
 	}
-	norm := normalizedSessionUsageJSON(codexLog, nil)
+	norm := session.NormalizedSessionUsageJSON(codexLog, nil)
 	if !strings.Contains(string(norm), `"input_tokens":8000`) || !strings.Contains(string(norm), `"cache_read_input_tokens":112000`) {
 		t.Fatalf("expected canonical normalized Codex usage JSON, got %s", norm)
 	}
@@ -386,10 +387,10 @@ func TestSoLPiEconomicRolloverModelSwitchAndParallelBucketSnapshots(t *testing.T
 		[]byte(`{"schema":"karsi-route-state/v1","campaign":"iso-camp","phase":"routine_repair","recommended_tier":"fast"}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if ok, why := shouldEconomicallyRolloverWorkerSession(isoDir, 1, true, defaultCacheWriteReadRatio); !ok || !strings.Contains(why, "plateau_escape") {
+	if ok, why := session.ShouldEconomicallyRolloverWorkerSession(isoDir, 1, true, session.DefaultCacheWriteReadRatio); !ok || !strings.Contains(why, "plateau_escape") {
 		t.Fatalf("expected worker 1 (310k >= 0.85*350k=297.5k) to rollover on its own plateau_escape, got ok=%v why=%q", ok, why)
 	}
-	if ok, why := shouldEconomicallyRolloverWorkerSession(isoDir, 2, true, defaultCacheWriteReadRatio); ok {
+	if ok, why := session.ShouldEconomicallyRolloverWorkerSession(isoDir, 2, true, session.DefaultCacheWriteReadRatio); ok {
 		t.Fatalf("worker 2 (310k < 350k, routine_repair) must NOT rollover due to worker 1 or global plateau_escape: %s", why)
 	}
 }
@@ -503,16 +504,16 @@ func TestLauncherCancelJournalsAndPreservesPriorLogAndAuditCLI(t *testing.T) {
 	readyFile := filepath.Join(ws, "agent1.ready")
 	slowAgent := f.write("slow_agent.sh", "#!/bin/sh\necho 'session1-marker'\ntouch "+strconv.Quote(readyFile)+"\nsleep 30\n")
 
-	l := &agentLauncher{
-		service:      svc,
-		campaign:     "cli-cancel",
-		agent:        "custom",
-		workspace:    ws,
-		sessionLimit: 30 * time.Second,
-		retryDelay:   time.Millisecond,
-		maxSessions:  1,
-		maxIdle:      2,
-		extra:        []string{slowAgent},
+	l := &session.Launcher{
+		Service:      svc,
+		Campaign:     "cli-cancel",
+		Agent:        "custom",
+		Workspace:    ws,
+		SessionLimit: 30 * time.Second,
+		RetryDelay:   time.Millisecond,
+		MaxSessions:  1,
+		MaxIdle:      2,
+		Extra:        []string{slowAgent},
 	}
 	ctx1, cancel1 := context.WithCancel(context.Background())
 	defer cancel1()
@@ -528,7 +529,7 @@ func TestLauncherCancelJournalsAndPreservesPriorLogAndAuditCLI(t *testing.T) {
 		}
 		cancel1()
 	}()
-	_ = l.run(ctx1)
+	_ = l.Run(ctx1)
 
 	sessDir := filepath.Join(f.root, "cli-cancel", "sessions")
 	log1Path := filepath.Join(sessDir, "001.log")
@@ -640,7 +641,7 @@ func TestPreToolUseWorkspaceSandboxHook(t *testing.T) {
 			"cwd":             ws,
 			"tool_input":      map[string]any{field: val},
 		})
-		return evaluateCampaignHookInput(raw, ws, campRoot)
+		return session.EvaluateCampaignHookInput(raw, ws, campRoot)
 	}
 	if dec, handled := check("Read", "file_path", inFile); !handled || dec != nil {
 		t.Fatalf("expected workspace kernel.py allowed, got handled=%v dec=%+v", handled, dec)
@@ -661,7 +662,7 @@ func TestPreToolUseWorkspaceSandboxHook(t *testing.T) {
 			t.Fatalf("%s: expected PreToolUse deny, got handled=%v dec=%+v", name, handled, dec)
 		}
 	}
-	if _, handled := evaluateCampaignHookInput([]byte(`{"hook_event_name":"Stop"}`), ws, campRoot); handled {
+	if _, handled := session.EvaluateCampaignHookInput([]byte(`{"hook_event_name":"Stop"}`), ws, campRoot); handled {
 		t.Fatalf("expected Stop hook event to fall through to stop-hook logic")
 	}
 }
@@ -684,10 +685,10 @@ func TestClaudeMidSessionZeroUsageRolloverAndBoundary(t *testing.T) {
 	if err := os.WriteFile(logPath, []byte(shortSB.String()), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if turns := countClaudeCompletedToolResultBoundary(logPath); turns != 35 {
+	if turns := session.CountClaudeCompletedToolResultBoundary(logPath); turns != 35 {
 		t.Fatalf("expected 35 completed tool_result turns at boundary, got %d", turns)
 	}
-	if ok, why := shouldEconomicallyRolloverWorkerSession(campDir, 0, true, defaultCacheWriteReadRatio); ok {
+	if ok, why := session.ShouldEconomicallyRolloverWorkerSession(campDir, 0, true, session.DefaultCacheWriteReadRatio); ok {
 		t.Fatalf("35 short tool turns (~17k est tokens << 350k) must NOT trigger rollover: %s", why)
 	}
 
@@ -701,16 +702,16 @@ func TestClaudeMidSessionZeroUsageRolloverAndBoundary(t *testing.T) {
 	if err := os.WriteFile(logPath, []byte(sb.String()), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if turns := countClaudeCompletedToolResultBoundary(logPath); turns != 30 {
+	if turns := session.CountClaudeCompletedToolResultBoundary(logPath); turns != 30 {
 		t.Fatalf("expected 30 completed tool_result turns at boundary, got %d", turns)
 	}
-	if ok, why := shouldEconomicallyRolloverWorkerSession(campDir, 0, true, defaultCacheWriteReadRatio); !ok || !strings.Contains(why, "estimated context replay") {
+	if ok, why := session.ShouldEconomicallyRolloverWorkerSession(campDir, 0, true, session.DefaultCacheWriteReadRatio); !ok || !strings.Contains(why, "estimated context replay") {
 		t.Fatalf("expected zero-usage Claude stream-json rollover at >=350k, got ok=%v why=%q", ok, why)
 	}
 	// If an assistant tool_use is still in flight at the end of the log, boundary check must return 0.
 	sb.WriteString(`{"type":"assistant","message":{"content":[{"type":"tool_use","name":"campaign_submit"}]}}` + "\n")
 	_ = os.WriteFile(logPath, []byte(sb.String()), 0o644)
-	if turns := countClaudeCompletedToolResultBoundary(logPath); turns != 0 {
+	if turns := session.CountClaudeCompletedToolResultBoundary(logPath); turns != 0 {
 		t.Fatalf("expected boundary count=0 while tool_use is in flight, got %d", turns)
 	}
 }
@@ -734,17 +735,17 @@ func TestLauncherWallBudgetWithNoSessionTimeout(t *testing.T) {
 
 func TestRelayFastModelFollowsAgent(t *testing.T) {
 	t.Parallel()
-	l := &agentLauncher{campaign: "relay", service: &search.CampaignService{Root: t.TempDir()}, agent: "claude", model: "claude-sonnet", fastModel: "glm-5.3"}
-	if err := gateway.WriteRouteState(filepath.Join(l.service.Root, l.campaign), gateway.RouteState{Phase: "routine_repair", RecommendedTier: "fast"}); err != nil {
+	l := &session.Launcher{Campaign: "relay", Service: &search.CampaignService{Root: t.TempDir()}, Agent: "claude", Model: "claude-sonnet", FastModel: "glm-5.3"}
+	if err := gateway.WriteRouteState(filepath.Join(l.Service.Root, l.Campaign), gateway.RouteState{Phase: "routine_repair", RecommendedTier: "fast"}); err != nil {
 		t.Fatal(err)
 	}
 	ready := map[string]bool{"claude": true, "codex": true}
 	for _, tc := range []struct{ target, want string }{{"codex", ""}, {"claude", "glm-5.3"}} {
-		if !l.tryRelay("claude", "claude-sonnet", "glm-5.3", 2, ready) || l.agent != tc.target {
-			t.Fatalf("expected relay to %s, got %s", tc.target, l.agent)
+		if !l.TryRelay("claude", "claude-sonnet", "glm-5.3", 2, ready) || l.Agent != tc.target {
+			t.Fatalf("expected relay to %s, got %s", tc.target, l.Agent)
 		}
-		if got := l.activeModel(); got != tc.want {
-			t.Fatalf("relay to %s: active model=%q want %q", l.agent, got, tc.want)
+		if got := l.ActiveModel(); got != tc.want {
+			t.Fatalf("relay to %s: active model=%q want %q", l.Agent, got, tc.want)
 		}
 	}
 }
@@ -754,14 +755,14 @@ func TestCleanGatewayRolloverZeroInterruptedRequestsAndTailSuppression(t *testin
 	// Tail suppression: <120s remaining must block sacrificial rollover.
 	shortCtx, shortCancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer shortCancel()
-	if remainingWallAllowsRollover(shortCtx, search.CampaignBudget{}) {
+	if session.RemainingWallAllowsRollover(shortCtx, search.CampaignBudget{}) {
 		t.Fatal("expected rollover suppressed when ctx deadline < 120s")
 	}
 	maxW := int64(600)
-	if remainingWallAllowsRollover(context.Background(), search.CampaignBudget{MaxWallSeconds: &maxW, WallSecondsUsed: 500}) {
+	if session.RemainingWallAllowsRollover(context.Background(), search.CampaignBudget{MaxWallSeconds: &maxW, WallSecondsUsed: 500}) {
 		t.Fatal("expected rollover suppressed when budget remaining wall < 120s")
 	}
-	if !remainingWallAllowsRollover(context.Background(), search.CampaignBudget{MaxWallSeconds: &maxW, WallSecondsUsed: 300}) {
+	if !session.RemainingWallAllowsRollover(context.Background(), search.CampaignBudget{MaxWallSeconds: &maxW, WallSecondsUsed: 300}) {
 		t.Fatal("expected rollover allowed when 300s remains")
 	}
 
@@ -820,9 +821,9 @@ exit 0
 	if err != nil {
 		t.Fatal(err)
 	}
-	var recs []sessionRecord
+	var recs []session.Record
 	for line := range strings.Lines(string(raw)) {
-		var r sessionRecord
+		var r session.Record
 		if err := json.Unmarshal([]byte(line), &r); err != nil {
 			t.Fatal(err)
 		}

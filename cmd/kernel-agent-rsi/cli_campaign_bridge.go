@@ -23,6 +23,17 @@ type cliCampaignCtx struct {
 	scope      tools.CampaignScope
 }
 
+func (cctx cliCampaignCtx) artifactResolver() tools.ArtifactResolver {
+	var ops tools.CampaignOps
+	if cctx.svc != nil {
+		ops = cctx.svc
+	}
+	return tools.ArtifactResolver{
+		Campaigns:  ops,
+		CampaignID: cctx.campaignID,
+	}
+}
+
 // resolveCLIActiveCampaign resolves KARSI_CAMPAIGN or the sole active campaign under
 // defaultCampaignRoot() without adding CLI flags. Without KARSI_CAMPAIGN, commands also work when no
 // campaign or several are active. A campaign that KARSI_CAMPAIGN names must be readable, because an answer

@@ -25,6 +25,7 @@ from typing import Any, Callable
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import c600_host as host  # noqa: E402  (puts _shared on sys.path)
+from karsi_certified_check import check_root_anchor_bf16_drift
 from karsi_py_eval import exact_median_us  # noqa: E402
 
 # 21 prefill_dense cases indexed 1..21; cases 4 (qb-T768 -> byteperm), 2 (oproj-T1536 -> bring2),
@@ -87,40 +88,6 @@ def verify_safetensors_slices(weights_path: Path, slice_specs: list[dict[str, An
             if digest.hexdigest() != item["sha256"]:
                 raise ValueError(f"slice SHA-256 mismatch for {key}")
     return len(slice_specs)
-
-
-def _bf16_u16_to_f32(u16: int) -> float:
-    return struct.unpack("<f", struct.pack("<I", (u16 & 0xFFFF) << 16))[0]
-
-
-def check_root_anchor_bf16_drift(
-    root_u16: list[int],
-    cand_u16: list[int],
-    max_relative_l2: float = 0.003,
-    min_cosine: float = 0.9999,
-) -> dict[str, Any]:
-    """Compare sampled BF16 uint16 outputs against the pinned root baseline to block multi-hop drift."""
-    if len(root_u16) != len(cand_u16) or not root_u16:
-        raise ValueError("sampled BF16 anchor length mismatch")
-    a = [_bf16_u16_to_f32(v) for v in root_u16]
-    b = [_bf16_u16_to_f32(v) for v in cand_u16]
-    if not all(math.isfinite(x) for x in a) or not all(math.isfinite(x) for x in b):
-        return {"relative_l2": 1.0, "cosine": 0.0, "passed": False, "reason": "non_finite"}
-    norm_a = math.sqrt(sum(x * x for x in a))
-    norm_b = math.sqrt(sum(y * y for y in b))
-    if norm_a == 0.0 or norm_b == 0.0:
-        equal = a == b
-        rel, cos = (0.0, 1.0) if equal else (1.0, 0.0)
-    else:
-        diff_sq = sum((y - x) * (y - x) for x, y in zip(a, b))
-        dot = sum(x * y for x, y in zip(a, b))
-        rel = math.sqrt(diff_sq) / norm_a
-        cos = dot / (norm_a * norm_b)
-    return {
-        "relative_l2": rel,
-        "cosine": cos,
-        "passed": rel <= max_relative_l2 and cos >= min_cosine,
-    }
 
 
 def extract_maca_resource_summary(log_text: str) -> dict[str, Any]:

@@ -1,12 +1,16 @@
-// Package scheduler provides the unified L2 resource admission, cross-process
-// POSIX flock GPU/profile slot locking, automatic probe preflight gating,
-// gateway LLM routing, and SQLite receipt persistence surface.
+// Package scheduler provides the unified L1 resource admission, cross-process
+// POSIX flock GPU/profile slot locking, lock-wait span accounting, automatic
+// probe preflight gating, bounded exclusive batch execution, and SQLite
+// scheduler_jobs receipt persistence surface.
 package scheduler
 
 import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -23,14 +27,77 @@ const (
 	ResourceProfile ResourceKind = "profile"
 )
 
+// ErrLockTimeout reports that WorkItem.LockTimeout expired while waiting for a busy device slot.
+var ErrLockTimeout = proc.ErrSlotWaitTimeout
+
+// PreflightError wraps a failed probe.Registry.Preflight check so callers classify host/GPU
+// admission blocks via typed errors rather than fragile substring matching.
+type PreflightError struct {
+	Err error
+}
+
+func (e *PreflightError) Error() string { return e.Err.Error() }
+func (e *PreflightError) Unwrap() error { return e.Err }
+
+// IsPreflightError reports whether err came from a failed scheduler preflight probe.
+func IsPreflightError(err error) bool {
+	var pe *PreflightError
+	return errors.As(err, &pe)
+}
+
+// SlotLockError wraps a non-cancellation cross-process slot lock failure.
+// Setup is true when the per-user GPU lock directory itself cannot be created or validated.
+type SlotLockError struct {
+	Setup bool
+	Err   error
+}
+
+func (e *SlotLockError) Error() string { return e.Err.Error() }
+func (e *SlotLockError) Unwrap() error { return e.Err }
+
+// IsSetupLockError reports whether err indicates an unusable GPU lock directory.
+func IsSetupLockError(err error) bool {
+	var se *SlotLockError
+	return errors.As(err, &se) && se.Setup
+}
+
+// IsSlotLockError reports whether err came from acquiring a cross-process device slot lock.
+func IsSlotLockError(err error) bool {
+	var se *SlotLockError
+	return errors.As(err, &se)
+}
+
+// SlotForDevice returns the canonical scheduler slot name ("slot-<device>") for a GPU index.
+func SlotForDevice(device int) string {
+	return fmt.Sprintf("slot-%d", device)
+}
+
+// LockDevice acquires exclusive cross-process ownership of GPU device via its canonical
+// scheduler slot ("slot-<device>"), returning a re-entrant held-slot context and unlock func.
+func LockDevice(ctx context.Context, device int) (context.Context, func(), error) {
+	lctx, unlock, err := proc.LockSlot(ctx, SlotForDevice(device))
+	if err != nil {
+		if ctx != nil && ctx.Err() != nil {
+			return ctx, nil, err
+		}
+		if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+			return ctx, nil, &SlotLockError{Setup: strings.Contains(err.Error(), "lock dir"), Err: err}
+		}
+		return ctx, nil, err
+	}
+	return lctx, unlock, nil
+}
+
 // WorkItem describes one job submitted through the unified scheduler.
 type WorkItem struct {
-	ID         string
-	CampaignID string
-	Kind       ResourceKind
-	Slot       string   // GPU/profile slot name (default "slot-0")
-	Preflight  []string // probe IDs verified before execution
-	Execute    func(ctx context.Context) error
+	ID             string
+	CampaignID     string
+	Kind           ResourceKind
+	Slot           string        // GPU/profile slot name (default "slot-0")
+	LockTimeout    time.Duration // optional max wait to acquire Slot before returning ErrLockTimeout
+	LockWaitPrefix string        // optional prefix for persisting RecordGPULockWaitSpans when waited > 0
+	Preflight      []string      // probe IDs verified before execution
+	Execute        func(ctx context.Context) error
 }
 
 // Receipt summarizes the completed lifecycle of one scheduled WorkItem.
@@ -44,11 +111,12 @@ type Receipt struct {
 	State           string       `json:"state"`
 	PreflightStatus string       `json:"preflight_status,omitempty"`
 	Error           string       `json:"error,omitempty"`
+	LockWaitMs      int64        `json:"lock_wait_ms,omitempty"`
 	DurationMs      int64        `json:"duration_ms"`
 }
 
-// Scheduler coordinates exclusive cross-process GPU/profile slots, probe preflight gates,
-// and SQLite job receipts behind a single L2 surface.
+// Scheduler coordinates exclusive cross-process GPU/profile slots, lock-wait accounting,
+// probe preflight gates, and SQLite job receipts behind a single L1 surface.
 type Scheduler struct {
 	Probes *probe.Registry
 	Store  *store.DB
@@ -65,6 +133,28 @@ func New(probes *probe.Registry, db *store.DB) *Scheduler {
 		Probes: probes,
 		Store:  db,
 	}
+}
+
+// Default returns a zero-DB Scheduler that enforces cross-process GPU/profile slot locks.
+func Default() *Scheduler {
+	return New(nil, nil)
+}
+
+// NewCampaignJobScheduler constructs a Store-backed Scheduler with an attributable
+// readiness preflight probe so standalone screen/profile jobs inside an active campaign
+// persist both scheduler_jobs receipts and probe_events without skipped preflights.
+func NewCampaignJobScheduler(db *store.DB, campaignID string, device int) (*Scheduler, []string) {
+	if db == nil {
+		return Default(), nil
+	}
+	pReg := probe.NewRegistry().WithStore(db)
+	if campaignID != "" {
+		pReg.WithCampaign(campaignID, "")
+	}
+	pReg.Register(probe.NewFuncProbe("control-readiness", probe.KindEnvironment, func(context.Context) probe.Report {
+		return probe.Report{Status: probe.StatusPass, Metrics: map[string]any{"device_index": device}}
+	}))
+	return New(pReg, db), []string{"control-readiness"}
 }
 
 func (s *Scheduler) nextID(kind ResourceKind) string {
@@ -102,8 +192,29 @@ func (s *Scheduler) saveJob(ctx context.Context, rec Receipt) {
 	}
 }
 
+func (s *Scheduler) persistLockWaitSpans(ctx context.Context, campaignID, prefix string, spans []proc.TimeSpan) {
+	if s.Store == nil || campaignID == "" || prefix == "" || len(spans) == 0 || proc.MergeTimeSpansMillis(spans, time.Time{}, time.Time{}) <= 0 {
+		return
+	}
+	cleanCtx := context.Background()
+	if ctx != nil {
+		cleanCtx = context.WithoutCancel(ctx)
+	}
+	if err := s.Store.RecordGPULockWaitSpans(cleanCtx, campaignID, prefix, "", spans); err != nil {
+		// best-effort: record friction without aborting an already-settled or acquired scheduler job
+		_, _, _ = s.Store.RecordFriction(cleanCtx, store.Friction{
+			CampaignID: campaignID,
+			Source:     "engine",
+			Kind:       "tool-failure",
+			Signature:  "scheduler:lock_wait_span_failed",
+			Tool:       "scheduler",
+			Text:       fmt.Sprintf("failed to persist lock-wait spans %s: %v", prefix, err),
+		})
+	}
+}
+
 // Submit runs one WorkItem through queueing, cross-process slot locking (for GPU/Profile),
-// probe preflight gating, execution, and SQLite receipt persistence.
+// lock-wait span accounting, probe preflight gating, execution, and SQLite receipt persistence.
 func (s *Scheduler) Submit(ctx context.Context, item WorkItem) (Receipt, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -136,7 +247,13 @@ func (s *Scheduler) Submit(ctx context.Context, item WorkItem) (Receipt, error) 
 
 	runCtx := tracedCtx
 	if item.Kind == ResourceGPU || item.Kind == ResourceProfile {
-		lockedCtx, release, err := proc.LockSlot(tracedCtx, item.Slot)
+		var lockWaitMs atomic.Int64
+		trackCtx := proc.WithLockWaitTracker(tracedCtx, &lockWaitMs)
+		lockedCtx, release, err := proc.LockSlotWithWaitLimit(trackCtx, item.Slot, item.LockTimeout)
+		rec.LockWaitMs = lockWaitMs.Load()
+		if rec.LockWaitMs > 0 {
+			s.persistLockWaitSpans(tracedCtx, item.CampaignID, item.LockWaitPrefix, proc.CompletedLockWaitSpans(trackCtx))
+		}
 		if err != nil {
 			rec.State = "CANCELED"
 			if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
@@ -145,6 +262,9 @@ func (s *Scheduler) Submit(ctx context.Context, item WorkItem) (Receipt, error) 
 			rec.Error = err.Error()
 			rec.DurationMs = time.Since(start).Milliseconds()
 			s.saveJob(context.Background(), rec)
+			if !errors.Is(err, ErrLockTimeout) && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+				return rec, &SlotLockError{Setup: strings.Contains(err.Error(), "lock dir"), Err: err}
+			}
 			return rec, err
 		}
 		defer release()
@@ -158,7 +278,7 @@ func (s *Scheduler) Submit(ctx context.Context, item WorkItem) (Receipt, error) 
 			rec.Error = err.Error()
 			rec.DurationMs = time.Since(start).Milliseconds()
 			s.saveJob(context.Background(), rec)
-			return rec, err
+			return rec, &PreflightError{Err: err}
 		}
 		rec.PreflightStatus = "pass"
 	} else if len(item.Preflight) == 0 {
@@ -185,24 +305,114 @@ func (s *Scheduler) Submit(ctx context.Context, item WorkItem) (Receipt, error) 
 	return rec, nil
 }
 
-// SubmitCompileAsync launches a non-blocking CPU precompile/preflight task that
-// respects context cancellation and reports completion via a 1-buffered channel.
-func (s *Scheduler) SubmitCompileAsync(ctx context.Context, fn func(context.Context) error) <-chan error {
-	ch := make(chan error, 1)
-	if fn == nil {
-		ch <- nil
-		return ch
-	}
+// RunExclusiveBatch acquires all named device slots in canonical sorted order, persists one
+// ResourceCompile scheduler_jobs receipt, and runs count tasks under bounded maxParallel concurrency.
+func (s *Scheduler) RunExclusiveBatch(
+	ctx context.Context,
+	campaignID string,
+	slots []string,
+	maxParallel int,
+	count int,
+	fn func(ctx context.Context, index int) error,
+) (int, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	go func() {
-		select {
-		case <-ctx.Done():
-			ch <- ctx.Err()
-		default:
-			ch <- fn(ctx)
+	if count <= 0 || fn == nil {
+		return 0, nil
+	}
+	if maxParallel <= 0 {
+		maxParallel = 1
+	}
+	normSlots := make([]string, 0, max(1, len(slots)))
+	for _, sl := range slots {
+		if strings.TrimSpace(sl) != "" {
+			normSlots = append(normSlots, strings.TrimSpace(sl))
 		}
-	}()
-	return ch
+	}
+	if len(normSlots) == 0 {
+		normSlots = []string{"slot-0"}
+	}
+	slices.Sort(normSlots)
+	normSlots = slices.Compact(normSlots)
+
+	jobID := fmt.Sprintf("batch-compile-%d-%d", time.Now().UTC().UnixNano(), s.seq.Add(1))
+	start := time.Now()
+	tracedCtx, sp := store.StartJobSpan(ctx, campaignID, jobID)
+	rec := Receipt{
+		JobID:           jobID,
+		CampaignID:      campaignID,
+		TraceID:         sp.TraceID,
+		SpanID:          sp.SpanID,
+		Kind:            ResourceGPU,
+		Slot:            strings.Join(normSlots, ","),
+		State:           "QUEUED",
+		PreflightStatus: "skipped",
+	}
+	s.saveJob(tracedCtx, rec)
+
+	runCtx := tracedCtx
+	var releases []func()
+	releaseAll := func() {
+		for i := len(releases) - 1; i >= 0; i-- {
+			releases[i]()
+		}
+	}
+	for _, sl := range normSlots {
+		lockedCtx, rel, err := proc.LockSlot(runCtx, sl)
+		if err != nil {
+			releaseAll()
+			rec.State = "CANCELED"
+			if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+				rec.State = "FAILED"
+			}
+			rec.Error = err.Error()
+			rec.DurationMs = time.Since(start).Milliseconds()
+			s.saveJob(context.Background(), rec)
+			if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+				return 0, &SlotLockError{Setup: strings.Contains(err.Error(), "lock dir"), Err: err}
+			}
+			return 0, err
+		}
+		releases = append(releases, rel)
+		runCtx = lockedCtx
+	}
+	defer releaseAll()
+
+	rec.State = "RUNNING"
+	s.saveJob(runCtx, rec)
+
+	sem := make(chan struct{}, maxParallel)
+	var wg sync.WaitGroup
+	var succeeded atomic.Int64
+	for i := 0; i < count; i++ {
+		if runCtx.Err() != nil {
+			break
+		}
+		sem <- struct{}{}
+		idx := i
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer func() { <-sem }()
+			if runCtx.Err() != nil {
+				return
+			}
+			if fn(runCtx, idx) == nil {
+				succeeded.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+
+	rec.DurationMs = time.Since(start).Milliseconds()
+	if err := runCtx.Err(); err != nil {
+		rec.State = "CANCELED"
+		rec.Error = err.Error()
+		s.saveJob(context.Background(), rec)
+		return int(succeeded.Load()), err
+	}
+	rec.State = "SUCCEEDED"
+	s.saveJob(runCtx, rec)
+	return int(succeeded.Load()), nil
 }

@@ -3,7 +3,7 @@
 # When you fix a line, run: go run ./scripts --classes --prune-baseline
 # To accept a new D1 or D3 violation, add a block at the end: a comment with the reason, then the line.
 # To accept a lost error (D2), put "// best-effort: <reason>" in the code.
-# legacy: 179
+# legacy: 170
 D1 adapter.MultiMeasureRequest.Timeout
 D1 adapter.Runner.AdapterPath
 D1 bench.SWEKernelImportConfig.SourceType
@@ -98,19 +98,11 @@ D2 funnel.screenRun.compileImpact -> WriteFile
 D2 funnel.screenRun.compileImpact -> WriteFile #2
 D2 funnel.screenRun.storeResult -> atomicLockedWrite
 D2 funnel.screenRun.writeVerdict -> WriteFile
-D2 main.agentLauncher.runMultiStart -> status
-D2 main.agentLauncher.runMultiStart -> status #2
-D2 main.agentLauncher.runSingleWorker -> WriteFileAtomic
-D2 main.agentLauncher.runSingleWorker -> status
-D2 main.agentLauncher.sessionWithExtraEnv -> Open
-D2 main.agentLauncher.sessionWithExtraEnv -> RecordFriction
-D2 main.cmdCampaignHookWithOpts -> WriteFileAtomic
 D2 main.demoFunnel -> WriteFile
 D2 main.demoFunnel -> WriteFile #2
 D2 main.demoProfiler -> WriteFile
 D2 main.demoProfiler -> WriteFile #2
 D2 main.memoryEpisodeCmd -> ActiveKBScope
-D2 main.setStopHookRollover -> WriteFileAtomic
 D2 runner.Start -> WriteFile
 D2 scheduler.Scheduler.saveJob -> RecordFriction
 D2 search.CampaignService.Finish -> RecordFriction
@@ -175,7 +167,6 @@ D3 profiler.RunConfig.ArchSpec @ main.demoProfiler
 D3 profiler.RunConfig.Cases @ main.cmdProfile
 D3 profiler.RunConfig.Cases @ main.demoProfiler
 D3 profiler.RunConfig.Command @ main.demoProfiler
-D3 profiler.RunConfig.Command @ mcp.Server.toolProfileAnalyze
 D3 profiler.RunConfig.MemoryStore @ main.demoProfiler
 D3 tools.CampaignSubmitArgs.EvidenceRefs @ search.CampaignService.tryPreFinishBestQuickPromote
 D3 tools.CampaignSweepArgs.WaitSeconds @ main.cmdCampaign
@@ -208,7 +199,6 @@ D6 funnel.screenRun.applyAggregate ~ funnel.screenRun.t1CheckCandidate
 D6 funnel.screenRun.applyAggregate ~ search.isRejectedSubmissionVerdict
 D6 funnel.screenRun.t1CheckCandidate ~ search.isRejectedSubmissionVerdict
 D6 main.cmdDoctor ~ probe.detectProfilerReadinessWithVendorDirs
-D6 mcp.evaluationToolDefs ~ tools.ProfilerBackends
 D6 mcp.focusedTools ~ search.CampaignService.ObserveContextReadWithResult
 D6 memory.IsAntiHackVerdict ~ rsi.buildConditionalSearchRules
 D6 memory.IsAntiHackVerdict ~ rsi.synthesizeDeterministic

@@ -1,10 +1,12 @@
-package verify
+package harness
 
 import (
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
 func TestPolicyWithControlContextBlocksCrossStrideAndOutputRankInT0(t *testing.T) {
@@ -38,13 +40,12 @@ func TestPolicyWithControlContextBlocksCrossStrideAndOutputRankInT0(t *testing.T
 		t.Fatalf("expected auto-discovered non-DPS FlashInfer definition, got %+v", pol)
 	}
 
-	c, err := NewClient("")
+	c, err := verify.NewClient("")
 	if err != nil {
 		t.Skipf("karsi-verify binary unavailable: %v", err)
 	}
 	defer c.Close()
 
-	// Candidate mixes k.stride(0) into v_ptr load AND returns wrong rank (3D instead of 2D).
 	badCand := `import torch
 import triton
 import triton.language as tl
@@ -83,7 +84,6 @@ def run(k, v):
 		t.Fatalf("expected KP41 and KP43 Error diagnostics, got %+v", rep.Diagnostics)
 	}
 
-	// Clean strided candidate passes with 0 errors.
 	goodCand := `import torch
 import triton
 import triton.language as tl

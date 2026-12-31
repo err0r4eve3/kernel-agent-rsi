@@ -9,13 +9,14 @@ import (
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/datarsi"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/search"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/session"
 )
 
 // One damaged line in the gateway log must not make the session look free.
 func TestSessionCountsGatewayTokensDespiteADamagedLogLine(t *testing.T) {
 	root := t.TempDir()
-	l := &agentLauncher{agent: "custom", campaign: "c1", workspace: t.TempDir(), service: &search.CampaignService{Root: root}}
-	audit := l.gatewayAuditPath()
+	l := &session.Launcher{Agent: "custom", Campaign: "c1", Workspace: t.TempDir(), Service: &search.CampaignService{Root: root}}
+	audit := l.GatewayAuditPath()
 	if err := os.MkdirAll(filepath.Dir(audit), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -25,9 +26,9 @@ func TestSessionCountsGatewayTokensDespiteADamagedLogLine(t *testing.T) {
 	if err := os.WriteFile(audit, []byte(event("100")+"\n{\"campaign_id\":\"cut\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	rec := &sessionRecord{Session: 2, Log: filepath.Join(root, "s.log")}
+	rec := &session.Record{Session: 2, Log: filepath.Join(root, "s.log")}
 	script := `printf '%s\n' "$1" >> "$2"`
-	if err := l.sessionWithExtraEnv(context.Background(), []string{"sh", "-c", script, "agent", event("70"), audit}, time.Minute, rec, nil); err != nil {
+	if err := l.SessionWithExtraEnv(context.Background(), []string{"sh", "-c", script, "agent", event("70"), audit}, time.Minute, rec, nil); err != nil {
 		t.Fatal(err)
 	}
 	if rec.Requests != 1 || rec.UsageSource != datarsi.UsageSourceGateway || datarsi.ParseUsageJSON(rec.Usage).UncachedInputTokens != 70 {

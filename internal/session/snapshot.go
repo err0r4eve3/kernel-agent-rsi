@@ -1,4 +1,4 @@
-package main
+package session
 
 import (
 	"fmt"
@@ -12,13 +12,13 @@ import (
 
 const (
 	cliFallbackMarker            = "\nIf campaign_ MCP tools are missing, use CLI:"
-	maxInlineSnapshotSourceBytes = 6144
+	MaxInlineSnapshotSourceBytes = 6144
 	maxSnapshotReadBytes         = 1024 * 1024
 )
 
-// assembleWorkerPrompt keeps the campaign-specific CLI fallback line after the shared snapshot
+// AssembleWorkerPrompt keeps the campaign-specific CLI fallback line after the shared snapshot
 // so multi-start campaigns share >92% of the full Turn-1 prompt prefix in upstream KV caches.
-func assembleWorkerPrompt(base, snapshot string) string {
+func AssembleWorkerPrompt(base, snapshot string) string {
 	snap := strings.TrimSpace(snapshot)
 	if snap == "" {
 		return base
@@ -29,10 +29,10 @@ func assembleWorkerPrompt(base, snapshot string) string {
 	return strings.TrimRight(base, "\n") + "\n\n" + snap + "\n"
 }
 
-// buildWorkerSessionSnapshot places all shared campaign facts and the parent source (or symbol outline when >6 KiB)
+// BuildWorkerSessionSnapshot places all shared campaign facts and the parent source (or symbol outline when >6 KiB)
 // first, appending per-worker shard ownership or multi-start structure assignments at the tail so parallel workers
-// share an identical Turn-1 KV-cache prefix. The boolean reports whether the source exceeded maxInlineSnapshotSourceBytes.
-func buildWorkerSessionSnapshot(workspace string, st search.CampaignNextView, stagedPath string, workerID, totalWorkers int, focusCases []int, bucketLabel string, structureSeed ...string) (string, bool) {
+// share an identical Turn-1 KV-cache prefix.
+func BuildWorkerSessionSnapshot(workspace string, st search.CampaignNextView, stagedPath string, workerID, totalWorkers int, focusCases []int, bucketLabel string, structureSeed ...string) (string, bool) {
 	rawSrc := strings.TrimSpace(st.Parent.Source)
 	if rawSrc == "" && st.Parent.SourcePath != "" {
 		if info, err := os.Stat(st.Parent.SourcePath); err == nil && !info.IsDir() && info.Size() <= maxSnapshotReadBytes {
@@ -41,7 +41,7 @@ func buildWorkerSessionSnapshot(workspace string, st search.CampaignNextView, st
 			}
 		}
 	}
-	oversized := len(rawSrc) > maxInlineSnapshotSourceBytes
+	oversized := len(rawSrc) > MaxInlineSnapshotSourceBytes
 
 	var sb strings.Builder
 	sb.WriteString("## Campaign Snapshot (Ready-to-Edit — Skip Startup campaign_next / workloads.json Reads)\n")
@@ -164,10 +164,9 @@ func buildWorkerSessionSnapshot(workspace string, st search.CampaignNextView, st
 			if fileName == "" || fileName == "." {
 				fileName = "kernel.py"
 			}
-			renderOversizedSnapshotOutline(&sb, st.Parent.ID, fileName, ext, rawSrc)
+			tools.RenderOversizedSnapshotOutline(&sb, st.Parent.ID, fileName, ext, rawSrc, MaxInlineSnapshotSourceBytes)
 		}
 	}
-	// Worker-specific shard or multi-start assignment goes last to preserve cross-worker prefix cache hits.
 	if totalWorkers > 1 && workerID > 0 {
 		labelTxt := ""
 		if strings.TrimSpace(bucketLabel) != "" {

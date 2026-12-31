@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/session"
 )
 
 func TestDoctorInitAndExperienceBundleCLI(t *testing.T) {
@@ -101,13 +102,13 @@ func TestDoctorInitAndExperienceBundleCLI(t *testing.T) {
 		}
 	})
 
-	// 4. Verify prestageWorkspaceBaseline copies parent source to workspace/kernel.<ext> without overwriting edits.
+	// 4. Verify session.PrestageWorkspaceBaseline copies parent source to workspace/kernel.<ext> without overwriting edits.
 	srcBase := filepath.Join(tmp, "baseline_op.cu")
 	if err := os.WriteFile(srcBase, []byte("__global__ void k() {}\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	ws := filepath.Join(tmp, "agent-ws")
-	staged := prestageWorkspaceBaseline(ws, srcBase)
+	staged := session.PrestageWorkspaceBaseline(ws, srcBase)
 	if filepath.Base(staged) != "kernel.cu" {
 		t.Fatalf("expected kernel.cu staged path, got %s", staged)
 	}
@@ -118,9 +119,9 @@ func TestDoctorInitAndExperienceBundleCLI(t *testing.T) {
 	if err := os.WriteFile(staged, []byte("// agent edited\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	prestageWorkspaceBaseline(ws, srcBase)
+	session.PrestageWorkspaceBaseline(ws, srcBase)
 	if afterBytes, _ := os.ReadFile(staged); string(afterBytes) != "// agent edited\n" {
-		t.Fatalf("prestageWorkspaceBaseline overwrote existing agent edit: %q", afterBytes)
+		t.Fatalf("session.PrestageWorkspaceBaseline overwrote existing agent edit: %q", afterBytes)
 	}
 
 	// 5. Verify install_codex_bundle.sh --require-profiler fails when no PMU profiler exists

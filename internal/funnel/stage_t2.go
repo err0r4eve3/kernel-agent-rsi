@@ -28,26 +28,26 @@ func BalancedOrderOffset(procs, offset int) []int {
 	return out
 }
 
+func (s *screenRun) ensureT2Transport() *adapter.Transport {
+	if s.t2Trans == nil {
+		s.t2Trans = adapter.NewTransport(s.cfg.Adapter, s.cfg.T1Resident, s.residentT2)
+	}
+	return s.t2Trans
+}
+
 // benchmarkT2 runs paired T2 timing. Search phase may opt into ResidentT2 when T1Resident
 // is set; confirmChampion always disables ResidentT2 so final confirmation is fresh-process isolated.
 func (s *screenRun) benchmarkT2() (bool, error) {
 	cfg := &s.cfg
 	s.planT2()
-	measure := s.pairedPerCase
 	// ResidentWorker probes GPU telemetry before/after each slot via internal/probe while excluding
 	// its own worker PGID, so ResidentT2 works cleanly with real SMI monitors as well as noop.
 	s.residentT2 = cfg.ResidentT2 && cfg.T1Resident != nil && len(cfg.Cases) > 0
-	s.multiT2 = cfg.Adapter.SupportsMultiCase && len(cfg.Cases) > 1
-	if s.residentT2 {
-		measure = s.pairedResidentMultiCase
-	} else {
-		// Release T1Resident GPU memory before spawning isolated T2 subprocesses on the same device.
-		if cfg.T1Resident != nil {
-			_ = cfg.T1Resident.Close()
-		}
-		if s.multiT2 {
-			measure = s.pairedMultiCase
-		}
+	s.multiT2 = cfg.Adapter != nil && cfg.Adapter.SupportsMultiCase && len(cfg.Cases) > 1
+	s.t2Trans = adapter.NewTransport(cfg.Adapter, cfg.T1Resident, s.residentT2)
+	measure := s.pairedPerCase
+	if s.residentT2 || s.multiT2 {
+		measure = s.pairedBatchCase
 	}
 	if err := measure(); err != nil {
 		return false, err
@@ -233,113 +233,34 @@ func (s *screenRun) buildRows() {
 	}
 }
 
-func (s *screenRun) pairedResidentMultiCase() error {
+func (s *screenRun) pairedBatchCase() error {
 	cfg, rep := &s.cfg, &s.rep
+	tr := s.ensureT2Transport()
 	sources := s.sources()
 	var pre [2]map[int]adapter.MeasureResult
 	for side := 0; side < 2; side++ {
 		rep.AdapterCalls++
-		mres, err := cfg.T1Resident.MeasureMulti(adapter.MultiMeasureRequest{
+		mres, fellBack, err := tr.PreflightBatchT2(adapter.MultiMeasureRequest{
 			Ctx:         cfg.Ctx,
 			DeviceIndex: cfg.DeviceIndex,
 			SourcePath:  sources[side],
 			Cases:       cfg.Cases,
 			Mode:        cfg.Mode,
 			Seed:        cfg.Seed,
-			Samples:     2,
 			TimingMode:  cfg.TimingMode,
 			FlushBytes:  cfg.FlushBytes,
 			Monitor:     cfg.Monitor,
 			CacheRoot:   s.cacheRoot,
 		})
-		if err != nil {
-			// Seamless fallback to fresh-process isolated T2 if resident worker fails or lacks MeasureMulti:
-			// close T1Resident first so its cached GPU tensors are freed before subprocess T2 starts.
-			_ = cfg.T1Resident.Close()
+		if fellBack {
 			s.paired, s.residentT2 = nil, false
-			if cfg.Adapter.SupportsMultiCase && len(cfg.Cases) > 1 {
-				return s.pairedMultiCase()
+			s.multiT2 = cfg.Adapter != nil && cfg.Adapter.SupportsMultiCase && len(cfg.Cases) > 1
+			if s.multiT2 {
+				return s.pairedBatchCase()
 			}
 			return s.pairedPerCase()
 		}
 		if side == 0 {
-			for i := 0; err == nil && i < len(cfg.Cases); i++ {
-				err = controlFault(cfg.Cases[i], mres[cfg.Cases[i]])
-			}
-			if err != nil {
-				return s.controlCall(err)
-			}
-		}
-		pre[side] = mres
-	}
-	for _, caseID := range cfg.Cases {
-		s.paired = append(s.paired, &pairedCase{
-			caseID: caseID,
-			pre:    [2]adapter.MeasureResult{pre[0][caseID], pre[1][caseID]},
-		})
-	}
-	return s.timeResidentMultiCase(s.schedule, cfg.Cases)
-}
-
-func (s *screenRun) timeResidentMultiCase(schedule []int, targetCases []int) error {
-	cfg := &s.cfg
-	if len(targetCases) == 0 {
-		return nil
-	}
-	want := make(map[int]bool, len(targetCases))
-	for _, cid := range targetCases {
-		want[cid] = true
-	}
-	sources := s.sources()
-	for _, side := range schedule {
-		s.rep.AdapterCalls++
-		mres, err := cfg.T1Resident.MeasureMulti(adapter.MultiMeasureRequest{
-			Ctx:         cfg.Ctx,
-			DeviceIndex: cfg.DeviceIndex,
-			SourcePath:  sources[side],
-			Cases:       targetCases,
-			Mode:        cfg.Mode,
-			Seed:        cfg.Seed,
-			Samples:     cfg.PairedSamples,
-			TimingMode:  cfg.TimingMode,
-			FlushBytes:  cfg.FlushBytes,
-			Monitor:     cfg.Monitor,
-			CacheRoot:   s.cacheRoot,
-		})
-		if side == 0 {
-			err = s.controlCall(err)
-			for i := 0; err == nil && i < len(targetCases); i++ {
-				err = controlFault(targetCases[i], mres[targetCases[i]])
-			}
-		}
-		if err != nil {
-			return err
-		}
-		for _, p := range s.paired {
-			if want[p.caseID] {
-				p.runs[side] = append(p.runs[side], mres[p.caseID])
-			}
-		}
-	}
-	return nil
-}
-
-func (s *screenRun) pairedMultiCase() error {
-	cfg, rep := &s.cfg, &s.rep
-	sources := s.sources()
-	var pre [2]map[int]adapter.MeasureResult
-	for side := 0; side < 2; side++ {
-		rep.AdapterCalls++
-		mres, err := cfg.Adapter.PreflightMulti(adapter.MultiMeasureRequest{
-			Ctx:         cfg.Ctx,
-			DeviceIndex: cfg.DeviceIndex,
-			SourcePath:  sources[side],
-			Cases:       cfg.Cases,
-			Mode:        cfg.Mode,
-			Seed:        cfg.Seed,
-			CacheRoot:   s.cacheRoot,
-		})
-		if side == 0 {
 			err = s.controlCall(err)
 			for i := 0; err == nil && i < len(cfg.Cases); i++ {
 				err = controlFault(cfg.Cases[i], mres[cfg.Cases[i]])
@@ -356,15 +277,15 @@ func (s *screenRun) pairedMultiCase() error {
 			pre:    [2]adapter.MeasureResult{pre[0][caseID], pre[1][caseID]},
 		})
 	}
-	return s.timeMultiCase(s.schedule, cfg.Cases)
+	return s.timeBatchCase(s.schedule, cfg.Cases)
 }
 
-// timeMultiCase runs one fresh process per schedule slot, covering targetCases.
-func (s *screenRun) timeMultiCase(schedule []int, targetCases []int) error {
+func (s *screenRun) timeBatchCase(schedule []int, targetCases []int) error {
 	cfg := &s.cfg
 	if len(targetCases) == 0 {
 		return nil
 	}
+	tr := s.ensureT2Transport()
 	want := make(map[int]bool, len(targetCases))
 	for _, cid := range targetCases {
 		want[cid] = true
@@ -372,7 +293,7 @@ func (s *screenRun) timeMultiCase(schedule []int, targetCases []int) error {
 	sources := s.sources()
 	for _, side := range schedule {
 		s.rep.AdapterCalls++
-		mres, err := cfg.Adapter.MeasureMulti(adapter.MultiMeasureRequest{
+		mres, err := tr.TimeBatchT2(adapter.MultiMeasureRequest{
 			Ctx:         cfg.Ctx,
 			DeviceIndex: cfg.DeviceIndex,
 			SourcePath:  sources[side],

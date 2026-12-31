@@ -11,8 +11,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/scheduler"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
@@ -158,34 +158,40 @@ func resolveProfileArtifactPath(cacheDir string, caseID int) string {
 	return filepath.Join(cacheDir, "kernel_shared")
 }
 
-// runProfileCmd runs the optional per-candidate profiler and returns a bounded summary. It holds the
-// GPU, because a profiler would disturb the measurements of another run on the same device.
+// runProfileCmd runs the optional per-candidate profiler through the unified scheduler and returns
+// a bounded summary. Holding the profile slot prevents disturbing concurrent measurements on the device.
 func runProfileCmd(ctx context.Context, tmpl []string, source string, caseID int, cacheDir string, device int, extraEnv ...string) string {
 	if len(tmpl) == 0 {
 		return ""
 	}
 	args := expandProfileCmd(tmpl, source, caseID, cacheDir, device)
-	ctx, unlock, err := adapter.LockDevice(ctx, device)
-	if err != nil {
-		return ""
-	}
-	defer unlock()
-	env := append([]string{}, extraEnv...)
-	env = append(env, adapter.HeldEnv(ctx)...)
-	res, err := proc.RunIsolated(ctx, proc.RunOptions{
-		Command:      args,
-		Env:          env,
-		Timeout:      300 * time.Second,
-		GuardOrphans: true,
+	var out string
+	_, err := scheduler.Default().Submit(ctx, scheduler.WorkItem{
+		Kind: scheduler.ResourceProfile,
+		Slot: scheduler.SlotForDevice(device),
+		Execute: func(runCtx context.Context) error {
+			env := append([]string{}, extraEnv...)
+			env = append(env, proc.HeldSlotsEnv(runCtx)...)
+			res, rerr := proc.RunIsolated(runCtx, proc.RunOptions{
+				Command:      args,
+				Env:          env,
+				Timeout:      300 * time.Second,
+				GuardOrphans: true,
+			})
+			if rerr != nil {
+				return rerr
+			}
+			out = strings.TrimSpace(string(res.Stdout))
+			return nil
+		},
 	})
 	if err != nil {
 		return ""
 	}
-	s := strings.TrimSpace(string(res.Stdout))
-	if len(s) > 2000 {
-		s = verify.ClipHead(s, 2000) + " ...[truncated]"
+	if len(out) > 2000 {
+		out = verify.ClipHead(out, 2000) + " ...[truncated]"
 	}
-	return s
+	return out
 }
 
 func (r *optimizeRun) initLongHorizon(ctx context.Context) {

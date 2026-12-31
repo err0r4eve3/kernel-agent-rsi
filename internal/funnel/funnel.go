@@ -10,7 +10,6 @@ type screenRun struct {
 	cfg       ScreenConfig
 	rep       ScreenReport
 	cacheRoot string
-	unlock    func() // releases the GPU lock
 	ctrlBytes []byte
 	candBytes []byte
 
@@ -31,13 +30,15 @@ type screenRun struct {
 	rows             []map[string]any
 	vres             verify.VerdictResponse
 	usedOpts         verify.VerdictOptions
-	residentT2       bool              // T2 runs in the resident worker
-	multiT2          bool              // T2 times all cases in one process; top-ups must use the same path
-	candSigs         map[int]string    // native signature per case, from T1
-	ctrlOracleOut    map[int][]float64 // control oracle sampled outputs per case, from T1
+	residentT2       bool               // T2 runs in the resident worker
+	multiT2          bool               // T2 times all cases in one process; top-ups must use the same path
+	t1Trans          *adapter.Transport // unified T1 transport
+	t2Trans          *adapter.Transport // unified T2 transport
+	candSigs         map[int]string     // native signature per case, from T1
+	ctrlOracleOut    map[int][]float64  // control oracle sampled outputs per case, from T1
 }
 
 // RunScreen executes the T0 -> T1 (cached + UQ early-stop) -> T2 (fresh ABBA/BAAB) funnel.
 func RunScreen(cfg ScreenConfig) (rep ScreenReport, err error) {
-	return RunScreenWithDevice(cfg, nil)
+	return RunScreenWithScheduler(cfg, nil)
 }

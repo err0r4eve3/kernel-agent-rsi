@@ -118,48 +118,12 @@ func cmdScreen(args []string) error {
 	sc.EvolvedRules = rules
 	sc.RecordFile = *recordFile
 	if *cfgPath == "" && hasCamp {
-		cs := cctx.scope
-		if len(sc.CaseSpecs) == 0 && len(cs.CaseSpecs) > 0 {
-			sc.CaseSpecs = cs.CaseSpecs
-		}
-		if len(sc.CaseWeights) == 0 && len(cs.CaseWeights) > 0 {
-			sc.CaseWeights = cs.CaseWeights
-		}
-		if cs.ObjectiveMode != "" {
-			sc.ObjectiveMode = cs.ObjectiveMode
-		}
-		if cs.Seed != 0 {
-			sc.Seed = cs.Seed
-		}
-		if cs.TimingMode != "" {
-			sc.TimingMode = cs.TimingMode
-		}
-		if cs.FlushBytes > 0 {
-			sc.FlushBytes = cs.FlushBytes
-		}
-		if cs.Monitor != "" {
-			sc.Monitor = cs.Monitor
-		}
-		if !visited["skip-t0"] {
-			sc.SkipT0 = cs.SkipT0
-		}
-		sc.ResidentT2 = cs.ResidentT2
-		sc.PairedProcs = cs.PairedProcs
-		sc.PairedSamples = cs.PairedSamples
-		sc.AdaptiveT2 = cs.AdaptiveT2
-		if !visited["promotion-rule"] && cs.PromotionRule != "" {
-			sc.PromotionRule = cs.PromotionRule
-		}
-		if !visited["guardrail-pct"] && cs.GuardrailPct > 0 {
-			sc.GuardrailPct = cs.GuardrailPct
-		}
-		sc.GuardrailMaxPairs = cs.GuardrailMaxPairs
-		sc.T1PruneMaxRegressionPct = cs.T1PruneMaxRegressionPct
-		sc.T1PruneAuditRate = cs.T1PruneAuditRate
-		sc.OracleConfig = cs.OracleConfig
-		sc.DeviceIndex = cs.DeviceIndex
-		if cs.DisableEarlyStop {
-			sc.EarlyStopLambda = nil
+		prevPolicy, prevArch, prevRules := sc.Policy, sc.ArchSpec, sc.EvolvedRules
+		prevSkipT0 := sc.SkipT0
+		cctx.scope.ApplyToScreenConfig(&sc)
+		sc.Policy, sc.ArchSpec, sc.EvolvedRules = prevPolicy, prevArch, prevRules
+		if visited["skip-t0"] {
+			sc.SkipT0 = prevSkipT0
 		}
 	}
 	if visited["device-index"] {
@@ -171,7 +135,20 @@ func cmdScreen(args []string) error {
 	if visited["guardrail-pct"] {
 		sc.GuardrailPct = *guardrailPct
 	}
-	rep, err := funnel.RunScreen(sc)
+	var sched *scheduler.Scheduler
+	var preflightIDs []string
+	if hasCamp && cctx.scope.CampaignDBPath != "" {
+		if sc.CampaignID == "" {
+			sc.CampaignID = cctx.campaignID
+		}
+		db, derr := store.Open(cctx.scope.CampaignDBPath)
+		if derr != nil {
+			return derr
+		}
+		defer db.Close()
+		sched, preflightIDs = scheduler.NewCampaignJobScheduler(db, sc.CampaignID, sc.DeviceIndex)
+	}
+	rep, err := funnel.RunScreenWithScheduler(sc, sched, preflightIDs...)
 	if err != nil {
 		return err
 	}

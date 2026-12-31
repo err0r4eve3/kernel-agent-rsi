@@ -8,17 +8,16 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync/atomic"
 	"time"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/campaign"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/probe"
-	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/rsi"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/scheduler"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/synth"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/tools"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
@@ -46,10 +45,14 @@ func recordPrunedSource(ctx context.Context, db *store.DB, campaignID, prunedFro
 	)
 }
 
-// inspectOnce keeps the input statistics of the cases. It routes GPU acquisition through
-// internal/scheduler so inspection jobs are admitted and persisted in scheduler_jobs.
+// inspectOnce keeps the input statistics of the cases. It routes GPU acquisition, half-timeout
+// deferral, and lock-wait span persistence through internal/scheduler.
 // When the GPU stays busy it keeps nothing, and the first worker tries again.
 func inspectOnce(ctx context.Context, db *store.DB, campaignID string, cfg OptimizeConfig, dir string) error {
+	return inspectOnceWithTimeout(ctx, db, campaignID, cfg, dir, inspectTimeout)
+}
+
+func inspectOnceWithTimeout(ctx context.Context, db *store.DB, campaignID string, cfg OptimizeConfig, dir string, timeout time.Duration) error {
 	path := filepath.Join(dir, "workloads.json")
 	if _, err := os.Stat(path); err == nil {
 		return nil
@@ -59,28 +62,8 @@ func inspectOnce(ctx context.Context, db *store.DB, campaignID string, cfg Optim
 		device = cfg.DeviceIndices[0]
 	}
 	var inspectWarn error
-	runInspect := func(sctx context.Context) error {
-		var lockWaitMs atomic.Int64
-		lockCtx, cancel := context.WithCancel(proc.WithLockWaitTracker(sctx, &lockWaitMs)) // no deadline: the inspection itself runs under this context
-		defer cancel()
-		timer := time.AfterFunc(inspectTimeout/2, cancel)
-		held, unlock, err := adapter.LockDevice(lockCtx, device)
-		if spans := proc.CurrentLockWaitSpans(lockCtx); len(spans) > 0 && db != nil && campaignID != "" {
-			if rerr := db.RecordGPULockWaitSpans(context.WithoutCancel(sctx), campaignID, fmt.Sprintf("%s-inspect-lock-%d", campaignID, time.Now().UTC().UnixNano()), "", spans); rerr != nil {
-				recordEngineRSIFailure(context.WithoutCancel(sctx), db, campaignID, "inspect:lock_wait_span_failed", rerr)
-			}
-		}
-		if !timer.Stop() && sctx.Err() == nil {
-			if err == nil {
-				unlock()
-			}
-			return errors.New("inspect lock wait timed out (deferred to worker)")
-		}
-		if err != nil {
-			return err
-		}
-		defer unlock()
-		rep, err := cfg.Adapter.InspectWorkloads(held, cfg.Cases, inspectTimeout)
+	runInspect := func(held context.Context) error {
+		rep, err := cfg.Adapter.InspectWorkloads(held, cfg.Cases, timeout)
 		if err != nil {
 			inspectWarn = err
 			rep = adapter.WorkloadReport{Note: adapter.NoWorkloadData + ": " + err.Error()}
@@ -93,35 +76,35 @@ func inspectOnce(ctx context.Context, db *store.DB, campaignID string, cfg Optim
 			return werr
 		}
 		if rep.Available && db != nil && campaignID != "" {
-			if serr := sealCampaignFile(context.WithoutCancel(sctx), db, campaignID, path); serr != nil {
-				recordEngineRSIFailure(sctx, db, campaignID, "inspect:seal_workloads_failed", serr)
+			if serr := sealCampaignFile(context.WithoutCancel(held), db, campaignID, path); serr != nil {
+				recordEngineRSIFailure(held, db, campaignID, "inspect:seal_workloads_failed", serr)
 			}
 		}
 		return inspectWarn
 	}
-	if db == nil {
-		err := runInspect(ctx)
-		if errors.Is(err, inspectWarn) {
-			return nil
-		}
-		return err
+	var pReg *probe.Registry
+	var preflight []string
+	if db != nil {
+		pReg, preflight = buildCampaignProbes(cfg.Probes, cfg, db, campaignID, device)
 	}
-	pReg := probe.NewRegistry().WithStore(db).WithCampaign(campaignID, "")
-	pReg.Register(probe.NewFuncProbe("inspect-readiness", probe.KindEnvironment, func(context.Context) probe.Report {
-		return probe.Report{Status: probe.StatusPass, Metrics: map[string]any{"cases": len(cfg.Cases)}}
-	}))
+	waitPrefix := ""
+	if db != nil && campaignID != "" {
+		waitPrefix = fmt.Sprintf("%s-inspect-lock-%d", campaignID, time.Now().UTC().UnixNano())
+	}
 	sched := scheduler.New(pReg, db)
 	_, err := sched.Submit(ctx, scheduler.WorkItem{
-		ID:         fmt.Sprintf("%s-inspect-%d", nonEmpty(campaignID, "camp"), time.Now().UTC().UnixNano()),
-		CampaignID: campaignID,
-		Kind:       scheduler.ResourceGPU,
-		Slot:       fmt.Sprintf("slot-%d", device),
-		Preflight:  []string{"inspect-readiness"},
-		Execute:    runInspect,
+		ID:             fmt.Sprintf("%s-inspect-%d", nonEmpty(campaignID, "camp"), time.Now().UTC().UnixNano()),
+		CampaignID:     campaignID,
+		Kind:           scheduler.ResourceGPU,
+		Slot:           scheduler.SlotForDevice(device),
+		LockTimeout:    timeout / 2,
+		LockWaitPrefix: waitPrefix,
+		Preflight:      preflight,
+		Execute:        runInspect,
 	})
 	// Keep campaign startup non-fatal when optional workload inspection fails or defers on a busy lock;
-	// the scheduler_jobs receipt now accurately records FAILED instead of masking it as SUCCEEDED.
-	if err != nil && (inspectWarn != nil || strings.Contains(err.Error(), "deferred to worker")) {
+	// the scheduler_jobs receipt accurately records FAILED instead of masking it as SUCCEEDED.
+	if err != nil && (inspectWarn != nil || errors.Is(err, scheduler.ErrLockTimeout)) {
 		return nil
 	}
 	return err
@@ -323,7 +306,7 @@ func (s *CampaignService) tryPreFinishBestQuickPromote(ctx context.Context, o *o
 }
 
 func (s *CampaignService) tryPreFinishAutoSynthesize(ctx context.Context, o *openCampaign, explicitWait bool, remaining time.Duration) bool {
-	if ctx.Err() != nil || !isSynthesizableExt(filepath.Ext(o.baseline)) {
+	if ctx.Err() != nil || !synth.IsSynthesizableExt(filepath.Ext(o.baseline)) {
 		return false
 	}
 	subs, err := o.DB.ListSubmissions(ctx, o.ID, "")

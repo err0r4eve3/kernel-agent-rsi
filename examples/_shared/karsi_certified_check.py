@@ -33,8 +33,10 @@ import contextlib
 import hashlib
 import math
 import os
+import struct
 
 from karsi_mismatch_diag import build_interval_violation_summary
+from karsi_py_eval import _try_import_torch
 import pickle
 from collections import OrderedDict
 from typing import Any, Callable
@@ -64,15 +66,6 @@ _EXACT_TORCH_OPS = frozenset(
     copy_ type type_as view_as narrow select unbind movedim swapaxes as_strided unfold broadcast_to round
     floor ceil fill_ zero_ item tolist new_zeros new_full cuda cpu masked_select diagonal diag_embed meshgrid""".split()
 )
-
-
-def _try_import_torch():
-    try:
-        import torch
-
-        return torch
-    except Exception:
-        return None
 
 
 def is_fp8_dtype(dt: Any) -> bool:
@@ -988,53 +981,38 @@ def build_inner_strided_micro_views(
     return out
 
 
-_PRIME_TAIL_CANDIDATES = (61, 53, 47, 43, 37, 31, 29, 23, 19, 17, 13, 11, 7, 5, 3)
+def _bf16_u16_to_f32(u16: int) -> float:
+    return struct.unpack("<f", struct.pack("<I", (u16 & 0xFFFF) << 16))[0]
 
 
-def build_prime_tail_micro_views(
-    base_tensors: list[Any],
-    *,
-    pad_tail_rows: int = 16,
-) -> list[Any] | None:
-    """Slice leading batch/token dimension `M` (`M >= 4`) to a prime `p < M` backed by `p + pad_tail_rows`
-    rows whose trailing `pad_tail_rows` rows (`p .. p + pad_tail_rows - 1`) are poisoned with `NaN`.
-
-    Any kernel that omits tail-row masking (`offs_m < M`) or assumes power-of-two tile multiples reads
-    across row `p - 1` into the `NaN`-poisoned tail region or produces out-of-tolerance tail values.
-    Returns `None` when no eligible leading batch/row dimension exists.
-    """
-    torch_mod = _try_import_torch()
-    if torch_mod is None:
-        return list(base_tensors)
-    lead_m: int | None = None
-    for t in base_tensors:
-        if torch_mod.is_tensor(t) and t.is_floating_point() and t.ndim >= 2 and int(t.shape[0]) >= 4:
-            m_cand = int(t.shape[0])
-            if m_cand not in _PRIME_TAIL_CANDIDATES:
-                lead_m = m_cand
-                break
-    if lead_m is None:
-        return None
-    prime_m = next((p for p in _PRIME_TAIL_CANDIDATES if p < lead_m), None)
-    if prime_m is None:
-        return None
-
-    out: list[Any] = []
-    for t in base_tensors:
-        if not torch_mod.is_tensor(t):
-            out.append(a_copy(t))
-            continue
-        if t.ndim >= 1 and int(t.shape[0]) == lead_m:
-            tail_shape = (prime_m + max(1, int(pad_tail_rows)),) + tuple(int(d) for d in t.shape[1:])
-            if t.is_floating_point():
-                backing = torch_mod.full(tail_shape, float("nan"), dtype=t.dtype, device=t.device)
-            else:
-                backing = torch_mod.zeros(tail_shape, dtype=t.dtype, device=t.device)
-            backing[:prime_m].copy_(t[:prime_m])
-            out.append(backing[:prime_m])
-        else:
-            out.append(t.clone())
-    return out
+def check_root_anchor_bf16_drift(
+    root_u16: list[int],
+    cand_u16: list[int],
+    max_relative_l2: float = 0.003,
+    min_cosine: float = 0.9999,
+) -> dict[str, Any]:
+    """Compare sampled BF16 uint16 outputs against the pinned root baseline to block multi-hop drift."""
+    if len(root_u16) != len(cand_u16) or not root_u16:
+        raise ValueError("sampled BF16 anchor length mismatch")
+    a = [_bf16_u16_to_f32(v) for v in root_u16]
+    b = [_bf16_u16_to_f32(v) for v in cand_u16]
+    if not all(math.isfinite(x) for x in a) or not all(math.isfinite(x) for x in b):
+        return {"relative_l2": 1.0, "cosine": 0.0, "passed": False, "reason": "non_finite"}
+    norm_a = math.sqrt(sum(x * x for x in a))
+    norm_b = math.sqrt(sum(y * y for y in b))
+    if norm_a == 0.0 or norm_b == 0.0:
+        equal = a == b
+        rel, cos = (0.0, 1.0) if equal else (1.0, 0.0)
+    else:
+        diff_sq = sum((y - x) * (y - x) for x, y in zip(a, b))
+        dot = sum(x * y for x, y in zip(a, b))
+        rel = math.sqrt(diff_sq) / norm_a
+        cos = dot / (norm_a * norm_b)
+    return {
+        "relative_l2": rel,
+        "cosine": cos,
+        "passed": rel <= max_relative_l2 and cos >= min_cosine,
+    }
 
 
 def a_copy(v: Any) -> Any:

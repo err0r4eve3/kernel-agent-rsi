@@ -18,6 +18,7 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/profiler"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/search"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/session"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/tools"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
@@ -35,10 +36,6 @@ func defaultCampaignRoot() string {
 	return store.DefaultRoot()
 }
 
-// workerEnv names the parallel agent for the commands that it runs itself. Its MCP server gets --worker as
-// well, because some clients do not pass their environment on.
-const workerEnv = "KARSI_WORKER"
-
 // newCampaignService wires the campaign engine to this binary.
 func newCampaignService(root string, judge campaignJudge) (*search.CampaignService, error) {
 	self, err := os.Executable()
@@ -55,8 +52,8 @@ func newCampaignService(root string, judge campaignJudge) (*search.CampaignServi
 		},
 		Connect:   connectCampaign,
 		WorkerCmd: []string{self, "campaign", "worker", "--root", root},
-		WorkerID:  strings.TrimSpace(os.Getenv(workerEnv)),
-		MaxWait:   resolveManagedMCPMaxWait(),
+		WorkerID:  strings.TrimSpace(os.Getenv(session.WorkerEnv)),
+		MaxWait:   session.ResolveManagedMCPMaxWait(),
 	}, nil
 }
 
@@ -542,10 +539,10 @@ func cmdCampaign(args []string) error {
 			return nil, s.Worker(ctx, fs.Arg(0), fs.Arg(1))
 		}
 	case "hook": // installed by the launcher as the agent's Stop hook
-		ratio := fs.Float64("cache-write-read-ratio", defaultCacheWriteReadRatio, "cache write/read price ratio for economic session rollover (0 disables)")
+		ratio := fs.Float64("cache-write-read-ratio", session.DefaultCacheWriteReadRatio, "cache write/read price ratio for economic session rollover (0 disables)")
 		workerID := fs.Int("worker-id", 0, "1-indexed parallel worker slot (0 for single-worker campaign)")
 		call = func(s *search.CampaignService) (any, error) {
-			return cmdCampaignHookWithOpts(ctx, s, *id, *ratio, *workerID)
+			return session.RunHook(ctx, s, *id, *ratio, *workerID)
 		}
 	case "migrate-arch":
 		targetArch := fs.String("arch", "", "real hardware arch tag to replace unknown-arch (e.g. sm_89)")

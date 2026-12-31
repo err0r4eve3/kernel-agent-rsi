@@ -2,25 +2,9 @@ package funnel
 
 import (
 	"fmt"
-	"slices"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
 )
-
-// lockDevice holds the GPU for every remaining stage. The built-in synthetic adapter never
-// touches a GPU.
-func (s *screenRun) lockDevice() (bool, error) {
-	cfg := &s.cfg
-	if cfg.T1Resident == nil && cfg.Adapter != nil && slices.Contains(cfg.Adapter.BridgeCmd, "adapter-synthetic") {
-		return false, nil
-	}
-	ctx, unlock, err := adapter.LockDevice(cfg.Ctx, cfg.DeviceIndex)
-	if err != nil {
-		return false, err
-	}
-	cfg.Ctx, s.unlock = ctx, unlock
-	return false, nil
-}
 
 // controlCall classifies a failed control measurement: without a working control there is
 // no verdict, so it is never the candidate's fault.

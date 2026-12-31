@@ -18,6 +18,7 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/queue"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/runner"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/session"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/tools"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
@@ -287,11 +288,11 @@ func writeMCPClientConfig(fs *flag.FlagSet, cfgPath, kbDir, adapterSpec, adapter
 	if len(envMap) > 0 {
 		entry["env"] = envMap
 	}
-	absCfg, err := upsertMCPServersJSON(cfgPath, mcpServerName, entry)
+	absCfg, err := upsertMCPServersJSON(cfgPath, session.MCPServerName, entry)
 	if err != nil {
 		return err
 	}
-	return printJSON(map[string]any{"ok": true, "config": absCfg, "server": mcpServerName, "command": cmdPath, "args": serverArgs})
+	return printJSON(map[string]any{"ok": true, "config": absCfg, "server": session.MCPServerName, "command": cmdPath, "args": serverArgs})
 }
 
 func upsertMCPServersJSON(cfgPath, serverName string, entry map[string]any) (string, error) {

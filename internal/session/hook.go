@@ -1,4 +1,4 @@
-package main
+package session
 
 import (
 	"bytes"
@@ -19,7 +19,6 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/tools"
 )
 
-// stopHookState counts how often the agent wanted to stop without a new submission in between.
 type stopHookState struct {
 	Submissions int64 `json:"submissions"`
 	Idle        int   `json:"idle"`
@@ -57,11 +56,13 @@ func setStopHookRollover(ctx context.Context, campaignDir string, workerID int, 
 	}
 	st.Rollover = rollover
 	if b, err := json.Marshal(st); err == nil {
+		// best-effort: advisory stop-hook rollover signal
 		_ = proc.WriteFileAtomic(path, b, 0o644)
 	}
 }
 
-func remainingWallAllowsRollover(ctx context.Context, b search.CampaignBudget) bool {
+// RemainingWallAllowsRollover reports whether enough wall-clock budget remains (>=120s) to justify session rollover.
+func RemainingWallAllowsRollover(ctx context.Context, b search.CampaignBudget) bool {
 	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) < minRolloverRemainingWall {
 		return false
 	}
@@ -87,17 +88,11 @@ func gatewayPromptTokens(gw *gateway.Gateway) int {
 	return led.UncachedInputTokens + led.CacheCreationTokens + led.CacheReadTokens
 }
 
-// maxIdleStops is how often in a row the stop hook sends an agent back to work that submits nothing.
 const maxIdleStops = 2
 
-// shouldEconomicallyRolloverWorkerSession implements SoL-Pi Online Context Compact's economic gate
-// using the unified datarsi.ParseLatestTurnUsage parser shared across Claude and Codex session logs:
-// once the active session has banked >=1 submission, allow a clean turn-end rollover into a fresh
-// dehydrated Campaign Snapshot session when prompt replay reaches the context ceiling
-// (default 350k tokens = 43.75 * 8000, clamped to 75% of the detected model context window and
-// scaled by plateauEscapeContextFactor during plateau_escape — never killing hot <300k sessions
-// on plateau_escape or fixed turn count alone).
-func shouldEconomicallyRolloverWorkerSession(campaignDir string, workerID int, madeProgress bool, cacheWriteReadRatio float64) (bool, string) {
+// ShouldEconomicallyRolloverWorkerSession implements SoL-Pi Online Context Compact's economic gate
+// across Claude and Codex session logs.
+func ShouldEconomicallyRolloverWorkerSession(campaignDir string, workerID int, madeProgress bool, cacheWriteReadRatio float64) (bool, string) {
 	return shouldEconomicallyRolloverWorkerSessionWithFallback(campaignDir, workerID, madeProgress, cacheWriteReadRatio, 0, 0)
 }
 
@@ -294,7 +289,6 @@ func resolveCanonicalPath(p string) string {
 	if real, err := filepath.EvalSymlinks(abs); err == nil {
 		return real
 	}
-	// Walk upward to the deepest existing ancestor so symlinks in parent dirs are still resolved.
 	cur := abs
 	var tail []string
 	for {
@@ -312,7 +306,8 @@ func resolveCanonicalPath(p string) string {
 	return filepath.Clean(abs)
 }
 
-func evaluateCampaignHookInput(rawStdin []byte, defaultCwd, campRoot string) (map[string]any, bool) {
+// EvaluateCampaignHookInput enforces PreToolUse workspace confinement against built-in file tools.
+func EvaluateCampaignHookInput(rawStdin []byte, defaultCwd, campRoot string) (map[string]any, bool) {
 	trimmed := bytes.TrimSpace(rawStdin)
 	if len(trimmed) == 0 {
 		return nil, false
@@ -373,11 +368,12 @@ func evaluateCampaignHookInput(rawStdin []byte, defaultCwd, campRoot string) (ma
 	return nil, true
 }
 
-func cmdCampaignHookWithOpts(ctx context.Context, s *search.CampaignService, id string, cacheWriteReadRatio float64, workerID int) (any, error) {
+// RunHook evaluates Claude PreToolUse sandbox hooks (on piped stdin) and Stop hooks (for budget continuation and rollover).
+func RunHook(ctx context.Context, s *search.CampaignService, id string, cacheWriteReadRatio float64, workerID int) (any, error) {
 	if fi, err := os.Stdin.Stat(); err == nil && (fi.Mode()&os.ModeCharDevice) == 0 {
 		if rawStdin, rerr := io.ReadAll(io.LimitReader(os.Stdin, 256*1024)); rerr == nil && len(rawStdin) > 0 {
 			wd, _ := os.Getwd()
-			if decision, handled := evaluateCampaignHookInput(rawStdin, wd, s.Root); handled {
+			if decision, handled := EvaluateCampaignHookInput(rawStdin, wd, s.Root); handled {
 				if decision == nil {
 					return nil, nil
 				}
@@ -396,7 +392,7 @@ func cmdCampaignHookWithOpts(ctx context.Context, s *search.CampaignService, id 
 	}
 	next := out.(search.CampaignNextView)
 	if next.State != "active" || next.Budget.Spent() {
-		return nil, nil // no output lets the agent stop
+		return nil, nil
 	}
 	campDir := filepath.Join(s.Root, next.Campaign)
 	path := stopHookStatePath(campDir, workerID)
@@ -408,11 +404,12 @@ func cmdCampaignHookWithOpts(ctx context.Context, s *search.CampaignService, id 
 	defer unlock()
 	var st stopHookState
 	if b, err := os.ReadFile(path); err == nil {
-		_ = json.Unmarshal(b, &st) // an unreadable count starts again
+		_ = json.Unmarshal(b, &st)
 	}
 	if st.Rollover {
 		st.Rollover = false
 		if b, err := json.Marshal(st); err == nil {
+			// best-effort: clear rollover flag after hook permits stop
 			_ = proc.WriteFileAtomic(path, b, 0o644)
 		}
 		return nil, nil
@@ -433,8 +430,8 @@ func cmdCampaignHookWithOpts(ctx context.Context, s *search.CampaignService, id 
 	if st.Idle > maxIdleStops {
 		return nil, nil
 	}
-	if remainingWallAllowsRollover(ctx, next.Budget) {
-		if rollover, _ := shouldEconomicallyRolloverWorkerSession(campDir, workerID, madeProgress, cacheWriteReadRatio); rollover {
+	if RemainingWallAllowsRollover(ctx, next.Budget) {
+		if rollover, _ := ShouldEconomicallyRolloverWorkerSession(campDir, workerID, madeProgress, cacheWriteReadRatio); rollover {
 			return nil, nil
 		}
 	}

@@ -273,13 +273,23 @@ run_lint() {
     fails=$((fails + a7_bad))
   fi
 
-  # A9: Single file-lock and atomic-write home (no ad-hoc flock or temp-file rename outside internal/proc).
+  # A9: Single file-lock, slot-lock, and atomic-write home (no ad-hoc flock/temp-rename outside internal/proc,
+  # and no GPU/profile device slot locking outside internal/proc and internal/scheduler).
   a9_bad=0
   if [ -s "$tmp_files" ]; then
     while IFS= read -r f; do
       rel="${f#$root/}"
       case "$rel" in
         internal/proc/*) continue ;;
+      esac
+      case "$rel" in
+        internal/scheduler/*) ;;
+        *)
+          if grep -qE 'proc\.LockSlot(WithWaitLimit)?\(' "$f"; then
+            echo "FAIL [A9 scheduler-slot-bypass] $rel must acquire GPU/profile device slots through internal/scheduler"
+            a9_bad=$((a9_bad + 1))
+          fi
+          ;;
       esac
       if grep -qE 'syscall\.Flock\(' "$f"; then
         echo "FAIL [A9 adhoc-file-write] $rel must lock through internal/proc.LockFile or TryLockFile"
@@ -418,7 +428,7 @@ EOF
   printf 'package probe\nimport _ "example.com/demo/internal/search"\n' > "$bad/internal/probe/p.go"
   printf 'package frozen\nfunc Legacy(){ db.SaveSlowFastPair(ctx, p) }\n' > "$bad/internal/frozen/f.go"
   printf 'package search\nimport ("net/http"; _ "example.com/demo/internal/frozen")\nvar _ = http.MethodGet\nvar _ = struct{ Section string }{Section: "verified-evidence"}\n' > "$bad/internal/search/s.go"
-  printf 'package adapter\nimport ("os/exec"; "syscall")\nfunc f(){ _ = exec.Command("nvidia-smi"); _ = syscall.Kill(-1, 9); _ = syscall.Flock(1, syscall.LOCK_EX) }\n' > "$bad/internal/adapter/a.go"
+  printf 'package adapter\nimport ("os/exec"; "syscall")\nfunc f(){ _ = exec.Command("nvidia-smi"); _ = syscall.Kill(-1, 9); _ = syscall.Flock(1, syscall.LOCK_EX); proc.LockSlot(nil, "slot-0") }\n' > "$bad/internal/adapter/a.go"
   printf 'package orphan\nfunc X(){}\n' > "$bad/internal/orphan/o.go"
   printf 'package main\nimport ("os/exec"; _ "example.com/demo/internal/search"; _ "example.com/demo/internal/frozen")\nfunc main(){ _ = exec.Command("true") }\n' > "$bad/cmd/app/main.go"
   printf 'package main\nfunc main(){}\n' > "$bad/cmd/extra/main.go"
@@ -426,7 +436,7 @@ EOF
 
   bad_out=$(run_lint "$bad" 2>&1 || true)
   st_fail=0
-  for m in "FAIL [A1 layer-violation]" "FAIL [A2 direct-http]" "FAIL [A3 direct-probe-exec]" "FAIL [A4 adhoc-pgid]" "FAIL [A5 orphan-package]" "FAIL [A6 missing-cli-build]" "FAIL [A7 direct-exec]" "FAIL [A8 frozen-package-isolation]" "FAIL [A9 adhoc-file-write]" "FAIL [A10 promotion-bypass]"; do
+  for m in "FAIL [A1 layer-violation]" "FAIL [A2 direct-http]" "FAIL [A3 direct-probe-exec]" "FAIL [A4 adhoc-pgid]" "FAIL [A5 orphan-package]" "FAIL [A6 missing-cli-build]" "FAIL [A7 direct-exec]" "FAIL [A8 frozen-package-isolation]" "FAIL [A9 adhoc-file-write]" "FAIL [A9 scheduler-slot-bypass]" "FAIL [A10 promotion-bypass]"; do
     if ! printf '%s\n' "$bad_out" | grep -qF "$m"; then
       echo "SELFTEST FAIL: expected '$m'"
       echo "$bad_out"

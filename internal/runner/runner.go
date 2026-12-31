@@ -15,13 +15,15 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/probe"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 )
 
 const (
-	RunSpecSchema = "kernel-agent-rsi-run/v1"
+	RunSpecSchema          = "kernel-agent-rsi-run/v1"
+	DefaultRemoteOpTimeout = 60 * time.Second
 )
 
 type Spec struct {
@@ -302,7 +304,9 @@ func Start(attemptDir string) (StatusResult, error) {
 		proc.ShellQuote(spec.RemoteDir+"/job.pid"),
 		strings.Join(stalePaths, " "),
 	)
-	if err := exec.Command("ssh", "--", spec.SSHHost, prepCmd).Run(); err != nil {
+	prepCtx, cancelPrep := context.WithTimeout(context.Background(), DefaultRemoteOpTimeout)
+	defer cancelPrep()
+	if err := exec.CommandContext(prepCtx, "ssh", "--", spec.SSHHost, prepCmd).Run(); err != nil {
 		var exitErr *exec.ExitError
 		if errors.As(err, &exitErr) && exitErr.ExitCode() == 21 {
 			return StatusResult{}, errors.New("attempt already running")
@@ -326,7 +330,9 @@ func Start(attemptDir string) (StatusResult, error) {
 		proc.ShellQuote(spec.RemoteDir),
 		proc.ShellQuote(inner),
 	)
-	if err := exec.Command("ssh", "--", spec.SSHHost, remote).Run(); err != nil {
+	launchCtx, cancelLaunch := context.WithTimeout(context.Background(), DefaultRemoteOpTimeout)
+	defer cancelLaunch()
+	if err := exec.CommandContext(launchCtx, "ssh", "--", spec.SSHHost, remote).Run(); err != nil {
 		return StatusResult{}, err
 	}
 	if err := proc.WriteFileAtomic(startedMarker, []byte(spec.JobID+"\n"), 0o644); err != nil {
@@ -449,8 +455,17 @@ func Collect(attemptDir, destDir string) (CollectSummary, error) {
 		for _, rel := range append(spec.ExpectedOutputs, "job.log") {
 			dst := filepath.Join(destDir, rel)
 			_ = os.MkdirAll(filepath.Dir(dst), 0o755)
-			if err := exec.Command("scp", "--", spec.SSHHost+":"+strings.TrimRight(spec.RemoteDir, "/")+"/"+rel, dst).Run(); err != nil {
+			res, err := proc.RunIsolated(context.Background(), proc.RunOptions{
+				Command:        []string{"scp", "--", spec.SSHHost + ":" + strings.TrimRight(spec.RemoteDir, "/") + "/" + rel, dst},
+				Env:            nil,
+				Timeout:        DefaultRemoteOpTimeout,
+				InheritSecrets: true,
+			})
+			if err != nil {
 				return CollectSummary{}, err
+			}
+			if res.ExitCode != 0 {
+				return CollectSummary{}, fmt.Errorf("scp %s failed (exit %d): %s", rel, res.ExitCode, strings.TrimSpace(string(res.Stderr)))
 			}
 		}
 	}
@@ -543,5 +558,17 @@ func copyDirToRemote(host, localDir, remoteDir string) error {
 		return errors.Join(tarErr, sshCmd.Wait())
 	}
 	dst := host + ":" + strings.TrimRight(remoteDir, "/") + "/"
-	return exec.Command("scp", "-r", "--", localDir+"/.", dst).Run()
+	res, err := proc.RunIsolated(context.Background(), proc.RunOptions{
+		Command:        []string{"scp", "-r", "--", localDir + "/.", dst},
+		Env:            nil,
+		Timeout:        DefaultRemoteOpTimeout,
+		InheritSecrets: true,
+	})
+	if err != nil {
+		return err
+	}
+	if res.ExitCode != 0 {
+		return fmt.Errorf("scp to %s failed (exit %d): %s", dst, res.ExitCode, strings.TrimSpace(string(res.Stderr)))
+	}
+	return nil
 }

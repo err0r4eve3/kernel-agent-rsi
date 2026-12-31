@@ -13,6 +13,7 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/campaign"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/synth"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/tools"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
@@ -196,7 +197,7 @@ func TestRouterSynthPrunesSubPercentNoiseThirdSpecialist(t *testing.T) {
 	}
 
 	// Exact measured latencies from long1800_r1: s0012 wins c1/c2 strongly; s0023 vs s0024 differ <1% on c4/c5/c6.
-	res, ok, err := SynthesizePythonBucketRouter(cases, baseUs, wls, []PythonSpecialist{
+	res, ok, err := synth.SynthesizePythonBucketRouter(cases, baseUs, wls, []synth.PythonSpecialist{
 		{ID: "s0012", Source: mk("12"), CaseLatenciesUs: map[int]float64{1: 27.26, 2: 31.26, 3: 49.66, 4: 94.82, 5: 120.40, 6: 123.78}},
 		{ID: "s0023", Source: mk("23"), CaseLatenciesUs: map[int]float64{1: 34.82, 2: 39.00, 3: 48.74, 4: 72.96, 5: 102.22, 6: 100.66}},
 		{ID: "s0024", Source: mk("24"), CaseLatenciesUs: map[int]float64{1: 30.56, 2: 35.48, 3: 46.80, 4: 75.18, 5: 101.22, 6: 100.30}},

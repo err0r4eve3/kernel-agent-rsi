@@ -292,12 +292,14 @@ run_audit() {
   # Check 11: Anti-regression contract against known historical integration bugs (EXACT_SHAPE_ROUTE,
   # 2D-grid SKILL.md drift, hardcoded 2-line toy BaseTree stub, and filename-haystack evaluation).
   c11_bad=0
-  if [ -f "$root/internal/search/python_router_synth.go" ]; then
-    if grep -vE '^[[:space:]]*//' "$root/internal/search/python_router_synth.go" | grep -qF "EXACT_SHAPE_ROUTE"; then
-      echo "FAIL [C11 anti-regression-contract] internal/search/python_router_synth.go re-introduced EXACT_SHAPE_ROUTE shape table lookup; use monotonic O(1) physical numel/dim0/align predicates"
-      c11_bad=$((c11_bad + 1))
+  for py_router_rel in "internal/synth/python_router.go" "internal/synth/python_render.go" "internal/search/python_router_synth.go"; do
+    if [ -f "$root/$py_router_rel" ]; then
+      if grep -vE '^[[:space:]]*//' "$root/$py_router_rel" | grep -qF "EXACT_SHAPE_ROUTE"; then
+        echo "FAIL [C11 anti-regression-contract] $py_router_rel re-introduced EXACT_SHAPE_ROUTE shape table lookup; use monotonic O(1) physical numel/dim0/align predicates"
+        c11_bad=$((c11_bad + 1))
+      fi
     fi
-  fi
+  done
   if [ -f "$root/skills/kernel-agent-rsi/SKILL.md" ]; then
     if grep -qF "prefer loop-free 2D aligned static grids" "$root/skills/kernel-agent-rsi/SKILL.md"; then
       echo "FAIL [C11 anti-regression-contract] skills/kernel-agent-rsi/SKILL.md re-introduced 2D static grid prose conflicting with kb/triton-rocm-rdna3-tuning.md; recommend 1D single-row tiles"

@@ -1,10 +1,12 @@
-package verify
+package harness
 
 import (
 	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
 const maxOperatorContractBytes = 512 * 1024
@@ -12,7 +14,7 @@ const maxOperatorContractBytes = 512 * 1024
 // PolicyWithControlContext enriches pol with sibling operator schema files (FlashInfer definition.json
 // or Atrex reference.py) adjacent to controlPath when unset, turning heuristic T0.5 warnings into
 // authoritative zero-GPU schema checks without requiring new CLI flags.
-func PolicyWithControlContext(pol *PreflightPolicy, controlPath string, controlBytes []byte) *PreflightPolicy {
+func PolicyWithControlContext(pol *verify.PreflightPolicy, controlPath string, controlBytes []byte) *verify.PreflightPolicy {
 	if pol != nil && (strings.TrimSpace(pol.OperatorDefinitionJSON) != "" || strings.TrimSpace(pol.OperatorReferencePy) != "") {
 		return pol
 	}
@@ -34,7 +36,7 @@ func PolicyWithControlContext(pol *PreflightPolicy, controlPath string, controlB
 	}
 
 	if defJSON, dps, ok := discoverFlashInferDefinition(searchDirs, controlBytes); ok {
-		var cp PreflightPolicy
+		var cp verify.PreflightPolicy
 		if pol != nil {
 			cp = *pol
 		}
@@ -44,7 +46,7 @@ func PolicyWithControlContext(pol *PreflightPolicy, controlPath string, controlB
 	}
 
 	if refPy, ok := discoverAtrexReference(searchDirs, absCtrl); ok {
-		var cp PreflightPolicy
+		var cp verify.PreflightPolicy
 		if pol != nil {
 			cp = *pol
 		}

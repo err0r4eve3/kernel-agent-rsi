@@ -1,9 +1,9 @@
-// Package tools provides the unified L1 deterministic tool surface shared by
-// the bounded internal proposal micro-loop and external MCP servers (e.g., Codex CLI).
+// Package tools provides the unified L2 deterministic tool surface shared by
+// MCP stdio servers (internal/mcp) and CLI subcommands (cmd/kernel-agent-rsi).
 //
-// Lower-triangular rule: internal/tools may only import stdlib and L0 packages
-// (verify, patch, codeslice, memory, kb, store). Never import gateway, orchestrate,
-// search, mcp, or cmd.
+// Lower-triangular rule: internal/tools may import stdlib, L0 packages, and L1
+// execution/analysis engines (scheduler, adapter, profiler, funnel, harness).
+// Never import search, session, mcp, bench, or cmd.
 package tools
 
 import (
@@ -43,8 +43,9 @@ type HintCarrier interface {
 }
 
 type hintedValue struct {
-	data  any
-	hints []string
+	data   any
+	hints  []string
+	failed bool
 }
 
 // WithHints attaches out-of-band <hint> items to an arbitrary JSON-serializable payload
@@ -55,6 +56,19 @@ func WithHints(data any, hints ...string) any {
 		return data
 	}
 	return hintedValue{data: data, hints: clamped}
+}
+
+// WithFailedStatus wraps a structured report (e.g. a failing LintReport, ScreenReport, or
+// not-found KB response) so Dispatch serializes data verbatim while setting ToolResult.Failed=true.
+func WithFailedStatus(data any, failed bool) any {
+	if !failed {
+		return data
+	}
+	if hv, ok := data.(hintedValue); ok {
+		hv.failed = true
+		return hv
+	}
+	return hintedValue{data: data, failed: true}
 }
 
 // MaxToolHints caps out-of-band <hint> items per tool call so guidance never becomes noise.
@@ -95,6 +109,7 @@ type ToolHandler func(ctx context.Context, args json.RawMessage) (any, error)
 type ToolResult struct {
 	Name    string   `json:"name"`
 	OK      bool     `json:"ok"`
+	Failed  bool     `json:"failed,omitempty"`
 	Data    any      `json:"data,omitempty"`
 	Hints   []string `json:"hints,omitempty"`
 	Error   string   `json:"error,omitempty"`
@@ -199,11 +214,16 @@ func (r *Registry) Dispatch(ctx context.Context, name string, args json.RawMessa
 		return ToolResult{Name: name, OK: false, Error: err.Error(), RawJSON: string(b)}
 	}
 	var hints []string
+	failed := false
 	if hv, ok := data.(hintedValue); ok {
 		data = hv.data
 		hints = hv.hints
-	} else if hc, ok := data.(HintCarrier); ok {
-		hints = ClampHints(hc.ToolHints())
+		failed = hv.failed
+	}
+	if len(hints) == 0 && !failed {
+		if hc, ok := data.(HintCarrier); ok {
+			hints = ClampHints(hc.ToolHints())
+		}
 	}
 	wire := data
 	if av, ok := data.(AgentViewer); ok {
@@ -215,5 +235,5 @@ func (r *Registry) Dispatch(ctx context.Context, name string, args json.RawMessa
 		b, _ := MarshalPlain(map[string]any{"ok": false, "error": merr.Error()})
 		return ToolResult{Name: name, OK: false, Error: merr.Error(), RawJSON: string(b)}
 	}
-	return ToolResult{Name: name, OK: true, Data: data, Hints: hints, RawJSON: string(raw)}
+	return ToolResult{Name: name, OK: true, Failed: failed, Data: data, Hints: hints, RawJSON: string(raw)}
 }

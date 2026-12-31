@@ -42,6 +42,7 @@ type RunConfig struct {
 	LaunchSkip     int
 	LaunchCount    int
 	CaptureRange   bool
+	DeviceIndex    int
 	TimeoutSec     int
 	HostGuard      *adapter.HostGuardConfig
 	MemoryStore    *memory.Store

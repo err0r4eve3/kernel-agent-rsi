@@ -973,14 +973,39 @@ func runPrimaryEntrypointClosureCheck(rt *repoTypes) int {
 	checksRun := 0
 
 	// C12a: Every AlwaysOn, HooksFile, and PolicyFile declared in DefaultKernelSurfaceSpec()
-	// must be consumed by cmd_campaign_run.go or internal/harness/live_surface.go.
+	// must be consumed by cmd_campaign_run.go / internal/session/*.go or internal/harness/live_surface.go.
 	surfaceFile := filepath.Join(root, "internal", "harness", "surface.go")
 	launcherFile := filepath.Join(root, "cmd", "kernel-agent-rsi", "cmd_campaign_run.go")
+	sessionDir := filepath.Join(root, "internal", "session")
 	liveSurfaceFile := filepath.Join(root, "internal", "harness", "live_surface.go")
-	if fileExists(surfaceFile) && fileExists(launcherFile) {
+	if fileExists(surfaceFile) && (fileExists(launcherFile) || dirExists(sessionDir)) {
 		checksRun++
 		declaredFiles := extractDefaultSurfaceFiles(fset, surfaceFile)
-		launcherCalls, launcherStrings := collectFileCallsAndStrings(fset, launcherFile)
+		launcherCalls := map[string]bool{}
+		launcherStrings := map[string]bool{}
+		if fileExists(launcherFile) {
+			c, s := collectFileCallsAndStrings(fset, launcherFile)
+			for k := range c {
+				launcherCalls[k] = true
+			}
+			for k := range s {
+				launcherStrings[k] = true
+			}
+		}
+		if entries, err := os.ReadDir(sessionDir); err == nil {
+			for _, ent := range entries {
+				if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".go") || strings.HasSuffix(ent.Name(), "_test.go") {
+					continue
+				}
+				c, s := collectFileCallsAndStrings(fset, filepath.Join(sessionDir, ent.Name()))
+				for k := range c {
+					launcherCalls[k] = true
+				}
+				for k := range s {
+					launcherStrings[k] = true
+				}
+			}
+		}
 		if !launcherCalls["RenderCampaignPrompt"] || !launcherCalls["LoadLiveSurface"] {
 			fmt.Println("FAIL [C12 primary-entrypoint-closure] cmd/kernel-agent-rsi/cmd_campaign_run.go does not call harness.LoadLiveSurface + harness.RenderCampaignPrompt; wire live SurfaceSpec instead of hardcoding launcher prompt")
 			bad++
@@ -997,7 +1022,7 @@ func runPrimaryEntrypointClosureCheck(rt *repoTypes) int {
 		}
 		for _, df := range declaredFiles {
 			if !consumerStrings[df] {
-				fmt.Printf("FAIL [C12 primary-entrypoint-closure] surface file %q declared in DefaultKernelSurfaceSpec (internal/harness/surface.go) is never consumed by cmd_campaign_run.go or internal/harness/live_surface.go\n", df)
+				fmt.Printf("FAIL [C12 primary-entrypoint-closure] surface file %q declared in DefaultKernelSurfaceSpec (internal/harness/surface.go) is never consumed by cmd_campaign_run.go, internal/session, or internal/harness/live_surface.go\n", df)
 				bad++
 			}
 		}
@@ -1708,32 +1733,190 @@ func runMCPParityCheck(root string) int {
 		}
 		mcpCombined = sb.String()
 	}
-	if bf, perr := parser.ParseFile(fset, builtinPath, nil, 0); perr == nil {
-		ast.Inspect(bf, func(n ast.Node) bool {
-			cl, ok := n.(*ast.CompositeLit)
-			if !ok {
-				return true
+	// C16a: Tools registered across internal/tools/*.go must be delegated in internal/mcp.
+	toolsDir := filepath.Join(root, "internal", "tools")
+	toolsSchemaCount := 0
+	if entries, err := os.ReadDir(toolsDir); err == nil {
+		for _, ent := range entries {
+			if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".go") || strings.HasSuffix(ent.Name(), "_test.go") {
+				continue
 			}
-			if id, ok := cl.Type.(*ast.Ident); !ok || id.Name != "ToolDef" {
-				return true
+			tf, perr := parser.ParseFile(fset, filepath.Join(toolsDir, ent.Name()), nil, 0)
+			if perr != nil {
+				continue
 			}
-			for _, elt := range cl.Elts {
-				kv, ok := elt.(*ast.KeyValueExpr)
-				if !ok {
-					continue
-				}
-				if id, ok := kv.Key.(*ast.Ident); ok && id.Name == "Name" {
-					if bl, ok := kv.Value.(*ast.BasicLit); ok && bl.Kind == token.STRING {
-						tname, _ := strconv.Unquote(bl.Value)
-						if tname != "" && !strings.Contains(mcpCombined, `"`+tname+`"`) {
-							fmt.Printf("FAIL [C16 mcp-builtin-schema-parity] tool %q registered in internal/tools/builtin.go is never delegated in internal/mcp/\n", tname)
-							bad++
+			// Collect local property maps (e.g. lintProps := map[string]any{...} and lintProps["path"] = ...)
+			localPropVars := map[string]map[string]bool{}
+			ast.Inspect(tf, func(n ast.Node) bool {
+				switch x := n.(type) {
+				case *ast.AssignStmt:
+					if len(x.Lhs) == 1 && len(x.Rhs) == 1 {
+						switch lhs := x.Lhs[0].(type) {
+						case *ast.Ident:
+							if cl, ok := x.Rhs[0].(*ast.CompositeLit); ok {
+								pm := localPropVars[lhs.Name]
+								if pm == nil {
+									pm = map[string]bool{}
+								}
+								for _, elt := range cl.Elts {
+									if kv, ok := elt.(*ast.KeyValueExpr); ok {
+										if kl, ok := kv.Key.(*ast.BasicLit); ok && kl.Kind == token.STRING {
+											if k, uerr := strconv.Unquote(kl.Value); uerr == nil && k != "" {
+												pm[k] = true
+											}
+										}
+									}
+								}
+								if len(pm) > 0 {
+									localPropVars[lhs.Name] = pm
+								}
+							}
+						case *ast.IndexExpr:
+							if id, ok := lhs.X.(*ast.Ident); ok {
+								if kl, ok := lhs.Index.(*ast.BasicLit); ok && kl.Kind == token.STRING {
+									if k, uerr := strconv.Unquote(kl.Value); uerr == nil && k != "" {
+										if localPropVars[id.Name] == nil {
+											localPropVars[id.Name] = map[string]bool{}
+										}
+										localPropVars[id.Name][k] = true
+									}
+								}
+							}
 						}
 					}
 				}
-			}
-			return true
-		})
+				return true
+			})
+
+			ast.Inspect(tf, func(n ast.Node) bool {
+				// Check ToolDef{Name: "..."} MCP delegation parity (skip campaign_* which are dispatched via campaignRegistry).
+				if cl, ok := n.(*ast.CompositeLit); ok {
+					if id, ok := cl.Type.(*ast.Ident); ok && id.Name == "ToolDef" {
+						for _, elt := range cl.Elts {
+							kv, ok := elt.(*ast.KeyValueExpr)
+							if !ok {
+								continue
+							}
+							if kid, ok := kv.Key.(*ast.Ident); ok && kid.Name == "Name" {
+								if bl, ok := kv.Value.(*ast.BasicLit); ok && bl.Kind == token.STRING {
+									tname, _ := strconv.Unquote(bl.Value)
+									if tname != "" && !strings.HasPrefix(tname, "campaign_") && !strings.Contains(mcpCombined, `"`+tname+`"`) {
+										fmt.Printf("FAIL [C16 mcp-builtin-schema-parity] tool %q registered in internal/tools/%s is never delegated in internal/mcp/\n", tname, ent.Name())
+										bad++
+									}
+								}
+							}
+						}
+					}
+				}
+				// Check reg.Register(ToolDef{...}, func(...) { var args struct { ... } }) schema parity.
+				ce, ok := n.(*ast.CallExpr)
+				if !ok || len(ce.Args) != 2 {
+					return true
+				}
+				sel, ok := ce.Fun.(*ast.SelectorExpr)
+				if !ok || sel.Sel == nil || sel.Sel.Name != "Register" {
+					return true
+				}
+				defLit, ok := ce.Args[0].(*ast.CompositeLit)
+				if !ok {
+					return true
+				}
+				handlerLit, ok := ce.Args[1].(*ast.FuncLit)
+				if !ok || handlerLit.Body == nil {
+					return true
+				}
+				tname := ""
+				var declaredProps map[string]bool
+				for _, elt := range defLit.Elts {
+					kv, ok := elt.(*ast.KeyValueExpr)
+					if !ok {
+						continue
+					}
+					kid, ok := kv.Key.(*ast.Ident)
+					if !ok {
+						continue
+					}
+					switch kid.Name {
+					case "Name":
+						if bl, ok := kv.Value.(*ast.BasicLit); ok && bl.Kind == token.STRING {
+							tname, _ = strconv.Unquote(bl.Value)
+						}
+					case "Parameters":
+						if pl, ok := kv.Value.(*ast.CompositeLit); ok {
+							for _, pelt := range pl.Elts {
+								pkv, ok := pelt.(*ast.KeyValueExpr)
+								if !ok {
+									continue
+								}
+								pkl, ok := pkv.Key.(*ast.BasicLit)
+								if !ok || pkl.Kind != token.STRING {
+									continue
+								}
+								if pk, _ := strconv.Unquote(pkl.Value); pk == "properties" {
+									switch pv := pkv.Value.(type) {
+									case *ast.CompositeLit:
+										declaredProps = map[string]bool{}
+										for _, felt := range pv.Elts {
+											if fkv, ok := felt.(*ast.KeyValueExpr); ok {
+												if fkl, ok := fkv.Key.(*ast.BasicLit); ok && fkl.Kind == token.STRING {
+													if fk, _ := strconv.Unquote(fkl.Value); fk != "" {
+														declaredProps[fk] = true
+													}
+												}
+											}
+										}
+									case *ast.Ident:
+										declaredProps = localPropVars[pv.Name]
+									}
+								}
+							}
+						}
+					}
+				}
+				if tname == "" || declaredProps == nil {
+					return true
+				}
+				toolsSchemaCount++
+				ast.Inspect(handlerLit.Body, func(hn ast.Node) bool {
+					vs, ok := hn.(*ast.ValueSpec)
+					if !ok {
+						return true
+					}
+					isArgs := false
+					for _, nm := range vs.Names {
+						if nm.Name == "args" {
+							isArgs = true
+							break
+						}
+					}
+					if !isArgs {
+						return true
+					}
+					st, ok := vs.Type.(*ast.StructType)
+					if !ok || st.Fields == nil {
+						return true
+					}
+					for _, fl := range st.Fields.List {
+						if fl.Tag == nil {
+							continue
+						}
+						tagVal, _ := strconv.Unquote(fl.Tag.Value)
+						jm := jsonTagRe.FindStringSubmatch(tagVal)
+						if jm == nil || jm[1] == "" || jm[1] == "-" {
+							continue
+						}
+						if !declaredProps[jm[1]] {
+							fmt.Printf("FAIL [C16 mcp-builtin-schema-parity] internal/tools/%s decodes arg %q missing from ToolDef.Parameters.properties of tool %q\n",
+								ent.Name(), jm[1], tname)
+							bad++
+						}
+					}
+					return true
+				})
+				return true
+			})
+		}
 	}
 
 	// C16b: Parse inputSchema.properties from tool_defs.go and compare against handler args struct json tags.
@@ -1808,14 +1991,20 @@ func runMCPParityCheck(root string) int {
 			}
 			ast.Inspect(fd.Body, func(n ast.Node) bool {
 				cc, ok := n.(*ast.CaseClause)
-				if !ok || len(cc.List) != 1 {
+				if !ok || len(cc.List) == 0 {
 					return true
 				}
-				bl, ok := cc.List[0].(*ast.BasicLit)
-				if !ok || bl.Kind != token.STRING {
+				var caseNames []string
+				for _, expr := range cc.List {
+					if bl, ok := expr.(*ast.BasicLit); ok && bl.Kind == token.STRING {
+						if nm, uerr := strconv.Unquote(bl.Value); uerr == nil && nm != "" {
+							caseNames = append(caseNames, nm)
+						}
+					}
+				}
+				if len(caseNames) == 0 {
 					return true
 				}
-				tname, _ := strconv.Unquote(bl.Value)
 				for _, st := range cc.Body {
 					rs, ok := st.(*ast.ReturnStmt)
 					if !ok || len(rs.Results) != 1 {
@@ -1823,7 +2012,14 @@ func runMCPParityCheck(root string) int {
 					}
 					if ce, ok := rs.Results[0].(*ast.CallExpr); ok {
 						if sel, ok := ce.Fun.(*ast.SelectorExpr); ok && sel.Sel != nil {
-							fnToTool[sel.Sel.Name] = tname
+							if len(caseNames) == 1 {
+								fnToTool[sel.Sel.Name] = caseNames[0]
+							}
+							if sel.Sel.Name != "toolShared" {
+								fmt.Printf("FAIL [C16 mcp-builtin-schema-parity] internal/mcp/server.go callTool case %v calls %s instead of delegating via toolShared to internal/tools\n",
+									caseNames, sel.Sel.Name)
+								bad++
+							}
 						}
 					}
 				}
@@ -1837,6 +2033,8 @@ func runMCPParityCheck(root string) int {
 			if ent.IsDir() || !strings.HasPrefix(ent.Name(), "handlers_") || !strings.HasSuffix(ent.Name(), ".go") || strings.HasSuffix(ent.Name(), "_test.go") {
 				continue
 			}
+			fmt.Printf("FAIL [C16 mcp-builtin-schema-parity] internal/mcp/%s defines private MCP handler business logic; register all tools in internal/tools/\n", ent.Name())
+			bad++
 			hf, perr := parser.ParseFile(fset, filepath.Join(mcpDir, ent.Name()), nil, 0)
 			if perr != nil {
 				continue
@@ -1901,7 +2099,7 @@ func runMCPParityCheck(root string) int {
 	}
 
 	if bad == 0 {
-		fmt.Printf("PASS [C16 mcp-builtin-schema-parity] (%d MCP schema(s) verified)\n", len(schemaProps))
+		fmt.Printf("PASS [C16 mcp-builtin-schema-parity] (%d unified tool schema(s) verified)\n", len(schemaProps)+toolsSchemaCount)
 	}
 	return bad
 }
@@ -2175,14 +2373,20 @@ func runBlobAndRouterParityCheck(root string) int {
 		})
 	}
 
-	// C19b: Every PythonRouterResult{Source: ...} literal in internal/search must also set ExpectedGeomean.
-	searchDir := filepath.Join(root, "internal", "search")
-	if entries, err := os.ReadDir(searchDir); err == nil {
+	// C19b: Every PythonRouterResult{Source: ...} literal in internal/synth or internal/search must also set ExpectedGeomean.
+	for _, routerDir := range []string{
+		filepath.Join(root, "internal", "synth"),
+		filepath.Join(root, "internal", "search"),
+	} {
+		entries, err := os.ReadDir(routerDir)
+		if err != nil {
+			continue
+		}
 		for _, ent := range entries {
 			if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".go") || strings.HasSuffix(ent.Name(), "_test.go") {
 				continue
 			}
-			fp := filepath.Join(searchDir, ent.Name())
+			fp := filepath.Join(routerDir, ent.Name())
 			af, perr := parser.ParseFile(fset, fp, nil, 0)
 			if perr != nil {
 				continue

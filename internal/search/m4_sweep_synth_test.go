@@ -12,6 +12,7 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/kb"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/synth"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/tools"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
@@ -406,7 +407,7 @@ class Model(nn.Module):
 	}
 
 	// 1. Two loop-free @triton.jit kernels differing ONLY in dead NUM_STAGES (1 vs 3) must deduplicate (no router).
-	_, ok, err := SynthesizePythonBucketRouter(cases, baseUs, wls, []PythonSpecialist{
+	_, ok, err := synth.SynthesizePythonBucketRouter(cases, baseUs, wls, []synth.PythonSpecialist{
 		{ID: "s1", Source: makeLoopFree("1"), CaseLatenciesUs: map[int]float64{1: 10, 2: 12, 3: 10, 4: 12}},
 		{ID: "s3", Source: makeLoopFree("3"), CaseLatenciesUs: map[int]float64{1: 12, 2: 10, 3: 12, 4: 10}},
 	})
@@ -416,7 +417,7 @@ class Model(nn.Module):
 
 	// 2. Two distinct sources sharing the same compiled NativeSignature (.text/.hsaco) must also deduplicate.
 	srcB := strings.ReplaceAll(makeLoopFree("1"), "num_warps=1", "num_warps=2")
-	_, ok, err = SynthesizePythonBucketRouter(cases, baseUs, wls, []PythonSpecialist{
+	_, ok, err = synth.SynthesizePythonBucketRouter(cases, baseUs, wls, []synth.PythonSpecialist{
 		{ID: "binA", Source: makeLoopFree("1"), NativeSignature: "artifact:same-hsaco", CaseLatenciesUs: map[int]float64{1: 10, 2: 20, 3: 20, 4: 20}},
 		{ID: "binB", Source: srcB, NativeSignature: "artifact:same-hsaco", CaseLatenciesUs: map[int]float64{1: 20, 2: 10, 3: 10, 4: 10}},
 	})
@@ -425,7 +426,7 @@ class Model(nn.Module):
 	}
 
 	// 3. Alternating saw-tooth measurement jitter (+0.8% / -0.8% across shapes) must not be memorized.
-	_, ok, err = SynthesizePythonBucketRouter(cases, baseUs, wls, []PythonSpecialist{
+	_, ok, err = synth.SynthesizePythonBucketRouter(cases, baseUs, wls, []synth.PythonSpecialist{
 		{ID: "vA", Source: makeLoopFree("1"), CaseLatenciesUs: map[int]float64{1: 9.92, 2: 10.08, 3: 9.92, 4: 10.08}},
 		{ID: "vB", Source: srcB, CaseLatenciesUs: map[int]float64{1: 10.08, 2: 9.92, 3: 10.08, 4: 9.92}},
 	})
@@ -492,7 +493,7 @@ def run(x, y):
 		{Case: 3, Tensors: []adapter.WorkloadTensor{{Name: "x", Shape: []int64{64, 128}, NumEl: 8192}}},
 		{Case: 4, Tensors: []adapter.WorkloadTensor{{Name: "x", Shape: []int64{128, 128}, NumEl: 16384}}},
 	}
-	resModel, ok, err := SynthesizePythonBucketRouter(cases, baseUs, wlsModel, []PythonSpecialist{
+	resModel, ok, err := synth.SynthesizePythonBucketRouter(cases, baseUs, wlsModel, []synth.PythonSpecialist{
 		{ID: "small", Source: makeModel("s"), CaseLatenciesUs: map[int]float64{1: 10, 2: 10, 3: 60, 4: 60}},
 		{ID: "large", Source: makeModel("l"), CaseLatenciesUs: map[int]float64{1: 60, 2: 60, 3: 10, 4: 10}},
 	})
@@ -505,7 +506,7 @@ def run(x, y):
 		{Case: 3, Tensors: []adapter.WorkloadTensor{{Name: "x", Shape: []int64{256, 64}, NumEl: 16384}, {Name: "y", Shape: []int64{256, 64}, NumEl: 16384}}},
 		{Case: 4, Tensors: []adapter.WorkloadTensor{{Name: "x", Shape: []int64{257, 64}, NumEl: 16448}, {Name: "y", Shape: []int64{257, 64}, NumEl: 16448}}},
 	}
-	resAlign, ok, err := SynthesizePythonBucketRouter(cases, baseUs, wlsAlign, []PythonSpecialist{
+	resAlign, ok, err := synth.SynthesizePythonBucketRouter(cases, baseUs, wlsAlign, []synth.PythonSpecialist{
 		{ID: "aligned", Source: makeRun("a"), CaseLatenciesUs: map[int]float64{1: 10, 2: 60, 3: 10, 4: 60}},
 		{ID: "tail", Source: makeRun("t"), CaseLatenciesUs: map[int]float64{1: 60, 2: 10, 3: 60, 4: 10}},
 	})
@@ -514,7 +515,7 @@ def run(x, y):
 	}
 
 	// Route 3: unsafe root specialist using torch.nonzero must be excluded from router synthesis.
-	resFiltered, ok, err := SynthesizePythonBucketRouter(cases, baseUs, wlsAlign, []PythonSpecialist{
+	resFiltered, ok, err := synth.SynthesizePythonBucketRouter(cases, baseUs, wlsAlign, []synth.PythonSpecialist{
 		{ID: "unsafe_root", Source: unsafeRoot, CaseLatenciesUs: map[int]float64{1: 1, 2: 80, 3: 80, 4: 80}},
 		{ID: "aligned", Source: makeRun("fa"), CaseLatenciesUs: map[int]float64{1: 10, 2: 60, 3: 10, 4: 60}},
 		{ID: "tail", Source: makeRun("ft"), CaseLatenciesUs: map[int]float64{1: 60, 2: 10, 3: 60, 4: 10}},

@@ -19,6 +19,7 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/patch"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/synth"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/tools"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
@@ -192,7 +193,7 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 
 	// Screen helper under GPU lock: runs T0 first (zero GPU), then measures all cases on the active route.
 	var rootBase, parentBase map[int]float64
-	specialists := make([]PythonSpecialist, 0, 12)
+	specialists := make([]synth.PythonSpecialist, 0, 12)
 	seenCanon := make(map[string]bool)
 	seenNative := make(map[string]bool)
 	equivKey := func(src string) string {
@@ -379,7 +380,7 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 			if nativeSig != "" {
 				seenNative[nativeSig] = true
 			}
-			specialists = append(specialists, PythonSpecialist{
+			specialists = append(specialists, synth.PythonSpecialist{
 				ID:              id,
 				Source:          src,
 				NativeSignature: nativeSig,
@@ -681,7 +682,7 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 
 		// 2. Harvest additional ledger/archive specialist candidates for per-bucket router synthesis
 		// directly reusing already-verified CaseLatenciesUs (zero redundant GPU re-runs!) whenever available.
-		if (mode == "auto" || mode == "synthesize") && isSynthesizableExt(r.ext) {
+		if (mode == "auto" || mode == "synthesize") && synth.IsSynthesizableExt(r.ext) {
 			wanted := make(map[string]bool, len(a.Candidates))
 			for _, cid := range a.Candidates {
 				wanted[strings.TrimSpace(cid)] = true
@@ -812,18 +813,18 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 					_ = json.Unmarshal(wb, &wlRep)
 				}
 				var (
-					router  PythonRouterResult
+					router  synth.PythonRouterResult
 					okSynth bool
 					serr    error
 				)
 				if strings.EqualFold(r.ext, ".py") {
-					router, okSynth, serr = SynthesizePythonBucketRouter(cases, rootBase, wlRep.Cases, specialists)
+					router, okSynth, serr = synth.SynthesizePythonBucketRouter(cases, rootBase, wlRep.Cases, specialists)
 				} else {
 					wlCases := wlRep.Cases
 					if len(wlCases) < len(cases) {
-						wlCases = fallbackNativeWorkloadCases(cases, r.cfg.CaseWorkloads, r.cfg.CaseFeatures)
+						wlCases = synth.FallbackNativeWorkloadCases(cases, r.cfg.CaseWorkloads, r.cfg.CaseFeatures)
 					}
-					router, okSynth, serr = synthesizeNativeBucketRouter(r.ext, cases, rootBase, wlCases, specialists)
+					router, okSynth, serr = synth.SynthesizeNativeBucketRouter(r.ext, cases, rootBase, wlCases, specialists)
 				}
 				if serr == nil && okSynth && !budgetReached() {
 					synthTrial, synthLats, _, okVerify := evalOneSource(lctx, "bucket-router", router.Source, nil)

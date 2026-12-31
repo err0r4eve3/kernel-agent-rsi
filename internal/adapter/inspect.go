@@ -70,7 +70,7 @@ func (r *Runner) InspectWorkloads(ctx context.Context, cases []int, timeout time
 	}
 	res, err := proc.RunIsolated(ctx, proc.RunOptions{
 		Command: expandArgs(spec.InspectCmd, map[string]string{"spec_dir": dir, "cases": strings.Join(ids, ",")}),
-		Env:     HeldEnv(ctx),
+		Env:     proc.HeldSlotsEnv(ctx),
 		Timeout: timeout,
 	})
 	if err != nil {

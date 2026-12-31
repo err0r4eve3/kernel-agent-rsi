@@ -265,6 +265,17 @@
       "findings": 4,
       "complete": true,
       "one_offs": []
+    },
+    {
+      "id": "2026-12-31-goal-r16-review",
+      "date": "2026-12-31",
+      "commit": "ae041a0",
+      "findings": 5,
+      "complete": true,
+      "one_offs": [
+        "1",
+        "2"
+      ]
     }
   ],
   "classes": [
@@ -691,7 +702,9 @@
         "cmd/kernel-agent-rsi/session_gateway_usage_test.go#TestSessionCountsGatewayTokensDespiteADamagedLogLine",
         "internal/gateway/partial_data_test.go#TestGatewayDoesNotForwardATruncatedRequest",
         "internal/gateway/partial_data_test.go#TestGatewayKeepsStreamOptionsAfterAnInconclusiveResend",
-        "internal/gateway/partial_data_test.go#TestStreamWithADamagedEventIsRetried"
+        "internal/gateway/partial_data_test.go#TestStreamWithADamagedEventIsRetried",
+        "internal/patch/silent_damage_test.go#TestBalanceFollowsPreprocessorBranches",
+        "internal/patch/silent_damage_test.go#TestOverrideChangesCodeOrFails"
       ],
       "occurrences": [
         {
@@ -1036,6 +1049,20 @@
           "what": "the LLM client skipped a damaged stream event and returned the reply without its text",
           "missed_by": "the tests cut the stream between events only",
           "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-goal-r16-review",
+          "finding": "3",
+          "what": "an apostrophe in a directive hid the code after it from the delimiter check, which then passed",
+          "missed_by": "no test had an apostrophe outside a literal",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-goal-r16-review",
+          "finding": "5",
+          "what": "a parameter override that changed only a comment, or only the first line of a macro, was reported as applied",
+          "missed_by": "the tests read the replacement count and not the place of the replacement",
+          "status": "fixed"
         }
       ]
     },
@@ -1055,7 +1082,8 @@
         "internal/datarsi/complete_reads_test.go#TestHarvestReadsRecordsWithNonFiniteNumbers",
         "internal/verify/source_ext_test.go#TestSourceExtsCoverEveryBackend",
         "internal/patch/autofix_test.go#TestAutoFixTreatsMacaSourceAsCuda",
-        "internal/datarsi/complete_reads_test.go#TestHarvestKeepsMacaSources"
+        "internal/datarsi/complete_reads_test.go#TestHarvestKeepsMacaSources",
+        "internal/patch/silent_damage_test.go#TestLooseParserRejectsABlockWithoutItsEndMarker"
       ],
       "occurrences": [
         {
@@ -1203,6 +1231,13 @@
           "finding": "1",
           "what": "nine lists of source extensions differed: the harvest, the automatic fixes and the masking of baselines did not know .maca, so the source of a MACA kernel would stay out of the dataset and get no fix",
           "missed_by": "D6 reported the pairs, and they were accepted in the baseline without a decision on each one",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-goal-r16-review",
+          "finding": "4",
+          "what": "the loose SEARCH/REPLACE parser accepted a block without its end marker, which the strict parser rejects, and wrote the markers into the source",
+          "missed_by": "the test of the malformed block called the strict parser only",
           "status": "fixed"
         }
       ]

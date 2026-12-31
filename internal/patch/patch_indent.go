@@ -53,17 +53,14 @@ func reindentReplacementLines(srcSpan, patLines, repLines []string) []string {
 	return repLines
 }
 
-func replaceNormalizedBlock(source, search, replace string, norm func(string) string, preserveIndent bool) (string, int) {
+func replaceNormalizedBlock(source, search, replace string, norm func(string) string) (string, int) {
 	srcLines := strings.Split(source, "\n")
 	patLines := strings.Split(search, "\n")
 	hitIdx, hits := findUniqueNormalizedSpan(srcLines, patLines, norm)
 	if hits != 1 {
 		return source, hits
 	}
-	repLines := strings.Split(replace, "\n")
-	if preserveIndent {
-		repLines = reindentReplacementLines(srcLines[hitIdx:hitIdx+len(patLines)], patLines, repLines)
-	}
+	repLines := reindentReplacementLines(srcLines[hitIdx:hitIdx+len(patLines)], patLines, strings.Split(replace, "\n"))
 	out := make([]string, 0, len(srcLines)-len(patLines)+len(repLines))
 	out = append(out, srcLines[:hitIdx]...)
 	out = append(out, repLines...)

@@ -176,6 +176,9 @@ func ParseSearchReplaceBlocks(text string) ([]EditOp, error) {
 			ops = append(ops, EditOp{Search: s, Replace: r, ExpectCount: 1})
 			continue
 		}
+		if (inSearch || inReplace) && (isSearchMarker(trim) || isReplaceEndMarker(trim) || trim == "=======") {
+			return nil, fmt.Errorf("nested or malformed SEARCH/REPLACE delimiter: %q", trim)
+		}
 		if inSearch {
 			searchBuf = append(searchBuf, raw)
 		} else if inReplace {
@@ -212,7 +215,7 @@ func ApplyEdits(source string, edits []EditOp) (string, error) {
 		}
 		// Fallback: unique whitespace-trimmed or collapsed-whitespace line-block match (only when want == 1).
 		if want == 1 {
-			next, matched := replaceNormalizedBlock(cur, op.Search, op.Replace, strings.TrimSpace, true)
+			next, matched := replaceNormalizedBlock(cur, op.Search, op.Replace, strings.TrimSpace)
 			if matched == 1 {
 				cur = next
 				continue
@@ -220,7 +223,7 @@ func ApplyEdits(source string, edits []EditOp) (string, error) {
 			if matched > 1 {
 				return "", fmt.Errorf("edit[%d]: ambiguous trimmed-block match (%d hits)", i, matched)
 			}
-			next, matched = replaceNormalizedBlock(cur, op.Search, op.Replace, collapseLineWS, false)
+			next, matched = replaceNormalizedBlock(cur, op.Search, op.Replace, collapseLineWS)
 			if matched == 1 {
 				cur = next
 				continue
@@ -283,6 +286,11 @@ func ApplyParamOverrides(source string, overrides map[string]string) (string, in
 
 		reDefine := regexp.MustCompile(`(?m)^([ \t]*#[ \t]*define[ \t]+` + qk + `[ \t]+)([^\r\n]*?)(\r?)$`)
 		if replaced == 0 && reDefine.MatchString(cur) {
+			for _, sub := range reDefine.FindAllStringSubmatch(cur, -1) {
+				if strings.HasSuffix(sub[2], "\\") {
+					return "", totalReplaced, fmt.Errorf("parameter %q is a macro that spans several lines", k)
+				}
+			}
 			cur = reDefine.ReplaceAllStringFunc(cur, func(m string) string {
 				replaced++
 				sub := reDefine.FindStringSubmatch(m)
@@ -331,11 +339,23 @@ func ApplyParamOverrides(source string, overrides map[string]string) (string, in
 		// Python/Triton keyword argument: `num_warps=4,` or `num_stages=2)`.
 		rePyKwarg := regexp.MustCompile(`(?m)(\b` + qk + `[ \t]*=[ \t]*)([0-9][A-Za-z0-9_.+-]*|True|False)([ \t]*[,)])`)
 		if replaced == 0 && rePyKwarg.MatchString(cur) {
-			cur = rePyKwarg.ReplaceAllStringFunc(cur, func(m string) string {
-				replaced++
-				sub := rePyKwarg.FindStringSubmatch(m)
-				return sub[1] + v + sub[3]
-			})
+			comment := "//"
+			if IsPython(cur) {
+				comment = "#"
+			}
+			lines := strings.Split(cur, "\n")
+			for i, line := range lines {
+				code, note := line, ""
+				if at := strings.Index(line, comment); at >= 0 {
+					code, note = line[:at], line[at:]
+				}
+				lines[i] = rePyKwarg.ReplaceAllStringFunc(code, func(m string) string {
+					replaced++
+					sub := rePyKwarg.FindStringSubmatch(m)
+					return sub[1] + v + sub[3]
+				}) + note
+			}
+			cur = strings.Join(lines, "\n")
 		}
 
 		if replaced == 0 {
@@ -403,7 +423,63 @@ func IsPython(source string) bool {
 }
 
 // CheckDelimiterBalance verifies balanced {}, (), and [] while skipping comments and string/char literals.
+// Alternative preprocessor branches may each open the same block, so a C source also passes when it is
+// balanced with only the first and with only the last branch of every conditional.
 func CheckDelimiterBalance(source string) error {
+	err := checkBalance(source)
+	if err == nil || IsPython(source) || !cElse.MatchString(source) {
+		return err
+	}
+	if checkBalance(keepBranch(source, true)) == nil && checkBalance(keepBranch(source, false)) == nil {
+		return nil
+	}
+	return err
+}
+
+var (
+	cElse        = regexp.MustCompile(`(?m)^[ \t]*#[ \t]*(?:else|elif)`)
+	cConditional = regexp.MustCompile(`^[ \t]*#[ \t]*(if|else|elif|endif)`)
+)
+
+// keepBranch blanks every line outside the first (or the last) branch of each preprocessor conditional.
+func keepBranch(source string, first bool) string {
+	lines := strings.Split(source, "\n")
+	var open [][]int // the directive lines of each open conditional
+	blank := func(from, to int) {
+		for i := from; i < to; i++ {
+			lines[i] = ""
+		}
+	}
+	for i, line := range lines {
+		m := cConditional.FindStringSubmatch(line)
+		if m == nil {
+			continue
+		}
+		if m[1] == "if" {
+			open = append(open, []int{i})
+			continue
+		}
+		if len(open) == 0 {
+			continue
+		}
+		top := &open[len(open)-1]
+		if m[1] != "endif" {
+			*top = append(*top, i)
+			continue
+		}
+		if starts := *top; len(starts) > 1 {
+			if first {
+				blank(starts[1], i)
+			} else {
+				blank(starts[0]+1, starts[len(starts)-1])
+			}
+		}
+		open = open[:len(open)-1]
+	}
+	return strings.Join(lines, "\n")
+}
+
+func checkBalance(source string) error {
 	type frame struct {
 		ch   byte
 		line int
@@ -554,8 +630,9 @@ func CheckDelimiterBalance(source string) error {
 					i += 2
 					continue
 				}
-				if source[i] == '\n' {
-					line++
+				if source[i] == '\n' { // no literal, but an apostrophe in text such as "#error can't"
+					i--
+					break
 				}
 				if source[i] == quote {
 					break

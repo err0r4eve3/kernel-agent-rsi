@@ -2,9 +2,8 @@ import os
 import tempfile
 import unittest
 
-from karsi_certified_cache import cert_cache_for_dir
 from karsi_certified_check import _try_import_torch
-from karsi_certified_gate import verify_flashinfer_certified_gate
+from karsi_certified_gate import _cache_for_dir as cert_cache_for_dir, verify_flashinfer_certified_gate
 
 
 class TestCertifiedGatePerfAndCache(unittest.TestCase):

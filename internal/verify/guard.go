@@ -151,16 +151,15 @@ func validateGuardSymVal(varName, val string) (string, error) {
 	return norm, nil
 }
 
-// ClassifyOperatorClass maps an operator name/path and optional kernel source into the closed op_class domain.
-// The file name and its directory decide when they can. Source text only fills in for a name that says nothing,
-// because a comment or a helper in it often names another operator. The rest of the path comes last: it belongs to
-// the machine, not to the operator.
-func ClassifyOperatorClass(taskOrPath, source string) string {
-	if strings.TrimSpace(taskOrPath+source) == "" {
+// ClassifyOperatorClass maps an operator name or path into the closed op_class domain.
+// Only the file name and its directory count. A guard hides cards on this value, and kernel text cannot carry it: a
+// comment or a helper often names another operator. The rest of a path belongs to the machine, not to the operator.
+func ClassifyOperatorClass(taskOrPath string) string {
+	name := filepath.ToSlash(strings.TrimSpace(taskOrPath))
+	if name == "" {
 		return ""
 	}
-	name := filepath.ToSlash(strings.TrimSpace(taskOrPath))
-	for _, text := range []string{path.Base(name), path.Base(path.Dir(name)), source, name} {
+	for _, text := range []string{path.Base(name), path.Base(path.Dir(name))} {
 		if cls := classifyOperatorText(text); cls != "other" {
 			return cls
 		}
@@ -243,7 +242,8 @@ func ProjectGuardState(in GuardProjectionInput) GuardState {
 			st.Ints["wave_width"] = int64(cls.WaveWidth)
 		}
 	}
-	if opCls := ClassifyOperatorClass(in.TaskOrPath, in.Source); opCls != "" {
+	// A name that matches no class leaves op_class unknown. Unknown keeps a card visible; "other" would hide it.
+	if opCls := ClassifyOperatorClass(in.TaskOrPath); opCls != "" && opCls != "other" {
 		st.Strs["op_class"] = opCls
 	}
 	if topo := InferKernelTopology(in.Source); topo != "" {

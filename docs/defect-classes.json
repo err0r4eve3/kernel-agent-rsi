@@ -337,7 +337,7 @@
       "id": "2026-12-31-formal-lint",
       "date": "2026-12-31",
       "commit": "2d199c6",
-      "findings": 7,
+      "findings": 8,
       "complete": true,
       "one_offs": [
         "1",
@@ -866,7 +866,8 @@
         "internal/tools/arch_audit_tools_test.go#TestRecallFailsWhenScopeUnavailable",
         "cmd/kernel-agent-rsi/cli_mcp_parity_test.go#TestRecallFailsWhenScopeUnavailableCLI",
         "internal/search/arch_audit_remediation_test.go#TestCorruptEvictionListGivesNoHints",
-        "internal/search/arch_audit_remediation_test.go#TestAuditFlagsCampaignWithoutRealPreflight"
+        "internal/search/arch_audit_remediation_test.go#TestAuditFlagsCampaignWithoutRealPreflight",
+        "internal/verify/guard_test.go#TestOperatorNameDecidesItsClass"
       ],
       "occurrences": [
         {
@@ -1266,6 +1267,13 @@
           "finding": "7",
           "what": "a placeholder probe wrote preflight_status=pass, so the audit accepted a campaign that checked neither host nor GPU",
           "missed_by": "the audit counted only skipped preflights, and the placeholder kept that count at zero",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-formal-lint",
+          "finding": "8",
+          "what": "a kernel whose name does not state its operator got a class from words in its source, and that guess hid the soft-FP8 cards from 142 of the 252 recorded kernels that they are for",
+          "missed_by": "the guard tests gave each kernel a name that states its operator",
           "status": "fixed"
         }
       ]

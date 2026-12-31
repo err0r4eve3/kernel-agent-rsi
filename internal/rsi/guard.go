@@ -19,7 +19,7 @@ func inferDreamTaskWhenGuard(tasks []string) string {
 	}
 	var classes []string
 	for _, tk := range tasks {
-		cls := verify.ClassifyOperatorClass(tk, "")
+		cls := verify.ClassifyOperatorClass(tk)
 		if cls == "" || cls == "other" {
 			return ""
 		}

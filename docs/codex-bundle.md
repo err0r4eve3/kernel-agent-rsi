@@ -31,6 +31,12 @@ make build
 | `--prefix <目录>` | 安装根目录，默认 `~/.local/share/kernel-agent-rsi` |
 | `--no-mcp`、`--no-skill`、`--skip-verify` | 跳过对应步骤 |
 
+安装脚本把源码里的 `.karsi/dataset`（或 `KARSI_DATASET_DIR` 指向的目录）软链到安装目录，`recall` 由此能查到其他机器的历史尝试。离线包不带数据集，在能联网的机器上取一份放到 `<安装目录>/.karsi/dataset`：
+
+```bash
+git clone --depth 1 https://github.com/err0r4eve3/karsi-dataset ~/.local/share/kernel-agent-rsi/.karsi/dataset
+```
+
 各客户端的接入位置（改写前自动备份为 `*.bak.karsi`，并保留 dotfiles 软链接）：
 
 | 客户端 | MCP 配置 | skill 目录 |

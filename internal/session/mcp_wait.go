@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 )
 
 const (
@@ -28,6 +29,24 @@ func ResolveManagedMCPMaxWait() time.Duration {
 		return 0
 	}
 	return time.Duration(sec) * time.Second
+}
+
+// managedMCPEnv gives the settings of the server that an agent session starts. The server runs in the workspace of
+// the agent, so a dataset that is found from the directory of the launcher must reach it as an absolute path.
+func managedMCPEnv() map[string]string {
+	env := map[string]string{managedMCPMaxWaitEnv: strconv.Itoa(managedMCPMaxWaitSec)}
+	dirs := store.SharedDatasetDirs()
+	for i, dir := range dirs {
+		if abs, err := filepath.Abs(dir); err == nil {
+			dirs[i] = abs
+		}
+	}
+	if len(dirs) > 0 {
+		env[store.SharedDatasetEnv] = strings.Join(dirs, string(os.PathListSeparator))
+	} else if named := strings.TrimSpace(os.Getenv(store.SharedDatasetEnv)); named != "" {
+		env[store.SharedDatasetEnv] = named // turned off
+	}
+	return env
 }
 
 func (l *Launcher) claudeSessionEnv() []string {
@@ -50,9 +69,7 @@ func (l *Launcher) writeWorkerMCPConfig(dir string) (string, error) {
 		mcpFile = fmt.Sprintf("mcp-w%d.json", l.WorkerID)
 	}
 	mcpConfig := filepath.Join(dir, mcpFile)
-	mcpEnv := map[string]string{
-		managedMCPMaxWaitEnv: strconv.Itoa(managedMCPMaxWaitSec),
-	}
+	mcpEnv := managedMCPEnv()
 	if l.IsolateAgentGPU {
 		for k, v := range hostGPUEnv() {
 			mcpEnv[k] = v

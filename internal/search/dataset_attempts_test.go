@@ -167,3 +167,40 @@ func TestDatasetAttemptSourceAndDamage(t *testing.T) {
 		t.Errorf("with the shared dataset off: hits = %v, err = %v", hits, err)
 	}
 }
+
+// An agent does not search a history that nobody mentions, so the first screen says what is there.
+func TestFirstScreenNamesThePastAttemptsOnThisChip(t *testing.T) {
+	shared := t.TempDir()
+	t.Setenv(store.SharedDatasetEnv, shared)
+	on := func(op string) func(*datarsi.CorpusStep) { return func(s *datarsi.CorpusStep) { s.OperatorID = op } }
+	writeDatasetSteps(t, shared,
+		datasetStep("a1", "GAIN", on("attention")),
+		datasetStep("a1-quick", "PASS_FASTER", func(s *datarsi.CorpusStep) { s.OperatorID, s.SourceSHA256 = "attention", "sha-a1" }),
+		datasetStep("a2", "PASS_SLOWER", on("attention")),
+		datasetStep("r1", "PASS_FASTER", nil),
+		datasetStep("mine", "GAIN", func(s *datarsi.CorpusStep) { s.RunID = "this" }),
+		datasetStep("cuda", "GAIN", func(s *datarsi.CorpusStep) { s.ArchTag = "sm_89" }),
+	)
+	svc := &CampaignService{Root: t.TempDir()}
+	line := func(opt memory.RecallOptions) string {
+		t.Helper()
+		got, err := svc.pastAttemptsRoute(context.Background(), "this", "ring_shift", opt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	got := line(memory.RecallOptions{Arch: "gfx1100"})
+	for _, want := range []string{"tested 3 candidates on gfx1100, 2 of them faster", "(ring_shift x1, attention x2)", "recall(query="} {
+		if !strings.Contains(got, want) {
+			t.Errorf("%q lacks %q", got, want)
+		}
+	}
+	for name, opt := range map[string]memory.RecallOptions{
+		"another chip": {Arch: "xcore1500"}, "no chip": {}, "a held-out task": {Arch: "gfx1100", HoldoutTask: "ring_shift"},
+	} {
+		if got := line(opt); got != "" {
+			t.Errorf("%s: %q", name, got)
+		}
+	}
+}

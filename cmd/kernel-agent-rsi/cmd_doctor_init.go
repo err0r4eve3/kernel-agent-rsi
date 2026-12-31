@@ -702,7 +702,10 @@ int main(int argc, char **argv) {
         if (fread(ref, 4, n, fp) != n) { fclose(fp); return 2; }
         fclose(fp);
         for (size_t i = 0; i < n; i++) {
-            if (isnan(ho[i]) || fabsf(ho[i] - ref[i]) > 1e-5f) return 1;
+            if (isnan(ho[i]) || fabsf(ho[i] - ref[i]) > 1e-5f) {
+                fprintf(stderr, "check failed: idx=%zu got=%.9g want=%.9g\n", i, ho[i], ref[i]);
+                return 1;
+            }
         }
         return 0;
     }
@@ -894,7 +897,12 @@ int main(int argc, char **argv) {
         float *ref = (float *)malloc(n * 4);
         if (fread(ref, 4, n, fp) != n) { fclose(fp); return 2; }
         fclose(fp);
-        for (size_t i = 0; i < n; i++) if (isnan(o[i]) || fabsf(o[i] - ref[i]) > 1e-5f) return 1;
+        for (size_t i = 0; i < n; i++) {
+            if (isnan(o[i]) || fabsf(o[i] - ref[i]) > 1e-5f) {
+                fprintf(stderr, "check failed: idx=%zu got=%.9g want=%.9g\n", i, o[i], ref[i]);
+                return 1;
+            }
+        }
         return 0;
     }
     int cold = !timing_mode[0] || !strcmp(timing_mode, "cold"), flushes = 0; /* unset means cold */

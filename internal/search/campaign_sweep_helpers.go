@@ -89,6 +89,28 @@ func copyCaseLatencies(lats map[int]float64, cases []int) map[int]float64 {
 	return out
 }
 
+// rescaleLatencies moves latencies that were timed next to the baseline from onto the baseline to. Two runs time
+// the same baseline differently, so raw latencies of two runs show machine drift as a gain or a loss. A case
+// without both baselines keeps its raw latency.
+func rescaleLatencies(lats, from, to map[int]float64) map[int]float64 {
+	if lats == nil {
+		return nil
+	}
+	out := make(map[int]float64, len(lats))
+	for cid, us := range lats {
+		if f, t := from[cid], to[cid]; f > 0 && t > 0 {
+			us *= t / f
+		}
+		out[cid] = us
+	}
+	return out
+}
+
+// submissionLatenciesOn returns the case latencies of a score result on the baseline base.
+func submissionLatenciesOn(resultJSON string, cases []int, base map[int]float64) map[int]float64 {
+	return rescaleLatencies(extractSubmissionCaseLatencies(resultJSON, cases), extractScoreBaselineUs(resultJSON, cases), base)
+}
+
 func extractSubmissionCaseLatencies(resultJSON string, cases []int) map[int]float64 {
 	if strings.TrimSpace(resultJSON) == "" {
 		return nil

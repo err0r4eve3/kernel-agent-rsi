@@ -147,6 +147,13 @@ func TestM2InstallCodexBundleSelfContainedAndSafePrefix(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(bundle, "skills/kernel-agent-rsi/SKILL.md"), []byte("# skill\n"), 0o644)
 	_ = os.WriteFile(filepath.Join(bundle, "hardware/profiles/p.json"), []byte(`{}`), 0o644)
 	_ = os.WriteFile(filepath.Join(bundle, "docs/codex-bundle.md"), []byte("# start\n"), 0o644)
+	steps := filepath.Join(bundle, ".karsi/dataset/public/steps.jsonl")
+	if err := os.MkdirAll(filepath.Dir(steps), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(steps, []byte("{}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	_ = os.WriteFile(filepath.Join(bundle, "install.sh"), func() []byte {
 		b, rerr := os.ReadFile(scriptPath)
 		if rerr != nil {
@@ -212,6 +219,9 @@ func TestM2InstallCodexBundleSelfContainedAndSafePrefix(t *testing.T) {
 	mcpBytes, err := os.ReadFile(filepath.Join(prefix, "mcp.json"))
 	if err != nil {
 		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(prefix, ".karsi", "dataset", "public", "steps.jsonl")); err != nil {
+		t.Fatalf("recall of the installed server cannot reach the dataset of the source: %v", err)
 	}
 	wantSpec := filepath.Join(prefix, "examples", "c_cpu_adapter", "adapter-spec.json")
 	if !strings.Contains(string(cfgBytes), wantSpec) || strings.Contains(string(cfgBytes), bundle) {

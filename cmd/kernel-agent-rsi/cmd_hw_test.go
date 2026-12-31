@@ -85,3 +85,26 @@ func TestCmdHWProbeImportShowExportList(t *testing.T) {
 		t.Fatalf("unexpected exported profile: %s", string(data))
 	}
 }
+
+// The public entries of a profile were measured elsewhere, so a probe of this machine must not save them as its own.
+func TestHWProbeSavesNoPublicEntries(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("KARSI_MOCK_ENV_FINGERPRINT_JSON", `{"backend":"rocm","vendor":"AMD","device_name":"RX 7900 XTX","arch":"gfx1100","device_count":1}`)
+	pub := filepath.Join("..", "..", "hardware", "profiles")
+	if err := cmdHW([]string{"probe", "--gpu", "mock", "--id", "rx7900xtx-gfx1100", "--memory-root", filepath.Join(tmp, "memory"), "--public-dir", pub}); err != nil {
+		t.Fatal(err)
+	}
+	var saved []byte
+	err := filepath.WalkDir(tmp, func(path string, _ os.DirEntry, err error) error {
+		if err == nil && filepath.Base(path) == "rx7900xtx-gfx1100.json" {
+			saved, err = os.ReadFile(path)
+		}
+		return err
+	})
+	if err != nil || len(saved) == 0 {
+		t.Fatalf("no saved profile: %v", err)
+	}
+	if strings.Contains(string(saved), "launch_floor_us") {
+		t.Errorf("the probe saved public entries:\n%s", saved)
+	}
+}

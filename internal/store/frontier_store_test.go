@@ -495,3 +495,26 @@ func TestPlaybookStoreHoldoutTrailingBracketAndProvisionalProvenance(t *testing.
 		t.Fatalf("expected AssembleActiveContext to fail on corrupt campaign_contracts config_json")
 	}
 }
+
+func TestActiveContextShowsEqualBulletsOnce(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	db, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	const text = "On [gfx1100] tiling, 1D tiles were 8.0% slower"
+	for _, scope := range []string{"c1", "global"} {
+		if err := db.ApplyPlaybookDeltas(ctx, []PlaybookDelta{{Action: "add", Scope: scope, Section: "pitfall", Content: text, CampaignID: "c0"}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	res, err := db.AssembleActiveContext(ctx, ActiveContextRequest{CampaignID: "c1", ArchTag: "gfx1100", BottleneckTag: "tiling", MaxBytes: 2048})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := strings.Count(res.Rendered, text); n != 1 || len(res.BulletIDs) != 1 {
+		t.Fatalf("shown %d times, IDs %v:\n%s", n, res.BulletIDs, res.Rendered)
+	}
+}

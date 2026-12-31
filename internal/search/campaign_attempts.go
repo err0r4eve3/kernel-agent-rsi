@@ -7,9 +7,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
+	"slices"
 	"strings"
 
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/campaign"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/datarsi"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
@@ -237,6 +240,51 @@ func (s *CampaignService) SearchAttempts(ctx context.Context, q tools.AttemptQue
 		hits[i].Sources = []string{a.origin()}
 	}
 	return hits, err
+}
+
+// pastAttemptsRoute is the first-screen line that says how much other campaigns tried on this chip and how to search
+// it, or "" when there is nothing. An agent does not ask for a history that nobody mentions. A broken dataset gives
+// an error next to the line of what is readable.
+func (s *CampaignService) pastAttemptsRoute(ctx context.Context, campaignID, sameTask string, opt memory.RecallOptions) (string, error) {
+	if opt.Arch == "" {
+		return "", nil
+	}
+	list, err := s.attempts(ctx, "", tools.AttemptQuery{Options: opt})
+	total, faster := 0, 0
+	byTask := make(map[string]int)
+	last := make(map[string]attempt) // the last test of each source says most
+	for _, a := range list {
+		if a.CampaignID != campaignID && a.arch != "" && (a.Purpose == campaign.PurposeQuick || a.Purpose == campaign.PurposeScore) {
+			last[a.CampaignID+"\x00"+cmp.Or(a.SourceSHA256, a.ID)] = a
+		}
+	}
+	for _, a := range last {
+		total++
+		if v := verify.CanonicalVerdict(a.verdict, ""); (v == "GAIN" || v == "PASS_FASTER") && a.retest != "NOT_CONFIRMED" {
+			faster++
+		}
+		if a.task != "" {
+			byTask[a.task]++
+		}
+	}
+	if total == 0 {
+		return "", err
+	}
+	rank := func(task string) int {
+		if task == sameTask {
+			return total + 1 // the operator of this campaign comes first
+		}
+		return byTask[task]
+	}
+	names := slices.SortedFunc(maps.Keys(byTask), func(a, b string) int {
+		return cmp.Or(cmp.Compare(rank(b), rank(a)), cmp.Compare(a, b))
+	})
+	var ops []string
+	for _, name := range names[:min(4, len(names))] {
+		ops = append(ops, fmt.Sprintf("%s x%d", name, byTask[name]))
+	}
+	return fmt.Sprintf("[attempts] other campaigns tested %d candidates on %s, %d of them faster (%s); before you spend a submission on a mechanism, see how it did: recall(query=\"<mechanism>\")",
+		total, opt.Arch, faster, strings.Join(ops, ", ")), err
 }
 
 // ReadAttempt gives the facts of one submission and then its source.

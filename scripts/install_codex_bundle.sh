@@ -290,6 +290,22 @@ if [ -n "$ADAPTER_SPEC" ] && [ "$IN_PLACE" -eq 0 ]; then
   esac
 fi
 
+# recall reads the past attempts of other machines from .karsi/dataset of the install root. Keep one copy: link it.
+# KARSI_DATASET_DIR can hold several paths; the first one with a dataset counts.
+DATASET_SRC=""
+OLD_IFS=$IFS
+IFS=:
+for dir in ${KARSI_DATASET_DIR:-$BUNDLE_ROOT/.karsi/dataset}; do
+  if [ -z "$DATASET_SRC" ] && [ -f "$dir/public/steps.jsonl" ]; then
+    DATASET_SRC=$dir
+  fi
+done
+IFS=$OLD_IFS
+if [ ! -e "$INSTALL_ROOT/.karsi/dataset" ] && [ -n "$DATASET_SRC" ]; then
+  mkdir -p "$INSTALL_ROOT/.karsi"
+  ln -sfn "$(CDPATH= cd -- "$DATASET_SRC" && pwd)" "$INSTALL_ROOT/.karsi/dataset"
+fi
+
 mkdir -p "$BIN_DIR"
 BIN_DIR=$(CDPATH= cd -- "$BIN_DIR" && pwd)
 
@@ -589,6 +605,12 @@ echo "kernel-agent-rsi installed:"
 echo "  root:       $INSTALL_ROOT"
 echo "  bin dir:    $BIN_DIR"
 echo "  kb dir:     $INSTALL_ROOT/kb"
+if [ -f "$INSTALL_ROOT/.karsi/dataset/public/steps.jsonl" ]; then
+  echo "  dataset:    $INSTALL_ROOT/.karsi/dataset (recall finds past attempts of other machines)"
+else
+  echo "  dataset:    none; for past attempts of other machines run:"
+  echo "              git clone --depth 1 https://github.com/err0r4eve3/karsi-dataset \"$INSTALL_ROOT/.karsi/dataset\""
+fi
 echo "  clients:   $CLIENTS"
 if [ -n "$ADAPTER_SPEC" ]; then
   echo "  adapter:    $ADAPTER_SPEC"

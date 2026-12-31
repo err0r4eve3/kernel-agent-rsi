@@ -45,6 +45,9 @@ type CampaignSpec struct {
 	AdapterCmd       []string       `json:"adapter_cmd,omitempty"`
 	KBDir            string         `json:"kb_dir,omitempty"`
 	MultiStartParent string         `json:"multi_start_parent,omitempty"`
+	// ArchSpecLocked says that Optimize.ArchSpec already holds the facts of the hardware profile. campaign_start sets
+	// it, so that a fact recorded during the campaign does not change how its later candidates are judged.
+	ArchSpecLocked bool `json:"arch_spec_locked,omitempty"`
 	// Unsealed names the files of the judge's commands that did not exist at the start, so nobody notices
 	// when they change.
 	Unsealed []string `json:"unsealed,omitempty"`
@@ -202,7 +205,7 @@ func (s *CampaignService) run(ctx context.Context, o *openCampaign) (*optimizeRu
 	if err != nil {
 		return nil, nil, err
 	}
-	r, err := openCampaignRun(ctx, campaignRunConfig(cfg, o.Ledger, o.contract.BaselineSHA256))
+	r, err := openCampaignRun(ctx, o.runConfig(cfg))
 	if err != nil {
 		closeAll()
 		return nil, nil, err
@@ -315,6 +318,23 @@ func resolveCampaignArch(ctx context.Context, opt *OptimizeConfig, connected Opt
 	return errors.New("cannot resolve target GPU arch via internal/probe (no GPU detected); pass arch_spec explicitly instead of unknown-arch")
 }
 
+// lockArchSpec writes the hardware facts that are known now into the contract, so that every candidate of the campaign
+// is judged with the same limits, whatever hw_record adds later.
+func lockArchSpec(ctx context.Context, opt *OptimizeConfig, connected OptimizeConfig) error {
+	dev := 0
+	if len(opt.DeviceIndices) > 0 {
+		dev = opt.DeviceIndices[0]
+	}
+	prof, ok, err := matchHardwareProfile(ctx, connected, dev)
+	if err != nil {
+		return err
+	}
+	if ok {
+		opt.ArchSpec = prof.MergeArchSpec(opt.ArchSpec)
+	}
+	return nil
+}
+
 // buildT0Redlines returns the first-screen T0 static lint & evaluation hard redlines so agents never waste thinking budget on forbidden patterns.
 func buildT0Redlines(cfg OptimizeConfig) []string {
 	if cfg.SkipT0 {
@@ -399,6 +419,10 @@ func (s *CampaignService) Start(ctx context.Context, a tools.CampaignStartArgs) 
 		return nil, err
 	}
 	cfg.ArchSpec = spec.Optimize.ArchSpec
+	if err := lockArchSpec(ctx, &spec.Optimize, cfg); err != nil {
+		return nil, err
+	}
+	cfg.ArchSpec, spec.ArchSpecLocked = spec.Optimize.ArchSpec, true
 	if a.Campaign == "" {
 		stem := strings.TrimSuffix(filepath.Base(spec.Optimize.ControlPath), filepath.Ext(spec.Optimize.ControlPath))
 		a.Campaign = campaignSlug(stem) + "-" + time.Now().Format("20060102-150405")

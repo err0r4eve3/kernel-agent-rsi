@@ -252,7 +252,8 @@ All repository scripts in `scripts/` are pure POSIX `sh` (zero Python) and safe 
 | `KARSI_VERIFY_BIN` | Auto-discovered (`target/release/`, `bin/`, `PATH`) | Explicit path to the `karsi-verify` Rust binary |
 | `KARSI_KB_DIR` | Auto-discovered (`./kb`, `<prefix>/kb`) | Read-only hardware & Kernel Zoo reference cards directory |
 | `KARSI_HARDWARE_DIR` | Auto-discovered (`./hardware/profiles`, `<prefix>/hardware/profiles`) | Public dual-fingerprint hardware profile directory (`karsi-hardware-profile/v1`) |
-| `KARSI_DATASET_DIR` | `./.karsi/dataset` | Dataset of past campaigns that `recall` searches next to the one of the run root; `none` turns it off |
+| `KARSI_DATASET_DIR` | Auto-discovered (`./.karsi/dataset` and `<prefix>/.karsi/dataset`) | Datasets of past campaigns (a path list) that `recall` searches next to the one of the run root; `none` turns them off |
+| `KARSI_HOME` | Set by the installer in the MCP configuration | Installation directory whose `.karsi/dataset` `recall` also searches |
 | `KARSI_GPU_LOCK_DIR` | `/tmp/karsi-gpu-locks-<uid>` | Directory holding cross-process per-GPU `flock` lock files |
 | `KARSI_ADAPTER_TIMEOUT_SEC` | Adapter `timeout_sec` | Override subprocess timeout (seconds) for adapter commands |
 | `KARSI_ENV_PASSTHROUGH` | Non-secret env vars | Comma-separated extra environment variable names allowed into isolated child processes |

@@ -498,7 +498,7 @@ func TestHardwareStaleRefutedClearsArchSpecAndCorruptProfileErrors(t *testing.T)
 		t.Fatalf("expected base PeakGFLOPS=50000 preserved, got %v", mergedBase.PeakGFLOPS)
 	}
 	// Toolchain drift via markToolchainStale must also clear stale toolchain ArchSpec fields.
-	staled := markToolchainStale(p)
+	staled := markToolchainStale(p, false)
 	if staled.ArchSpec != nil && staled.ArchSpec.PeakGFLOPS != nil {
 		t.Fatalf("expected markToolchainStale to clear PeakGFLOPS from ArchSpec, got %v", *staled.ArchSpec.PeakGFLOPS)
 	}

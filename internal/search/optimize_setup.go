@@ -692,42 +692,54 @@ func (r *optimizeRun) profileSearchRoots(srcPath string) []string {
 	return roots
 }
 
+// matchHardwareProfile finds the profile that cfg names, or that of the device or chip that cfg runs on.
+func matchHardwareProfile(ctx context.Context, cfg OptimizeConfig, dev int) (memory.HardwareProfile, bool, error) {
+	pubDir := memory.DiscoverPublicHardwareDir(cfg.HardwareDir)
+	var prof memory.HardwareProfile
+	var found bool
+	var err error
+	if strings.TrimSpace(cfg.HardwareProfileID) != "" {
+		prof, found, err = cfg.MemoryStore.GetHardwareProfile(cfg.HardwareProfileID, pubDir)
+	} else {
+		mon := strings.ToLower(strings.TrimSpace(cfg.Monitor))
+		var fp memory.EnvFingerprint
+		if mon == "nvidia-smi" || mon == "rocm-smi" || mon == "mx-smi" {
+			if snap, err := probe.CollectEnvSnapshot(ctx, probe.EnvProbeConfig{
+				Backend:     mon,
+				DeviceIndex: dev,
+			}); err == nil {
+				fp = memory.FingerprintOf(snap)
+			}
+		} else if cfg.ArchSpec != nil && strings.TrimSpace(cfg.ArchSpec.Name) != "" {
+			fp.Hardware.DeviceName = cfg.ArchSpec.Name
+		}
+		if fp.Hardware.DeviceName != "" || fp.Hardware.Arch != "" {
+			prof, found, err = cfg.MemoryStore.MatchHardwareProfile(fp, pubDir)
+		}
+	}
+	return prof, found, err
+}
+
 // resolveHardwareProfile loads an explicit or auto-matched hardware profile (from MemoryStore
 // and public hardware/profiles/) and merges verified metrics into ArchSpec.
 func (r *optimizeRun) resolveHardwareProfile(ctx context.Context) error {
 	if r.cfg.MemoryStore == nil && strings.TrimSpace(r.cfg.HardwareDir) == "" && strings.TrimSpace(r.cfg.HardwareProfileID) == "" {
 		return nil
 	}
-	pubDir := memory.DiscoverPublicHardwareDir(r.cfg.HardwareDir)
-	var prof memory.HardwareProfile
-	var found bool
-	var err error
-	if strings.TrimSpace(r.cfg.HardwareProfileID) != "" {
-		prof, found, err = r.cfg.MemoryStore.GetHardwareProfile(r.cfg.HardwareProfileID, pubDir)
-	} else {
-		mon := strings.ToLower(strings.TrimSpace(r.cfg.Monitor))
-		var fp memory.EnvFingerprint
-		if mon == "nvidia-smi" || mon == "rocm-smi" || mon == "mx-smi" {
-			if snap, err := probe.CollectEnvSnapshot(ctx, probe.EnvProbeConfig{
-				Backend:     mon,
-				DeviceIndex: r.defaultDev,
-			}); err == nil {
-				fp = memory.FingerprintOf(snap)
-			}
-		} else if r.cfg.ArchSpec != nil && strings.TrimSpace(r.cfg.ArchSpec.Name) != "" {
-			fp.Hardware.DeviceName = r.cfg.ArchSpec.Name
-		}
-		if fp.Hardware.DeviceName != "" || fp.Hardware.Arch != "" {
-			prof, found, err = r.cfg.MemoryStore.MatchHardwareProfile(fp, pubDir)
-		}
-	}
+	prof, found, err := matchHardwareProfile(ctx, r.cfg, r.defaultDev)
 	if err != nil {
 		return err // the default hardware data could change the flush size between two evaluations
 	}
 	if !found {
+		if r.cfg.archSpecLocked {
+			r.applyAdaptiveFlushBytes()
+		}
 		return nil
 	}
-	r.cfg.ArchSpec = prof.MergeArchSpec(r.cfg.ArchSpec)
+	pubDir := memory.DiscoverPublicHardwareDir(r.cfg.HardwareDir)
+	if !r.cfg.archSpecLocked {
+		r.cfg.ArchSpec = prof.MergeArchSpec(r.cfg.ArchSpec)
+	}
 	if r.cfg.LintPolicy == nil && !r.cfg.SkipT0 {
 		if pol, _, perr := memory.LoadHardwareLintPolicy(pubDir, prof.Fingerprint.Hardware.Backend); perr == nil && pol != nil {
 			r.cfg.LintPolicy = pol

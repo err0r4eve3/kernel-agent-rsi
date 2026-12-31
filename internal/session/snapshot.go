@@ -117,7 +117,7 @@ func BuildWorkerSessionSnapshot(workspace string, st search.CampaignNextView, st
 		}
 	}
 	if len(st.MemoryRoutes) > 0 {
-		sb.WriteString("- Memory routes (call recall(id) ONLY if needed):\n")
+		sb.WriteString("- Memory routes (recall opens them on demand):\n")
 		for _, mr := range st.MemoryRoutes {
 			fmt.Fprintf(&sb, "  %s\n", mr)
 		}

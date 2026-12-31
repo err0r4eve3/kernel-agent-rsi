@@ -14,9 +14,9 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/gateway"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/harness"
-	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
 // ContractExtractOptions configures LLM-backed operator formal precondition and micro-counterexample
@@ -139,10 +139,10 @@ func (c OptimizeConfig) contractTask() string {
 	if task := strings.TrimSpace(c.taskName); task != "" {
 		return task
 	}
-	if task := memory.CanonicalTaskName(c.originControlPath); strings.TrimSpace(c.originControlPath) != "" && task != "" {
+	if task := verify.CanonicalTaskName(c.originControlPath); strings.TrimSpace(c.originControlPath) != "" && task != "" {
 		return task
 	}
-	return memory.CanonicalTaskName(c.ControlPath)
+	return verify.CanonicalTaskName(c.ControlPath)
 }
 
 // operatorContractProblem returns why the contract file that belongs to this campaign cannot be used, or nil
@@ -190,9 +190,9 @@ func ExtractAndGateOperatorContract(ctx context.Context, opts ContractExtractOpt
 	if err != nil {
 		return harness.OperatorContract{}, "", err
 	}
-	task := memory.CanonicalTaskName(opts.Task)
+	task := verify.CanonicalTaskName(opts.Task)
 	if task == "" {
-		task = memory.CanonicalTaskName(opts.ControlPath)
+		task = verify.CanonicalTaskName(opts.ControlPath)
 	}
 	if task == "" {
 		return harness.OperatorContract{}, "", errors.New("cannot derive canonical task name for operator contract")
@@ -355,7 +355,7 @@ func shouldEnsureCampaignContract(root string, cfg OptimizeConfig) bool {
 	}
 	task := holdoutTask(cfg)
 	if task == "" {
-		task = memory.CanonicalTaskName(cfg.ControlPath)
+		task = verify.CanonicalTaskName(cfg.ControlPath)
 	}
 	if task == "" {
 		return false
@@ -370,10 +370,10 @@ func shouldEnsureCampaignContract(root string, cfg OptimizeConfig) bool {
 func (o *openCampaign) contractTaskAndControlPath() (string, string) {
 	task := holdoutTask(o.spec.Optimize)
 	if task == "" {
-		task = memory.CanonicalTaskName(o.spec.Optimize.ControlPath)
+		task = verify.CanonicalTaskName(o.spec.Optimize.ControlPath)
 	}
 	if task == "" {
-		task = memory.CanonicalTaskName(o.baseline)
+		task = verify.CanonicalTaskName(o.baseline)
 	}
 	if task == "" {
 		return "", ""
@@ -501,7 +501,7 @@ func resolveCampaignTaskFromLedger(ctx context.Context, db *store.DB, cid string
 			if t := holdoutTask(cSpec.Optimize); t != "" {
 				return t, nil
 			}
-			if t := memory.CanonicalTaskName(cSpec.Optimize.ControlPath); t != "" {
+			if t := verify.CanonicalTaskName(cSpec.Optimize.ControlPath); t != "" {
 				return t, nil
 			}
 		}
@@ -526,7 +526,7 @@ func resolveCampaignTaskFromLedger(ctx context.Context, db *store.DB, cid string
 	if t := holdoutTask(cSpec.Optimize); t != "" {
 		return t, nil
 	}
-	return memory.CanonicalTaskName(cSpec.Optimize.ControlPath), nil
+	return verify.CanonicalTaskName(cSpec.Optimize.ControlPath), nil
 }
 
 func (s *CampaignService) collectConfirmedChampionSources(ctx context.Context, db *store.DB, task, ext string) ([]string, error) {

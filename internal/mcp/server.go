@@ -216,11 +216,11 @@ func (s *Server) kbScope(campaign string) (kb.SearchOptions, error) {
 	}
 	sp, ok := s.Campaigns.(tools.CampaignKBScopeProvider)
 	if !ok || sp == nil {
-		return kb.RatchetOnlyOptions(defaultRSIDir), nil
+		return kb.RatchetOnlyOptions(defaultRSIDir)
 	}
 	scope, err := sp.ActiveKBScope(context.Background(), campaign)
 	if errors.Is(err, tools.ErrNoCampaign) {
-		return kb.RatchetOnlyOptions(defaultRSIDir), nil
+		return kb.RatchetOnlyOptions(defaultRSIDir)
 	}
 	return scope, err
 }

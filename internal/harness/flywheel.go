@@ -223,9 +223,13 @@ func RunFlywheelCycle(ctx context.Context, db *store.DB, cfg FlywheelConfig) (Fl
 	rep.QualityAudit = audit
 
 	// Snapshot active context output for weak-model handoff inspection.
-	if act, err := datarsi.AssembleWeakModelContext(ctx, db, datarsi.NewActiveContextRequest(
+	actReq, err := datarsi.NewActiveContextRequest(
 		cfg.StateDir, cfg.CampaignID, cfg.CampaignID, cfg.ArchTag, "", "", nil, cfg.ActiveContextBytes,
-	)); err == nil {
+	)
+	if err != nil {
+		return rep, err
+	}
+	if act, err := datarsi.AssembleWeakModelContext(ctx, db, actReq); err == nil {
 		rep.ActiveCtxBytes = act.BytesUsed
 		rep.ActiveCtxSample = act.Rendered
 	}

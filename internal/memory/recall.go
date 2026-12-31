@@ -158,7 +158,7 @@ func collectNoteTasks(raw string, epMap map[string]Episode, allowCamp string) []
 	var out []string
 	seen := make(map[string]bool)
 	add := func(t string) {
-		c := CanonicalTaskName(t)
+		c := verify.CanonicalTaskName(t)
 		if c == "" || seen[c] {
 			return
 		}
@@ -215,12 +215,12 @@ func IsEpisodeAllowed(ep Episode, superseded map[string]bool, opts RecallOptions
 			return false, fmt.Sprintf("episode arch %q does not match %q", epArch, archTrim)
 		}
 	}
-	hold := CanonicalTaskName(opts.HoldoutTask)
+	hold := verify.CanonicalTaskName(opts.HoldoutTask)
 	allowCamp := strings.TrimSpace(opts.AllowCampaignID)
 	if hold != "" && (allowCamp == "" || strings.TrimSpace(ep.Metadata[MetaCampaignID]) != allowCamp) {
-		epTask := CanonicalTaskName(ep.Metadata[MetaTask])
+		epTask := verify.CanonicalTaskName(ep.Metadata[MetaTask])
 		if epTask == "" && strings.TrimSpace(ep.Parent) != "" {
-			epTask = CanonicalTaskName(ep.Parent)
+			epTask = verify.CanonicalTaskName(ep.Parent)
 		}
 		if epTask != "" && epTask == hold {
 			return false, fmt.Sprintf("episode withheld by same-task holdout (%s)", hold)
@@ -240,7 +240,7 @@ func isItemAllowed(layer, id, rawNote string, epMap map[string]Episode, old map[
 	if archTrim != "" {
 		canonArch = strings.ToLower(verify.CanonicalArchTag(archTrim))
 	}
-	hold := CanonicalTaskName(opts.HoldoutTask)
+	hold := verify.CanonicalTaskName(opts.HoldoutTask)
 
 	switch layer {
 	case "hardware":

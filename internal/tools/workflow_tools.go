@@ -74,6 +74,7 @@ func registerWorkflowAndMemoryTools(reg *Registry, cfg BuiltinConfig) {
 			"properties": map[string]any{
 				"query":       map[string]any{"type": "string"},
 				"id":          map[string]any{"type": "string", "description": "Optional note slug/filename or episode ID for bounded line-range read."},
+				"arch":        map[string]any{"type": "string", "description": "Optional target architecture filter override."},
 				"line_offset": map[string]any{"type": "integer", "default": 1},
 				"max_lines":   map[string]any{"type": "integer", "default": 80},
 				"limit":       map[string]any{"type": "integer", "default": 5},
@@ -84,6 +85,7 @@ func registerWorkflowAndMemoryTools(reg *Registry, cfg BuiltinConfig) {
 		var args struct {
 			Query      string `json:"query"`
 			ID         string `json:"id"`
+			Arch       string `json:"arch"`
 			LineOffset int    `json:"line_offset"`
 			MaxLines   int    `json:"max_lines"`
 			Limit      int    `json:"limit"`
@@ -107,18 +109,17 @@ func registerWorkflowAndMemoryTools(reg *Registry, cfg BuiltinConfig) {
 		if mem == nil {
 			return nil, errors.New("memory store not configured")
 		}
-		archName := ""
-		if sc.ArchSpec != nil {
+		archName := strings.TrimSpace(args.Arch)
+		if archName == "" && sc.ArchSpec != nil {
 			archName = sc.ArchSpec.Name
 		}
-		holdout := ""
-		var excluded map[string]bool
-		var guardState *verify.GuardState
-		if kbScope, kerr := cfg.resolveKBScope(args.Campaign); kerr == nil {
-			holdout = kbScope.HoldoutTask
-			excluded = kbScope.ExcludeCardIDs
-			guardState = kbScope.GuardState
+		kbScope, kerr := cfg.resolveKBScope(args.Campaign)
+		if kerr != nil {
+			return nil, kerr
 		}
+		holdout := kbScope.HoldoutTask
+		excluded := kbScope.ExcludeCardIDs
+		guardState := kbScope.GuardState
 		opts := memory.BuildRecallOptions(
 			args.Limit,
 			archName,
@@ -341,6 +342,9 @@ func registerWorkflowAndMemoryTools(reg *Registry, cfg BuiltinConfig) {
 			fcfg.EarlyStopLambda = &lam
 		}
 		fcfg.VerdictOpts = verify.VerdictOptions{AllowIdenticalCases: allowIdent}
+		if cfg.ScreenDefaults != nil {
+			cfg.ScreenDefaults(&fcfg)
+		}
 		var sched *scheduler.Scheduler
 		var preflightIDs []string
 		if sc.CampaignDBPath != "" && fcfg.CampaignID != "" {
@@ -349,7 +353,12 @@ func registerWorkflowAndMemoryTools(reg *Registry, cfg BuiltinConfig) {
 				return nil, derr
 			}
 			defer db.Close()
-			sched, preflightIDs = scheduler.NewCampaignJobScheduler(db, fcfg.CampaignID, fcfg.DeviceIndex)
+			popts := sc.ProbeOptions(fcfg.DeviceIndex)
+			popts.ControlPath = fcfg.ControlPath
+			if fcfg.Monitor != "" {
+				popts.Monitor = fcfg.Monitor
+			}
+			sched, preflightIDs = scheduler.NewCampaignJobScheduler(db, popts)
 		}
 		rep, err := funnel.RunScreenWithScheduler(fcfg, sched, preflightIDs...)
 		if err != nil {

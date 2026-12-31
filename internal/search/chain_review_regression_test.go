@@ -213,7 +213,10 @@ func TestEpRefEntersRatchetPoolAndEvicts(t *testing.T) {
 		}
 		svc.settleSubmissionAttribution(ctx, o, sub)
 	}
-	evicted, _ := kb.LoadRatchetFilter(store.RSIDir(root))
+	evicted, _, err := kb.LoadRatchetFilter(store.RSIDir(root))
+	if err != nil {
+		t.Fatal(err)
+	}
 	if !evicted["ep:ep-bad"] {
 		t.Fatalf("expected ep:ep-bad evicted by ratchet pool, got %+v", evicted)
 	}

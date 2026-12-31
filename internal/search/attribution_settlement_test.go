@@ -221,7 +221,10 @@ func TestOnlyAdoptedMemoryIsScored(t *testing.T) {
 				t.Fatal(err)
 			}
 			svc.settleSubmissionAttribution(t.Context(), o, finishedScore(t, o, "sha", `{"verdict":"GAIN","gain_vs_baseline_pct":20}`, tc.cited, tc.shown))
-			_, pool := kb.LoadRatchetFilter(store.RSIDir(root))
+			_, pool, err := kb.LoadRatchetFilter(store.RSIDir(root))
+			if err != nil {
+				t.Fatal(err)
+			}
 			for _, id := range []string{"note:n", "ep:e", "k"} {
 				want := slices.Contains(tc.scored, id)
 				if _, got := pool[id]; got != want {

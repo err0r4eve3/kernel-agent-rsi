@@ -5,12 +5,14 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/kb"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/tools"
 )
 
 type stringListFlag []string
@@ -80,6 +82,46 @@ func parseCaseList(raw string) ([]int, error) {
 		cases = append(cases, n)
 	}
 	return cases, nil
+}
+
+func sameResolvedPath(a, b string) bool {
+	aa, err1 := filepath.Abs(a)
+	ab, err2 := filepath.Abs(b)
+	if err1 != nil || err2 != nil {
+		return a == b
+	}
+	if ra, err := filepath.EvalSymlinks(aa); err == nil {
+		aa = ra
+	}
+	if rb, err := filepath.EvalSymlinks(ab); err == nil {
+		ab = rb
+	}
+	return aa == ab
+}
+
+func resolveCampaignLockedAdapter(adapterSpec, adapterCmdJSON string, sc tools.CampaignScope, hasCamp bool) (*adapter.Runner, error) {
+	if hasCamp && (sc.AdapterSpec != "" || len(sc.AdapterCmd) > 0) {
+		if adapterSpec != "" && sc.AdapterSpec != "" && !sameResolvedPath(adapterSpec, sc.AdapterSpec) {
+			return nil, fmt.Errorf("--adapter-spec %s disagrees with active campaign %s locked adapter %s", adapterSpec, sc.CampaignID, sc.AdapterSpec)
+		}
+		if adapterCmdJSON != "" && len(sc.AdapterCmd) > 0 {
+			lockedJSON, _ := json.Marshal(sc.AdapterCmd)
+			if strings.TrimSpace(adapterCmdJSON) != string(lockedJSON) {
+				return nil, fmt.Errorf("--adapter-cmd disagrees with active campaign %s locked adapter command", sc.CampaignID)
+			}
+		}
+		if adapterSpec == "" && adapterCmdJSON == "" {
+			adapterSpec = sc.AdapterSpec
+			if len(sc.AdapterCmd) > 0 {
+				b, err := json.Marshal(sc.AdapterCmd)
+				if err != nil {
+					return nil, err
+				}
+				adapterCmdJSON = string(b)
+			}
+		}
+	}
+	return resolveAdapterRunner(adapterSpec, adapterCmdJSON)
 }
 
 func resolveAdapterRunner(adapterSpec, adapterCmdJSON string) (*adapter.Runner, error) {

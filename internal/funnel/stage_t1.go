@@ -26,37 +26,66 @@ func (s *screenRun) screenT1() (bool, error) {
 	cfg, rep := &s.cfg, &s.rep
 	ctrlBytes, candBytes := s.ctrlBytes, s.candBytes
 	cache := s.cache
-	t := &t1Loop{
-		allSameNativeSig: !cfg.DisableIdenticalBinaryShortCircuit && len(cfg.Cases) > 0,
-	}
-
 	tr := s.ensureT1Transport()
-	useT1Multi := tr.SupportsBatch(len(cfg.Cases))
-	chunkSize := len(cfg.Cases)
-	if useT1Multi && cfg.EarlyStopLambda != nil && len(cfg.Cases) > 8 {
-		chunkSize = max(4, cfg.EarlyStopKMin)
-	}
-	if chunkSize <= 0 {
-		chunkSize = 1
-	}
-
-	for startIdx := 0; startIdx < len(cfg.Cases) && !s.t1Rejected; startIdx += chunkSize {
-		endIdx := min(startIdx+chunkSize, len(cfg.Cases))
-		chunk := cfg.Cases[startIdx:endIdx]
-
-		ctrlBatch, candBatch, err := s.t1Batches(tr, chunk, useT1Multi)
-		if err != nil {
-			return false, err
+	var t *t1Loop
+	for attempt := range 2 {
+		startedResident := tr.ResidentActive()
+		t = &t1Loop{
+			allSameNativeSig: !cfg.DisableIdenticalBinaryShortCircuit && len(cfg.Cases) > 0,
+		}
+		useT1Multi := tr.SupportsBatch(len(cfg.Cases))
+		chunkSize := len(cfg.Cases)
+		if useT1Multi && cfg.EarlyStopLambda != nil && len(cfg.Cases) > 8 {
+			chunkSize = max(4, cfg.EarlyStopKMin)
+		}
+		if chunkSize <= 0 {
+			chunkSize = 1
 		}
 
-		for _, caseID := range chunk {
-			if err := s.t1Case(t, caseID, ctrlBatch, candBatch); err != nil {
+		restarted := false
+		for startIdx := 0; startIdx < len(cfg.Cases) && !s.t1Rejected; startIdx += chunkSize {
+			endIdx := min(startIdx+chunkSize, len(cfg.Cases))
+			chunk := cfg.Cases[startIdx:endIdx]
+
+			ctrlBatch, candBatch, err := s.t1Batches(tr, chunk, useT1Multi)
+			if err != nil {
 				return false, err
 			}
-			if s.t1Rejected {
+			if attempt == 0 && startedResident && !tr.ResidentActive() {
+				restarted = true
+				break
+			}
+
+			for _, caseID := range chunk {
+				if err := s.t1Case(t, caseID, ctrlBatch, candBatch); err != nil {
+					return false, err
+				}
+				if attempt == 0 && startedResident && !tr.ResidentActive() {
+					restarted = true
+					break
+				}
+				if s.t1Rejected {
+					break
+				}
+			}
+			if restarted {
 				break
 			}
 		}
+		if restarted {
+			rep.T1Summary = nil
+			rep.T1StoppedAt = nil
+			rep.T1FailedCase = nil
+			rep.ErrorStage = ""
+			rep.DiagnosticTrace = ""
+			rep.PromotionStats.T1Incorrect = 0
+			rep.PromotionStats.T1EarlyStopped = 0
+			s.t1Rejected = false
+			s.t1RejectReason = ""
+			s.candSigs = nil
+			continue
+		}
+		break
 	}
 
 	if err := cache.Save(); err != nil {
@@ -106,25 +135,34 @@ func (s *screenRun) t1Batches(tr *adapter.Transport, chunk []int, useT1Multi boo
 	if !useT1Multi || len(chunk) <= 1 {
 		return nil, nil, nil
 	}
+	envFP := s.t1EnvFP()
 	var uncachedCtrl []int
 	for _, cid := range chunk {
-		key := CacheKey(s.ctrlSHA, cid, cfg.Mode, cfg.Seed+cid, cfg.TimingMode, cfg.FlushBytes, s.envFP)
+		key := CacheKey(s.ctrlSHA, cid, cfg.Mode, cfg.Seed+cid, cfg.TimingMode, cfg.FlushBytes, envFP)
 		if _, ok := s.cache.Entries[key]; !ok {
 			uncachedCtrl = append(uncachedCtrl, cid)
 		}
 	}
 	if len(uncachedCtrl) > 0 {
+		wasRes := tr.ResidentActive()
 		mres, calls, batches, merr := tr.TryBatchMeasure(s.batchReq(cfg.ControlPath, uncachedCtrl, cfg.ScreenSamples))
 		if merr != nil {
 			return nil, nil, s.controlCall(merr)
+		}
+		if wasRes && !tr.ResidentActive() {
+			return nil, nil, nil
 		}
 		ctrlBatch = mres
 		rep.AdapterCalls += calls
 		rep.PromotionStats.T1MultiBatches += batches
 	}
+	wasRes := tr.ResidentActive()
 	mres, calls, batches, merr := tr.TryBatchMeasure(s.batchReq(cfg.CandidatePath, chunk, cfg.ScreenSamples))
 	if merr != nil {
 		return nil, nil, merr
+	}
+	if wasRes && !tr.ResidentActive() {
+		return nil, nil, nil
 	}
 	candBatch = mres
 	rep.AdapterCalls += calls

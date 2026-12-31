@@ -15,6 +15,7 @@ type screenRun struct {
 
 	cache           *BaselineCache
 	ctrlSHA         string
+	baseEnvFP       string
 	envFP           string
 	precompiledCtrl map[int]adapter.MeasureResult
 	precompiledCand map[int]adapter.MeasureResult

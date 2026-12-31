@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -323,7 +324,7 @@ func (e *cmdExec) generateReference(refOut string, vars map[string]string) error
 	tmp := filepath.Join(filepath.Dir(refOut), fmt.Sprintf(".tmp-%d-%s", os.Getpid(), filepath.Base(refOut)))
 	_ = os.RemoveAll(tmp)
 	defer os.RemoveAll(tmp)
-	tmpVars := cloneVars(vars)
+	tmpVars := maps.Clone(vars)
 	tmpVars["ref_out"] = tmp
 	_, rErr, err := e.runStep(e.spec.ReferenceCmd, tmpVars)
 	if err != nil {
@@ -372,7 +373,7 @@ func (e *cmdExec) generateReferenceBatch(refDir string, cases []int, caseVars fu
 		return infraf("stage references: %w", err)
 	}
 	defer os.RemoveAll(stage)
-	bVars := cloneVars(batchVars)
+	bVars := maps.Clone(batchVars)
 	bVars["cases"] = strings.Join(missing, ",")
 	bVars["ref_dir"] = stage
 	if out, ok := bVars["ref_out"]; ok {

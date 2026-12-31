@@ -5,16 +5,17 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"os"
 	"slices"
 	"strings"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/kb"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/probe"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/profiler"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/scheduler"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
-	"github.com/err0r4eve3/kernel-agent-rsi/internal/tools"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
@@ -29,6 +30,7 @@ func cmdProfile(args []string) error {
 	metrics := fs.String("metrics", "", "optional comma-separated metric list (ncu)")
 	kernelName := fs.String("kernel-name", "", "optional kernel name regex filter")
 	timeoutSec := fs.Int("timeout-sec", 180, "profiler timeout in seconds")
+	device := fs.Int("device", 0, "GPU device index for live profiler slot lock")
 	memRoot := fs.String("memory-root", "", "optional memory store root to archive profile episode")
 	customCmdJSON := fs.String("custom-cmd", "", "JSON array command template for custom backend")
 	_ = fs.Parse(args)
@@ -62,31 +64,47 @@ func cmdProfile(args []string) error {
 		}
 		defer st.Close()
 	}
-	campArch, resolvedParseFile, perr := resolveCLIProfileInputs(cctx, hasCamp, *archSpec, *parseFile)
-	if perr != nil {
-		observeCLIError(cctx, hasCamp, "profile_analyze", perr)
-		return perr
+	if strings.TrimSpace(*parseFile) != "" {
+		targs := map[string]any{"parse_file": *parseFile}
+		if *backend != "" {
+			targs["backend"] = *backend
+		}
+		if *archSpec != "" {
+			targs["arch_spec_path"] = *archSpec
+		}
+		return dispatchCLITool(context.Background(), cctx, hasCamp, cliToolOptions{
+			verifier: c,
+			memory:   st,
+		}, "profile_analyze", targs)
+	}
+	var campArch *verify.ArchSpec
+	if *archSpec == "" && hasCamp {
+		campArch = cctx.scope.ArchSpec
 	}
 	devIdx := 0
-	profCtx := context.Background()
 	if hasCamp {
 		devIdx = cctx.scope.DeviceIndex
-		if resolvedParseFile == "" && cctx.scope.CampaignDBPath != "" && cctx.campaignID != "" {
-			db, derr := store.Open(cctx.scope.CampaignDBPath)
-			if derr != nil {
-				observeCLIError(cctx, hasCamp, "profile_analyze", derr)
-				return derr
-			}
-			defer db.Close()
-			sched, pre := scheduler.NewCampaignJobScheduler(db, cctx.campaignID, devIdx)
-			profCtx = profiler.WithScheduler(profCtx, sched, cctx.campaignID, pre...)
+	}
+	if flagWasSet(fs, "device") {
+		devIdx = *device
+	}
+	profCtx := proc.WithLockContendedHook(context.Background(), func(slot string) {
+		fmt.Fprintf(os.Stderr, "profile: GPU slot %s is busy, waiting for exclusive lock...\n", slot)
+	})
+	if hasCamp && cctx.scope.CampaignDBPath != "" && cctx.campaignID != "" {
+		db, derr := store.Open(cctx.scope.CampaignDBPath)
+		if derr != nil {
+			observeCLIError(cctx, hasCamp, "profile_analyze", derr)
+			return derr
 		}
+		defer db.Close()
+		sched, pre := scheduler.NewCampaignJobScheduler(db, cctx.scope.ProbeOptions(devIdx))
+		profCtx = profiler.WithScheduler(profCtx, sched, cctx.campaignID, pre...)
 	}
 	runCfg := profiler.RunConfig{
 		Ctx:         profCtx,
 		Backend:     *backend,
 		ProfilerBin: *profilerBin,
-		ParseFile:   resolvedParseFile,
 		ArchSpec:    campArch,
 		Command:     fs.Args(),
 		CustomCmd:   customCmd,
@@ -98,10 +116,7 @@ func cmdProfile(args []string) error {
 		MemoryStore: st,
 		Verifier:    c,
 	}
-	if resolvedParseFile != "" && (strings.TrimSpace(*backend) == "" || strings.EqualFold(strings.TrimSpace(*backend), "auto")) {
-		runCfg.Backend = tools.InferOfflineProfileBackend(resolvedParseFile)
-	}
-	if resolvedParseFile == "" && strings.EqualFold(strings.TrimSpace(*backend), "auto") {
+	if strings.EqualFold(strings.TrimSpace(*backend), "auto") {
 		if *archSpec != "" {
 			arch, aerr := profiler.LoadArchSpec(*archSpec)
 			if aerr != nil {
@@ -156,7 +171,7 @@ func reorderTrailingFlags(args []string) ([]string, []string) {
 
 func cmdKB(args []string) error {
 	if len(args) < 1 {
-		return fmt.Errorf("usage: kb <search|get|list> [query|id] [--dir kb] [--query q] [--id card_id] [--arch sm_89] [--limit 5]")
+		return fmt.Errorf("usage: kb <search|get|list> [query|id] [--dir kb] [--query q] [--id card_id] [--arch sm_89] [--limit 3]")
 	}
 	sub := args[0]
 	fs := flag.NewFlagSet("kb "+sub, flag.ExitOnError)
@@ -164,7 +179,7 @@ func cmdKB(args []string) error {
 	query := fs.String("query", "", "search query")
 	cardID := fs.String("id", "", "card ID for kb get")
 	arch := fs.String("arch", "", "optional target architecture filter (e.g. sm_89, gfx1100, maca)")
-	limit := fs.Int("limit", 5, "max hits")
+	limit := fs.Int("limit", 3, "max hits")
 	flagArgs, posArgs := reorderTrailingFlags(args[1:])
 	_ = fs.Parse(flagArgs)
 	posArgs = append(posArgs, fs.Args()...)
@@ -177,24 +192,24 @@ func cmdKB(args []string) error {
 			return err
 		}
 	}
-	kbDir := *dir
-	if kbDir == "" && hasCamp {
-		kbDir = cctx.scope.KBDir
-	}
-	st, err := kb.Load(kb.DiscoverDir(kbDir))
-	if err != nil {
-		observeCLIError(cctx, hasCamp, "kb_"+sub, err)
-		return err
-	}
-	var scope kb.SearchOptions
-	if hasCamp {
-		if scope, err = cctx.svc.ActiveKBScope(context.Background(), cctx.campaignID); err != nil {
-			observeCLIError(cctx, hasCamp, "kb_"+sub, err)
-			return err
-		}
-	}
 	switch sub {
 	case "list":
+		kbDir := *dir
+		if kbDir == "" && hasCamp {
+			kbDir = cctx.scope.KBDir
+		}
+		st, err := kb.Load(kb.DiscoverDir(kbDir))
+		if err != nil {
+			observeCLIError(cctx, hasCamp, "kb_list", err)
+			return err
+		}
+		var scope kb.SearchOptions
+		if hasCamp {
+			if scope, err = cctx.svc.ActiveKBScope(context.Background(), cctx.campaignID); err != nil {
+				observeCLIError(cctx, hasCamp, "kb_list", err)
+				return err
+			}
+		}
 		hidden := st.SameTaskCards(scope.HoldoutTask)
 		return printJSON(slices.DeleteFunc(st.List(), func(c kb.SearchHit) bool { return slices.Contains(hidden, c.ID) }))
 	case "get":
@@ -205,78 +220,21 @@ func cmdKB(args []string) error {
 		if want == "" {
 			return fmt.Errorf("kb get requires --id or a positional card ID")
 		}
-		var memStore *memory.Store
-		if strings.HasPrefix(want, "opt-") {
-			memRoot := store.MemoryDir("")
-			if hasCamp && strings.TrimSpace(cctx.scope.MemoryRoot) != "" {
-				memRoot = cctx.scope.MemoryRoot
-			}
-			if !store.IsDisabledPath(memRoot) {
-				if vc, verr := verify.NewClient(""); verr == nil {
-					defer vc.Close()
-					if opened, merr := memory.Open(memRoot, vc); merr == nil {
-						memStore = opened
-						defer memStore.Close()
-					}
-				}
-			}
+		targs := map[string]any{"id": want}
+		if strings.TrimSpace(*dir) != "" {
+			targs["dir"] = strings.TrimSpace(*dir)
 		}
-		sopts := scope
-		if len(sopts.ExcludeCardIDs) == 0 && len(sopts.RatchetMultipliers) == 0 {
-			rsiRoot := defaultCampaignRoot()
-			if hasCamp && cctx.svc != nil {
-				rsiRoot = cctx.svc.Root
-			}
-			sopts.ExcludeCardIDs, sopts.RatchetMultipliers = kb.LoadRatchetFilter(store.RSIDir(rsiRoot))
-		}
-		if strings.TrimSpace(*arch) != "" {
-			sopts.RequireArch = strings.TrimSpace(*arch)
-		}
-		payload, found, lerr := tools.LookupKBCardOrEpisode(st, want, sopts, cctx.campaignID, memStore, false)
-		if lerr != nil {
-			observeCLIError(cctx, hasCamp, "kb_get", lerr)
-			return lerr
-		}
-		if !found {
-			msg := fmt.Sprintf("kb card %q not found", want)
-			if m, ok := payload.(map[string]any); ok {
-				if eText, _ := m["error"].(string); eText != "" {
-					msg = eText
-				}
-			}
-			err := fmt.Errorf("%s", msg)
-			observeCLIError(cctx, hasCamp, "kb_get", err)
-			return err
-		}
-		if m, ok := payload.(map[string]any); ok {
-			if ep, hasEp := m["episode"]; hasEp {
-				observeCLIRead(cctx, hasCamp, "kb_get", map[string]any{"id": want}, ep)
-				return printJSON(ep)
-			}
-		}
-		observeCLIRead(cctx, hasCamp, "kb_get", map[string]any{"id": want}, payload)
-		return printJSON(payload)
+		return dispatchCLITool(context.Background(), cctx, hasCamp, cliToolOptions{kbDir: *dir, arch: strings.TrimSpace(*arch)}, "kb_get", targs)
 	case "search":
 		q := strings.TrimSpace(*query)
 		if q == "" && len(posArgs) > 0 {
 			q = strings.TrimSpace(strings.Join(posArgs, " "))
 		}
-		sopts := scope
-		if len(sopts.ExcludeCardIDs) == 0 && len(sopts.RatchetMultipliers) == 0 {
-			rsiRoot := defaultCampaignRoot()
-			if hasCamp && cctx.svc != nil {
-				rsiRoot = cctx.svc.Root
-			}
-			sopts.ExcludeCardIDs, sopts.RatchetMultipliers = kb.LoadRatchetFilter(store.RSIDir(rsiRoot))
-		}
-		sopts.Limit = *limit
-		sopts.MaxSnippetRunes = kb.DefaultSnippetRunes
+		targs := map[string]any{"query": q, "limit": *limit}
 		if strings.TrimSpace(*arch) != "" {
-			sopts.RequireArch = strings.TrimSpace(*arch)
+			targs["arch"] = strings.TrimSpace(*arch)
 		}
-		hits := st.SearchWithOptions(q, sopts)
-		observeCLIRead(cctx, hasCamp, "kb_search", map[string]any{"query": q}, map[string]any{"hits": hits})
-		return printJSON(hits)
+		return dispatchCLITool(context.Background(), cctx, hasCamp, cliToolOptions{kbDir: *dir}, "kb_search", targs)
 	default:
 		return fmt.Errorf("unknown kb subcommand %q (want search|get|list)", sub)
 	}

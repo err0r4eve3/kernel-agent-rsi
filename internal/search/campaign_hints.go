@@ -62,7 +62,7 @@ func matchRelatedEpisodes(memRoot, arch, holdout, excludeID, family, diagText st
 	if len(effective) == 0 {
 		return nil
 	}
-	canonHoldout := memory.CanonicalTaskName(holdout)
+	canonHoldout := verify.CanonicalTaskName(holdout)
 	qTokens := extractDiagTokens(family + " " + diagText)
 	type scored struct {
 		ep    memory.Episode

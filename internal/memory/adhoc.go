@@ -70,7 +70,7 @@ func (s *Store) AppendAdHocNote(in AdHocNoteInput) (AdHocNote, error) {
 	summary = strings.ReplaceAll(strings.ReplaceAll(summary, "\r", " "), "\n", " ")
 
 	arch := strings.TrimSpace(in.Arch)
-	task := CanonicalTaskName(in.Task)
+	task := verify.CanonicalTaskName(in.Task)
 	family := strings.TrimSpace(in.Family)
 	if family == "" {
 		family = "general"

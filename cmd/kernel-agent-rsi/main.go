@@ -113,7 +113,7 @@ Commands:
   lint kernel|memory|ledger|kb|retro  Run unified Rust mechanical linter
   memory append|verify|note|ad-hoc|recall|diff|regrade|export-rlvr|rewind-import|set-policy|bundle
   hw probe|list|show|record|import|export  Hardware fingerprint & empirical metrics KB (public + local)
-  profile                        Run or parse official profilers (ncu|nsys|mcprofiler|rocprofv3|custom)
+  profile                        Run or parse official profilers (ncu|nsys|mcprofiler|rocprofv3|custom); live runs lock --device N
   diag ptxas|sanitizer|compiler|resource-diff|numerical|ir|ir-diff  Parse compiler/sanitizer logs, resource diff, numerical failure, or IR
   kb search|get|list             Search or fetch read-only hardware/Kernel-Zoo knowledge base cards
   screen                         Run T0 -> [compile-only] -> T1 -> T2 funnel

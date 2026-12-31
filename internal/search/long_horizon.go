@@ -326,7 +326,11 @@ func (lh *longHorizonEngine) RecallForMode(ctx context.Context, bottleneck, mode
 	if mode == "" {
 		mode = "q2"
 	}
-	req := datarsi.NewActiveContextRequest(lh.rsiDir, lh.campaignID, "global", lh.archTag, bottleneck, lh.holdoutTask, nil, activeHintMaxBytes)
+	req, err := datarsi.NewActiveContextRequest(lh.rsiDir, lh.campaignID, "global", lh.archTag, bottleneck, lh.holdoutTask, nil, activeHintMaxBytes)
+	if err != nil {
+		recordEngineRSIFailure(ctx, lh.storeDB, lh.campaignID, "ratchet:read_failed", err)
+		return ""
+	}
 	req.WaveWidth = lh.waveWidth
 	req.RetrievalMode = mode
 	req.StrictHardwareVeto = lh.archTag != "" || lh.waveWidth > 0

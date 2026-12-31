@@ -21,6 +21,8 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
+var doctorLockTimeout = 2 * time.Second
+
 type doctorCheck struct {
 	Name       string `json:"name"`
 	Status     string `json:"status"` // ok | warn | fail
@@ -119,9 +121,13 @@ func cmdDoctor(args []string) error {
 
 	// 4. Cross-process GPU device flock directory check.
 	t0 = time.Now()
-	_, unlock, lerr := scheduler.LockDevice(ctx, *device)
+	_, unlock, lerr := scheduler.LockDeviceWithTimeout(ctx, *device, doctorLockTimeout)
 	if lerr != nil {
-		add(doctorCheck{Name: "gpu_device_flock", Status: "fail", Detail: lerr.Error(), DurationMs: time.Since(t0).Milliseconds()})
+		if errors.Is(lerr, scheduler.ErrLockTimeout) {
+			add(doctorCheck{Name: "gpu_device_flock", Status: "warn", Detail: fmt.Sprintf("GPU device %d slot lock is currently held by another process (%v)", *device, lerr), DurationMs: time.Since(t0).Milliseconds()})
+		} else {
+			add(doctorCheck{Name: "gpu_device_flock", Status: "fail", Detail: lerr.Error(), DurationMs: time.Since(t0).Milliseconds()})
+		}
 	} else {
 		unlock()
 		add(doctorCheck{Name: "gpu_device_flock", Status: "ok", Detail: fmt.Sprintf("exclusive flock acquired and released for device %d", *device), DurationMs: time.Since(t0).Milliseconds()})

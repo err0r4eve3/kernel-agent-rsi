@@ -1,6 +1,7 @@
 package search
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -65,7 +66,12 @@ func (r *optimizeRun) buildSnapshotLocked(iter int) loopSnapshot {
 				}
 				var evicted map[string]bool
 				if strings.TrimSpace(r.cfg.MemoryStore.Root) != "" {
-					evicted, _ = kb.LoadRatchetFilter(store.RSIDir(filepath.Dir(filepath.Clean(r.cfg.MemoryStore.Root))))
+					var rerr error
+					evicted, _, rerr = kb.LoadRatchetFilter(store.RSIDir(filepath.Dir(filepath.Clean(r.cfg.MemoryStore.Root))))
+					if rerr != nil {
+						recordEngineRSIFailure(context.Background(), r.ledgerDB, r.campaignID, "ratchet:read_failed", rerr)
+						m = nil
+					}
 				}
 				opts := memory.RecallOptions{
 					Arch:            archName,

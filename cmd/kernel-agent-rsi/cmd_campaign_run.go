@@ -10,13 +10,14 @@ import (
 	"time"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/session"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 )
 
 // cmdCampaignRun works through a campaign without supervision via L3 internal/session.
 // Once the budget is used up, it re-tests the best kernel, settles autonomous close, and prints the report.
 func cmdCampaignRun(args []string) error {
 	fs := flag.NewFlagSet("campaign run", flag.ExitOnError)
-	root := fs.String("root", defaultCampaignRoot(), "directory of all campaigns (env KARSI_CAMPAIGN_ROOT)")
+	root := fs.String("root", store.DefaultRoot(), "directory of all campaigns (env KARSI_CAMPAIGN_ROOT)")
 	retryDelay := 30 * time.Second
 	if raw := strings.TrimSpace(os.Getenv("KARSI_RETRY_DELAY")); raw != "" {
 		if d, derr := time.ParseDuration(raw); derr == nil && d >= 0 {

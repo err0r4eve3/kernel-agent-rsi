@@ -14,7 +14,6 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/bench"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/datarsi"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/harness"
-	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/probe"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/scheduler"
@@ -62,6 +61,8 @@ func (r AutonomousCloseReceipt) Err() error {
 	return fmt.Errorf("autonomous close verification failed (steps %v): %s", missing, strings.Join(r.Warnings, "; "))
 }
 
+var autonomyEnterLockTimeout = 30 * time.Second
+
 // PrepareAutonomousRun runs pre-session host/exclusive-GPU preflight through internal/probe and
 // internal/scheduler, and warms up the operator contract. release gives the GPU back. It runs the exit command
 // once, and only that call returns its error.
@@ -83,10 +84,7 @@ func (s *CampaignService) PrepareAutonomousRun(ctx context.Context, campaignID, 
 
 	if hg != nil && (hg.MinFreeMemMB > 0 || hg.MaxRunnableProcs > 0 || len(hg.ExclusiveEnterCmd) > 0) {
 		pReg := probe.NewRegistry().WithStore(o.DB).WithCampaign(targetID, "")
-		pReg.Register(probe.NewFuncProbe("autonomy-readiness", probe.KindEnvironment, func(context.Context) probe.Report {
-			return probe.Report{Status: probe.StatusPass, Metrics: map[string]any{"exclusive_hook": len(hg.ExclusiveEnterCmd) > 0}}
-		}))
-		preflightIDs := []string{"autonomy-readiness"}
+		var preflightIDs []string
 		if hg.MinFreeMemMB > 0 || hg.MaxRunnableProcs > 0 {
 			pReg.Register(probe.HostProbe{Config: probe.HostConfig{
 				ID:               "host",
@@ -94,15 +92,22 @@ func (s *CampaignService) PrepareAutonomousRun(ctx context.Context, campaignID, 
 				MaxRunnableProcs: hg.MaxRunnableProcs,
 			}})
 			preflightIDs = append(preflightIDs, "host")
+		} else {
+			pReg.Register(probe.NewFuncProbe(scheduler.AutonomyReadinessProbeID, probe.KindEnvironment, func(context.Context) probe.Report {
+				return probe.Report{Status: probe.StatusPass, Metrics: map[string]any{"exclusive_hook": len(hg.ExclusiveEnterCmd) > 0}}
+			}))
+			preflightIDs = append(preflightIDs, scheduler.AutonomyReadinessProbeID)
 		}
 		entered := false
 		sched := scheduler.New(pReg, o.DB)
 		_, serr := sched.Submit(ctx, scheduler.WorkItem{
-			ID:         fmt.Sprintf("%s-autonomy-enter-%d", targetID, time.Now().UTC().UnixNano()),
-			CampaignID: targetID,
-			Kind:       scheduler.ResourceGPU,
-			Slot:       fmt.Sprintf("slot-%d", device),
-			Preflight:  preflightIDs,
+			ID:             fmt.Sprintf("%s-autonomy-enter-%d", targetID, time.Now().UTC().UnixNano()),
+			CampaignID:     targetID,
+			Kind:           scheduler.ResourceGPU,
+			Slot:           scheduler.SlotForDevice(device),
+			LockTimeout:    autonomyEnterLockTimeout,
+			LockWaitPrefix: fmt.Sprintf("%s-autonomy-lock-%d", targetID, time.Now().UTC().UnixNano()),
+			Preflight:      preflightIDs,
 			Execute: func(sctx context.Context) error {
 				if len(hg.ExclusiveEnterCmd) == 0 {
 					return nil
@@ -202,10 +207,10 @@ func (s *CampaignService) SettleAutonomousClose(ctx context.Context, campaignID 
 	arch := campaignArchName(o.spec.Optimize)
 	task := holdoutTask(o.spec.Optimize)
 	if task == "" {
-		task = memory.CanonicalTaskName(o.spec.Optimize.ControlPath)
+		task = verify.CanonicalTaskName(o.spec.Optimize.ControlPath)
 	}
 	if task == "" {
-		task = memory.CanonicalTaskName(o.baseline)
+		task = verify.CanonicalTaskName(o.baseline)
 	}
 	if _, serr := os.Stat(filepath.Join(campDir, closeEpochMarker)); serr == nil {
 		rec.CloseEpochSettled = true

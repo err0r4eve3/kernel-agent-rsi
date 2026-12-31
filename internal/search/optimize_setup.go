@@ -216,58 +216,25 @@ func (r *optimizeRun) resumeState() error {
 }
 
 func buildCampaignProbes(base *probe.Registry, cfg OptimizeConfig, db *store.DB, campaignID string, device int) (*probe.Registry, []string) {
-	reg := base
-	if reg == nil {
-		reg = probe.NewRegistry()
+	var minFree, maxProcs int
+	if cfg.HostGuard != nil {
+		minFree = cfg.HostGuard.MinFreeMemMB
+		maxProcs = cfg.HostGuard.MaxRunnableProcs
 	}
-	if db != nil {
-		reg.WithStore(db)
+	var excludePGIDFn func() int
+	if cfg.T1Resident != nil {
+		res := cfg.T1Resident
+		excludePGIDFn = res.PGID
 	}
-	if campaignID != "" {
-		reg.WithCampaign(campaignID, "")
-	}
-	var preflightIDs []string
-	if cfg.HostGuard != nil && (cfg.HostGuard.MinFreeMemMB > 0 || cfg.HostGuard.MaxRunnableProcs > 0) {
-		reg.Register(probe.HostProbe{Config: probe.HostConfig{
-			ID:               "host",
-			MinFreeMemMB:     cfg.HostGuard.MinFreeMemMB,
-			MaxRunnableProcs: cfg.HostGuard.MaxRunnableProcs,
-		}})
-		preflightIDs = append(preflightIDs, "host")
-	}
-	if cfg.Monitor != "" && cfg.Monitor != "noop" {
-		var excludePGIDFn func() int
-		if cfg.T1Resident != nil {
-			res := cfg.T1Resident
-			excludePGIDFn = res.PGID
-		}
-		if gp, gerr := probe.NewGPUProbe(probe.GPUConfig{
-			ID:            fmt.Sprintf("gpu-%d", device),
-			Backend:       cfg.Monitor,
-			DeviceIndex:   device,
-			ExcludePGIDFn: excludePGIDFn,
-		}); gerr == nil {
-			reg.Register(gp)
-			if !slices.Contains(preflightIDs, gp.ID()) {
-				preflightIDs = append(preflightIDs, gp.ID())
-			}
-		}
-	}
-	// Always register a zero-overhead control readiness probe when no explicit preflight probe is active,
-	// so every scheduled GPU/Profile job produces an attributable probe_events row instead of "skipped".
-	if len(preflightIDs) == 0 {
-		ctrlPath := cfg.ControlPath
-		reg.Register(probe.NewFuncProbe("control-readiness", probe.KindEnvironment, func(context.Context) probe.Report {
-			if ctrlPath != "" {
-				if st, err := os.Stat(ctrlPath); err != nil || st.Size() == 0 {
-					return probe.Report{Status: probe.StatusWarn, Reasons: []string{"control source unavailable during preflight"}}
-				}
-			}
-			return probe.Report{Status: probe.StatusPass, Metrics: map[string]any{"device_index": device}}
-		}))
-		preflightIDs = append(preflightIDs, "control-readiness")
-	}
-	return reg, preflightIDs
+	return scheduler.BuildCampaignProbes(base, db, scheduler.CampaignProbeOptions{
+		CampaignID:       campaignID,
+		DeviceIndex:      device,
+		Monitor:          cfg.Monitor,
+		MinFreeMemMB:     minFree,
+		MaxRunnableProcs: maxProcs,
+		ControlPath:      cfg.ControlPath,
+		ExcludePGIDFn:    excludePGIDFn,
+	})
 }
 
 // initProbes assembles the canonical probe registry and unified resource scheduler.
@@ -527,6 +494,8 @@ func (r *optimizeRun) selectHotspotCases(caseLats map[int]float64) []int {
 	return []int{bestCid, cases[len(cases)-1]}
 }
 
+var outOfBandProfileLockTimeout = 15 * time.Second
+
 // runProfile profiles one source via the unified scheduler (ResourceProfile) so slot locks,
 // lock-wait span telemetry, preflight checks, and scheduler_jobs receipts stay unified.
 func (r *optimizeRun) runProfile(ctx context.Context, srcPath string, cases []int, backendOverride string) (usedBackend, text, reason string) {
@@ -559,6 +528,10 @@ func (r *optimizeRun) runProfile(ctx context.Context, srcPath string, cases []in
 	if r.ledgerDB != nil && r.campaignID != "" {
 		waitPrefix = fmt.Sprintf("prof-lock-%s-%d", r.campaignID, time.Now().UTC().UnixNano())
 	}
+	var lockTimeout time.Duration
+	if !r.inSubmissionEval {
+		lockTimeout = outOfBandProfileLockTimeout
+	}
 	r.gpuJobSeq++
 	jobID := fmt.Sprintf("%s-profile-%d", nonEmpty(r.activeSubID, nonEmpty(r.campaignID, "opt")), r.gpuJobSeq)
 	_, err := effSched.Submit(ctx, scheduler.WorkItem{
@@ -566,11 +539,15 @@ func (r *optimizeRun) runProfile(ctx context.Context, srcPath string, cases []in
 		CampaignID:     r.campaignID,
 		Kind:           scheduler.ResourceProfile,
 		Slot:           scheduler.SlotForDevice(r.defaultDev),
+		LockTimeout:    lockTimeout,
 		LockWaitPrefix: waitPrefix,
 		Preflight:      r.preflightIDs,
 		Execute:        runLocked,
 	})
 	if err != nil && usedBackend == "" {
+		if errors.Is(err, scheduler.ErrLockTimeout) {
+			return "none", "", "GPU busy: " + err.Error()
+		}
 		if scheduler.IsSlotLockError(err) {
 			return "none", "", "GPU lock: " + err.Error()
 		}

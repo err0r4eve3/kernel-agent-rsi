@@ -260,17 +260,21 @@ func (o *openCampaign) reply(ctx context.Context, s store.Submission) (Submissio
 			out.NextStep = msg
 		}
 		if verdict != "" && verdict != "GAIN" && verdict != "PASS_FASTER" && verdict != "ABLATION_TIMED" && verdict != "CONFIRMED" {
-			evicted, _ := kb.LoadRatchetFilter(store.RSIDir(filepath.Dir(o.Dir)))
-			out.RelatedEpisodes = matchRelatedEpisodes(
-				o.spec.Optimize.MemoryRoot,
-				campaignArchName(o.spec.Optimize),
-				holdoutTask(o.spec.Optimize),
-				s.ID,
-				s.Family,
-				diag,
-				evicted,
-				2,
-			)
+			evicted, _, rerr := kb.LoadRatchetFilter(store.RSIDir(filepath.Dir(o.Dir)))
+			if rerr != nil {
+				recordEngineRSIFailure(ctx, o.DB, o.ID, "ratchet:read_failed", rerr)
+			} else {
+				out.RelatedEpisodes = matchRelatedEpisodes(
+					o.spec.Optimize.MemoryRoot,
+					campaignArchName(o.spec.Optimize),
+					holdoutTask(o.spec.Optimize),
+					s.ID,
+					s.Family,
+					diag,
+					evicted,
+					2,
+				)
+			}
 		}
 		hasVendorProf := o.hasPassingVendorProfiler(ctx)
 		out.hints = buildSubmissionHintsWithContext(o, s, budget, out.RelatedEpisodes, allSubs, hasVendorProf)
@@ -892,9 +896,11 @@ func (s *CampaignService) captureHotspotIfNeeded(ctx context.Context, o *openCam
 		if explicit {
 			// The agent asked for this profile. Without an answer it asks again, and so does the hint.
 			out.HotspotProfile = clipMiddle("not available: "+nonEmpty(reason, "no profiler works for this adapter and device")+"; go on without profile=true", 400)
-			if existing := submissionProfileWithDir(o.Dir, sub); existing == "" {
-				if werr := writeCachedSourceProfile(o.Dir, sub.SourceSHA256, out.HotspotProfile); werr != nil {
-					recordEngineRSIFailure(ctx, o.DB, o.ID, "profile:cache_write_failed", werr)
+			if !strings.HasPrefix(reason, "GPU busy") {
+				if existing := submissionProfileWithDir(o.Dir, sub); existing == "" {
+					if werr := writeCachedSourceProfile(o.Dir, sub.SourceSHA256, out.HotspotProfile); werr != nil {
+						recordEngineRSIFailure(ctx, o.DB, o.ID, "profile:cache_write_failed", werr)
+					}
 				}
 			}
 			out.hints = slices.DeleteFunc(out.hints, func(h string) bool { return strings.Contains(h, "profile=true") })

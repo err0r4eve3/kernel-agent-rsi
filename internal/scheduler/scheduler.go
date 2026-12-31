@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -25,7 +26,25 @@ type ResourceKind string
 const (
 	ResourceGPU     ResourceKind = "gpu"
 	ResourceProfile ResourceKind = "profile"
+
+	// PlaceholderReadinessProbeID and AutonomyReadinessProbeID emit attributable probe_events
+	// when no host or GPU preflight guard is configured; receipts record preflight_status="none"
+	// so campaign audits distinguish unguarded runs from real host/GPU preflight checks.
+	PlaceholderReadinessProbeID = "control-readiness"
+	AutonomyReadinessProbeID    = "autonomy-readiness"
 )
+
+func allPlaceholderProbes(ids []string) bool {
+	if len(ids) == 0 {
+		return false
+	}
+	for _, id := range ids {
+		if id != PlaceholderReadinessProbeID && id != AutonomyReadinessProbeID {
+			return false
+		}
+	}
+	return true
+}
 
 // ErrLockTimeout reports that WorkItem.LockTimeout expired while waiting for a busy device slot.
 var ErrLockTimeout = proc.ErrSlotWaitTimeout
@@ -75,13 +94,19 @@ func SlotForDevice(device int) string {
 // LockDevice acquires exclusive cross-process ownership of GPU device via its canonical
 // scheduler slot ("slot-<device>"), returning a re-entrant held-slot context and unlock func.
 func LockDevice(ctx context.Context, device int) (context.Context, func(), error) {
-	lctx, unlock, err := proc.LockSlot(ctx, SlotForDevice(device))
+	return LockDeviceWithTimeout(ctx, device, 0)
+}
+
+// LockDeviceWithTimeout acquires exclusive cross-process ownership of GPU device, bounding
+// lock wait to maxWait when maxWait > 0 (returning ErrLockTimeout when the slot stays busy).
+func LockDeviceWithTimeout(ctx context.Context, device int, maxWait time.Duration) (context.Context, func(), error) {
+	lctx, unlock, err := proc.LockSlotWithWaitLimit(ctx, SlotForDevice(device), maxWait)
 	if err != nil {
 		if ctx != nil && ctx.Err() != nil {
 			return ctx, nil, err
 		}
-		if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
-			return ctx, nil, &SlotLockError{Setup: strings.Contains(err.Error(), "lock dir"), Err: err}
+		if !errors.Is(err, ErrLockTimeout) && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+			return ctx, nil, &SlotLockError{Setup: errors.Is(err, proc.ErrLockDir), Err: err}
 		}
 		return ctx, nil, err
 	}
@@ -140,21 +165,76 @@ func Default() *Scheduler {
 	return New(nil, nil)
 }
 
-// NewCampaignJobScheduler constructs a Store-backed Scheduler with an attributable
-// readiness preflight probe so standalone screen/profile jobs inside an active campaign
-// persist both scheduler_jobs receipts and probe_events without skipped preflights.
-func NewCampaignJobScheduler(db *store.DB, campaignID string, device int) (*Scheduler, []string) {
-	if db == nil {
+// CampaignProbeOptions describes the host and GPU preflight probes configured for a campaign or tool job.
+type CampaignProbeOptions struct {
+	CampaignID       string
+	DeviceIndex      int
+	Monitor          string
+	MinFreeMemMB     int
+	MaxRunnableProcs int
+	ControlPath      string
+	ExcludePGIDFn    func() int
+}
+
+// BuildCampaignProbes registers real host and GPU preflight probes on base (creating a new registry when nil),
+// falling back to PlaceholderReadinessProbeID only when neither host thresholds nor a GPU monitor are configured.
+func BuildCampaignProbes(base *probe.Registry, db *store.DB, opts CampaignProbeOptions) (*probe.Registry, []string) {
+	reg := base
+	if reg == nil {
+		reg = probe.NewRegistry()
+	}
+	if db != nil {
+		reg.WithStore(db)
+	}
+	if opts.CampaignID != "" {
+		reg.WithCampaign(opts.CampaignID, "")
+	}
+	var preflightIDs []string
+	if opts.MinFreeMemMB > 0 || opts.MaxRunnableProcs > 0 {
+		reg.Register(probe.HostProbe{Config: probe.HostConfig{
+			ID:               "host",
+			MinFreeMemMB:     opts.MinFreeMemMB,
+			MaxRunnableProcs: opts.MaxRunnableProcs,
+		}})
+		preflightIDs = append(preflightIDs, "host")
+	}
+	if opts.Monitor != "" && opts.Monitor != "noop" {
+		if gp, gerr := probe.NewGPUProbe(probe.GPUConfig{
+			ID:            fmt.Sprintf("gpu-%d", opts.DeviceIndex),
+			Backend:       opts.Monitor,
+			DeviceIndex:   opts.DeviceIndex,
+			ExcludePGIDFn: opts.ExcludePGIDFn,
+		}); gerr == nil {
+			reg.Register(gp)
+			if !slices.Contains(preflightIDs, gp.ID()) {
+				preflightIDs = append(preflightIDs, gp.ID())
+			}
+		}
+	}
+	if len(preflightIDs) == 0 {
+		ctrlPath := opts.ControlPath
+		dev := opts.DeviceIndex
+		reg.Register(probe.NewFuncProbe(PlaceholderReadinessProbeID, probe.KindEnvironment, func(context.Context) probe.Report {
+			if ctrlPath != "" {
+				if st, err := os.Stat(ctrlPath); err != nil || st.Size() == 0 {
+					return probe.Report{Status: probe.StatusWarn, Reasons: []string{"control source unavailable during preflight"}}
+				}
+			}
+			return probe.Report{Status: probe.StatusPass, Metrics: map[string]any{"device_index": dev}}
+		}))
+		preflightIDs = append(preflightIDs, PlaceholderReadinessProbeID)
+	}
+	return reg, preflightIDs
+}
+
+// NewCampaignJobScheduler constructs a Store-backed Scheduler using the campaign's real host/GPU
+// preflight probes when present, or PlaceholderReadinessProbeID (preflight_status="none") when unconfigured.
+func NewCampaignJobScheduler(db *store.DB, opts CampaignProbeOptions) (*Scheduler, []string) {
+	if db == nil && opts.MinFreeMemMB <= 0 && opts.MaxRunnableProcs <= 0 && (opts.Monitor == "" || opts.Monitor == "noop") {
 		return Default(), nil
 	}
-	pReg := probe.NewRegistry().WithStore(db)
-	if campaignID != "" {
-		pReg.WithCampaign(campaignID, "")
-	}
-	pReg.Register(probe.NewFuncProbe("control-readiness", probe.KindEnvironment, func(context.Context) probe.Report {
-		return probe.Report{Status: probe.StatusPass, Metrics: map[string]any{"device_index": device}}
-	}))
-	return New(pReg, db), []string{"control-readiness"}
+	pReg, preflightIDs := BuildCampaignProbes(nil, db, opts)
+	return New(pReg, db), preflightIDs
 }
 
 func (s *Scheduler) nextID(kind ResourceKind) string {
@@ -263,7 +343,7 @@ func (s *Scheduler) Submit(ctx context.Context, item WorkItem) (Receipt, error) 
 			rec.DurationMs = time.Since(start).Milliseconds()
 			s.saveJob(context.Background(), rec)
 			if !errors.Is(err, ErrLockTimeout) && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
-				return rec, &SlotLockError{Setup: strings.Contains(err.Error(), "lock dir"), Err: err}
+				return rec, &SlotLockError{Setup: errors.Is(err, proc.ErrLockDir), Err: err}
 			}
 			return rec, err
 		}
@@ -280,7 +360,11 @@ func (s *Scheduler) Submit(ctx context.Context, item WorkItem) (Receipt, error) 
 			s.saveJob(context.Background(), rec)
 			return rec, &PreflightError{Err: err}
 		}
-		rec.PreflightStatus = "pass"
+		if allPlaceholderProbes(item.Preflight) {
+			rec.PreflightStatus = "none"
+		} else {
+			rec.PreflightStatus = "pass"
+		}
 	} else if len(item.Preflight) == 0 {
 		rec.PreflightStatus = "skipped"
 	}
@@ -347,7 +431,7 @@ func (s *Scheduler) RunExclusiveBatch(
 		Kind:            ResourceGPU,
 		Slot:            strings.Join(normSlots, ","),
 		State:           "QUEUED",
-		PreflightStatus: "skipped",
+		PreflightStatus: "none",
 	}
 	s.saveJob(tracedCtx, rec)
 
@@ -370,7 +454,7 @@ func (s *Scheduler) RunExclusiveBatch(
 			rec.DurationMs = time.Since(start).Milliseconds()
 			s.saveJob(context.Background(), rec)
 			if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
-				return 0, &SlotLockError{Setup: strings.Contains(err.Error(), "lock dir"), Err: err}
+				return 0, &SlotLockError{Setup: errors.Is(err, proc.ErrLockDir), Err: err}
 			}
 			return 0, err
 		}

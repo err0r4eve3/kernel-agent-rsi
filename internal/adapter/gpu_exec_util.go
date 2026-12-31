@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"maps"
 	"os"
 	"strconv"
 	"strings"
@@ -302,10 +301,6 @@ func safeFileToken(s string) string {
 		return "default"
 	}
 	return b.String()
-}
-
-func cloneVars(vars map[string]string) map[string]string {
-	return maps.Clone(vars)
 }
 
 // stderrThenStdout joins subprocess diagnostics with a newline and bounds the result.

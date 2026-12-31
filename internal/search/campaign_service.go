@@ -622,6 +622,11 @@ func (s *CampaignService) ActiveScope(ctx context.Context, campaignID string) (t
 		}
 		lintPol = harness.PolicyWithControlContext(lintPol, ctrlPath, ctrlBytes)
 	}
+	var hostMinFree, hostMaxProcs int
+	if cfg.HostGuard != nil {
+		hostMinFree = cfg.HostGuard.MinFreeMemMB
+		hostMaxProcs = cfg.HostGuard.MaxRunnableProcs
+	}
 	return tools.CampaignScope{
 		CampaignID:              o.ID,
 		ArchSpec:                cfg.ArchSpec,
@@ -632,6 +637,8 @@ func (s *CampaignService) ActiveScope(ctx context.Context, campaignID string) (t
 		TimingMode:              cfg.TimingMode,
 		FlushBytes:              cfg.FlushBytes,
 		Monitor:                 cfg.Monitor,
+		HostMinFreeMemMB:        hostMinFree,
+		HostMaxRunnableProcs:    hostMaxProcs,
 		SkipT0:                  cfg.SkipT0,
 		LockKernelSignatures:    cfg.LockKernelSignatures,
 		ResidentT2:              cfg.SearchResidentT2,
@@ -646,13 +653,15 @@ func (s *CampaignService) ActiveScope(ctx context.Context, campaignID string) (t
 		OracleConfig:            cfg.OracleConfig,
 		DeviceIndex:             devIdx,
 		DisableEarlyStop:        cfg.DisableEarlyStop,
+		AdapterSpec:             o.spec.AdapterSpec,
+		AdapterCmd:              slices.Clone(o.spec.AdapterCmd),
 		LintPolicy:              lintPol,
 		EvolvedRules:            rules,
 		ProtectedPatterns:       cfg.ProtectedPatterns,
 		MemoryRoot:              cfg.MemoryRoot,
 		KBDir:                   o.spec.KBDir,
 		HardwareDir:             cfg.HardwareDir,
-		TaskName:                nonEmpty(cfg.taskName, memory.CanonicalTaskName(nonEmpty(cfg.originControlPath, cfg.ControlPath))),
+		TaskName:                nonEmpty(cfg.taskName, verify.CanonicalTaskName(nonEmpty(cfg.originControlPath, cfg.ControlPath))),
 		CampaignDBPath:          store.CampaignsDBPath(s.Root),
 	}, nil
 }
@@ -670,7 +679,10 @@ func (s *CampaignService) ActiveKBScope(ctx context.Context, campaignID string) 
 	defer closeDB()
 	arch := campaignArchName(o.spec.Optimize)
 	prefer, exclude := inferBackendFilters(arch, o.spec.Optimize.ControlPath)
-	evicted, mults := kb.LoadRatchetFilter(store.RSIDir(s.Root))
+	evicted, mults, rerr := kb.LoadRatchetFilter(store.RSIDir(s.Root))
+	if rerr != nil {
+		return kb.SearchOptions{}, rerr
+	}
 	opts := kb.SearchOptions{KBDir: o.spec.KBDir, RequireArch: arch,
 		RequireWaveMode:    verify.WaveModeTag(arch),
 		PreferBackends:     prefer,
@@ -721,11 +733,14 @@ func holdoutTask(cfg OptimizeConfig) string {
 	return kb.TaskName(cfg.ControlPath)
 }
 
-func firstScreenKBIndex(kbs *kb.Store, arch, controlPath, sourceText, rsiDir, holdoutTaskName string) []string {
+func firstScreenKBIndex(kbs *kb.Store, arch, controlPath, sourceText, rsiDir, holdoutTaskName string) ([]string, error) {
 	if kbs == nil {
-		return nil
+		return nil, nil
 	}
-	evicted, mults := kb.LoadRatchetFilter(rsiDir)
+	evicted, mults, err := kb.LoadRatchetFilter(rsiDir)
+	if err != nil {
+		return nil, err
+	}
 	prefer, exclude := inferBackendFilters(arch, controlPath)
 	sopts := kb.SearchOptions{
 		Limit:              4,
@@ -765,7 +780,7 @@ func firstScreenKBIndex(kbs *kb.Store, arch, controlPath, sourceText, rsiDir, ho
 			break
 		}
 	}
-	return out
+	return out, nil
 }
 
 func (s *CampaignService) fastWait() time.Duration {

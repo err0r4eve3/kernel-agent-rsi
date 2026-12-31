@@ -12,7 +12,6 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/err0r4eve3/kernel-agent-rsi/internal/kb"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
@@ -148,7 +147,7 @@ func cmdMemory(args []string) error {
 		}
 		return printJSON(map[string]any{"note_writer": o.noteWriter, "dream_only_notes": st.DreamOnlyNotes()})
 	case "append", "verify", "note", "ad-hoc", "recall", "diff":
-		return memoryEpisodeCmd(st, sub, o, cctx, hasCamp, flagWasSet(fs, "limit"))
+		return memoryEpisodeCmd(c, st, sub, o, cctx, hasCamp, flagWasSet(fs, "limit"))
 	default:
 		return memoryAnalysisCmd(st, sub, o)
 	}
@@ -200,7 +199,7 @@ func memoryRewindImport(o *memoryOptions) error {
 	})
 }
 
-func memoryEpisodeCmd(st *memory.Store, sub string, o *memoryOptions, cctx cliCampaignCtx, hasCamp, limitSet bool) error {
+func memoryEpisodeCmd(vc *verify.Client, st *memory.Store, sub string, o *memoryOptions, cctx cliCampaignCtx, hasCamp, limitSet bool) error {
 	switch sub {
 	case "append":
 		content := ""
@@ -291,40 +290,23 @@ func memoryEpisodeCmd(st *memory.Store, sub string, o *memoryOptions, cctx cliCa
 		}
 		return printJSON(note)
 	case "recall":
-		arch := o.archTag
-		allowCamp, holdout := "", ""
-		var excluded map[string]bool
-		var guardState *verify.GuardState
-		if hasCamp && cctx.svc != nil {
-			allowCamp = cctx.campaignID
-			if arch == "" && cctx.scope.ArchSpec != nil {
-				arch = cctx.scope.ArchSpec.Name
+		args := map[string]any{"limit": o.limit}
+		if o.query != "" {
+			args["query"] = o.query
+		}
+		if o.id != "" {
+			args["id"] = o.id
+			if limitSet {
+				args["max_lines"] = o.limit
 			}
-			if kbScope, kerr := cctx.svc.ActiveKBScope(context.Background(), cctx.campaignID); kerr == nil {
-				holdout = kbScope.HoldoutTask
-				excluded = kbScope.ExcludeCardIDs
-				guardState = kbScope.GuardState
-			}
-		} else {
-			excluded, _ = kb.LoadRatchetFilter(store.RSIDir(defaultCampaignRoot()))
 		}
-		opts := memory.BuildRecallOptions(o.limit, arch, allowCamp, holdout, excluded)
-		opts.GuardState = cmp.Or(guardState, opts.GuardState)
-		maxLines := o.limit
-		if !limitSet {
-			maxLines = 80
+		if o.archTag != "" {
+			args["arch"] = o.archTag
 		}
-		item, hits, err := st.ExecuteScopedRecall(o.id, o.query, 1, maxLines, opts)
-		if err != nil {
-			observeCLIError(cctx, hasCamp, "recall", err)
-			return err
-		}
-		if item != nil {
-			observeCLIRead(cctx, hasCamp, "recall", map[string]any{"id": o.id}, *item)
-			return printJSON(*item)
-		}
-		observeCLIRead(cctx, hasCamp, "recall", map[string]any{"query": o.query}, hits)
-		return printJSON(hits)
+		return dispatchCLITool(context.Background(), cctx, hasCamp, cliToolOptions{
+			verifier: vc,
+			memory:   st,
+		}, "recall", args)
 	case "diff":
 		d, err := st.DiffEpisodes(o.id, o.idB)
 		if err != nil {

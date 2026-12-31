@@ -57,10 +57,6 @@ func cfgFloat(cfg map[string]any, key string, def float64) float64 {
 	return def
 }
 
-func cloneCfg(cfg map[string]any) map[string]any {
-	return maps.Clone(cfg)
-}
-
 // oracleLimits are the loosest tolerances that a harness-written oracle file can ask for
 // on standard (>=16-bit) floating-point outputs.
 var oracleLimits = map[string]float64{
@@ -111,7 +107,7 @@ func clampOracleConfig(raw map[string]any) map[string]any {
 	if raw == nil {
 		return nil
 	}
-	out := cloneCfg(raw)
+	out := maps.Clone(raw)
 	limits := oracleLimits
 	if isFP8Dtype(cfgString(raw, "ulp_dtype", "")) {
 		limits = fp8OracleLimits
@@ -282,7 +278,7 @@ func runZooOnPair(v *verify.Client, tag string, expected, actual []float64, muta
 	}
 
 	candVariant := map[string]any{"name": "candidate", "legal": true, "output": actual, "mutated_input": mutated}
-	zooCfg := cloneCfg(cfg)
+	zooCfg := maps.Clone(cfg)
 	if ctrlMaxErr != nil {
 		if zooCfg == nil {
 			zooCfg = map[string]any{}

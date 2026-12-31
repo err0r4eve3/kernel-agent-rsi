@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -371,7 +372,7 @@ func (r *singleRun) ensureReference() error {
 // batchVars binds a *_multi_cmd to this one case. --seed is the case's own seed, while
 // batch commands take the base seed and derive seed+case themselves.
 func (r *singleRun) batchVars() map[string]string {
-	vars := cloneVars(r.vars)
+	vars := maps.Clone(r.vars)
 	vars["seed"] = strconv.Itoa(*r.seed - *r.caseID)
 	return vars
 }

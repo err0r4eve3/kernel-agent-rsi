@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"os"
@@ -137,19 +138,16 @@ func cmdHW(args []string) error {
 		return printJSON(saved)
 
 	case "list":
-		profiles, err := st.ListHardwareProfiles(pubDir)
-		if err != nil {
-			observeCLIError(cctx, hasCamp, "hw_get", err)
-			return err
-		}
-		observeCLIRead(cctx, hasCamp, "hw_get", map[string]any{}, profiles)
-		return printJSON(profiles)
+		return dispatchCLITool(context.Background(), cctx, hasCamp, cliToolOptions{
+			verifier:    vc,
+			memory:      st,
+			publicHWDir: pubDir,
+		}, "hw_get", map[string]any{})
 
 	case "show":
-		var prof memory.HardwareProfile
-		var found bool
+		targs := map[string]any{"max_bytes": *maxBytes}
 		if strings.TrimSpace(*profileID) != "" {
-			prof, found, err = st.GetHardwareProfile(*profileID, pubDir)
+			targs["profile_id"] = strings.TrimSpace(*profileID)
 		} else {
 			snap, serr := probe.CollectEnvSnapshot(context.Background(), probe.EnvProbeConfig{
 				Backend:     *gpuBackend,
@@ -158,33 +156,42 @@ func cmdHW(args []string) error {
 			if serr != nil {
 				return serr
 			}
-			prof, found, err = st.MatchHardwareProfile(envFingerprintFromSnapshot(snap), pubDir)
+			targs["arch"] = snap.Arch
+			targs["device_name"] = snap.DeviceName
 		}
-		if err != nil {
-			observeCLIError(cctx, hasCamp, "hw_get", err)
-			return err
+		tr, derr := runCLITool(context.Background(), cctx, hasCamp, cliToolOptions{
+			verifier:    vc,
+			memory:      st,
+			publicHWDir: pubDir,
+		}, "hw_get", targs)
+		if derr != nil {
+			return derr
 		}
-		if !found {
+		m, _ := tr.Data.(map[string]any)
+		if found, _ := m["found"].(bool); !found {
 			err := fmt.Errorf("no matching hardware profile found (id=%q, public_dir=%q)", *profileID, pubDir)
 			observeCLIError(cctx, hasCamp, "hw_get", err)
 			return err
 		}
-		observeCLIRead(cctx, hasCamp, "hw_get", map[string]any{"profile_id": prof.ID}, prof.ID)
 		switch strings.ToLower(strings.TrimSpace(*format)) {
 		case "summary":
-			fmt.Println(prof.CompactSummary(*maxBytes))
+			sum, _ := m["summary"].(string)
+			fmt.Println(sum)
 			return nil
 		case "arch-spec":
+			prof, _ := m["profile"].(memory.HardwareProfile)
 			return printJSON(prof.MergeArchSpec(nil))
 		default:
-			return printJSON(prof)
+			return printJSON(json.RawMessage(tr.RawJSON))
 		}
 
 	case "record":
 		if strings.TrimSpace(*profileID) == "" {
 			return fmt.Errorf("--id is required for hw record")
 		}
-		epID := strings.TrimSpace(*episodeID)
+		if strings.TrimSpace(*finding) == "" && strings.TrimSpace(*key) == "" {
+			return fmt.Errorf("--key or --finding is required for hw record")
+		}
 		var rawEvidence string
 		if *evidenceFile != "" {
 			b, rerr := os.ReadFile(*evidenceFile)
@@ -192,51 +199,31 @@ func cmdHW(args []string) error {
 				return rerr
 			}
 			rawEvidence = string(b)
-			sum := strings.TrimSpace(*finding)
-			if sum == "" {
-				sum = fmt.Sprintf("hardware record %s=%g %s", *key, *value, *unit)
-			}
-			archivedID, aerr := st.ArchiveHardwareEvidence(epID, rawEvidence, sum)
-			if aerr != nil {
-				return aerr
-			}
-			epID = archivedID
+		}
+		targs := map[string]any{
+			"profile_id":   strings.TrimSpace(*profileID),
+			"scope":        *scope,
+			"status":       *status,
+			"episode_id":   strings.TrimSpace(*episodeID),
+			"raw_evidence": rawEvidence,
 		}
 		if strings.TrimSpace(*finding) != "" {
-			saved, err := st.RecordHardwareFinding(*profileID, nil, memory.HardwareFinding{
-				Category:  *category,
-				Summary:   *finding,
-				Scope:     *scope,
-				Status:    *status,
-				EpisodeID: epID,
-				Evidence:  rawEvidence,
-			})
-			if err != nil {
-				observeCLIError(cctx, hasCamp, "hw_record", err)
-				return err
-			}
-			observeCLIRead(cctx, hasCamp, "hw_record", map[string]any{"profile_id": saved.ID}, saved.ID)
-			return printJSON(saved)
+			targs["kind"] = "finding"
+			targs["category"] = *category
+			targs["summary"] = strings.TrimSpace(*finding)
+		} else {
+			targs["kind"] = "metric"
+			targs["key"] = strings.TrimSpace(*key)
+			targs["value"] = *value
+			targs["unit"] = *unit
+			targs["method"] = *method
+			targs["notes"] = *notes
 		}
-		if strings.TrimSpace(*key) == "" {
-			return fmt.Errorf("--key or --finding is required for hw record")
-		}
-		saved, err := st.RecordHardwareMetric(*profileID, nil, memory.HardwareMetric{
-			Key:       *key,
-			Value:     *value,
-			Unit:      *unit,
-			Scope:     *scope,
-			Method:    *method,
-			Status:    *status,
-			EpisodeID: epID,
-			Notes:     *notes,
-		})
-		if err != nil {
-			observeCLIError(cctx, hasCamp, "hw_record", err)
-			return err
-		}
-		observeCLIRead(cctx, hasCamp, "hw_record", map[string]any{"profile_id": saved.ID}, saved.ID)
-		return printJSON(saved)
+		return dispatchCLITool(context.Background(), cctx, hasCamp, cliToolOptions{
+			verifier:    vc,
+			memory:      st,
+			publicHWDir: pubDir,
+		}, "hw_record", targs)
 
 	case "import":
 		if strings.TrimSpace(*profileID) == "" || strings.TrimSpace(*file) == "" {

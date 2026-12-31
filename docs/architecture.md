@@ -80,6 +80,7 @@ GPU 文件锁在运行时根目录之外，默认目录是 `/tmp/karsi-gpu-locks
 ## Run Lifecycle & Process Environment
 
 - **Infrastructure faults**: a missing checker, a busy host, a failed control measurement, or a GPU lock error is never charged to the candidate. Setup faults (a missing program, a bad spec, an unusable lock directory) stop the run at once. For the others the run waits 5 s, 30 s, 2 min, and 5 min between attempts, then stops. A stopped run stays resumable.
+- **Preflight receipts**: `scheduler_jobs.preflight_status` is `pass` or `fail` after a host or GPU probe ran, and `none` when only a placeholder probe ran. `campaign audit` warns about `none`: nothing checked the machine before that job. Set `host_guard` or `monitor` in the campaign config to get real probes.
 - **Resume (`state.json` in the campaign directory)**: the file is bound to the control source by hash. A run refuses to resume when a source file that it could build on cannot be read, and leaves the state file unchanged. A candidate whose source file was edited after the measurement is dropped.
 - **Child processes**: every step runs in its own process group, which is killed when the step exits, times out, or loses its parent.
 
@@ -87,5 +88,6 @@ GPU 文件锁在运行时根目录之外，默认目录是 `/tmp/karsi-gpu-locks
 |---|---|
 | `KARSI_ENV_PASSTHROUGH` | Comma-separated names of credential-like variables (`*_KEY`, `*_TOKEN`, `*_SECRET`, ...) that child processes may inherit. Evaluated kernels can read them. |
 | `KARSI_JOB_ENV_PASSTHROUGH` | The same for local queue jobs, one level deep: a queued job gets its LLM key and still hides it from evaluated kernels. Set it for the process that starts the jobs. `job.log` names the withheld variables. |
+| `KARSI_REMOTE_OP_TIMEOUT` | Limit for one ssh control command of a remote queue job (default `60s`). File transfers have no total limit; ssh keepalives end them when the link is dead. |
 | `KARSI_WORKER` | ID of the parallel agent that runs this command. `campaign run --workers N` sets it, so that each agent is credited only for what it read. |
 | `KARSI_GPU_LOCK_DIR` | Directory of the per-device lock files. Default: `/tmp/karsi-gpu-locks-<uid>`. All runs that share a GPU must use the same directory. |

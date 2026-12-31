@@ -58,11 +58,6 @@ const (
 	MetaNoteOrigin   = "note_origin"   // "ad_hoc" for append-only user notes pending Dream consolidation
 )
 
-// CanonicalTaskName normalizes a kernel source path or operator name to match kb.TaskName.
-func CanonicalTaskName(pathOrName string) string {
-	return verify.CanonicalTaskName(pathOrName)
-}
-
 // FamilySweep is the family of the trials of a parameter sweep. A trial is one of many tries, so its gain is
 // not confirmed before the winner passes a screen of its own.
 const FamilySweep = "autotune"

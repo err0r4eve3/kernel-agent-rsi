@@ -13,7 +13,6 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/probe"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/runner"
-	"github.com/err0r4eve3/kernel-agent-rsi/internal/scheduler"
 )
 
 const (
@@ -56,8 +55,8 @@ type StatusReport struct {
 	Jobs          []Job `json:"jobs"`
 }
 
-// Queue is a single-GPU FIFO queue protected by a POSIX flock file lock.
-// At most one job may be RUNNING per queue directory at any instant.
+// Queue persists the FIFO execution order of detached worker processes in one queue directory,
+// protected by a POSIX flock file lock. At most one job may be RUNNING per queue directory at any instant.
 type Queue struct {
 	Dir       string
 	HostGuard *adapter.HostGuardConfig
@@ -168,13 +167,12 @@ func (q *Queue) Tick() (StatusReport, error) {
 		if running == 0 {
 			canStart := true
 			if q.HostGuard != nil && (q.HostGuard.MinFreeMemMB > 0 || q.HostGuard.MaxRunnableProcs > 0) {
-				pReg := probe.NewRegistry()
-				pReg.Register(probe.HostProbe{Config: probe.HostConfig{
+				repHost := probe.CheckHost(probe.HostConfig{
 					ID:               "host",
 					MinFreeMemMB:     q.HostGuard.MinFreeMemMB,
 					MaxRunnableProcs: q.HostGuard.MaxRunnableProcs,
-				}})
-				if _, perr := scheduler.New(pReg, nil).Probes.Preflight(context.Background(), "host"); perr != nil {
+				})
+				if !repHost.Passed() {
 					canStart = false
 				}
 			}

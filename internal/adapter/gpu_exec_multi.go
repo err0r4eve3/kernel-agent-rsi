@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -255,7 +256,7 @@ func (r *multiRun) compile() (done bool, err error) {
 		_ = os.Remove(artifact)
 		_ = os.Remove(stampPath)
 		_ = os.Remove(diagPath)
-		cVars := cloneVars(r.baseVars)
+		cVars := maps.Clone(r.baseVars)
 		cVars["case"] = strconv.Itoa(r.cases[0])
 		err := r.runCompile(cVars)
 		if hasCompilerResourceDiag(r.compileStderr) {
@@ -314,7 +315,7 @@ func (r *multiRun) emitSame(base MeasureResult) error {
 // caseVars returns a copy of baseVars bound to one case, its seed and reference output.
 func (r *multiRun) caseVars(cid int) map[string]string {
 	cSeed := *r.seed + cid
-	vars := cloneVars(r.baseVars)
+	vars := maps.Clone(r.baseVars)
 	vars["case"] = strconv.Itoa(cid)
 	vars["seed"] = strconv.Itoa(cSeed)
 	vars["ref_out"] = filepath.Join(r.refDir, refFileName(cid, *r.mode, cSeed))

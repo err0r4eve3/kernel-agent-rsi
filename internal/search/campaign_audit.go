@@ -30,6 +30,7 @@ type CampaignAuditReport struct {
 	Campaign string       `json:"campaign"`
 	State    string       `json:"state"`
 	Passed   bool         `json:"passed"`
+	Warnings []string     `json:"warnings,omitempty"`
 	Checks   []AuditCheck `json:"checks"`
 }
 
@@ -307,8 +308,14 @@ func (s *CampaignService) Audit(ctx context.Context, campaignID string) (Campaig
 			hangingJobs = rc.OpenJobs
 		}
 		schedOK := hangingJobs == 0 && (len(subs) == 0 || (rc.Jobs > 0 && rc.SkippedPreflight == 0 && campProbes > 0))
-		addCheck("scheduler_and_probes", schedOK, fmt.Sprintf("jobs=%d hanging=%d skipped_preflight=%d probe_events=%d",
-			rc.Jobs, hangingJobs, rc.SkippedPreflight, campProbes))
+		detail := fmt.Sprintf("jobs=%d hanging=%d skipped_preflight=%d unguarded_preflight=%d probe_events=%d",
+			rc.Jobs, hangingJobs, rc.SkippedPreflight, rc.NonePreflight, campProbes)
+		if rc.NonePreflight > 0 {
+			warnMsg := fmt.Sprintf("scheduler_and_probes: %d job(s) ran with preflight_status=none (no host or GPU probe checked the machine first)", rc.NonePreflight)
+			rep.Warnings = append(rep.Warnings, warnMsg)
+			detail += "; warning: some jobs ran without a host or GPU probe"
+		}
+		addCheck("scheduler_and_probes", schedOK, detail)
 	}
 
 	// 6. Session tokens: every working session is counted, the two ledgers agree, and neither is below

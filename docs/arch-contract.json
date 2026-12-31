@@ -52,6 +52,13 @@
     "internal/adapter/resident.go",
     "internal/runner/runner.go"
   ],
+  "lock_device_allowlist": [
+    "internal/adapter/lock.go",
+    "cmd/kernel-agent-rsi/cmd_doctor_init.go"
+  ],
+  "gpu_job_packages": [
+    "internal/profiler"
+  ],
   "exec_allowlist": [
     "internal/proc",
     "internal/verify",
@@ -94,15 +101,13 @@
         "owner": "internal/scheduler",
         "keywords": [
           "调度",
-          "队列",
           "资源池",
           "排他锁",
           "scheduler",
           "dispatch",
-          "queue",
           "pool"
         ],
-        "guidance": "新增或修改资源调度/GPU 槽位/任务队列必须经由 internal/scheduler 统一入口执行探针预检与收据落库。"
+        "guidance": "新增或修改资源调度/GPU 槽位准入必须经由 internal/scheduler 统一入口执行探针预检与收据落库。"
       },
       {
         "domain": "gateway",

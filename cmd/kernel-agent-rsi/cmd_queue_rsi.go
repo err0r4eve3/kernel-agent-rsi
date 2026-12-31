@@ -122,7 +122,7 @@ func cmdMCP(args []string) error {
 	hwDir := fs.String("hw-dir", "", "public hardware profiles directory (auto-discovers KARSI_HARDWARE_DIR or hardware/profiles)")
 	adapterSpec := fs.String("adapter-spec", "", "optional JSON spec path for process-isolated adapter-cmd")
 	adapterCmdJSON := fs.String("adapter-cmd", "", "optional JSON array custom adapter executable")
-	campaignRoot := fs.String("campaign-root", defaultCampaignRoot(), "runtime root directory of campaigns (env KARSI_ROOT)")
+	campaignRoot := fs.String("campaign-root", store.DefaultRoot(), "runtime root directory of campaigns (env KARSI_ROOT)")
 	toolSet := fs.String("tools", "campaign", "campaign (campaign, knowledge, hardware and profile tools) or all")
 	noFinish := fs.Bool("no-finish", false, "leave out campaign_finish; campaign run re-tests and closes the campaign itself")
 	worker := fs.String("worker", "", "ID of the parallel agent that this server serves; campaign run sets it for each worker")
@@ -188,7 +188,7 @@ func cmdMCP(args []string) error {
 		}
 		defer st.Close()
 	}
-	ar, err := resolveAdapterRunner(*adapterSpec, *adapterCmdJSON)
+	ar, err := resolveCampaignLockedAdapter(*adapterSpec, *adapterCmdJSON, scope, campaigns.Campaign != "")
 	if err != nil {
 		return err
 	}

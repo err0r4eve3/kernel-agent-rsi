@@ -259,7 +259,7 @@ func (r *optimizeRun) recordRetestEpisode(c *Candidate, rep funnel.ScreenReport,
 		meta[memory.MetaCampaignID] = r.campaignID
 	}
 	if meta[memory.MetaTask] == "" {
-		if tk := nonEmpty(r.cfg.taskName, memory.CanonicalTaskName(r.cfg.ControlPath)); tk != "" {
+		if tk := nonEmpty(r.cfg.taskName, verify.CanonicalTaskName(r.cfg.ControlPath)); tk != "" {
 			meta[memory.MetaTask] = tk
 		}
 	}

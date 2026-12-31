@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"strconv"
 	"strings"
 )
@@ -158,7 +159,7 @@ func (r *multiRun) benchRound(tmpl []string, samples string) (map[int]benchOutpu
 	if len(tmpl) == 0 {
 		return r.benchPerCase(samples)
 	}
-	vars := cloneVars(r.baseVars)
+	vars := maps.Clone(r.baseVars)
 	vars["samples"] = samples
 	bOut, err := r.runBenchStep("bench_multi_cmd", tmpl, vars)
 	if err != nil {

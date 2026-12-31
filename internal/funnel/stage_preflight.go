@@ -21,21 +21,38 @@ func (s *screenRun) loadBaseline() (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	envFP := cfg.EnvFingerprint
-	if envFP == "" {
-		envFP = cfg.Monitor + ":" + strconv.Itoa(cfg.DeviceIndex)
+	baseFP := cfg.EnvFingerprint
+	if baseFP == "" {
+		baseFP = cfg.Monitor + ":" + strconv.Itoa(cfg.DeviceIndex)
 	}
 	// Baselines from another adapter spec, harness or worker are different measurements.
 	protocol, err := cfg.Adapter.ExecutionFingerprint()
 	if err != nil {
 		return false, err
 	}
-	envFP += "|" + protocol
+	baseFP += "|" + protocol
+	envFP := baseFP
 	if cfg.T1Resident != nil {
 		envFP += "|" + strings.Join(cfg.T1Resident.Cmd, "\x00")
 	}
-	s.cache, s.ctrlSHA, s.envFP = cache, ctrlSHA, envFP
+	s.cache, s.ctrlSHA, s.baseEnvFP, s.envFP = cache, ctrlSHA, baseFP, envFP
 	return false, nil
+}
+
+// t1EnvFP returns the T1 baseline cache fingerprint matching the transport route currently active,
+// so falling back from a crashed ResidentWorker to isolated subprocesses never mixes timing routes.
+func (s *screenRun) t1EnvFP() string {
+	if s.ensureT1Transport().ResidentActive() && s.cfg.T1Resident != nil {
+		base := s.baseEnvFP
+		if base == "" {
+			return s.envFP
+		}
+		return base + "|" + strings.Join(s.cfg.T1Resident.Cmd, "\x00")
+	}
+	if s.baseEnvFP != "" {
+		return s.baseEnvFP
+	}
+	return s.envFP
 }
 
 // precompileBeforeLock runs pure CPU compilation outside the exclusive GPU device lock when the

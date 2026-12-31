@@ -198,7 +198,10 @@ func TestSingleReadSnapshotAndStoreIsolation(t *testing.T) {
 	}
 
 	// Non-holdout mode passes through both campaigns across pairs, edges, bullets, and experience.
-	unfilteredReq := datarsi.NewActiveContextRequest(rsiDir, "", "sm_89", "sm_89", "memory", "", nil, 4096)
+	unfilteredReq, err := datarsi.NewActiveContextRequest(rsiDir, "", "sm_89", "sm_89", "memory", "", nil, 4096)
+	if err != nil {
+		t.Fatal(err)
+	}
 	unfiltered, err := db.AssembleActiveContext(ctx, unfilteredReq)
 	if err != nil {
 		t.Fatal(err)
@@ -216,7 +219,10 @@ func TestSingleReadSnapshotAndStoreIsolation(t *testing.T) {
 	if err := os.WriteFile(store.RatchetPoolPath(rsiDir), poolBytes, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	filteredReq := datarsi.NewActiveContextRequest(rsiDir, "", "sm_89", "sm_89", "memory", "/tmp/workloads/flash_attn.cu", nil, 4096)
+	filteredReq, err := datarsi.NewActiveContextRequest(rsiDir, "", "sm_89", "sm_89", "memory", "/tmp/workloads/flash_attn.cu", nil, 4096)
+	if err != nil {
+		t.Fatal(err)
+	}
 	filtered, err := db.AssembleActiveContext(ctx, filteredReq)
 	if err != nil {
 		t.Fatal(err)

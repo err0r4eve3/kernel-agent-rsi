@@ -18,8 +18,8 @@ func TestCanonicalTaskName(t *testing.T) {
 		"":                                 "",
 	}
 	for in, want := range cases {
-		if got := CanonicalTaskName(in); got != want {
-			t.Errorf("CanonicalTaskName(%q) = %q, want %q", in, got, want)
+		if got := verify.CanonicalTaskName(in); got != want {
+			t.Errorf("verify.CanonicalTaskName(%q) = %q, want %q", in, got, want)
 		}
 	}
 }

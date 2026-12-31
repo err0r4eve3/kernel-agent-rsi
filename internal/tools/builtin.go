@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/funnel"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/harness"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/kb"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
@@ -57,6 +58,7 @@ type BuiltinConfig struct {
 	ScopeResolver        func(campaignID string) (CampaignScope, error)
 	KBScopeResolver      func(campaignID string) (kb.SearchOptions, error)
 	MemoryOpener         func(sc CampaignScope) (*memory.Store, func(), error)
+	ScreenDefaults       func(*funnel.ScreenConfig)
 }
 
 func (cfg BuiltinConfig) artifactResolver(campaignID string) ArtifactResolver {
@@ -372,9 +374,6 @@ func NewBuiltinRegistry(cfg BuiltinConfig) *Registry {
 			return nil, merr
 		}
 		defer closeMem()
-		if mem == nil {
-			return nil, fmt.Errorf("memory store not configured")
-		}
 		pubDirs := cfg.PublicHardwareDirs
 		if sc.HardwareDir != "" {
 			pubDirs = []string{memory.DiscoverPublicHardwareDir(sc.HardwareDir)}

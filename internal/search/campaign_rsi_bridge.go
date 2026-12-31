@@ -548,7 +548,11 @@ func (s *CampaignService) injectBottleneckMicroCard(ctx context.Context, o *open
 	if o.DB != nil {
 		var evicted map[string]bool
 		if s.Root != "" {
-			evicted, _ = kb.LoadRatchetFilter(store.RSIDir(s.Root))
+			var rerr error
+			if evicted, _, rerr = kb.LoadRatchetFilter(store.RSIDir(s.Root)); rerr != nil {
+				recordEngineRSIFailure(ctx, o.DB, o.ID, "ratchet:read_failed", rerr)
+				return
+			}
 		}
 		pairs, perr := o.DB.QuerySlowFastPairsRanked(ctx, store.SlowFastQuery{
 			ArchTag:            arch,

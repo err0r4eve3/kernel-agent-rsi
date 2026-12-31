@@ -46,7 +46,11 @@ func TestRunScreenWithSchedulerPersistsJobReceiptAndContendedLockWaitSpan(t *tes
 		unlock()
 	}()
 
-	sched, pre := scheduler.NewCampaignJobScheduler(db, campID, dev)
+	sched, pre := scheduler.NewCampaignJobScheduler(db, scheduler.CampaignProbeOptions{
+		CampaignID:   campID,
+		DeviceIndex:  dev,
+		MinFreeMemMB: 1,
+	})
 	cfg := NewScreenConfig(ctx, ctrl, cand, []int{1})
 	cfg.CampaignID = campID
 	cfg.DeviceIndex = dev

@@ -1707,6 +1707,8 @@ func runAuditChainGates(root string) int {
 //     (zero dead or shadowed duplicate registrations).
 //   - C16b: Every json:"<arg>" field decoded in an internal/mcp handler must appear in that tool's inputSchema.properties
 //     so validateToolArgs never rejects valid handler parameters.
+//   - C16c: A registered tool that a CLI command reports as used must reach the registry from the CLI as well
+//     (see cliToolBypasses).
 func runMCPParityCheck(root string) int {
 	builtinPath := filepath.Join(root, "internal", "tools", "builtin.go")
 	toolDefsPath := filepath.Join(root, "internal", "mcp", "tool_defs.go")
@@ -2096,6 +2098,11 @@ func runMCPParityCheck(root string) int {
 				})
 			}
 		}
+	}
+
+	for _, name := range cliToolBypasses(root) {
+		fmt.Printf("FAIL [C16 mcp-builtin-schema-parity] cmd/ reports use of tool %q but never passes it to Registry.Dispatch; the CLI has a second implementation\n", name)
+		bad++
 	}
 
 	if bad == 0 {
@@ -2532,4 +2539,128 @@ func runStorageTopologyCheck(root string) int {
 		fmt.Println("PASS [C21 storage-topology-closure]")
 	}
 	return bad
+}
+
+// cliToolBypasses lists the tools of internal/tools that code in cmd/ records as used (a call to a function named
+// observe...) but never hands to Registry.Dispatch, directly or through a function of cmd/ that calls it.
+func cliToolBypasses(root string) []string {
+	fset := token.NewFileSet()
+	parseDir := func(dir string) (files []*ast.File) {
+		_ = filepath.WalkDir(filepath.Join(root, dir), func(p string, d os.DirEntry, err error) error {
+			if err == nil && !d.IsDir() && strings.HasSuffix(p, ".go") && !strings.HasSuffix(p, "_test.go") {
+				if f, perr := parser.ParseFile(fset, p, nil, 0); perr == nil {
+					files = append(files, f)
+				}
+			}
+			return nil
+		})
+		return files
+	}
+	literal := func(e ast.Expr) string {
+		if bl, ok := e.(*ast.BasicLit); ok && bl.Kind == token.STRING {
+			v, _ := strconv.Unquote(bl.Value)
+			return v
+		}
+		return ""
+	}
+	callee := func(c *ast.CallExpr) string {
+		switch f := c.Fun.(type) {
+		case *ast.Ident:
+			return f.Name
+		case *ast.SelectorExpr:
+			return f.Sel.Name
+		}
+		return ""
+	}
+
+	registered := map[string]bool{}
+	for _, f := range parseDir(filepath.Join("internal", "tools")) {
+		ast.Inspect(f, func(n ast.Node) bool {
+			cl, ok := n.(*ast.CompositeLit)
+			if !ok {
+				return true
+			}
+			if id, ok := cl.Type.(*ast.Ident); !ok || id.Name != "ToolDef" {
+				return true
+			}
+			for _, el := range cl.Elts {
+				if kv, ok := el.(*ast.KeyValueExpr); ok {
+					if id, ok := kv.Key.(*ast.Ident); ok && id.Name == "Name" {
+						registered[literal(kv.Value)] = true
+					}
+				}
+			}
+			return true
+		})
+	}
+
+	cmdFiles := parseDir("cmd")
+	dispatchers := map[string]bool{"Dispatch": true}
+	for grew := true; grew; {
+		grew = false
+		for _, f := range cmdFiles {
+			for _, d := range f.Decls {
+				fd, ok := d.(*ast.FuncDecl)
+				if !ok || fd.Body == nil || dispatchers[fd.Name.Name] {
+					continue
+				}
+				ast.Inspect(fd.Body, func(n ast.Node) bool {
+					// Only a function that forwards its own parameter as the tool name is a dispatcher. A command
+					// that dispatches one fixed tool is not.
+					if c, ok := n.(*ast.CallExpr); ok && dispatchers[callee(c)] && !dispatchers[fd.Name.Name] {
+						for _, a := range c.Args {
+							if id, ok := a.(*ast.Ident); ok && isStringParam(fd, id.Name) {
+								dispatchers[fd.Name.Name] = true
+								grew = true
+							}
+						}
+					}
+					return true
+				})
+			}
+		}
+	}
+	observed, dispatched := map[string]bool{}, map[string]bool{}
+	for _, f := range cmdFiles {
+		ast.Inspect(f, func(n ast.Node) bool {
+			c, ok := n.(*ast.CallExpr)
+			if !ok {
+				return true
+			}
+			name := callee(c)
+			for _, a := range c.Args {
+				tool := literal(a)
+				if !registered[tool] {
+					continue
+				}
+				if dispatchers[name] {
+					dispatched[tool] = true
+				} else if strings.HasPrefix(strings.ToLower(name), "observe") {
+					observed[tool] = true
+				}
+			}
+			return true
+		})
+	}
+	var out []string
+	for tool := range observed {
+		if !dispatched[tool] {
+			out = append(out, tool)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func isStringParam(fd *ast.FuncDecl, name string) bool {
+	for _, p := range fd.Type.Params.List {
+		if id, ok := p.Type.(*ast.Ident); ok && id.Name == "string" {
+			for _, n := range p.Names {
+				if n.Name == name {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }

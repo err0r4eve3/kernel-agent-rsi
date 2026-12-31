@@ -32,10 +32,6 @@ type campaignJudge struct {
 	kbDir          string
 }
 
-func defaultCampaignRoot() string {
-	return store.DefaultRoot()
-}
-
 // newCampaignService wires the campaign engine to this binary.
 func newCampaignService(root string, judge campaignJudge) (*search.CampaignService, error) {
 	self, err := os.Executable()
@@ -240,7 +236,7 @@ func cmdCampaign(args []string) error {
 		return cmdCampaignRun(args[1:])
 	}
 	fs := flag.NewFlagSet("campaign "+sub, flag.ExitOnError)
-	root := fs.String("root", defaultCampaignRoot(), "directory of all campaigns (env KARSI_CAMPAIGN_ROOT)")
+	root := fs.String("root", store.DefaultRoot(), "directory of all campaigns (env KARSI_CAMPAIGN_ROOT)")
 	id := fs.String("campaign", "", "campaign ID (default: the only active one)")
 	var pathFlag, parentFlag, casesFlag, outFlag, submissionFlag string
 	var waitFlag bool

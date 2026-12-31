@@ -1,6 +1,20 @@
 package tools
 
-import "github.com/err0r4eve3/kernel-agent-rsi/internal/funnel"
+import (
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/funnel"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/scheduler"
+)
+
+// ProbeOptions returns the canonical scheduler preflight probe options for cs on device.
+func (cs CampaignScope) ProbeOptions(device int) scheduler.CampaignProbeOptions {
+	return scheduler.CampaignProbeOptions{
+		CampaignID:       cs.CampaignID,
+		DeviceIndex:      device,
+		Monitor:          cs.Monitor,
+		MinFreeMemMB:     cs.HostMinFreeMemMB,
+		MaxRunnableProcs: cs.HostMaxRunnableProcs,
+	}
+}
 
 // ApplyToScreenConfig copies the active campaign's locked judge settings onto sc
 // so standalone screen calls (CLI and MCP) evaluate under the exact same physics,

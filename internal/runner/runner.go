@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -24,7 +25,26 @@ import (
 const (
 	RunSpecSchema          = "kernel-agent-rsi-run/v1"
 	DefaultRemoteOpTimeout = 60 * time.Second
+	RemoteOpTimeoutEnv     = "KARSI_REMOTE_OP_TIMEOUT"
 )
+
+func effectiveRemoteOpTimeout() time.Duration {
+	if raw := strings.TrimSpace(os.Getenv(RemoteOpTimeoutEnv)); raw != "" {
+		if d, err := time.ParseDuration(raw); err == nil && d > 0 {
+			return d
+		}
+	}
+	return DefaultRemoteOpTimeout
+}
+
+func sshKeepaliveOpts() []string {
+	return []string{
+		"-o", "BatchMode=yes",
+		"-o", "ConnectTimeout=15",
+		"-o", "ServerAliveInterval=15",
+		"-o", "ServerAliveCountMax=3",
+	}
+}
 
 type Spec struct {
 	Schema          string   `json:"schema"`
@@ -304,14 +324,21 @@ func Start(attemptDir string) (StatusResult, error) {
 		proc.ShellQuote(spec.RemoteDir+"/job.pid"),
 		strings.Join(stalePaths, " "),
 	)
-	prepCtx, cancelPrep := context.WithTimeout(context.Background(), DefaultRemoteOpTimeout)
-	defer cancelPrep()
-	if err := exec.CommandContext(prepCtx, "ssh", "--", spec.SSHHost, prepCmd).Run(); err != nil {
-		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) && exitErr.ExitCode() == 21 {
-			return StatusResult{}, errors.New("attempt already running")
-		}
-		return StatusResult{}, err
+	opTimeout := effectiveRemoteOpTimeout()
+	prepRes, prepErr := proc.RunIsolated(context.Background(), proc.RunOptions{
+		Command:        []string{"ssh", "--", spec.SSHHost, prepCmd},
+		Env:            nil,
+		Timeout:        opTimeout,
+		InheritSecrets: true,
+	})
+	if prepRes.ExitCode == 21 {
+		return StatusResult{}, errors.New("attempt already running")
+	}
+	if prepErr != nil {
+		return StatusResult{}, prepErr
+	}
+	if prepRes.ExitCode != 0 {
+		return StatusResult{}, fmt.Errorf("ssh prepare %s failed (exit %d): %s", spec.SSHHost, prepRes.ExitCode, strings.TrimSpace(string(prepRes.Stderr)))
 	}
 	if err := copyDirToRemote(spec.SSHHost, filepath.Join(abs, "inputs"), spec.RemoteDir); err != nil {
 		return StatusResult{}, err
@@ -330,9 +357,11 @@ func Start(attemptDir string) (StatusResult, error) {
 		proc.ShellQuote(spec.RemoteDir),
 		proc.ShellQuote(inner),
 	)
-	launchCtx, cancelLaunch := context.WithTimeout(context.Background(), DefaultRemoteOpTimeout)
+	launchCtx, cancelLaunch := context.WithTimeout(context.Background(), opTimeout)
 	defer cancelLaunch()
-	if err := exec.CommandContext(launchCtx, "ssh", "--", spec.SSHHost, remote).Run(); err != nil {
+	launchCmd := exec.CommandContext(launchCtx, "ssh", "--", spec.SSHHost, remote)
+	launchCmd.WaitDelay = 500 * time.Millisecond
+	if err := launchCmd.Run(); err != nil {
 		return StatusResult{}, err
 	}
 	if err := proc.WriteFileAtomic(startedMarker, []byte(spec.JobID+"\n"), 0o644); err != nil {
@@ -455,10 +484,12 @@ func Collect(attemptDir, destDir string) (CollectSummary, error) {
 		for _, rel := range append(spec.ExpectedOutputs, "job.log") {
 			dst := filepath.Join(destDir, rel)
 			_ = os.MkdirAll(filepath.Dir(dst), 0o755)
+			scpCmd := append([]string{"scp"}, sshKeepaliveOpts()...)
+			scpCmd = append(scpCmd, "--", spec.SSHHost+":"+strings.TrimRight(spec.RemoteDir, "/")+"/"+rel, dst)
 			res, err := proc.RunIsolated(context.Background(), proc.RunOptions{
-				Command:        []string{"scp", "--", spec.SSHHost + ":" + strings.TrimRight(spec.RemoteDir, "/") + "/" + rel, dst},
+				Command:        scpCmd,
 				Env:            nil,
-				Timeout:        DefaultRemoteOpTimeout,
+				Timeout:        0,
 				InheritSecrets: true,
 			})
 			if err != nil {
@@ -525,43 +556,109 @@ func validateRemoteDir(dir string) error {
 }
 
 // copyDirToRemote copies localDir contents into remoteDir without single-quoting the scp destination
-// (OpenSSH >= 9.0 SFTP-mode scp treats quotes literally). Paths with shell/space metacharacters stream
-// over tar-over-ssh instead.
+// (OpenSSH >= 9.0 SFTP-mode scp treats quotes literally). File transfers use SSH ServerAliveInterval /
+// ServerAliveCountMax keepalives (and an idle-progress watchdog on tar-over-ssh) rather than a fixed
+// wall-clock cap so multi-hundred-MB inputs never fail after 60s while dead links still disconnect.
 func copyDirToRemote(host, localDir, remoteDir string) error {
 	if strings.ContainsAny(remoteDir, " \t'\"\\") {
-		tarCmd := exec.Command("tar", "-C", localDir, "-cf", "-", ".")
-		sshCmd := exec.Command("ssh", "--", host, "tar -C "+proc.ShellQuote(remoteDir)+" -xf -")
-		reader, writer, err := os.Pipe()
+		tarOut, tarWriter, err := os.Pipe()
 		if err != nil {
 			return err
 		}
-		sshCmd.Stdin, tarCmd.Stdout = reader, writer
-		if err := sshCmd.Start(); err != nil {
-			_ = reader.Close()
-			_ = writer.Close()
+		sshIn, sshWriter, err := os.Pipe()
+		if err != nil {
+			_ = tarOut.Close()
+			_ = tarWriter.Close()
 			return err
 		}
-		// Only ssh may hold the read end. If it exits early, tar must see
-		// EPIPE instead of blocking forever on a full pipe.
-		_ = reader.Close()
+		tarCmd := exec.Command("tar", "-C", localDir, "-cf", "-", ".")
+		sshArgs := append(sshKeepaliveOpts(), "--", host, "tar -C "+proc.ShellQuote(remoteDir)+" -xf -")
+		sshCmd := exec.Command("ssh", sshArgs...)
+		tarCmd.Stdout = tarWriter
+		sshCmd.Stdin = sshIn
+		if err := sshCmd.Start(); err != nil {
+			_ = tarOut.Close()
+			_ = tarWriter.Close()
+			_ = sshIn.Close()
+			_ = sshWriter.Close()
+			return err
+		}
+		_ = sshIn.Close()
 		startErr := tarCmd.Start()
-		_ = writer.Close()
+		_ = tarWriter.Close()
 		if startErr != nil {
+			_ = tarOut.Close()
+			_ = sshWriter.Close()
 			_ = sshCmd.Process.Kill()
 			_ = sshCmd.Wait()
 			return startErr
 		}
+		idleLimit := effectiveRemoteOpTimeout()
+		var lastProgressNano atomic.Int64
+		lastProgressNano.Store(time.Now().UnixNano())
+		doneCh := make(chan struct{})
+		defer close(doneCh)
+		go func() {
+			tick := min(idleLimit/4, 250*time.Millisecond)
+			if tick <= 0 {
+				tick = 10 * time.Millisecond
+			}
+			ticker := time.NewTicker(tick)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-doneCh:
+					return
+				case <-ticker.C:
+					if time.Since(time.Unix(0, lastProgressNano.Load())) > idleLimit {
+						_ = tarOut.Close()
+						_ = sshWriter.Close()
+						if tarCmd.Process != nil {
+							_ = tarCmd.Process.Kill()
+						}
+						if sshCmd.Process != nil {
+							_ = sshCmd.Process.Kill()
+						}
+						return
+					}
+				}
+			}
+		}()
+		buf := make([]byte, 16*1024)
+		var pumpErr error
+		for {
+			n, rerr := tarOut.Read(buf)
+			if n > 0 {
+				lastProgressNano.Store(time.Now().UnixNano())
+				if _, werr := sshWriter.Write(buf[:n]); werr != nil {
+					pumpErr = werr
+					break
+				}
+				lastProgressNano.Store(time.Now().UnixNano())
+			}
+			if rerr != nil {
+				if !errors.Is(rerr, io.EOF) {
+					pumpErr = rerr
+				}
+				break
+			}
+		}
+		_ = tarOut.Close()
+		_ = sshWriter.Close()
+		lastProgressNano.Store(time.Now().UnixNano())
 		tarErr := tarCmd.Wait()
-		if tarErr != nil {
+		if tarErr != nil || pumpErr != nil {
 			_ = sshCmd.Process.Kill()
 		}
-		return errors.Join(tarErr, sshCmd.Wait())
+		return errors.Join(pumpErr, tarErr, sshCmd.Wait())
 	}
 	dst := host + ":" + strings.TrimRight(remoteDir, "/") + "/"
+	scpCmd := append([]string{"scp"}, sshKeepaliveOpts()...)
+	scpCmd = append(scpCmd, "-r", "--", localDir+"/.", dst)
 	res, err := proc.RunIsolated(context.Background(), proc.RunOptions{
-		Command:        []string{"scp", "-r", "--", localDir + "/.", dst},
+		Command:        scpCmd,
 		Env:            nil,
-		Timeout:        DefaultRemoteOpTimeout,
+		Timeout:        0,
 		InheritSecrets: true,
 	})
 	if err != nil {

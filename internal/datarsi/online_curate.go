@@ -337,7 +337,7 @@ func CurateOnline(ctx context.Context, db *store.DB, cfg OnlineCurateConfig) (On
 
 // NewActiveContextRequest builds the canonical active context query with ratchet-evicted IDs
 // and normalized same-task holdout wired automatically across CLI, flywheel, and search callers.
-func NewActiveContextRequest(rsiDir, campaignID, scope, arch, bottleneck, holdoutTask string, workloadTags []string, maxBytes int) store.ActiveContextRequest {
+func NewActiveContextRequest(rsiDir, campaignID, scope, arch, bottleneck, holdoutTask string, workloadTags []string, maxBytes int) (store.ActiveContextRequest, error) {
 	req := store.ActiveContextRequest{
 		CampaignID:    campaignID,
 		Scope:         scope,
@@ -348,12 +348,15 @@ func NewActiveContextRequest(rsiDir, campaignID, scope, arch, bottleneck, holdou
 		MaxBytes:      maxBytes,
 	}
 	if strings.TrimSpace(rsiDir) != "" {
-		evicted, _ := kb.LoadRatchetFilter(rsiDir)
+		evicted, _, err := kb.LoadRatchetFilter(rsiDir)
+		if err != nil {
+			return req, err
+		}
 		if len(evicted) > 0 {
 			req.ExcludedExperienceIDs = evicted
 		}
 	}
-	return req
+	return req, nil
 }
 
 // AssembleWeakModelContext renders a strictly byte-bounded active context block

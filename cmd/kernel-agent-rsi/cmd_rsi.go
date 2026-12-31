@@ -427,9 +427,13 @@ func cmdRSIPlaybook(ctx context.Context, o *rsiOptions) error {
 		}
 		return printJSON(rep)
 	}
-	res, err := datarsi.AssembleWeakModelContext(ctx, db, datarsi.NewActiveContextRequest(
+	req, err := datarsi.NewActiveContextRequest(
 		o.stateDir, o.campaignID, o.campaignID, o.arch, o.bottleneck, "", resolveWorkloadTags(o.workloads), o.maxBytes,
-	))
+	)
+	if err != nil {
+		return err
+	}
+	res, err := datarsi.AssembleWeakModelContext(ctx, db, req)
 	if err != nil {
 		return err
 	}

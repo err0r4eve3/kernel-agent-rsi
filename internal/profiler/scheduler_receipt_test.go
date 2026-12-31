@@ -48,7 +48,11 @@ open(out, "w").write(json.dumps({
 		unlock()
 	}()
 
-	sched, pre := scheduler.NewCampaignJobScheduler(db, campID, dev)
+	sched, pre := scheduler.NewCampaignJobScheduler(db, scheduler.CampaignProbeOptions{
+		CampaignID:   campID,
+		DeviceIndex:  dev,
+		MinFreeMemMB: 1,
+	})
 	profCtx := WithScheduler(ctx, sched, campID, pre...)
 	rawProf, err := captureLive(RunConfig{
 		Ctx:         profCtx,

@@ -102,9 +102,9 @@ func inspectOnceWithTimeout(ctx context.Context, db *store.DB, campaignID string
 		Preflight:      preflight,
 		Execute:        runInspect,
 	})
-	// Keep campaign startup non-fatal when optional workload inspection fails or defers on a busy lock;
+	// Keep campaign startup non-fatal when optional workload inspection fails or defers on a busy lock or preflight block;
 	// the scheduler_jobs receipt accurately records FAILED instead of masking it as SUCCEEDED.
-	if err != nil && (inspectWarn != nil || errors.Is(err, scheduler.ErrLockTimeout)) {
+	if err != nil && (inspectWarn != nil || errors.Is(err, scheduler.ErrLockTimeout) || scheduler.IsPreflightError(err)) {
 		return nil
 	}
 	return err

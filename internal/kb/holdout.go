@@ -2,6 +2,8 @@ package kb
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -12,9 +14,11 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
-func LoadRatchetFilter(rsiDir string) (evicted map[string]bool, multipliers map[string]float64) {
+// LoadRatchetFilter loads ratchet_evicted.json and ratchet_pool.json from rsiDir, failing closed
+// when an existing ratchet file cannot be read or contains malformed JSON.
+func LoadRatchetFilter(rsiDir string) (evicted map[string]bool, multipliers map[string]float64, err error) {
 	if strings.TrimSpace(rsiDir) == "" {
-		return nil, nil
+		return nil, nil, nil
 	}
 	type item struct {
 		ID     string `json:"id"`
@@ -24,9 +28,17 @@ func LoadRatchetFilter(rsiDir string) (evicted map[string]bool, multipliers map[
 	normID := func(id string) string {
 		return strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(id), "kb:"))
 	}
-	if b, err := os.ReadFile(store.RatchetEvictedPath(rsiDir)); err == nil {
+	evPath := store.RatchetEvictedPath(rsiDir)
+	if b, rerr := os.ReadFile(evPath); rerr != nil {
+		if !errors.Is(rerr, os.ErrNotExist) {
+			return nil, nil, fmt.Errorf("read %s: %w", evPath, rerr)
+		}
+	} else {
 		var ev []item
-		if json.Unmarshal(b, &ev) == nil && len(ev) > 0 {
+		if uerr := json.Unmarshal(b, &ev); uerr != nil {
+			return nil, nil, fmt.Errorf("corrupt %s: %w", evPath, uerr)
+		}
+		if len(ev) > 0 {
 			evicted = make(map[string]bool, len(ev))
 			for _, it := range ev {
 				if cid := normID(it.ID); cid != "" {
@@ -35,9 +47,17 @@ func LoadRatchetFilter(rsiDir string) (evicted map[string]bool, multipliers map[
 			}
 		}
 	}
-	if b, err := os.ReadFile(store.RatchetPoolPath(rsiDir)); err == nil {
+	poolPath := store.RatchetPoolPath(rsiDir)
+	if b, rerr := os.ReadFile(poolPath); rerr != nil {
+		if !errors.Is(rerr, os.ErrNotExist) {
+			return nil, nil, fmt.Errorf("read %s: %w", poolPath, rerr)
+		}
+	} else {
 		var pool []item
-		if json.Unmarshal(b, &pool) == nil && len(pool) > 0 {
+		if uerr := json.Unmarshal(b, &pool); uerr != nil {
+			return nil, nil, fmt.Errorf("corrupt %s: %w", poolPath, uerr)
+		}
+		if len(pool) > 0 {
 			multipliers = make(map[string]float64, len(pool))
 			for _, it := range pool {
 				cid := normID(it.ID)
@@ -63,14 +83,17 @@ func LoadRatchetFilter(rsiDir string) (evicted map[string]bool, multipliers map[
 			}
 		}
 	}
-	return evicted, multipliers
+	return evicted, multipliers, nil
 }
 
-// RatchetOnlyOptions returns SearchOptions containing only global ratchet exclusions and multipliers,
-// used when no active campaign scope is present.
-func RatchetOnlyOptions(rsiDir string) SearchOptions {
-	evicted, mults := LoadRatchetFilter(rsiDir)
-	return SearchOptions{ExcludeCardIDs: evicted, RatchetMultipliers: mults, GuardState: nil}
+// RatchetOnlyOptions returns SearchOptions containing global ratchet exclusions and multipliers,
+// failing closed when an existing ratchet file is unreadable or corrupt.
+func RatchetOnlyOptions(rsiDir string) (SearchOptions, error) {
+	evicted, mults, err := LoadRatchetFilter(rsiDir)
+	if err != nil {
+		return SearchOptions{}, err
+	}
+	return SearchOptions{ExcludeCardIDs: evicted, RatchetMultipliers: mults, GuardState: nil}, nil
 }
 
 // TaskName returns the operator that a baseline file implements: its file name, or its directory when

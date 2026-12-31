@@ -330,6 +330,7 @@ type CampaignReceipts struct {
 	Jobs             int // all scheduler jobs
 	OpenJobs         int // QUEUED or RUNNING
 	SkippedPreflight int
+	NonePreflight    int
 	ProbeEvents      int
 	UnscopedProbes   int // rows without a campaign ID, written before schema 12
 }
@@ -342,8 +343,8 @@ func (d *DB) CountCampaignReceipts(ctx context.Context, campaignID string) (Camp
 		return r, fmt.Errorf("store.CountCampaignReceipts: db is nil")
 	}
 	if err := d.sql.QueryRowContext(ctx, `
-SELECT COUNT(*), COUNT(CASE WHEN state IN ('QUEUED', 'RUNNING') THEN 1 END), COUNT(CASE WHEN preflight_status = 'skipped' THEN 1 END)
-FROM scheduler_jobs WHERE campaign_id = ?`, campaignID).Scan(&r.Jobs, &r.OpenJobs, &r.SkippedPreflight); err != nil {
+SELECT COUNT(*), COUNT(CASE WHEN state IN ('QUEUED', 'RUNNING') THEN 1 END), COUNT(CASE WHEN preflight_status = 'skipped' THEN 1 END), COUNT(CASE WHEN preflight_status = 'none' THEN 1 END)
+FROM scheduler_jobs WHERE campaign_id = ?`, campaignID).Scan(&r.Jobs, &r.OpenJobs, &r.SkippedPreflight, &r.NonePreflight); err != nil {
 		return r, fmt.Errorf("count scheduler_jobs: %w", err)
 	}
 	cols, err := tableColumns(ctx, d.sql, "probe_events")

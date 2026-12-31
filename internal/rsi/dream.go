@@ -556,12 +556,18 @@ func isConfirmedGainEpisode(ep memory.Episode) bool {
 	if !strings.EqualFold(strings.TrimSpace(ep.Verdict), "GAIN") {
 		return false
 	}
-	if ep.Metadata == nil {
-		return true
+	conf := ""
+	if ep.Metadata != nil {
+		conf = strings.ToLower(strings.TrimSpace(ep.Metadata[memory.MetaConfirmed]))
 	}
-	conf := strings.ToLower(strings.TrimSpace(ep.Metadata[memory.MetaConfirmed]))
 	if conf == "false" {
 		return false
+	}
+	if strings.HasPrefix(ep.ID, "scr-") || strings.HasPrefix(ep.ID, "autotune-") || strings.EqualFold(strings.TrimSpace(ep.Family), memory.FamilySweep) {
+		return conf == "true"
+	}
+	if ep.Metadata == nil {
+		return true
 	}
 	if strings.TrimSpace(ep.Metadata[memory.MetaCampaignID]) != "" {
 		return conf == "true"
@@ -690,7 +696,7 @@ func synthesizeDeterministic(episodes []memory.Episode, liveNotes map[string]str
 		for i := len(eps) - 1; i >= 0; i-- {
 			ep := eps[i]
 			addSrc(ep.ID)
-			if tk := memory.CanonicalTaskName(ep.Metadata[memory.MetaTask]); tk != "" {
+			if tk := verify.CanonicalTaskName(ep.Metadata[memory.MetaTask]); tk != "" {
 				taskSet[tk] = true
 			}
 			v := ep.Verdict

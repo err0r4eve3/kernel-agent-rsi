@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -10,10 +11,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/err0r4eve3/kernel-agent-rsi/internal/harness"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/kb"
-	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
-	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
@@ -182,52 +180,49 @@ func cmdLint(args []string) error {
 	if err != nil {
 		return err
 	}
-	content, err := readCLILintTarget(cctx, sub, target)
-	if err != nil {
-		observeCLIError(cctx, hasCamp, "lint", err)
-		return err
-	}
-	var rep verify.LintReport
 	switch sub {
-	case "kernel":
-		rep, err = harness.LintKernelWithRules(c, content, cctx.scope.LintPolicy, cctx.scope.ArchSpec, activeCLIVerifierRules(cctx, hasCamp))
-	case "memory":
-		cfg := verify.MemoryLintConfig{}
-		if hasCamp && cctx.scope.MemoryRoot != "" && !store.IsDisabledPath(cctx.scope.MemoryRoot) {
-			st, merr := memory.Open(cctx.scope.MemoryRoot, c)
-			if merr != nil {
-				return fmt.Errorf("open the memory of the campaign to check the sources: %w", merr)
-			}
-			ids, ierr := st.KnownEpisodeIDs()
-			_ = st.Close()
-			if ierr != nil {
-				return fmt.Errorf("read the episodes to check the sources: %w", ierr)
-			}
-			cfg.KnownEpisodeIDs = ids
-			cfg.CheckKnownEpisodes = true
+	case "kernel", "memory", "ledger":
+		tr, derr := runCLITool(context.Background(), cctx, hasCamp, cliToolOptions{verifier: c}, "lint", map[string]any{
+			"domain": sub,
+			"path":   target,
+		})
+		if derr != nil {
+			return derr
 		}
-		rep, err = c.LintMemory(content, cfg)
-	case "ledger":
-		rep, err = c.LintLedger(content, 40, 64)
-	case "kb":
-		rep, err = c.LintKB(content, verify.KbLintConfig{})
-	case "retro":
-		rep, err = c.LintRetro(content, verify.RetroLintConfig{})
+		if err := printJSON(json.RawMessage(tr.RawJSON)); err != nil {
+			return err
+		}
+		if tr.Failed {
+			os.Exit(1)
+		}
+		return nil
+	case "kb", "retro":
+		raw, rerr := os.ReadFile(target)
+		if rerr != nil {
+			observeCLIError(cctx, hasCamp, "lint", rerr)
+			return rerr
+		}
+		var rep verify.LintReport
+		if sub == "kb" {
+			rep, err = c.LintKB(string(raw), verify.KbLintConfig{})
+		} else {
+			rep, err = c.LintRetro(string(raw), verify.RetroLintConfig{})
+		}
+		if err != nil {
+			observeCLIError(cctx, hasCamp, "lint", err)
+			return err
+		}
+		observeCLIRead(cctx, hasCamp, "lint", map[string]any{"domain": sub, "path": target}, rep)
+		if err := printJSON(rep); err != nil {
+			return err
+		}
+		if !rep.Passed {
+			os.Exit(1)
+		}
+		return nil
 	default:
 		return fmt.Errorf("unknown lint domain %q", sub)
 	}
-	if err != nil {
-		observeCLIError(cctx, hasCamp, "lint", err)
-		return err
-	}
-	observeCLIRead(cctx, hasCamp, "lint", map[string]any{"domain": sub, "path": target}, rep)
-	if err := printJSON(rep); err != nil {
-		return err
-	}
-	if !rep.Passed {
-		os.Exit(1)
-	}
-	return nil
 }
 
 func cmdDiag(args []string) error {
@@ -262,7 +257,8 @@ func cmdDiag(args []string) error {
 		return err
 	}
 
-	if sub == "resource-diff" {
+	switch sub {
+	case "resource-diff":
 		ctrlTarget, candTarget := strings.TrimSpace(*ctrlLog), strings.TrimSpace(*candLog)
 		if ctrlTarget == "" && hasCamp {
 			ctrlTarget = "root"
@@ -270,13 +266,10 @@ func cmdDiag(args []string) error {
 		if ctrlTarget == "" || candTarget == "" {
 			return fmt.Errorf("--control-log and --candidate-log are required for diag resource-diff")
 		}
-		cb, cerr := readCLICompileLogInput(cctx, ctrlTarget)
-		nb, nerr := readCLICompileLogInput(cctx, candTarget)
-		if err := firstNonNilErr(cerr, nerr); err != nil {
-			observeCLIError(cctx, hasCamp, "diag_resource_diff", err)
-			return err
+		targs := map[string]any{
+			"control_path":   ctrlTarget,
+			"candidate_path": candTarget,
 		}
-		var arch *verify.ArchSpec
 		if *archSpecPath != "" {
 			ab, err := os.ReadFile(*archSpecPath)
 			if err != nil {
@@ -286,43 +279,33 @@ func cmdDiag(args []string) error {
 			if err := json.Unmarshal(ab, &spec); err != nil {
 				return err
 			}
-			arch = &spec
-		} else if hasCamp {
-			arch = cctx.scope.ArchSpec
+			targs["arch_spec"] = &spec
 		}
-		var tpbPtr, gridPtr *uint64
 		if *threads > 0 {
-			tpbPtr = threads
+			targs["threads_per_block"] = *threads
 		}
 		if *gridCTAs > 0 {
-			gridPtr = gridCTAs
+			targs["grid_ctas"] = *gridCTAs
 		}
-		rep, err := c.DiffCompilerResources(string(cb), string(nb), arch, tpbPtr, gridPtr)
-		if err != nil {
-			observeCLIError(cctx, hasCamp, "diag_resource_diff", err)
-			return err
-		}
-		observeCLIRead(cctx, hasCamp, "diag_resource_diff", map[string]any{"path": *candLog}, rep)
-		return printJSON(rep)
-	}
-
-	if *file == "" {
-		return fmt.Errorf("--file is required")
-	}
-	raw, err := readCLIDiagInput(cctx, hasCamp, sub, *file)
-	if err != nil {
-		return err
-	}
-	switch sub {
+		return dispatchCLITool(context.Background(), cctx, hasCamp, cliToolOptions{verifier: c}, "diag_resource_diff", targs)
 	case "ptxas":
-		rep, err := c.ParsePtxas(string(raw))
+		if *file == "" && !hasCamp {
+			return fmt.Errorf("--file is required")
+		}
+		return dispatchCLITool(context.Background(), cctx, hasCamp, cliToolOptions{verifier: c}, "diag_ptxas", map[string]any{"path": *file})
+	case "compiler":
+		if *file == "" && !hasCamp {
+			return fmt.Errorf("--file is required")
+		}
+		return dispatchCLITool(context.Background(), cctx, hasCamp, cliToolOptions{verifier: c}, "diag_compiler", map[string]any{"path": *file, "max_errors": 8})
+	case "sanitizer":
+		if *file == "" {
+			return fmt.Errorf("--file is required")
+		}
+		raw, err := os.ReadFile(*file)
 		if err != nil {
-			observeCLIError(cctx, hasCamp, "diag_ptxas", err)
 			return err
 		}
-		observeCLIRead(cctx, hasCamp, "diag_ptxas", map[string]any{"path": *file}, rep)
-		return printJSON(rep)
-	case "sanitizer":
 		rep, err := c.ParseSanitizer(string(raw))
 		if err != nil {
 			observeCLIError(cctx, hasCamp, "diag_sanitizer", err)
@@ -330,15 +313,14 @@ func cmdDiag(args []string) error {
 		}
 		observeCLIRead(cctx, hasCamp, "diag_sanitizer", map[string]any{"path": *file}, rep)
 		return printJSON(rep)
-	case "compiler":
-		rep, err := c.ParseCompilerDiag(string(raw), 8)
+	case "numerical":
+		if *file == "" {
+			return fmt.Errorf("--file is required")
+		}
+		raw, err := os.ReadFile(*file)
 		if err != nil {
-			observeCLIError(cctx, hasCamp, "diag_compiler", err)
 			return err
 		}
-		observeCLIRead(cctx, hasCamp, "diag_compiler", map[string]any{"path": *file}, rep)
-		return printJSON(rep)
-	case "numerical":
 		var wp *uint64
 		if *warpSize > 0 {
 			wp = warpSize
@@ -357,28 +339,30 @@ func cmdDiag(args []string) error {
 		observeCLIRead(cctx, hasCamp, "diag_numerical", map[string]any{"path": *file}, rep)
 		return printJSON(rep)
 	case "ir":
-		rep, err := c.DiagnoseIR(string(raw), *irFormat)
-		if err != nil {
-			observeCLIError(cctx, hasCamp, "diag_ir", err)
-			return err
+		if *file == "" && !hasCamp {
+			return fmt.Errorf("--file is required")
 		}
-		observeCLIRead(cctx, hasCamp, "diag_ir", map[string]any{"path": *file, "format": *irFormat}, rep)
-		return printJSON(rep)
+		return dispatchCLITool(context.Background(), cctx, hasCamp, cliToolOptions{verifier: c}, "diag_ir", map[string]any{
+			"path":   *file,
+			"format": *irFormat,
+		})
 	case "ir-diff":
-		if *ctrlFile == "" {
+		ctrlTarget := strings.TrimSpace(*ctrlFile)
+		if ctrlTarget == "" && hasCamp {
+			ctrlTarget = "root"
+		}
+		if ctrlTarget == "" {
 			return fmt.Errorf("--control-file is required for diag ir-diff")
 		}
-		cb, err := readCLIDiagInput(cctx, hasCamp, "ir-diff", *ctrlFile)
-		if err != nil {
-			return err
+		if *file == "" && !hasCamp {
+			return fmt.Errorf("--file is required")
 		}
-		rep, err := c.DiffLoweredIR(string(cb), string(raw), *irFormat, *irFamily)
-		if err != nil {
-			observeCLIError(cctx, hasCamp, "diag_ir", err)
-			return err
-		}
-		observeCLIRead(cctx, hasCamp, "diag_ir", map[string]any{"path": *file, "format": *irFormat}, rep)
-		return printJSON(rep)
+		return dispatchCLITool(context.Background(), cctx, hasCamp, cliToolOptions{verifier: c}, "diag_ir", map[string]any{
+			"path":            *file,
+			"control_path":    ctrlTarget,
+			"format":          *irFormat,
+			"intended_family": *irFamily,
+		})
 	default:
 		return fmt.Errorf("unknown diag subcommand %q", sub)
 	}

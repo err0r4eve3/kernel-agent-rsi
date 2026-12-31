@@ -113,7 +113,7 @@ func (r *optimizeRun) recordCandidate(ctx context.Context, c *candidateEval) {
 	r.updateStagingLocked(c)
 	r.arch.PruneExpiredStaged()
 	if !valid && (slip || c.verdict == "NOISY" || c.verdict == "INCONCLUSIVE" || c.verdict == "CONTROL_ONLY") {
-		r.bandit.ObserveNeutral(c.fam)
+		r.bandit.recordAttempt(c.fam)
 	} else {
 		r.bandit.Observe(c.fam, c.parentDeltaPct, valid && c.parentDeltaPct > 0)
 	}

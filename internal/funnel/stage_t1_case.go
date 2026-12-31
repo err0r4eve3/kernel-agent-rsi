@@ -41,8 +41,8 @@ func (s *screenRun) t1Case(t *t1Loop, caseID int, ctrlBatch, candBatch map[int]a
 
 func (s *screenRun) t1Control(t *t1Loop, caseID int, ctrlBatch map[int]adapter.MeasureResult) (b t1Baseline, err error) {
 	cfg, rep := &s.cfg, &s.rep
-	cache, ctrlSHA, envFP, cacheRoot := s.cache, s.ctrlSHA, s.envFP, s.cacheRoot
-	key := CacheKey(ctrlSHA, caseID, cfg.Mode, cfg.Seed+caseID, cfg.TimingMode, cfg.FlushBytes, envFP)
+	cache, ctrlSHA, cacheRoot := s.cache, s.ctrlSHA, s.cacheRoot
+	key := CacheKey(ctrlSHA, caseID, cfg.Mode, cfg.Seed+caseID, cfg.TimingMode, cfg.FlushBytes, s.t1EnvFP())
 	if ent, ok := cache.Entries[key]; ok {
 		b.us = ent.MedianUs
 		b.nativeSig = ent.NativeSignature
@@ -96,8 +96,10 @@ func (s *screenRun) t1Control(t *t1Loop, caseID int, ctrlBatch map[int]adapter.M
 		if res.HotPathAllocs != nil && *res.HotPathAllocs > 0 {
 			b.hotPathAllocs = *res.HotPathAllocs
 		}
+		// Recompute key after measureT1 in case ResidentWorker fell back to isolated Runner during control measurement.
+		writeKey := CacheKey(ctrlSHA, caseID, cfg.Mode, cfg.Seed+caseID, cfg.TimingMode, cfg.FlushBytes, s.t1EnvFP())
 		expDigest, ctrlOut := s.recordFreshControlOracle(caseID, res.OracleOutPath)
-		cache.Entries[key] = BaselineEntry{
+		cache.Entries[writeKey] = BaselineEntry{
 			MedianUs:            b.us,
 			NativeSignature:     res.NativeSignature,
 			CompileLog:          t.ctrlCompileLog,

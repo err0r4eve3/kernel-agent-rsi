@@ -322,6 +322,16 @@
       "findings": 4,
       "complete": true,
       "one_offs": []
+    },
+    {
+      "id": "2026-12-31-arch-audit",
+      "date": "2026-12-31",
+      "commit": "d6689b1",
+      "findings": 11,
+      "complete": true,
+      "one_offs": [
+        "10"
+      ]
     }
   ],
   "classes": [
@@ -335,7 +345,9 @@
         "scripts/defect_class_check.go#scanEntryParity",
         "scripts/defect_class_check.go#scanCanonicalBuilders",
         "internal/gateway/round1_gateway_breaks_test.go#TestSetDeadlineActivatesWallTailAndInjectsChatStreamOptions",
-        "internal/adapter/round1_profile_artifact_test.go#TestResolveProfileCmdExpandsArtifactInExplicitProfileCmd"
+        "internal/adapter/round1_profile_artifact_test.go#TestResolveProfileCmdExpandsArtifactInExplicitProfileCmd",
+        "internal/rsi/arch_audit_dream_test.go#TestAdHocScreenInCampaignStaysProvisional",
+        "internal/tools/arch_audit_tools_test.go#TestScopeTiesAdHocScreenToItsCampaign"
       ],
       "occurrences": [
         {
@@ -378,6 +390,13 @@
           "finding": "3",
           "what": "ObserveContextReadWithResult omitted read_hashlines, diag_sanitizer, diag_numerical, and profile_analyze, CLI diag sanitizer/numerical recorded no read attribution, and claude --allow-shell=true skipped system prompt guidance",
           "missed_by": "attribution tests covered kb_get and recall only, and launcher tests checked allowShell=false",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-arch-audit",
+          "finding": "3",
+          "what": "an ad-hoc screen inside a campaign set no CampaignID, so Dream took its GAIN as a confirmed gain",
+          "missed_by": "D3 compared only pointers, slices, maps, interfaces and funcs, and skipped entries that start from a builder function",
           "status": "fixed"
         }
       ]
@@ -550,7 +569,9 @@
         "internal/store/promotion_test.go#TestAPairWithASplitCharacterIsFoundAgain",
         "internal/datarsi/complete_reads_test.go#TestPublicMapKeepsEveryEntry",
         "internal/patch/lock_and_identity_test.go#TestPythonWithEmbeddedCKeepsItsIdentity",
-        "internal/datarsi/public_id_test.go#TestSecondHarvestDoesNotDuplicateAnAliasedRun"
+        "internal/datarsi/public_id_test.go#TestSecondHarvestDoesNotDuplicateAnAliasedRun",
+        "internal/funnel/t1_fallback_route_test.go#TestT1FallbackKeepsTimingRoutesSeparate",
+        "internal/search/arch_audit_remediation_test.go#TestAutotuneTwiceKeepsBothRuns"
       ],
       "occurrences": [
         {
@@ -678,6 +699,20 @@
           "what": "a run whose source file name holds a host alias had one ID during the harvest and another in the dataset, so each sync added a second copy and the next one summed the row counts",
           "missed_by": "no test harvested the same source twice, and the integrity check did not look for equal IDs",
           "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-arch-audit",
+          "finding": "9",
+          "what": "after the resident worker failed, T1 stored isolated timings under the resident cache key and compared the two routes",
+          "missed_by": "the fallback test checked that the worker stops, not which key the timing goes to",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-arch-audit",
+          "finding": "11",
+          "what": "autotune used fixed episode IDs, so a second run lost its memory records without a message; it also ran without preflight and receipts",
+          "missed_by": "no test ran autotune twice, and the write error was dropped in recordEpisodeIfEnabled",
+          "status": "fixed"
         }
       ]
     },
@@ -691,7 +726,8 @@
         "internal/adapter/precompile_unlocked_test.go#TestCanPrecompileUnlockedDistinguishesAOTArtifactFromGPUJITCompile",
         "internal/funnel/jit_compile_lock_test.go#TestJITCompileDoesNotRunWhileGPULockIsHeld",
         "internal/search/live_phase_and_t0_lock_test.go#TestSchedulerScreenSkipsHeldGPUSlotOnT0Reject",
-        "internal/search/inband_profile_budget_test.go#TestInBandSubmissionProfileNotDoubleChargedAndMACATightBudgetUsesMcTracer"
+        "internal/search/inband_profile_budget_test.go#TestInBandSubmissionProfileNotDoubleChargedAndMACATightBudgetUsesMcTracer",
+        "internal/search/arch_audit_remediation_test.go#TestCampaignSubmitReturnsWhenGPUBusy"
       ],
       "occurrences": [
         {
@@ -734,6 +770,13 @@
           "finding": "4",
           "what": "CanPrecompile ran GPU-executing Python/Triton JIT compile_cmd outside the GPU lock without lock-wait deduction, while optimizeRun.screen waited on the GPU scheduler slot before CPU-only T0 lint",
           "missed_by": "precompile tests used CPU shell compilers and CPU T0 tests ran on an idle device slot",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-arch-audit",
+          "finding": "1",
+          "what": "inspectOnce and runProfile put the lock limit and the wait meter inside a callback that already held the slot, so campaign_start and campaign_submit waited without a limit and the wait counted as campaign time",
+          "missed_by": "the tests of inspectOnce never held the slot first, and no rule checked a limit on lock waits",
           "status": "fixed"
         }
       ]
@@ -785,7 +828,11 @@
         "internal/patch/lock_and_identity_test.go#TestDamagedMarkersInTheParentAreReported",
         "internal/probe/mxsmi_real_output_test.go#TestMxSmiRealProcessTableListsPIDs",
         "internal/probe/mxsmi_real_output_test.go#TestGPUProbeRejectsBusyMxSmiCard",
-        "internal/profiler/capture_loss_test.go#TestRocprofWithoutDispatchReportsNoKernels"
+        "internal/profiler/capture_loss_test.go#TestRocprofWithoutDispatchReportsNoKernels",
+        "internal/tools/arch_audit_tools_test.go#TestRecallFailsWhenScopeUnavailable",
+        "cmd/kernel-agent-rsi/cli_mcp_parity_test.go#TestRecallFailsWhenScopeUnavailableCLI",
+        "internal/search/arch_audit_remediation_test.go#TestCorruptEvictionListGivesNoHints",
+        "internal/search/arch_audit_remediation_test.go#TestAuditFlagsCampaignWithoutRealPreflight"
       ],
       "occurrences": [
         {
@@ -1172,6 +1219,20 @@
           "what": "pure eager baselines without parent IR suppressed single-target diag_ir hints on regressed candidates, and zero-spill structural GAINs with tunable knobs emitted no campaign_sweep(mode=knobs) signal",
           "missed_by": "IR hint tests always populated both parent and candidate IR caches, and sweep tests invoked campaign_sweep directly rather than checking post-GAIN hint emission",
           "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-arch-audit",
+          "finding": "5",
+          "what": "recall dropped the holdout, the eviction list and the guard state when the campaign scope could not be read, and six hint sources took an unreadable eviction list as empty",
+          "missed_by": "D2 and D9 check calls that change state and errors that go to _, not an err == nil branch around a read",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-arch-audit",
+          "finding": "7",
+          "what": "a placeholder probe wrote preflight_status=pass, so the audit accepted a campaign that checked neither host nor GPU",
+          "missed_by": "the audit counted only skipped preflights, and the placeholder kept that count at zero",
+          "status": "fixed"
         }
       ]
     },
@@ -1193,7 +1254,11 @@
         "internal/patch/autofix_test.go#TestAutoFixTreatsMacaSourceAsCuda",
         "internal/datarsi/complete_reads_test.go#TestHarvestKeepsMacaSources",
         "internal/patch/silent_damage_test.go#TestLooseParserRejectsABlockWithoutItsEndMarker",
-        "internal/patch/lock_and_identity_test.go#TestEveryMarkerSpellingLocks"
+        "internal/patch/lock_and_identity_test.go#TestEveryMarkerSpellingLocks",
+        "scripts/arch_lint.sh",
+        "cmd/kernel-agent-rsi/cli_mcp_parity_test.go#TestProfileLocksRequestedDevice",
+        "scripts/ast_boundary_check.go#cliToolBypasses",
+        "cmd/kernel-agent-rsi/cli_mcp_parity_test.go#TestCLIAndMCPReturnSameResult"
       ],
       "occurrences": [
         {
@@ -1363,6 +1428,20 @@
           "what": "system prompt, launcher prompt, snapshot, and tool descriptions duplicated rules across four files via fragile strings.Replace, while MCP and CLI maintained separate recall exposure accounting, hardware episode archiving, and candidate artifact resolvers",
           "missed_by": "prompt tests checked individual strings rather than rendering from one harness source, and D6 compares literal string lists rather than parallel CLI/MCP wrappers",
           "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-arch-audit",
+          "finding": "2",
+          "what": "live karsi profile ran on the GPU without the slot lock, and after the first fix it always locked device 0",
+          "missed_by": "A7 limits which packages start programs and A9 looked only for direct LockSlot calls, so a GPU program with no lock at all passed",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-arch-audit",
+          "finding": "8",
+          "what": "12 shared tools had one implementation in cmd and one behind MCP, with different defaults and error handling",
+          "missed_by": "C16 compared the MCP schema with the MCP handlers and never looked at cmd",
+          "status": "fixed"
         }
       ]
     },
@@ -1460,7 +1539,9 @@
         "internal/search/verdict_vocabulary_test.go#TestQuickAndScoreFailuresAreTreatedAlike",
         "internal/search/verdict_vocabulary_test.go#TestAblationHintNeedsCorrectCandidates",
         "internal/datarsi/learning_verdict_test.go#TestQuickOutcomesTeachLikeScores",
-        "internal/bench/dataset_bench_test.go#TestBuildAndVerifyBenchmarkSuiteIsolatesRegimesAndRestrictedArchs"
+        "internal/bench/dataset_bench_test.go#TestBuildAndVerifyBenchmarkSuiteIsolatesRegimesAndRestrictedArchs",
+        "internal/search/arch_audit_remediation_test.go#TestBrokenLockDirIsNeverChargedToCandidate",
+        "internal/search/arch_audit_remediation_test.go#TestInspectOnceDefersOnPreflightFailure"
       ],
       "occurrences": [
         {
@@ -1496,6 +1577,20 @@
           "finding": "2",
           "what": "the harvest did not name a draft that a static check rejected without a verdict: one reader left it empty and the other wrote DONE, and the empty one made the export of the benchmark suite fail",
           "missed_by": "D5 looks at comparisons of a verdict and not at records that copy one",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-arch-audit",
+          "finding": "4",
+          "what": "a broken lock directory was wrapped as ErrSetup only, while stopsRun reads ErrInfra, so the fault was charged to the candidate",
+          "missed_by": "the lock error tests covered adapter.LockDevice only, and the class was found by its message text",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-arch-audit",
+          "finding": "6",
+          "what": "inspectOnce deferred on a lock timeout but not on a failed preflight, so a busy host made campaign_start fail",
+          "missed_by": "the only test covered the lock timeout",
           "status": "fixed"
         }
       ]

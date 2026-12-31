@@ -3,6 +3,7 @@ package adapter
 import (
 	"encoding/json"
 	"errors"
+	"maps"
 	"strconv"
 	"strings"
 )
@@ -106,7 +107,7 @@ func (r *singleRun) benchFlushed() error {
 		}
 		r.flushes++
 
-		bVars := cloneVars(r.vars)
+		bVars := maps.Clone(r.vars)
 		bVars["samples"] = "1"
 		parsed, err := r.runBench(r.spec.BenchCmd, bVars)
 		if err != nil {
@@ -119,7 +120,7 @@ func (r *singleRun) benchFlushed() error {
 
 // benchDirect runs a single bench (or graph replay) subprocess for all samples.
 func (r *singleRun) benchDirect() error {
-	bVars := cloneVars(r.vars)
+	bVars := maps.Clone(r.vars)
 	benchTemplate := r.spec.BenchCmd
 	if ShouldUseGraphReplay(r.spec, *r.timingMode, *r.caseID) {
 		r.usedGraphReplay = true

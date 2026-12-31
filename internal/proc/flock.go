@@ -24,6 +24,19 @@ const (
 
 type heldSlotsKey struct{}
 type lockWaitTrackerKey struct{}
+type lockContendedHookKey struct{}
+
+// WithLockContendedHook registers a one-shot callback invoked the first time LockSlotWithWaitLimit
+// must wait for a busy in-process or cross-process device slot.
+func WithLockContendedHook(ctx context.Context, fn func(slot string)) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if fn == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, lockContendedHookKey{}, fn)
+}
 
 // TimeSpan represents a half-open UTC wall-clock interval [Start, End).
 type TimeSpan struct {
@@ -310,18 +323,28 @@ func HeldSlotsEnv(ctx context.Context) []string {
 // different roots would then hold the same device at once. Only KARSI_GPU_LOCK_DIR overrides it.
 func ResolveLockDir() (string, error) {
 	if dir := strings.TrimSpace(os.Getenv(GPULockDirEnv)); dir != "" {
-		return dir, os.MkdirAll(dir, 0o700)
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return dir, fmt.Errorf("%w: %w", ErrLockDir, err)
+		}
+		fi, err := os.Stat(dir)
+		if err != nil {
+			return dir, fmt.Errorf("%w: %w", ErrLockDir, err)
+		}
+		if !fi.IsDir() {
+			return dir, fmt.Errorf("%w: %s is not a directory", ErrLockDir, dir)
+		}
+		return dir, nil
 	}
 	dir := fmt.Sprintf("/tmp/karsi-gpu-locks-%d", os.Getuid())
 	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return "", err
+		return "", fmt.Errorf("%w: %w", ErrLockDir, err)
 	}
 	fi, err := os.Lstat(dir)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("%w: %w", ErrLockDir, err)
 	}
 	if st, ok := fi.Sys().(*syscall.Stat_t); !fi.IsDir() || !ok || int(st.Uid) != os.Getuid() {
-		return "", fmt.Errorf("%s is not a directory owned by this user", dir)
+		return "", fmt.Errorf("%w: %s is not a directory owned by this user", ErrLockDir, dir)
 	}
 	return dir, nil
 }
@@ -362,6 +385,9 @@ func lockFileWithTick(ctx context.Context, path string, onTick func()) (func(), 
 
 // ErrLockHeld is returned by TryLockFile when another process already holds the lock.
 var ErrLockHeld = errors.New("lock already held")
+
+// ErrLockDir marks a cross-process GPU lock directory that cannot be created, opened, or validated.
+var ErrLockDir = errors.New("unusable GPU lock directory")
 
 // ErrSlotWaitTimeout is returned by LockSlotWithWaitLimit when maxWait expires while acquiring a busy slot.
 var ErrSlotWaitTimeout = errors.New("slot lock wait timed out")
@@ -449,24 +475,39 @@ func LockSlotWithWaitLimit(ctx context.Context, slot string, maxWait time.Durati
 	}
 	waitStart := time.Now()
 	endWait := beginLockWait(ctx, waitStart)
+	var notifyOnce sync.Once
+	notifyContended := func() {
+		if fn, ok := ctx.Value(lockContendedHookKey{}).(func(string)); ok && fn != nil {
+			notifyOnce.Do(func() { fn(token) })
+		}
+	}
 	memKey := absDir + "::" + token
 	v, _ := processSlots.LoadOrStore(memKey, make(chan struct{}, 1))
 	ch := v.(chan struct{})
-waitChLoop:
-	for {
-		select {
-		case ch <- struct{}{}:
-			endWait(false)
-			break waitChLoop
-		case <-waitCtx.Done():
-			endWait(true)
-			return ctx, nil, classifyWaitErr(waitCtx.Err())
-		case <-time.After(lockPoll):
-			endWait(false)
+	select {
+	case ch <- struct{}{}:
+		endWait(false)
+	default:
+		notifyContended()
+	waitChLoop:
+		for {
+			select {
+			case ch <- struct{}{}:
+				endWait(false)
+				break waitChLoop
+			case <-waitCtx.Done():
+				endWait(true)
+				return ctx, nil, classifyWaitErr(waitCtx.Err())
+			case <-time.After(lockPoll):
+				endWait(false)
+			}
 		}
 	}
 	lockPath := filepath.Join(absDir, "gpu-"+token+".lock")
-	unlockFile, err := lockFileWithTick(waitCtx, lockPath, func() { endWait(false) })
+	unlockFile, err := lockFileWithTick(waitCtx, lockPath, func() {
+		notifyContended()
+		endWait(false)
+	})
 	if err != nil {
 		<-ch
 		endWait(true)

@@ -110,7 +110,10 @@ func TestExperienceEntriesAttributedSettledAndRatchetEvicted(t *testing.T) {
 	if err != nil || !strings.Contains(string(poolBytes), "exp:exp-bad-tiling") {
 		t.Fatalf("expected exp:exp-bad-tiling tracked in ratchet_pool.json, pool=%s err=%v", poolBytes, err)
 	}
-	evicted, _ := kb.LoadRatchetFilter(rsiDir)
+	evicted, _, err := kb.LoadRatchetFilter(rsiDir)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if !evicted["exp:exp-bad-tiling"] {
 		t.Fatalf("expected LoadRatchetFilter to auto-evict exp:exp-bad-tiling after 4 zero-pass trials, pool=%s evicted=%v", poolBytes, evicted)
 	}

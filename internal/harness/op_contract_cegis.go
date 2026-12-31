@@ -12,7 +12,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
@@ -66,9 +65,9 @@ func SynthesizeAndPromoteCEGIS(ctx context.Context, opts CEGISPromoteOptions) (C
 	if strings.TrimSpace(opts.ControlPath) == "" || strings.TrimSpace(opts.EscapedCandidatePath) == "" {
 		return rep, errors.New("control_path and escaped_candidate_path are required for CEGIS promotion")
 	}
-	task := memory.CanonicalTaskName(opts.Task)
+	task := verify.CanonicalTaskName(opts.Task)
 	if task == "" {
-		task = memory.CanonicalTaskName(opts.ControlPath)
+		task = verify.CanonicalTaskName(opts.ControlPath)
 	}
 	if task == "" {
 		return rep, errors.New("cannot derive canonical task name for CEGIS promotion")

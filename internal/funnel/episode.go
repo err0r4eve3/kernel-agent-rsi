@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
 // EpisodeVerdict is the verdict that long-term memory keeps for a finished screen. It is GAIN only for a
@@ -60,9 +61,9 @@ func episodeMetadata(cfg *ScreenConfig, rep *ScreenReport) map[string]string {
 	if cfg.SubmissionID != "" {
 		meta[memory.MetaSubmissionID] = cfg.SubmissionID
 	}
-	if task := memory.CanonicalTaskName(cfg.Task); task != "" {
+	if task := verify.CanonicalTaskName(cfg.Task); task != "" {
 		meta[memory.MetaTask] = task
-	} else if task := memory.CanonicalTaskName(cfg.ControlPath); task != "" {
+	} else if task := verify.CanonicalTaskName(cfg.ControlPath); task != "" {
 		meta[memory.MetaTask] = task
 	}
 	if cfg.CampaignID != "" {
@@ -72,6 +73,8 @@ func episodeMetadata(cfg *ScreenConfig, rep *ScreenReport) map[string]string {
 		} else {
 			meta[memory.MetaConfirmed] = "false"
 		}
+	} else if !cfg.Confirmed && cfg.Family == memory.FamilySweep {
+		meta[memory.MetaConfirmed] = "false"
 	}
 	if rep.NRegs != nil && *rep.NRegs > 0 {
 		meta[memory.MetaNRegs] = strconv.Itoa(*rep.NRegs)
@@ -147,5 +150,7 @@ func recordEpisodeIfEnabled(cfg *ScreenConfig, rep *ScreenReport, ctrlSrc, candS
 	})
 	if err == nil {
 		rep.EpisodeRecorded = ep.ID
+	} else {
+		rep.EpisodeError = err.Error()
 	}
 }

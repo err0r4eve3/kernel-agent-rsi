@@ -19,7 +19,9 @@ import (
 	"go/ast"
 	"go/token"
 	"go/types"
+	"maps"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -730,16 +732,22 @@ func funcLabel(fd *ast.FuncDecl) string {
 }
 
 // scanEntryParity is D3. An entry is a struct value that a function builds: a literal, or a variable that
-// starts empty and gets fields. A field that at least two entries set, and that changes the outcome silently when
-// it is absent (a pointer, slice, map, interface, or func), must be set by every entry. An entry whose address
-// goes to a call is left out, because the callee can set the rest. Structs with fewer than three entries are left out.
+// starts empty or comes from a function of this module and gets fields. A field that at least two entries set, and
+// that changes the outcome silently when it is absent (a pointer, slice, map, interface, func, or a string named
+// *ID that ties the run to its records), must be set by every entry. An entry that starts from a function has the
+// fields that the function sets, and that function is not an entry itself. An entry whose address goes to a call is left out, because the callee can set the
+// rest. Structs with fewer than three entries are left out.
 func (s *classScan) scanEntryParity() {
 	type entry struct {
-		fn  string
-		pos token.Pos
-		set map[string]bool
+		fn   string
+		self *types.Func
+		pos  token.Pos
+		set  map[string]bool
+		from *types.Func // the function whose result the entry starts from
 	}
 	entries := map[*types.Named][]*entry{}
+	built := map[*types.Func][]*entry{} // every entry of a function, for the callers that start from its result
+	builder := map[*types.Func]bool{}   // functions whose result other entries complete
 	s.eachFile(func(pi *pkgInfo, f *ast.File) {
 		for _, d := range f.Decls {
 			fd, ok := d.(*ast.FuncDecl)
@@ -748,6 +756,7 @@ func (s *classScan) scanEntryParity() {
 			}
 			byVar, byLit := map[types.Object]*entry{}, map[*ast.CompositeLit]*entry{}
 			typeOf, shared := map[*entry]*types.Named{}, map[*entry]bool{}
+			self, _ := pi.info.Defs[fd.Name].(*types.Func)
 			var order []*entry
 			start := func(t types.Type, at token.Pos) *entry {
 				if _, isPtr := t.(*types.Pointer); isPtr {
@@ -757,7 +766,7 @@ func (s *classScan) scanEntryParity() {
 				if st == nil || !s.inModule(named.Obj()) || !isInputStruct(named) {
 					return nil
 				}
-				e := &entry{fn: pi.pkg.Name() + "." + funcLabel(fd), pos: at, set: map[string]bool{}}
+				e := &entry{fn: pi.pkg.Name() + "." + funcLabel(fd), self: self, pos: at, set: map[string]bool{}}
 				typeOf[e] = named
 				order = append(order, e)
 				return e
@@ -790,6 +799,32 @@ func (s *classScan) scanEntryParity() {
 				}
 				return e
 			}
+			// result starts an entry from "x := f(...)" when f is a function of this module that builds the struct.
+			result := func(x ast.Expr) *entry {
+				call, ok := x.(*ast.CallExpr)
+				if !ok {
+					return nil
+				}
+				var id *ast.Ident
+				switch f := ast.Unparen(call.Fun).(type) {
+				case *ast.Ident:
+					id = f
+				case *ast.SelectorExpr:
+					id = f.Sel
+				default:
+					return nil
+				}
+				fn, _ := pi.info.Uses[id].(*types.Func)
+				if fn == nil || !s.inModule(fn) {
+					return nil
+				}
+				e := start(pi.info.Types[x].Type, x.Pos())
+				if e != nil {
+					e.from = fn
+					builder[fn] = true
+				}
+				return e
+			}
 			ast.Inspect(fd.Body, func(n ast.Node) bool {
 				switch v := n.(type) {
 				case *ast.CompositeLit:
@@ -813,6 +848,10 @@ func (s *classScan) scanEntryParity() {
 							}
 							if e := literal(v.Rhs[i]); e != nil && o != nil {
 								byVar[o] = e
+							} else if o != nil {
+								if e := result(v.Rhs[i]); e != nil {
+									byVar[o] = e
+								}
 							}
 						}
 						if sel := baseSelector(l); sel != nil {
@@ -841,6 +880,7 @@ func (s *classScan) scanEntryParity() {
 				}
 				return true
 			})
+			built[self] = append(built[self], order...)
 			for _, e := range order {
 				if len(e.set) > 0 && !shared[e] {
 					entries[typeOf[e]] = append(entries[typeOf[e]], e)
@@ -848,7 +888,29 @@ func (s *classScan) scanEntryParity() {
 			}
 		}
 	})
+	// inherit adds what the source function sets. It reports false when no builder is known.
+	var inherit func(e *entry, seen map[*types.Func]bool) bool
+	inherit = func(e *entry, seen map[*types.Func]bool) bool {
+		if e.from == nil {
+			return true
+		}
+		if seen[e.from] || len(built[e.from]) == 0 {
+			return false
+		}
+		seen[e.from] = true
+		for _, src := range built[e.from] {
+			if !inherit(src, seen) {
+				return false
+			}
+			maps.Copy(e.set, src.set)
+		}
+		e.from = nil
+		return true
+	}
 	for named, es := range entries {
+		es = slices.DeleteFunc(es, func(e *entry) bool {
+			return builder[e.self] || !inherit(e, map[*types.Func]bool{})
+		})
 		if len(es) < 3 {
 			continue
 		}
@@ -857,6 +919,10 @@ func (s *classScan) scanEntryParity() {
 			fv := st.Field(i)
 			switch fv.Type().Underlying().(type) {
 			case *types.Pointer, *types.Slice, *types.Map, *types.Interface, *types.Signature:
+			case *types.Basic:
+				if fv.Type().Underlying().(*types.Basic).Kind() != types.String || !strings.HasSuffix(fv.Name(), "ID") {
+					continue
+				}
 			default:
 				continue
 			}

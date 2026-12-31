@@ -119,7 +119,7 @@ def eval_latency_for_case(src, c):
 	if _, err := svc.Start(t.Context(), tools.CampaignStartArgs{Campaign: "camp", Baseline: base}); err != nil {
 		t.Fatal(err)
 	}
-	path := store.ContractPath(svc.Root, memory.CanonicalTaskName(base))
+	path := store.ContractPath(svc.Root, verify.CanonicalTaskName(base))
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		t.Fatal(err)
 	}

@@ -93,7 +93,7 @@ func cmdScreen(args []string) error {
 		defer st.Close()
 	}
 
-	ar, err := resolveAdapterRunner(*adapterSpec, "")
+	ar, err := resolveCampaignLockedAdapter(*adapterSpec, "", cctx.scope, hasCamp)
 	if err != nil {
 		return err
 	}
@@ -103,56 +103,50 @@ func cmdScreen(args []string) error {
 	}
 	ctx, stop := interruptContext()
 	defer stop()
-	sc := optCfg.BuildScreenConfig(ctx, *cand)
-	sc.ControlPath = *ctrl
-	sc.Cases = cases
-	sc.Adapter = ar
-	sc.Verifier = c
-	sc.MemoryStore = st
-	sc.CacheFile = *cacheFile
-	sc.OutputDir = *outDir
-	sc.SkipT0 = *skipT0
-	sc.CompileOnly = *compileOnly
-	sc.Policy = policy
-	sc.ArchSpec = arch
-	sc.EvolvedRules = rules
-	sc.RecordFile = *recordFile
-	if *cfgPath == "" && hasCamp {
-		prevPolicy, prevArch, prevRules := sc.Policy, sc.ArchSpec, sc.EvolvedRules
-		prevSkipT0 := sc.SkipT0
-		cctx.scope.ApplyToScreenConfig(&sc)
-		sc.Policy, sc.ArchSpec, sc.EvolvedRules = prevPolicy, prevArch, prevRules
-		if visited["skip-t0"] {
-			sc.SkipT0 = prevSkipT0
+	screenDefaults := func(fcfg *funnel.ScreenConfig) {
+		if *cfgPath != "" {
+			base := optCfg.BuildScreenConfig(ctx, *cand)
+			base.ControlPath = *ctrl
+			base.Cases = cases
+			base.Adapter = fcfg.Adapter
+			base.Verifier = fcfg.Verifier
+			base.MemoryStore = fcfg.MemoryStore
+			base.CampaignID = fcfg.CampaignID
+			base.Task = fcfg.Task
+			base.CacheFile = fcfg.CacheFile
+			base.CompileOnly = fcfg.CompileOnly
+			*fcfg = base
+		}
+		fcfg.OutputDir = *outDir
+		fcfg.Policy = policy
+		fcfg.ArchSpec = arch
+		fcfg.EvolvedRules = rules
+		fcfg.RecordFile = *recordFile
+		if *cfgPath != "" || visited["skip-t0"] {
+			fcfg.SkipT0 = *skipT0
+		}
+		if visited["device-index"] {
+			fcfg.DeviceIndex = *devIdx
+		}
+		if visited["promotion-rule"] {
+			fcfg.PromotionRule = *promotionRule
+		}
+		if visited["guardrail-pct"] {
+			fcfg.GuardrailPct = *guardrailPct
 		}
 	}
-	if visited["device-index"] {
-		sc.DeviceIndex = *devIdx
-	}
-	if visited["promotion-rule"] {
-		sc.PromotionRule = *promotionRule
-	}
-	if visited["guardrail-pct"] {
-		sc.GuardrailPct = *guardrailPct
-	}
-	var sched *scheduler.Scheduler
-	var preflightIDs []string
-	if hasCamp && cctx.scope.CampaignDBPath != "" {
-		if sc.CampaignID == "" {
-			sc.CampaignID = cctx.campaignID
-		}
-		db, derr := store.Open(cctx.scope.CampaignDBPath)
-		if derr != nil {
-			return derr
-		}
-		defer db.Close()
-		sched, preflightIDs = scheduler.NewCampaignJobScheduler(db, sc.CampaignID, sc.DeviceIndex)
-	}
-	rep, err := funnel.RunScreenWithScheduler(sc, sched, preflightIDs...)
-	if err != nil {
-		return err
-	}
-	return printJSON(rep)
+	return dispatchCLITool(ctx, cctx, hasCamp, cliToolOptions{
+		verifier:       c,
+		memory:         st,
+		adapter:        ar,
+		screenDefaults: screenDefaults,
+	}, "screen", map[string]any{
+		"control_path":   *ctrl,
+		"candidate_path": *cand,
+		"cases":          cases,
+		"cache_file":     *cacheFile,
+		"compile_only":   *compileOnly,
+	})
 }
 
 func loadLintPolicy(path string) (*verify.PreflightPolicy, error) {
@@ -256,7 +250,53 @@ func cmdAutotune(args []string) error {
 		recordFile = filepath.Join(*outDir, "recording.jsonl")
 		sharedCache = filepath.Join(*outDir, "shared-caches")
 	}
-	sched := scheduler.New(nil, nil)
+	cctx, hasCamp, cerr := resolveCLIActiveCampaign()
+	if cerr != nil {
+		return cerr
+	}
+	dev := 0
+	if len(optCfg.DeviceIndices) > 0 {
+		dev = optCfg.DeviceIndices[0]
+	} else if hasCamp {
+		dev = cctx.scope.DeviceIndex
+	}
+	var db *store.DB
+	dbPath := store.CampaignsDBPath(store.DefaultRoot())
+	if hasCamp && cctx.scope.CampaignDBPath != "" {
+		dbPath = cctx.scope.CampaignDBPath
+	}
+	if _, serr := os.Stat(dbPath); serr == nil {
+		opened, derr := store.Open(dbPath)
+		if derr != nil {
+			return derr
+		}
+		defer opened.Close()
+		db = opened
+	}
+	popts := scheduler.CampaignProbeOptions{
+		CampaignID:  cctx.campaignID,
+		DeviceIndex: dev,
+		Monitor:     optCfg.Monitor,
+		ControlPath: *ctrl,
+	}
+	if optCfg.HostGuard != nil {
+		popts.MinFreeMemMB = optCfg.HostGuard.MinFreeMemMB
+		popts.MaxRunnableProcs = optCfg.HostGuard.MaxRunnableProcs
+	} else if hasCamp {
+		popts = cctx.scope.ProbeOptions(dev)
+		popts.ControlPath = *ctrl
+		if optCfg.Monitor != "" {
+			popts.Monitor = optCfg.Monitor
+		}
+	}
+	sched, preflightIDs := scheduler.NewCampaignJobScheduler(db, popts)
+	if st == nil && hasCamp && cctx.scope.MemoryRoot != "" && !store.IsDisabledPath(cctx.scope.MemoryRoot) && *cfgPath == "" {
+		st, err = memory.Open(cctx.scope.MemoryRoot, c)
+		if err != nil {
+			return err
+		}
+		defer st.Close()
+	}
 	rep, err := search.RunAutotune(search.TuneConfig{
 		Ctx:               ctx,
 		TemplatePath:      *tmpl,
@@ -266,6 +306,10 @@ func cmdAutotune(args []string) error {
 		Adapter:           ar,
 		Verifier:          c,
 		MemoryStore:       st,
+		Store:             db,
+		CampaignID:        cctx.campaignID,
+		StudyID:           "",
+		PreflightIDs:      preflightIDs,
 		ArchSpec:          arch,
 		CaseSpecs:         optCfg.EffectiveCaseSpecs(),
 		Policy:            policy,

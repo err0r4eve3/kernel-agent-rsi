@@ -62,7 +62,10 @@ func TestXcore1500RecallsMacaCardsAndRatchetEvictionAndVetoPreservation(t *testi
 	rsiDir := t.TempDir()
 	_ = os.WriteFile(filepath.Join(rsiDir, "ratchet_evicted.json"),
 		[]byte(`[{"id":"kb:karsi::maca.c600.test-card","trials":5,"passes":0}]`), 0o644)
-	evicted, mults := LoadRatchetFilter(rsiDir)
+	evicted, mults, err := LoadRatchetFilter(rsiDir)
+	if err != nil {
+		t.Fatal(err)
+	}
 	hitsAfter := st.SearchWithOptions("softfp8 wave64", SearchOptions{
 		RequireArch:        "xcore1500",
 		ExcludeCardIDs:     evicted,
@@ -78,7 +81,10 @@ func TestXcore1500RecallsMacaCardsAndRatchetEvictionAndVetoPreservation(t *testi
 	rsiPoolDir := t.TempDir()
 	_ = os.WriteFile(filepath.Join(rsiPoolDir, "ratchet_pool.json"),
 		[]byte(`[{"id":"kb:karsi::maca.c600.test-card","trials":4,"passes":0},{"id":"kb:karsi::cuda.sm90.tma-card","trials":4,"passes":4}]`), 0o644)
-	poolEvicted, poolMults := LoadRatchetFilter(rsiPoolDir)
+	poolEvicted, poolMults, err := LoadRatchetFilter(rsiPoolDir)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if !poolEvicted["karsi::maca.c600.test-card"] {
 		t.Fatalf("expected 0/4 card in ratchet_pool.json to be auto-evicted, got %+v", poolEvicted)
 	}

@@ -2,6 +2,8 @@
 
 状态：已交付　日期：2026-12-31　时间预算：1 个会话
 
+> 更正（2026-12-31，`scratch/2026-12-31-arch-audit/REPORT.md`）：下文把 `inspectOnce`/`runProfile` 计量失效归因于包的层级，这一归因有误。两者在 L3，原本就能调用 L2 的 `scheduler`；根因是时限和计量放在了已经持锁的回调里。`screen` 原本持有同一把锁，缺的是预检、时限、计量和收据。重复实现的工具是 12 个。后续修复见 `specs/2026-12-31-arch-audit-remediation.md`。
+
 ## 问题
 
 `docs/arch-contract.json` 将仅依赖 L0 的 `internal/scheduler` 放在 L2、将 `internal/tools` 放在 L1，导致 L1 的 `funnel`/`profiler`/`queue` 无法直接接入统一调度器（引发 `inspectOnce`/`runProfile` 锁等待计量与超时退让失效、`karsi profile`/`screen` 绕过调度锁），22 个工具中有 14 个在 `internal/mcp` 与 `cmd/` 重复实现且行为分叉，`cmd/` 混入 2,326 行活体会话与并发调度逻辑，`adapter`/`funnel` 三路传输与 Python 公共层存在重复代码。

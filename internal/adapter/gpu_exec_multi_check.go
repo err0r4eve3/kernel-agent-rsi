@@ -3,6 +3,7 @@ package adapter
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -164,7 +165,7 @@ func (r *multiRun) checkBatch() error {
 	for i, c := range r.uncached {
 		uParts[i] = strconv.Itoa(c)
 	}
-	kVars := cloneVars(r.baseVars)
+	kVars := maps.Clone(r.baseVars)
 	kVars["cases"] = strings.Join(uParts, ",")
 	kOut, kErr, err := r.runStep(r.spec.CheckMultiCmd, kVars)
 	if n := parseCheckHotPathAllocs(kOut); n != nil {

@@ -19,9 +19,10 @@ func TestGuardGoRustIPCParityAndPropertyInvariants(t *testing.T) {
 	arches := []string{"gfx1100", "sm_80", "sm_89", "xcore1020", "xcore1500"}
 	opClasses := []string{"attention", "gemm_moe", "norm_elem", "conv_stencil", "scan_recurrence", "quant", "routing_topk"}
 	backends := []string{"cuda", "rocm", "maca"}
+	constKeys := []string{"const.block_k", "const.num_stages", "const.delta"}
 
 	genAtom := func() string {
-		switch rng.IntN(6) {
+		switch rng.IntN(11) {
 		case 0:
 			return fmt.Sprintf("arch == '%s'", arches[rng.IntN(len(arches))])
 		case 1:
@@ -34,8 +35,27 @@ func TestGuardGoRustIPCParityAndPropertyInvariants(t *testing.T) {
 			return fmt.Sprintf("lds_bytes <= %d", (1+rng.IntN(4))*16384)
 		case 4:
 			return fmt.Sprintf("backend == '%s'", backends[rng.IntN(len(backends))])
-		default:
+		case 5:
 			return fmt.Sprintf("wave_width != %d", []int{32, 64}[rng.IntN(2)])
+		case 6:
+			return fmt.Sprintf("n_spills > %d", rng.IntN(5)*128)
+		case 7:
+			return fmt.Sprintf("lds_bytes < %d", (1+rng.IntN(4))*16384)
+		case 8:
+			a1 := opClasses[rng.IntN(len(opClasses))]
+			a2 := opClasses[rng.IntN(len(opClasses))]
+			return fmt.Sprintf("op_class not in ['%s', '%s']", a1, a2)
+		case 9:
+			ck := constKeys[rng.IntN(len(constKeys))]
+			if rng.IntN(2) == 0 {
+				return fmt.Sprintf("%s not in [-16, 32, 64]", ck)
+			}
+			return fmt.Sprintf("%s in [16, 32, 64, 128]", ck)
+		default:
+			ck := constKeys[rng.IntN(len(constKeys))]
+			v := int64(rng.IntN(5)*32 - 32)
+			op := []string{"==", "!=", ">", ">=", "<", "<="}[rng.IntN(6)]
+			return fmt.Sprintf("%s %s %d", ck, op, v)
 		}
 	}
 
@@ -54,7 +74,7 @@ func TestGuardGoRustIPCParityAndPropertyInvariants(t *testing.T) {
 		}
 	}
 
-	for trial := range 120 {
+	for trial := range 160 {
 		wg := genFormula()
 		bg := ""
 		if rng.IntN(2) == 0 {
@@ -71,7 +91,16 @@ func TestGuardGoRustIPCParityAndPropertyInvariants(t *testing.T) {
 			st.Strs["op_class"] = opClasses[rng.IntN(len(opClasses))]
 		}
 		if rng.IntN(3) > 0 {
+			st.Strs["backend"] = backends[rng.IntN(len(backends))]
+		}
+		if rng.IntN(3) > 0 {
 			st.Ints["n_spills"] = int64(rng.IntN(8) * 128)
+		}
+		if rng.IntN(3) > 0 {
+			st.Ints["lds_bytes"] = int64(rng.IntN(5) * 16384)
+		}
+		if rng.IntN(3) > 0 {
+			st.Ints[constKeys[rng.IntN(len(constKeys))]] = int64(rng.IntN(5)*32 - 32)
 		}
 		if len(st.Ints) == 0 {
 			st.Ints = nil
@@ -127,6 +156,42 @@ func TestGuardGoRustIPCParityAndPropertyInvariants(t *testing.T) {
 	}
 	if repGo.Passed || len(repGo.VacuousIDs) != 1 || repGo.VacuousIDs[0] != "vacuous-item" || len(repGo.Conflicts) != 1 {
 		t.Fatalf("unexpected conflict report: %+v", repGo)
+	}
+
+	// Explicit Go<->Rust limit parity checks: max expression bytes (2048), AST depth (24), and DNF cubes (256).
+	var overBytes string
+	for len(overBytes) <= guardMaxExprBytes {
+		if overBytes != "" {
+			overBytes += " && "
+		}
+		overBytes += "const.block_k >= 16"
+	}
+	deepExpr := "n_spills > 0"
+	for range guardMaxASTDepth + 2 {
+		deepExpr = "(" + deepExpr + ")"
+	}
+	dnfClauses := make([]string, 0, 9)
+	for i := range 9 {
+		dnfClauses = append(dnfClauses, fmt.Sprintf("(const.k%d == 1 || const.k%d == 2)", i, i))
+	}
+	cubeOverflowExpr := ""
+	for i, cl := range dnfClauses {
+		if i > 0 {
+			cubeOverflowExpr += " && "
+		}
+		cubeOverflowExpr += cl
+	}
+	for name, expr := range map[string]string{
+		"max_expr_bytes": overBytes,
+		"max_ast_depth":  deepExpr,
+		"max_dnf_cubes":  cubeOverflowExpr,
+	} {
+		req := GuardEvalRequest{WhenGuard: expr}
+		_, errGo := EvalGuardLocal(req)
+		_, errRS := c.EvalGuard(req)
+		if errGo == nil || errRS == nil {
+			t.Fatalf("%s must fail closed in both Go and Rust, got go=%v rust=%v", name, errGo, errRS)
+		}
 	}
 }
 

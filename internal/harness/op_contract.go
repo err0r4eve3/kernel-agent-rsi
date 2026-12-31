@@ -15,7 +15,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
@@ -198,7 +197,7 @@ func LoadOperatorContract(path string) (*OperatorContract, error) {
 	if c.Schema == "" {
 		c.Schema = OperatorContractSchemaV1
 	}
-	c.Task = memory.CanonicalTaskName(c.Task)
+	c.Task = verify.CanonicalTaskName(c.Task)
 	if err := ValidateOperatorContract(c); err != nil {
 		return nil, fmt.Errorf("invalid operator contract %s: %w", path, err)
 	}
@@ -262,7 +261,7 @@ func LoadOperatorContractBySHA(runtimeRoot, wantSHA string) (*OperatorContract, 
 // SaveOperatorContract normalizes, hashes, and atomically writes an OperatorContract to path.
 func SaveOperatorContract(path string, c OperatorContract) (OperatorContract, error) {
 	c.Schema = OperatorContractSchemaV1
-	c.Task = memory.CanonicalTaskName(c.Task)
+	c.Task = verify.CanonicalTaskName(c.Task)
 	if err := ValidateOperatorContract(c); err != nil {
 		return OperatorContract{}, err
 	}
@@ -300,9 +299,9 @@ func DiscoverOperatorContract(runtimeRoot, controlPath, explicitTask string) (*O
 			return bySHA, p, nil
 		}
 	}
-	task := memory.CanonicalTaskName(explicitTask)
+	task := verify.CanonicalTaskName(explicitTask)
 	if task == "" && strings.TrimSpace(controlPath) != "" {
-		base := memory.CanonicalTaskName(controlPath)
+		base := verify.CanonicalTaskName(controlPath)
 		if len(base) != 64 || !isHexString(base) {
 			task = base
 		}

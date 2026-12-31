@@ -16,7 +16,6 @@ import (
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/campaign"
-	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/scheduler"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
@@ -124,7 +123,7 @@ func campaignRunConfig(cfg OptimizeConfig, l *campaign.Ledger, baselineSHA strin
 		cfg.ObjectiveMode = "geomean"
 	}
 	if cfg.taskName == "" {
-		cfg.taskName = memory.CanonicalTaskName(cfg.ControlPath)
+		cfg.taskName = verify.CanonicalTaskName(cfg.ControlPath)
 	}
 	if cfg.originControlPath == "" {
 		cfg.originControlPath = cfg.ControlPath
@@ -656,16 +655,7 @@ func (r *optimizeRun) withDevice(ctx context.Context, fn func(context.Context) e
 			Preflight:  r.preflightIDs,
 			Execute:    fn,
 		})
-		switch {
-		case scheduler.IsPreflightError(err):
-			return hostGuardFault(err)
-		case scheduler.IsSetupLockError(err):
-			return fmt.Errorf("%w: GPU %w", adapter.ErrSetup, err)
-		case scheduler.IsSlotLockError(err):
-			return fmt.Errorf("%w: GPU lock: %w", adapter.ErrInfra, err)
-		default:
-			return err
-		}
+		return adapter.ClassifySchedulerError(ctx, err)
 	})
 }
 

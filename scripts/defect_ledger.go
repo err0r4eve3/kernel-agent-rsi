@@ -443,6 +443,7 @@ func runClassSelftest() int {
 		"D2 lib.saveState -> InsertReview #5",
 		"D2 lib.saveState -> Rename",
 		"D2 lib.swallow -> InsertReview",
+		"D3 lib.JobConfig.RunID @ main.jobC",
 		"D3 lib.ScreenConfig.EvolvedRules @ main.cmdLate",
 		"D3 lib.ScreenConfig.EvolvedRules @ main.cmdScreen",
 		"D4 lib.QueryRequest @ main.cmdBypassBuilder",
@@ -683,6 +684,16 @@ type QueryRequest struct {
 	Scope string
 }
 
+type JobConfig struct {
+	Path  string
+	RunID string
+	Rules []string
+}
+
+func BuildJob(p string) JobConfig { return JobConfig{Path: p, Rules: []string{p}} }
+
+func Submit(c JobConfig) int { return len(c.Path) + len(c.RunID) + len(c.Rules) }
+
 func NewQueryRequest(scope string) QueryRequest { return QueryRequest{Scope: scope} }
 
 var outcomeSynonyms = map[string]string{"FAIL_A": "WRONG", "FAIL_B": "WRONG"}
@@ -804,12 +815,17 @@ func cmdShared() int {
 	return lib.Screen(c)
 }
 
+// These entries start from a builder. The builder is no entry, and what it sets (Rules) counts for each caller.
+func jobA() int { c := lib.BuildJob("a"); c.RunID = "1"; return lib.Submit(c) }
+func jobB() int { c := lib.BuildJob("b"); c.RunID = "2"; return lib.Submit(c) }
+func jobC() int { c := lib.BuildJob("c"); c.Path = "d"` + pick("", `; c.RunID = "3"`) + `; return lib.Submit(c) }
+
 func rules() []string    { return nil }
 func specs() map[int]int { return nil }
 
 func main() {
 	ok, err := lib.PersistReview()
-	println(ok, err != nil, cmdBypassBuilder(), cmdScreen(), cmdRun(), cmdTune(), cmdLate(), cmdShared())
+	println(ok, err != nil, cmdBypassBuilder(), cmdScreen(), cmdRun(), cmdTune(), cmdLate(), cmdShared(), jobA(), jobB(), jobC())
 }
 `,
 	}

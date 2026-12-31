@@ -255,6 +255,8 @@ type CampaignScope struct {
 	TimingMode              string
 	FlushBytes              int64
 	Monitor                 string
+	HostMinFreeMemMB        int
+	HostMaxRunnableProcs    int
 	SkipT0                  bool
 	LockKernelSignatures    bool
 	ResidentT2              bool
@@ -269,6 +271,8 @@ type CampaignScope struct {
 	OracleConfig            map[string]any
 	DeviceIndex             int
 	DisableEarlyStop        bool
+	AdapterSpec             string
+	AdapterCmd              []string
 	LintPolicy              *verify.PreflightPolicy
 	EvolvedRules            []harness.VerifierRule
 	ProtectedPatterns       []string

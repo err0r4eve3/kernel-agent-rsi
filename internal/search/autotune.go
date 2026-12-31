@@ -6,9 +6,12 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/funnel"
@@ -42,6 +45,7 @@ type TuneTrial struct {
 	Verdict         string                 `json:"verdict"`
 	CandPath        string                 `json:"cand_path,omitempty"`
 	EpisodeID       string                 `json:"episode_id,omitempty"`
+	EpisodeError    string                 `json:"episode_error,omitempty"`
 	Verdicts        []verify.VerdictResult `json:"verdicts,omitempty"`
 	CaseLatenciesUs map[int]float64        `json:"case_latencies_us,omitempty"`
 	CaseVerdicts    map[int]string         `json:"case_verdicts,omitempty"`
@@ -69,6 +73,7 @@ type TuneReport struct {
 	Precompiled         int                    `json:"precompiled,omitempty"` // trials compiled in parallel before timing
 	PrecompileMs        int64                  `json:"precompile_ms,omitempty"`
 	Reused              int                    `json:"reused,omitempty"` // T2 results taken from an identical binary
+	Warnings            []string               `json:"warnings,omitempty"`
 	Trials              []TuneTrial            `json:"trials"`
 }
 
@@ -84,7 +89,9 @@ type TuneConfig struct {
 	MemoryStore     *memory.Store
 	EpisodeParent   *funnel.EpisodeParent // see funnel.ScreenConfig.Parent
 	Store           *store.DB
+	CampaignID      string
 	StudyID         string
+	PreflightIDs    []string
 	ArchSpec        *verify.ArchSpec
 	CaseSpecs       map[int]verify.CasePhysicsSpec
 	EvolvedRules    []harness.VerifierRule
@@ -139,6 +146,8 @@ func RunAutotune(cfg TuneConfig) (TuneReport, error) {
 	return t.rep, err
 }
 
+var autotuneRunSeq atomic.Int64
+
 // tuner is the state of one RunAutotune call.
 type tuner struct {
 	cfg        TuneConfig
@@ -147,6 +156,9 @@ type tuner struct {
 	outDir     string
 	cacheFile  string
 	defaultDev int
+	studyRunID string
+	sched      *scheduler.Scheduler
+	preflight  []string
 
 	mu       sync.Mutex // guards the counters in rep while several GPUs screen in parallel
 	rep      TuneReport
@@ -165,14 +177,36 @@ func newTuner(cfg TuneConfig) (*tuner, error) {
 	if strat == "" {
 		strat = "grid"
 	}
+	dev := 0
+	if len(cfg.DeviceIndices) > 0 {
+		dev = cfg.DeviceIndices[0]
+	}
+	studyBase := strings.TrimSpace(cfg.StudyID)
+	if studyBase == "" {
+		studyBase = fmt.Sprintf("autotune-%d-%d", time.Now().UTC().UnixNano(), autotuneRunSeq.Add(1))
+	}
+	effSched := cfg.Scheduler
+	preflight := slices.Clone(cfg.PreflightIDs)
+	if effSched == nil && cfg.Store != nil {
+		effSched, preflight = scheduler.NewCampaignJobScheduler(cfg.Store, scheduler.CampaignProbeOptions{
+			CampaignID:  cfg.CampaignID,
+			DeviceIndex: dev,
+			Monitor:     cfg.Monitor,
+			ControlPath: cfg.ControlPath,
+		})
+	}
 	t := &tuner{
-		cfg:       cfg,
-		tmpl:      string(raw),
-		ext:       filepath.Ext(cfg.TemplatePath),
-		outDir:    cfg.OutputDir,
-		cacheFile: cfg.CacheFile,
-		rep:       TuneReport{Strategy: strat, TotalSpace: totalSpaceSize(cfg.Space)},
-		bestGain:  math.Inf(-1),
+		cfg:        cfg,
+		tmpl:       string(raw),
+		ext:        filepath.Ext(cfg.TemplatePath),
+		outDir:     cfg.OutputDir,
+		cacheFile:  cfg.CacheFile,
+		defaultDev: dev,
+		studyRunID: studyBase,
+		sched:      effSched,
+		preflight:  preflight,
+		rep:        TuneReport{Strategy: strat, TotalSpace: totalSpaceSize(cfg.Space)},
+		bestGain:   math.Inf(-1),
 	}
 	if t.outDir == "" {
 		t.outDir, err = os.MkdirTemp("", "karsi-tune-*")
@@ -186,9 +220,6 @@ func newTuner(cfg TuneConfig) (*tuner, error) {
 	}
 	if t.ext == "" {
 		t.ext = ".txt"
-	}
-	if len(cfg.DeviceIndices) > 0 {
-		t.defaultDev = cfg.DeviceIndices[0]
 	}
 	return t, nil
 }
@@ -225,10 +256,10 @@ func (t *tuner) eval(idx int, params map[string]string, t1Only bool, devIdx int)
 	}
 	var srep funnel.ScreenReport
 	sc := t.screenConfig(idx, candPath, t1Only, devIdx)
-	sc.EpisodeID = fmt.Sprintf("%s-tune-%03d", nonEmpty(t.cfg.StudyID, "autotune"), idx)
+	sc.EpisodeID = fmt.Sprintf("%s-tune-%03d", t.studyRunID, idx)
 	err = retryInfra(t.cfg.Ctx, func() (err error) {
 		sc.Ctx = t.cfg.Ctx
-		srep, err = funnel.RunScreenWithScheduler(sc, t.cfg.Scheduler)
+		srep, err = funnel.RunScreenWithScheduler(sc, t.sched, t.preflight...)
 		return err
 	})
 	if err != nil {
@@ -258,6 +289,12 @@ func (t *tuner) eval(idx int, params map[string]string, t1Only bool, devIdx int)
 		trial.Verdict = "REJECTED_" + srep.StageReached
 	}
 	trial.EpisodeID = srep.EpisodeRecorded
+	if srep.EpisodeError != "" {
+		trial.EpisodeError = srep.EpisodeError
+		t.mu.Lock()
+		t.rep.Warnings = append(t.rep.Warnings, fmt.Sprintf("trial %03d memory write failed: %s", idx, srep.EpisodeError))
+		t.mu.Unlock()
+	}
 	trial.Verdicts = srep.Verdicts
 	trial.CaseLatenciesUs, trial.CaseVerdicts, trial.CaseBaselineUs = extractCaseMetrics(srep.Verdicts)
 	return trial, nil
@@ -289,6 +326,8 @@ func (t *tuner) screenConfig(idx int, candPath string, t1Only bool, devIdx int) 
 		GuardrailMaxPairs: t.cfg.GuardrailMaxPairs,
 	}.BuildScreenConfig(t.cfg.Ctx, candPath)
 	sc.Parent = t.cfg.EpisodeParent
+	sc.CampaignID = t.cfg.CampaignID
+	sc.Confirmed = false
 	sc.EvolvedRules = t.cfg.EvolvedRules
 	sc.Family = memory.FamilySweep
 	sc.CacheFile = t.cacheFile

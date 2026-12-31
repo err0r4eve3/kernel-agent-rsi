@@ -41,7 +41,8 @@ const (
 	AND id NOT IN (SELECT MAX(id) FROM probe_events GROUP BY campaign_id)`
 	prunableSchedulerJobs = `FROM scheduler_jobs WHERE state IN ('SUCCEEDED', 'FAILED', 'CANCELED') AND updated_at < ?
 	AND (campaign_id = '' OR (preflight_status <> 'skipped' AND slot NOT IN ('sweep-gpu-meter', 'profile-gpu-meter', 'gpu-lock-wait-meter') AND rowid NOT IN (
-		SELECT MAX(rowid) FROM scheduler_jobs WHERE state IN ('SUCCEEDED', 'FAILED', 'CANCELED') GROUP BY campaign_id)))`
+		SELECT MAX(rowid) FROM scheduler_jobs WHERE state IN ('SUCCEEDED', 'FAILED', 'CANCELED') GROUP BY campaign_id) AND rowid NOT IN (
+		SELECT MAX(rowid) FROM scheduler_jobs WHERE state IN ('SUCCEEDED', 'FAILED', 'CANCELED') AND preflight_status = 'none' GROUP BY campaign_id)))`
 )
 
 // VacuumAndPruneTelemetry removes probe_events and terminal scheduler_jobs older than retentionDays

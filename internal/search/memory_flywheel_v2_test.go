@@ -147,7 +147,10 @@ func TestSettleLockedUpdatesMemoryUsageAndRatchet(t *testing.T) {
 		}
 		svc.settleSubmissionAttribution(ctx, o, sf)
 	}
-	evicted, _ := kb.LoadRatchetFilter(store.RSIDir(root))
+	evicted, _, err := kb.LoadRatchetFilter(store.RSIDir(root))
+	if err != nil {
+		t.Fatal(err)
+	}
 	if !evicted["note:attr-note"] {
 		t.Fatalf("expected note:attr-note evicted into ratchet_evicted.json, got %+v", evicted)
 	}

@@ -13,9 +13,9 @@ import (
 	"testing"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/harness"
-	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/search"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
 func TestStorageFiveDomainTopologyAndZeroTrackedKarsi(t *testing.T) {
@@ -109,7 +109,7 @@ func TestCampaignSubmitMicroCounterexampleCLIAndMCPReceipts(t *testing.T) {
 	t.Parallel()
 	f := newCampaignFixture(t)
 	base := f.write("sparse_op.c", kernelSource(100, ""))
-	task := memory.CanonicalTaskName(base)
+	task := verify.CanonicalTaskName(base)
 
 	// Seed a real operator contract in <root>/contracts/<task>.json checking unmasked_neg1 (P2) and mutated_input (P5) independently.
 	maskProbeSh := `#!/bin/sh
@@ -198,7 +198,7 @@ func TestCampaignRunFullUnattendedAutonomyClosure(t *testing.T) {
   }
 }`)
 
-	task := memory.CanonicalTaskName(base)
+	task := verify.CanonicalTaskName(base)
 	contract := harness.OperatorContract{
 		Schema:    harness.OperatorContractSchemaV1,
 		Task:      task,

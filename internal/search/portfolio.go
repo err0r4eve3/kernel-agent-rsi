@@ -115,12 +115,6 @@ func (b *Bandit) Observe(family string, rewardPct float64, gained bool) {
 	}
 }
 
-// ObserveNeutral records an undecided attempt (such as NOISY or INCONCLUSIVE on unlocked clocks)
-// so the arm exits unvisited priority without adding random noise to TotalReward or tripping ConsecutiveFails.
-func (b *Bandit) ObserveNeutral(family string) {
-	b.recordAttempt(family)
-}
-
 func (b *Bandit) Save(path string) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err

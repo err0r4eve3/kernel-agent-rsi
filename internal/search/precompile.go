@@ -28,7 +28,7 @@ func (t *tuner) precompile(firstIdx int, assignments []map[string]string) {
 	if t.cfg.T1Resident != nil { // T1 runs in the resident worker, so most trials never need this binary
 		return
 	}
-	if t.cfg.Scheduler == nil || t.cfg.SharedCacheRoot == "" || limit < 2 || !t.cfg.Adapter.CanPrecompile() {
+	if t.sched == nil || t.cfg.SharedCacheRoot == "" || limit < 2 || !t.cfg.Adapter.CanPrecompile() {
 		return
 	}
 	var paths []string
@@ -68,7 +68,7 @@ func (t *tuner) precompile(firstIdx int, assignments []map[string]string) {
 		slots[i] = scheduler.SlotForDevice(dev)
 	}
 	start := time.Now()
-	okCount, err := t.cfg.Scheduler.RunExclusiveBatch(t.cfg.Ctx, "", slots, limit, len(paths), func(bctx context.Context, idx int) error {
+	okCount, err := t.sched.RunExclusiveBatch(t.cfg.Ctx, t.cfg.CampaignID, slots, limit, len(paths), func(bctx context.Context, idx int) error {
 		return t.cfg.Adapter.Precompile(adapter.MultiMeasureRequest{
 			Ctx: bctx, SourcePath: paths[idx], Cases: t.cfg.Cases, Mode: "public", Seed: t.cfg.Seed,
 			DeviceIndex: t.defaultDev, CacheRoot: t.cfg.SharedCacheRoot,

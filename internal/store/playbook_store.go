@@ -265,7 +265,10 @@ func (d *DB) ListActivePlaybookBullets(ctx context.Context, scope string, limit 
 	if strings.TrimSpace(scope) == "" {
 		scope = "global"
 	}
-	cols, _ := tableColumns(ctx, d.sql, "playbook_bullets")
+	cols, err := tableColumns(ctx, d.sql, "playbook_bullets")
+	if err != nil {
+		return nil, err
+	}
 	cExpr, sExpr := "''", "''"
 	if len(cols) == 0 || cols["last_campaign_id"] {
 		cExpr = "last_campaign_id"

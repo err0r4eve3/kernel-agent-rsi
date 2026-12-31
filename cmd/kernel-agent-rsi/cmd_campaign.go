@@ -125,7 +125,11 @@ func prepareCampaign(root string, judge campaignJudge, a tools.CampaignStartArgs
 		cfg.MemoryRoot = store.MemoryDir(root)
 	}
 	if cfg.VerifierRulesDir == "" {
-		if dir, rp, _, _ := harness.ResolveVerifierRules(root, ""); rp != "" {
+		dir, rp, _, err := harness.ResolveVerifierRules(root, "")
+		if err != nil {
+			return fail(err)
+		}
+		if rp != "" {
 			cfg.VerifierRulesDir = dir
 		}
 	}

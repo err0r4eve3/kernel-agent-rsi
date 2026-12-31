@@ -185,6 +185,7 @@ func (r *Registry) Dispatch(ctx context.Context, name string, args json.RawMessa
 	r.mu.RUnlock()
 	if !ok {
 		msg := fmt.Sprintf("unknown tool %q", name)
+		// best-effort: a map of strings always encodes
 		b, _ := MarshalPlain(map[string]any{"ok": false, "error": msg})
 		return ToolResult{Name: name, OK: false, Error: msg, RawJSON: string(b)}
 	}
@@ -193,6 +194,7 @@ func (r *Registry) Dispatch(ctx context.Context, name string, args json.RawMessa
 	}
 	data, err := ent.handler(ctx, args)
 	if err != nil {
+		// best-effort: a map of strings always encodes
 		b, _ := MarshalPlain(map[string]any{"ok": false, "error": err.Error()})
 		return ToolResult{Name: name, OK: false, Error: err.Error(), RawJSON: string(b)}
 	}
@@ -209,6 +211,7 @@ func (r *Registry) Dispatch(ctx context.Context, name string, args json.RawMessa
 	}
 	raw, merr := MarshalPlain(wire)
 	if merr != nil {
+		// best-effort: a map of strings always encodes
 		b, _ := MarshalPlain(map[string]any{"ok": false, "error": merr.Error()})
 		return ToolResult{Name: name, OK: false, Error: merr.Error(), RawJSON: string(b)}
 	}

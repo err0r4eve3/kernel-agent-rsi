@@ -218,6 +218,16 @@
       "findings": 3,
       "complete": true,
       "one_offs": []
+    },
+    {
+      "id": "2026-12-31-goal-r11-review",
+      "date": "2026-12-31",
+      "commit": "3cc0db3",
+      "findings": 7,
+      "complete": true,
+      "one_offs": [
+        "7"
+      ]
     }
   ],
   "classes": [
@@ -608,7 +618,12 @@
         "internal/memory/memory_test.go#TestSyncNotesFailsWhenItCannotAudit",
         "internal/memory/memory_test.go#TestNewPolicyReachesOldNotesAfterAWrite",
         "cmd/kernel-agent-rsi/cmd_hw_test.go#TestCmdHWProbeImportShowExportList",
-        "internal/search/hardware_setup_test.go#TestDamagedHardwareProfileStopsTheRun"
+        "internal/search/hardware_setup_test.go#TestDamagedHardwareProfileStopsTheRun",
+        "scripts/defect_class_check.go#scanUnreadErrors",
+        "internal/mcp/unread_errors_test.go#TestToolResultThatCannotBeEncodedIsAnError",
+        "internal/mcp/unread_errors_test.go#TestScopeReportsDamagedVerifierRules",
+        "internal/search/hardware_setup_test.go#TestStartFailsOnDamagedVerifierRules",
+        "internal/rsi/lesson_test.go#TestDreamFailsOnDamagedUsageStats"
       ],
       "occurrences": [
         {
@@ -840,6 +855,48 @@
           "finding": "3",
           "what": "a campaign whose knowledge base could not be loaded went on without one and did not say so",
           "missed_by": "the errors of reads are outside the scope of D2, and no test damaged the file",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-goal-r11-review",
+          "finding": "1",
+          "what": "a campaign and the MCP tools went on without the verifier rules when the rules file was damaged",
+          "missed_by": "the errors of reads are outside the scope of D2, and no test damaged the file",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-goal-r11-review",
+          "finding": "2",
+          "what": "an MCP tool result that JSON cannot hold, such as one with NaN, reached the agent as an empty success",
+          "missed_by": "no test gave a tool a value that JSON cannot hold",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-goal-r11-review",
+          "finding": "3",
+          "what": "a dream chose the notes to keep without the usage counts when the file of the counts was damaged",
+          "missed_by": "the errors of reads are outside the scope of D2, and no test damaged the file",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-goal-r11-review",
+          "finding": "4",
+          "what": "the rule miner went on without the architecture of each run when it could not read the trajectories",
+          "missed_by": "the errors of reads are outside the scope of D2",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-goal-r11-review",
+          "finding": "5",
+          "what": "a campaign that found its GPU by probe ignored a damaged hardware profile",
+          "missed_by": "the r10 fix covered the profile that is named, and not the one that is matched",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-goal-r11-review",
+          "finding": "6",
+          "what": "the store read a table whose columns it could not list as one with every column, and three reads of a candidate, an episode, and the submissions dropped their errors",
+          "missed_by": "the errors of reads are outside the scope of D2",
           "status": "fixed"
         }
       ]

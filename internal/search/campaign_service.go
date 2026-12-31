@@ -294,7 +294,11 @@ func resolveCampaignArch(ctx context.Context, opt *OptimizeConfig, connected Opt
 		}
 		var merged *verify.ArchSpec
 		if connected.MemoryStore != nil {
-			if prof, ok, _ := connected.MemoryStore.MatchHardwareProfile(fp, pubDir); ok {
+			prof, ok, err := connected.MemoryStore.MatchHardwareProfile(fp, pubDir)
+			if err != nil {
+				return err
+			}
+			if ok {
 				merged = prof.MergeArchSpec(nil)
 				if hwArch := strings.TrimSpace(prof.Fingerprint.Hardware.Arch); verify.IsConcreteArchTag(hwArch) {
 					merged.Name = hwArch
@@ -422,34 +426,40 @@ func (s *CampaignService) Start(ctx context.Context, a tools.CampaignStartArgs) 
 	// atomically claiming the campaign ID so duplicate starts never clobber an existing campaign's rules.
 	var verifierRulesSHA string
 	var snapshotFiles map[string][]byte
-	if rulesDir, rulesFile := resolveCampaignVerifierRules(s.Root, spec.Optimize.VerifierRulesDir); rulesFile != "" {
-		if rb, rerr := os.ReadFile(rulesFile); rerr == nil {
-			verifierRulesSHA = hashContent(string(rb))
-			cleanDir := filepath.Clean(rulesDir)
-			sharedRSI1 := filepath.Clean(store.RSIDir(s.Root))
-			if abs1, aerr := filepath.Abs(sharedRSI1); aerr == nil {
-				sharedRSI1 = filepath.Clean(abs1)
-			}
-			if absR, aerr := filepath.Abs(cleanDir); aerr == nil {
-				cleanDir = filepath.Clean(absR)
-			}
-			isSharedRSIRules := strings.TrimSpace(spec.Optimize.VerifierRulesDir) == "" || cleanDir == sharedRSI1
-			if isSharedRSIRules {
-				localRules := filepath.Join(campDir, filepath.Base(rulesFile))
-				if absCampDir, aerr1 := filepath.Abs(campDir); aerr1 == nil {
-					if absLocalRules, aerr2 := filepath.Abs(localRules); aerr2 == nil {
-						snapshotFiles = map[string][]byte{absLocalRules: rb}
-						spec.Optimize.VerifierRulesDir = absCampDir
-						cfg.VerifierRulesDir = absCampDir
-						filtered := seal[:0]
-						for _, sf := range seal {
-							if sf != rulesFile {
-								filtered = append(filtered, sf)
-							}
+	rulesDir, rulesFile, _, err := harness.ResolveVerifierRules(s.Root, spec.Optimize.VerifierRulesDir)
+	if err != nil {
+		return nil, err
+	}
+	if rulesFile != "" {
+		rb, rerr := os.ReadFile(rulesFile)
+		if rerr != nil {
+			return nil, rerr
+		}
+		verifierRulesSHA = hashContent(string(rb))
+		cleanDir := filepath.Clean(rulesDir)
+		sharedRSI1 := filepath.Clean(store.RSIDir(s.Root))
+		if abs1, aerr := filepath.Abs(sharedRSI1); aerr == nil {
+			sharedRSI1 = filepath.Clean(abs1)
+		}
+		if absR, aerr := filepath.Abs(cleanDir); aerr == nil {
+			cleanDir = filepath.Clean(absR)
+		}
+		isSharedRSIRules := strings.TrimSpace(spec.Optimize.VerifierRulesDir) == "" || cleanDir == sharedRSI1
+		if isSharedRSIRules {
+			localRules := filepath.Join(campDir, filepath.Base(rulesFile))
+			if absCampDir, aerr1 := filepath.Abs(campDir); aerr1 == nil {
+				if absLocalRules, aerr2 := filepath.Abs(localRules); aerr2 == nil {
+					snapshotFiles = map[string][]byte{absLocalRules: rb}
+					spec.Optimize.VerifierRulesDir = absCampDir
+					cfg.VerifierRulesDir = absCampDir
+					filtered := seal[:0]
+					for _, sf := range seal {
+						if sf != rulesFile {
+							filtered = append(filtered, sf)
 						}
-						seal = append(filtered, absLocalRules)
-						slices.Sort(seal)
 					}
+					seal = append(filtered, absLocalRules)
+					slices.Sort(seal)
 				}
 			}
 		}

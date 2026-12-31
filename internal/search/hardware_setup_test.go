@@ -8,6 +8,8 @@ import (
 	"testing"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/tools"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
@@ -85,5 +87,24 @@ func TestDamagedHardwareProfileStopsTheRun(t *testing.T) {
 	r := &optimizeRun{cfg: OptimizeConfig{MemoryStore: mem, HardwareProfileID: saved.ID}}
 	if err := r.resolveHardwareProfile(context.Background()); err == nil {
 		t.Error("resolveHardwareProfile() passed with a damaged profile")
+	}
+}
+
+// Damaged verifier rules read as no rules, so the campaign judged its candidates without them.
+func TestStartFailsOnDamagedVerifierRules(t *testing.T) {
+	t.Parallel()
+	svc, base := newLongEffTestService(t, t.TempDir(), `
+def eval_latency_for_case(src, c):
+    return 100.0
+`)
+	path := store.VerifierRulesPathInDir(store.RSIDir(svc.Root))
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(`[{"id":`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Start(t.Context(), tools.CampaignStartArgs{Campaign: "camp", Baseline: base}); err == nil || !strings.Contains(err.Error(), store.VerifierRulesFile) {
+		t.Fatalf("Start() = %v, want the damaged rules file", err)
 	}
 }

@@ -158,8 +158,11 @@ func TestM2InstallCodexBundleSelfContainedAndSafePrefix(t *testing.T) {
 	codexHome := filepath.Join(tmp, "codex")
 	binDir := filepath.Join(tmp, "bin")
 
+	// bash reads the script. Running the new file itself can fail with "text file busy" on Linux: a parallel test
+	// that forks during the write above holds the file open for writing.
+
 	// N141a: passing --prefix == bundle (without --in-place) must fail and NOT delete bundle/bin!
-	cmdSame := exec.Command(filepath.Join(bundle, "install.sh"),
+	cmdSame := exec.Command("bash", filepath.Join(bundle, "install.sh"),
 		"--prefix", bundle, "--bin-dir", binDir, "--codex-home", codexHome,
 		"--adapter-later", "--no-skill", "--skip-verify")
 	cmdSame.Env = append(os.Environ(), "HOME="+fakeHome)
@@ -179,7 +182,7 @@ func TestM2InstallCodexBundleSelfContainedAndSafePrefix(t *testing.T) {
 	if err := os.WriteFile(userDoc, []byte("precious"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	cmdForeign := exec.Command(filepath.Join(bundle, "install.sh"),
+	cmdForeign := exec.Command("bash", filepath.Join(bundle, "install.sh"),
 		"--prefix", foreign, "--bin-dir", binDir, "--codex-home", codexHome,
 		"--adapter-later", "--no-skill", "--skip-verify")
 	cmdForeign.Env = append(os.Environ(), "HOME="+fakeHome)
@@ -193,7 +196,7 @@ func TestM2InstallCodexBundleSelfContainedAndSafePrefix(t *testing.T) {
 
 	// N142: installing into dedicated prefix must rewrite bundle-internal adapter-spec to $prefix/examples/...
 	prefix := filepath.Join(tmp, "installed-prefix")
-	cmdOK := exec.Command(filepath.Join(bundle, "install.sh"),
+	cmdOK := exec.Command("bash", filepath.Join(bundle, "install.sh"),
 		"--prefix", prefix, "--bin-dir", binDir, "--codex-home", codexHome,
 		"--client", "codex", "--adapter-spec", "examples/c_cpu_adapter/adapter-spec.json", "--skip-verify")
 	cmdOK.Dir = bundle

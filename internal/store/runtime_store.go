@@ -94,7 +94,10 @@ func (d *DB) ListProbeEvents(ctx context.Context, kind string, limit int) ([]Pro
 	if limit <= 0 {
 		limit = 20
 	}
-	cols, _ := tableColumns(ctx, d.sql, "probe_events")
+	cols, err := tableColumns(ctx, d.sql, "probe_events")
+	if err != nil {
+		return nil, err
+	}
 	cExpr, sExpr := "''", "''"
 	if len(cols) == 0 || cols["campaign_id"] {
 		cExpr = "campaign_id"

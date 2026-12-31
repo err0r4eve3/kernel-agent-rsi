@@ -178,10 +178,8 @@ func (s *Server) scope(campaignID string) (tools.CampaignScope, error) {
 	sc, err := p.ActiveScope(context.Background(), campaignID)
 	if errors.Is(err, tools.ErrNoCampaign) {
 		root := store.DefaultRoot()
-		if _, _, rules, rerr := harness.ResolveVerifierRules(root, ""); rerr == nil && len(rules) > 0 {
-			return tools.CampaignScope{EvolvedRules: rules}, nil
-		}
-		return tools.CampaignScope{}, nil
+		_, _, rules, rerr := harness.ResolveVerifierRules(root, "")
+		return tools.CampaignScope{EvolvedRules: rules}, rerr
 	}
 	return sc, err
 }
@@ -243,7 +241,12 @@ func wrapToolResult(data any, isError bool) map[string]any {
 // wrapToolResultWithHints keeps content[0] pure JSON (safe for JSON.parse / jq) and emits
 // Just-in-Time guidance in a physically separated content[1] <hint> block when present.
 func wrapToolResultWithHints(data any, isError bool, hints []string) map[string]any {
-	b, _ := tools.MarshalPlain(data)
+	b, err := tools.MarshalPlain(data)
+	if err != nil {
+		isError = true
+		// best-effort: a map of strings always encodes
+		b, _ = tools.MarshalPlain(map[string]any{"error": "encode the tool result: " + err.Error()})
+	}
 	content := []map[string]any{{"type": "text", "text": string(b)}}
 	if !isError {
 		if clamped := tools.ClampHints(hints); len(clamped) > 0 {

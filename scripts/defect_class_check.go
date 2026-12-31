@@ -8,6 +8,7 @@
 //   - D6: two functions do not list almost the same names, because then one rule has two copies
 //   - D7: text that is cut to a size limit is cut between two characters
 //   - D8: a loop that reads to the end asks whether an error ended it
+//   - D9: a result that this module's code returns with an error is not used after the error goes to _
 //
 // docs/defect-classes.json records the classes, their occurrences, and the known violations.
 package main
@@ -53,10 +54,10 @@ func (s *classScan) collectWaivers() {
 		})
 		for _, g := range f.Comments {
 			for _, c := range g.List {
-				check := "D2"
+				checks := []string{"D2", "D9"}
 				reason, ok := strings.CutPrefix(c.Text, waiverPrefix)
 				if !ok {
-					check = "D7"
+					checks = []string{"D7"}
 					reason, ok = strings.CutPrefix(c.Text, byteCutWaiver)
 				}
 				if ok && strings.TrimSpace(reason) != "" {
@@ -65,7 +66,9 @@ func (s *classScan) collectWaivers() {
 					if !code[line] {
 						line++ // the comment is on its own line
 					}
-					s.waived[fmt.Sprintf("%s %s:%d", check, at.Filename, line)] = true
+					for _, check := range checks {
+						s.waived[fmt.Sprintf("%s %s:%d", check, at.Filename, line)] = true
+					}
 				}
 			}
 		}
@@ -98,6 +101,7 @@ func runClassScan(rt *repoTypes) *classScan {
 	s.scanHalfVocabulary()
 	s.scanTwinLists()
 	s.scanTextCuts()
+	s.scanUnreadErrors()
 	s.scanReadEnds()
 	sort.SliceStable(s.hits, func(i, j int) bool {
 		a, b := s.hits[i], s.hits[j]
@@ -546,6 +550,60 @@ func (s *classScan) lostErrorsIn(pi *pkgInfo, writers map[*types.Func]bool, wher
 			}
 		}
 		return true
+	})
+}
+
+// scanUnreadErrors is D9. A function of this module returns a value and an error, and the caller keeps the value
+// and sends the error to _. A failure then looks like an empty or default value. D2 covers calls that change state.
+func (s *classScan) scanUnreadErrors() {
+	writers := s.stateWriters()
+	s.eachFile(func(pi *pkgInfo, f *ast.File) {
+		for _, d := range f.Decls {
+			where := pi.pkg.Name() + ".var"
+			if fd, ok := d.(*ast.FuncDecl); ok {
+				where = pi.pkg.Name() + "." + funcLabel(fd)
+			}
+			visit := func(lhs []ast.Expr, rhs []ast.Expr, at token.Pos) {
+				if len(rhs) != 1 || len(lhs) < 2 {
+					return
+				}
+				c, ok := rhs[0].(*ast.CallExpr)
+				if !ok {
+					return
+				}
+				callee := calleeOf(pi.info, c)
+				if callee == nil || !s.inModule(callee) || !returnsError(callee) || writers[callee.Origin()] {
+					return
+				}
+				s.checked["D9"]++
+				blank := func(e ast.Expr) bool {
+					id, ok := e.(*ast.Ident)
+					return ok && id.Name == "_"
+				}
+				if !blank(lhs[len(lhs)-1]) {
+					return
+				}
+				for _, e := range lhs[:len(lhs)-1] {
+					if !blank(e) {
+						s.add("D9", where+" -> "+callee.Name(), at, "the result is used and its error goes to _")
+						return
+					}
+				}
+			}
+			ast.Inspect(d, func(n ast.Node) bool {
+				switch v := n.(type) {
+				case *ast.AssignStmt:
+					visit(v.Lhs, v.Rhs, v.Pos())
+				case *ast.ValueSpec:
+					lhs := make([]ast.Expr, len(v.Names))
+					for i, id := range v.Names {
+						lhs[i] = id
+					}
+					visit(lhs, v.Values, v.Pos())
+				}
+				return true
+			})
+		}
 	})
 }
 

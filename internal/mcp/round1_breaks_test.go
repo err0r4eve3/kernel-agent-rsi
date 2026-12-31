@@ -9,15 +9,6 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/tools"
 )
 
-type staticScopeOps struct {
-	tools.CampaignOps
-	sc tools.CampaignScope
-}
-
-func (s staticScopeOps) ActiveScope(_ any, _ string) (tools.CampaignScope, error) {
-	return s.sc, nil
-}
-
 func TestInlineSourceWinsOverUncreatedPathAndOutlinesPython(t *testing.T) {
 	t.Parallel()
 	root := t.TempDir()

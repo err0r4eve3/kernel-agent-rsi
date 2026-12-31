@@ -319,7 +319,10 @@ func mineRuleCandidatesDetailed(ctx context.Context, db *store.DB, campaignID st
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	trajs, _ := datarsi.ListTrajectories(ctx, db, campaignID)
+	trajs, err := datarsi.ListTrajectories(ctx, db, campaignID)
+	if err != nil {
+		return nil, nil, nil, err
+	}
 	trajByEp := make(map[string]datarsi.Trajectory, len(trajs))
 	for _, t := range trajs {
 		trajByEp[t.EpisodeID] = t

@@ -203,7 +203,9 @@ func (o *openCampaign) reply(ctx context.Context, s store.Submission) (Submissio
 	if s.Terminal() && s.State == store.SubmissionDone {
 		var allSubs []store.Submission
 		if o.DB != nil {
-			allSubs, _ = o.DB.ListSubmissions(ctx, o.ID, "")
+			var lerr error
+			allSubs, lerr = o.DB.ListSubmissions(ctx, o.ID, "")
+			err = errors.Join(err, lerr)
 		}
 		out.NextState = o.computeInlineNextState(ctx, s, allSubs)
 		out.ParentDelta = parentDelta(s, allSubs)

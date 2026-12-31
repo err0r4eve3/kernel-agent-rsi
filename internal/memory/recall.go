@@ -320,6 +320,7 @@ func (s *Store) RecallWithOptions(query string, opts RecallOptions) ([]RecallHit
 	if err != nil {
 		return nil, err
 	}
+	// best-effort: the counts only order the notes, and the next write replaces a damaged file and keeps a copy
 	usageStats, _ := s.UsageStats()
 
 	searchLimit := limit*6 + len(old) + len(opts.ExcludedIDs) + 12
@@ -738,6 +739,7 @@ func (s *Store) rankedActiveNotes(opts RecallOptions, checkScope bool) ([]ranked
 	for _, ep := range eps {
 		epMap[ep.ID] = ep
 	}
+	// best-effort: the counts only order the notes, and the next write replaces a damaged file and keeps a copy
 	usageStats, _ := s.UsageStats()
 	now := time.Now()
 

@@ -229,7 +229,10 @@ type rowQuerier interface {
 
 func getContract(ctx context.Context, q rowQuerier, campaignID string) (CampaignContract, error) {
 	var c CampaignContract
-	cols, _ := tableColumns(ctx, q, "campaign_contracts")
+	cols, err := tableColumns(ctx, q, "campaign_contracts")
+	if err != nil {
+		return c, err
+	}
 	hvExpr, shExpr, vrExpr := "''", "''", "''"
 	if len(cols) == 0 || cols["harness_version_id"] {
 		hvExpr = "harness_version_id"
@@ -240,7 +243,7 @@ func getContract(ctx context.Context, q rowQuerier, campaignID string) (Campaign
 	if len(cols) == 0 || cols["verifier_rules_sha256"] {
 		vrExpr = "verifier_rules_sha256"
 	}
-	err := q.QueryRowContext(ctx, fmt.Sprintf(`
+	err = q.QueryRowContext(ctx, fmt.Sprintf(`
 		SELECT campaign_id, config_json, baseline_sha256, %s, %s, %s, max_submissions, max_gpu_ms, max_wall_ms, started_at
 		FROM campaign_contracts WHERE campaign_id = ?`, hvExpr, shExpr, vrExpr), campaignID).
 		Scan(&c.CampaignID, &c.ConfigJSON, &c.BaselineSHA256, &c.HarnessVersionID, &c.SurfaceHash, &c.VerifierRulesSHA256,

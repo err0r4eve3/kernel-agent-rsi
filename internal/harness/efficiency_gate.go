@@ -52,6 +52,7 @@ func (m HarnessCaseMetric) normalized() (HarnessCaseMetric, error) {
 
 // TotalTokens returns whole-episode input + output tokens across all calls of this task.
 func (m HarnessCaseMetric) TotalTokens() int {
+	// best-effort: contradictory counts are kept as reported, and HasTokenAccounting tells the caller
 	n, _ := m.normalized()
 	return n.InputTokens + n.OutputTokens
 }
@@ -65,6 +66,7 @@ func (m HarnessCaseMetric) HasTokenAccounting() bool {
 
 // CacheWeightedTokenUnits returns billed-equivalent token units delegating to datarsi.BilledEquivalentTokens.
 func (m HarnessCaseMetric) CacheWeightedTokenUnits() float64 {
+	// best-effort: contradictory counts are kept as reported, and HasTokenAccounting tells the caller
 	n, _ := m.normalized()
 	if n.UncachedInputTokens > 0 || n.CacheCreationTokens > 0 || n.CachedInputTokens > 0 {
 		return datarsi.BilledEquivalentTokens(n.UncachedInputTokens, n.CacheCreationTokens, n.CachedInputTokens, n.OutputTokens)

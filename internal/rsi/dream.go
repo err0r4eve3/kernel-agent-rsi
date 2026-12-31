@@ -958,7 +958,10 @@ func dreamLocked(store *memory.Store, runID string, synth Synthesizer) (DreamRes
 		}
 		parents[name] = raw
 	}
-	stats, _ := store.UsageStats()
+	stats, err := store.UsageStats()
+	if err != nil {
+		return DreamResult{}, err
+	}
 	var candidates []StagedNote
 	if isDefaultSynth {
 		candidates, err = synthesizeDeterministic(effective, parents, stats)

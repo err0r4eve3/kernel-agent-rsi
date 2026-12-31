@@ -82,7 +82,12 @@ func (s *screenRun) record() {
 		rec.GuardrailPct = rep.Aggregate.Guardrail.GuardPct
 		rec.Looks = rep.Aggregate.Guardrail.Looks
 	}
-	rec.CandidateSHA256, _ = adapter.SHA256File(cfg.CandidatePath)
+	var shaErr error
+	if rec.CandidateSHA256, shaErr = adapter.SHA256File(cfg.CandidatePath); shaErr != nil {
+		rep.RecordingError = shaErr.Error()
+		fmt.Fprintf(os.Stderr, "screen recording %s failed: %v\n", cfg.RecordFile, shaErr)
+		return
+	}
 	rec.Run, _ = filepath.Abs(cfg.RecordFile)
 	rec.Cases = slices.Clone(cfg.Cases)
 	slices.Sort(rec.Cases)

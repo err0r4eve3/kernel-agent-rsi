@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
@@ -190,5 +191,29 @@ func TestRunDreamGateApplyUsesUsageStatsBefore24KiBCutoff(t *testing.T) {
 	}
 	if !foundFam00 {
 		t.Fatalf("expected high-usage fam-00 to survive 24 KiB budget in RunDreamGateApply, got %v", res.Dream.StagedNotes)
+	}
+}
+
+// The usage counts decide which notes stay in the budget, so a dream does not go on without them.
+func TestDreamFailsOnDamagedUsageStats(t *testing.T) {
+	vc, err := verify.NewClient("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer vc.Close()
+	st, err := memory.Open(filepath.Join(t.TempDir(), "memory"), vc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	path := store.MemoryUsageStatsPath(st.Root)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("{"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Dream(st, "damaged", nil); err == nil {
+		t.Fatal("Dream() passed with damaged usage counts")
 	}
 }

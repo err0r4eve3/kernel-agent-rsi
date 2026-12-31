@@ -136,7 +136,10 @@ func (s *screenRun) shortCircuitIdentical() (bool, error) {
 	if cfg.DisableIdenticalBinaryShortCircuit || cfg.T1Resident != nil {
 		return false, nil
 	}
-	ds, _ := adapter.SHA256File(cfg.CandidatePath)
+	ds, err := adapter.SHA256File(cfg.CandidatePath)
+	if err != nil {
+		return false, err
+	}
 	if ctrlSHA == "" || ctrlSHA == ds {
 		return false, nil
 	}

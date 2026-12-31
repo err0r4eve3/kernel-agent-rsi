@@ -107,7 +107,10 @@ func (s *screenRun) storeResult() {
 		}
 	}
 	id := cfg.EpisodeID
-	sha, _ := adapter.SHA256File(cfg.CandidatePath)
+	sha, err := adapter.SHA256File(cfg.CandidatePath)
+	if err != nil {
+		return // a result that names no source cannot be traced, and the next screen measures again
+	}
 	if id == "" {
 		id = "source " + sha[:min(12, len(sha))]
 	}

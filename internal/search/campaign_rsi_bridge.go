@@ -163,11 +163,6 @@ func extractRecallResultRefs(resultText string) []string {
 	return refs
 }
 
-func resolveCampaignVerifierRules(root, currentDir string) (dir string, rulesPath string) {
-	dir, rulesPath, _, _ = harness.ResolveVerifierRules(root, currentDir)
-	return dir, rulesPath
-}
-
 func (s *CampaignService) activeHintPolicy() harness.HintPolicy {
 	if s == nil || s.Root == "" {
 		return harness.DefaultHintPolicy()
@@ -334,7 +329,10 @@ func (s *CampaignService) checkStuckBreaker(
 	if kerr != nil {
 		return nil, false
 	}
-	candDedupKeyWithGate, _, _ := campaign.SubmissionDedupKey(purpose, candSHA, parentSHA, cases, gateSig)
+	candDedupKeyWithGate, _, kerr := campaign.SubmissionDedupKey(purpose, candSHA, parentSHA, cases, gateSig)
+	if kerr != nil {
+		return nil, false
+	}
 
 	subs, err := o.DB.ListSubmissions(ctx, o.ID, "")
 	if err != nil || len(subs) == 0 {

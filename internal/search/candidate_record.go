@@ -110,8 +110,6 @@ func (r *optimizeRun) recordCandidate(ctx context.Context, c *candidateEval) {
 	}
 	codeLen := len(c.src)
 	r.learn(ctx, func(ctx context.Context) { r.storeNodeLocked(ctx, candRec, codeLen) })
-	r.updateStagingLocked(c)
-	r.arch.PruneExpiredStaged()
 	if !valid && (slip || c.verdict == "NOISY" || c.verdict == "INCONCLUSIVE" || c.verdict == "CONTROL_ONLY") {
 		r.bandit.recordAttempt(c.fam)
 	} else {
@@ -251,26 +249,6 @@ func (r *optimizeRun) libEffPct(caseLats map[int]float64) float64 {
 		return (baseSum / candSum) * 100.0
 	}
 	return 0
-}
-
-// updateStagingLocked promotes a staged parent on a gain, or keeps a near-miss alive for a follow-up step.
-func (r *optimizeRun) updateStagingLocked(c *candidateEval) {
-	if c.improvedParent && c.parentDeltaPct > 0 && r.arch.PromoteStagedParent(c.snap.parentID) {
-		r.sum.Telemetry.StagedPromotions++
-	} else if !c.improvedParent && c.stagingTTL > 0 && trustedTiming(c.rep) && !verify.IsDisqualified(c.verdict, "") && !verify.SkippedCorrectness(c.verdict, "") {
-		maxReg := r.cfg.MaxStagingRegressionPct
-		if maxReg <= 0 {
-			maxReg = 10.0
-		}
-		if c.gainPct >= -maxReg {
-			resOK, resImproved := checkStagingResourceExpect(c.rep.ResourceDiff, c.expectRes)
-			if resOK {
-				if r.arch.StageCandidate(c.id, c.stagingTTL, c.verdict, resImproved) {
-					r.sum.Telemetry.StagedCandidates++
-				}
-			}
-		}
-	}
 }
 
 // diagnoseFailure prepares the diagnostic for a repair, or ends the proposal when none is needed.

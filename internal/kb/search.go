@@ -119,19 +119,6 @@ func cardPassesSignalVeto(c Card, queryLow string, qset map[string]bool, activeS
 	return false
 }
 
-func cardMatchesTypes(c Card, types []string) bool {
-	if len(types) == 0 {
-		return true
-	}
-	ct := strings.ToLower(strings.TrimSpace(c.CardType))
-	for _, want := range types {
-		if strings.EqualFold(ct, strings.TrimSpace(want)) {
-			return true
-		}
-	}
-	return false
-}
-
 func cardTypePrior(c Card, opts SearchOptions) float64 {
 	switch strings.ToLower(strings.TrimSpace(c.CardType)) {
 	case "technique-card", "symptom-card":

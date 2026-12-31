@@ -192,9 +192,7 @@ func ReviewClaim(ctx context.Context, db *store.DB, req ClaimReviewRequest) (Rev
 				totalDelta = 100.0 * (1.0 - wSub/wRef)
 			}
 			dec.WeightedGeomeanDeltaPct = &totalDelta
-			if req.Protocol.MaxCellRegressionPct == nil || dec.WorstCellDeltaPct == nil || *dec.WorstCellDeltaPct >= -(*req.Protocol.MaxCellRegressionPct)-fpEps {
-				dec.Verdict, dec.Reason = classifyDelta("weighted total_time", totalDelta, req.Protocol)
-			}
+			dec.Verdict, dec.Reason = classifyDelta("weighted total_time", totalDelta, req.Protocol)
 		}
 	}
 	res.Decision = &dec

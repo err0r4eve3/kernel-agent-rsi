@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -297,13 +298,11 @@ type ExportArmOptions struct {
 	ParentDatasetID     string
 	OracleVersion       string
 	OutPath             string
-	RegradeOverrides    map[string]string
 	RegradeArtifactPath string
 	MaxPerTemplateHash  int     // default 2 for C_resampled / D_rewritten
 	DiscountGamma       float64 // default 0.75
 	SOLFloorFactor      float64 // default 0.45
-	Verifier            *verify.Client
-	RescueResidualHints bool // InScribe §3.3: emit 1:1 clean+hinted pairs for all-failure zero-variance groups
+	RescueResidualHints bool    // InScribe §3.3: emit 1:1 clean+hinted pairs for all-failure zero-variance groups
 }
 
 var (
@@ -317,19 +316,19 @@ func redactText(s string, verifier *verify.Client) (string, error) {
 	if s == "" {
 		return "", nil
 	}
-	if verifier != nil {
-		clean, _, err := verifier.RedactSecrets(s)
-		if err != nil {
-			return "", fmt.Errorf("redact secrets: %w", err)
-		}
-		s = clean
+	if verifier == nil {
+		return "", errors.New("redact secrets: no verifier")
+	}
+	s, _, err := verifier.RedactSecrets(s)
+	if err != nil {
+		return "", fmt.Errorf("redact secrets: %w", err)
 	}
 	s = secretBearerRe.ReplaceAllString(s, "${1}[REDACTED]")
 	s = secretKeyRe.ReplaceAllString(s, "[REDACTED_SECRET]")
 	return homePathRe.ReplaceAllString(s, "/$1/[REDACTED_USER]"), nil
 }
 
-func loadRegradeOverrides(path string, extra map[string]string) (map[string]string, string, error) {
+func loadRegradeOverrides(path string) (map[string]string, string, error) {
 	out := make(map[string]string)
 	ver := ""
 	if path != "" {
@@ -346,9 +345,6 @@ func loadRegradeOverrides(path string, extra map[string]string) (map[string]stri
 			out[k] = strings.ToUpper(strings.TrimSpace(v))
 		}
 	}
-	for k, v := range extra {
-		out[k] = strings.ToUpper(strings.TrimSpace(v))
-	}
 	return out, ver, nil
 }
 
@@ -359,6 +355,15 @@ func sha256HexBytes(b []byte) string {
 
 // ExportDatasetArm writes a redacted karsi-datarsi-sample/v2 JSONL dataset plus manifest and SQLite row.
 func ExportDatasetArm(ctx context.Context, db *store.DB, opts ExportArmOptions) (DatasetManifest, error) {
+	vc, err := verify.NewClient("")
+	if err != nil {
+		return DatasetManifest{}, fmt.Errorf("redact the dataset: %w", err)
+	}
+	defer vc.Close()
+	return exportArm(ctx, db, opts, vc)
+}
+
+func exportArm(ctx context.Context, db *store.DB, opts ExportArmOptions, vc *verify.Client) (DatasetManifest, error) {
 	if opts.OutPath == "" {
 		return DatasetManifest{}, fmt.Errorf("OutPath is required")
 	}
@@ -385,7 +390,7 @@ func ExportDatasetArm(ctx context.Context, db *store.DB, opts ExportArmOptions) 
 	if err != nil {
 		return DatasetManifest{}, err
 	}
-	overrides, artVer, err := loadRegradeOverrides(opts.RegradeArtifactPath, opts.RegradeOverrides)
+	overrides, artVer, err := loadRegradeOverrides(opts.RegradeArtifactPath)
 	if err != nil {
 		return DatasetManifest{}, err
 	}
@@ -516,7 +521,7 @@ func ExportDatasetArm(ctx context.Context, db *store.DB, opts ExportArmOptions) 
 				continue
 			}
 			if opts.RescueResidualHints && !hasGain {
-				if diag, herr := SynthesizeResidualDiagnosis(items, opts.Verifier); herr == nil {
+				if diag, herr := SynthesizeResidualDiagnosis(items, vc); herr == nil {
 					emittedForGrp := 0
 					for _, rep := range items {
 						if rep.MaskSample || strings.EqualFold(rep.Verdict, "CONTROL_ONLY") || strings.HasSuffix(rep.EpisodeID, ":root") {
@@ -597,7 +602,7 @@ func ExportDatasetArm(ctx context.Context, db *store.DB, opts ExportArmOptions) 
 	posCnt := 0
 	var redactErr error
 	redact := func(s string) string {
-		clean, err := redactText(s, opts.Verifier)
+		clean, err := redactText(s, vc)
 		redactErr = cmp.Or(redactErr, err)
 		return clean
 	}
@@ -737,13 +742,11 @@ type RegradeRebuildConfig struct {
 	CampaignID          string
 	OracleVersion       string
 	OutDir              string
-	RegradeOverrides    map[string]string
 	RegradeArtifactPath string
 	MaxPerTemplateHash  int
 	DiscountGamma       float64
 	SOLFloorFactor      float64
 	RescueResidualHints bool
-	Verifier            *verify.Client
 }
 
 // RegradeRebuildReport summarizes flipped verdicts and all 4 lineage-chained dataset manifests.
@@ -784,7 +787,7 @@ func Regrade(ctx context.Context, db *store.DB, cfg RegradeRebuildConfig) (Regra
 	if cfg.SOLFloorFactor <= 0 || cfg.SOLFloorFactor >= 1.0 {
 		cfg.SOLFloorFactor = defaultSOLFloorFactor
 	}
-	overrides, artVer, err := loadRegradeOverrides(cfg.RegradeArtifactPath, cfg.RegradeOverrides)
+	overrides, artVer, err := loadRegradeOverrides(cfg.RegradeArtifactPath)
 	if err != nil {
 		return RegradeRebuildReport{}, err
 	}
@@ -800,7 +803,7 @@ func Regrade(ctx context.Context, db *store.DB, cfg RegradeRebuildConfig) (Regra
 		Flips:             map[string]string{},
 	}
 
-	// Update rows non-destructively if overrides are provided.
+	// Update rows non-destructively if the artifact has overrides.
 	if len(overrides) > 0 {
 		var changed []int
 		for i := range trajs {
@@ -862,6 +865,11 @@ func ExportArms(ctx context.Context, db *store.DB, cfg RegradeRebuildConfig, ora
 	if err := os.MkdirAll(cfg.OutDir, 0o755); err != nil {
 		return nil, err
 	}
+	vc, err := verify.NewClient("")
+	if err != nil {
+		return nil, fmt.Errorf("redact the datasets: %w", err)
+	}
+	defer vc.Close()
 	var manifests []DatasetManifest
 	// byte-cut: an RFC 3339 time is ASCII
 	stamp := strings.ReplaceAll(nowUTC()[:19], ":", "")
@@ -877,7 +885,7 @@ func ExportArms(ctx context.Context, db *store.DB, cfg RegradeRebuildConfig, ora
 	parentID := ""
 	for _, a := range arms {
 		dsID := fmt.Sprintf("%s-%s-%s", firstNonEmpty(cfg.CampaignID, "all"), a.arm, stamp)
-		m, eerr := ExportDatasetArm(ctx, db, ExportArmOptions{
+		m, eerr := exportArm(ctx, db, ExportArmOptions{
 			CampaignID:          cfg.CampaignID,
 			Arm:                 a.arm,
 			DatasetID:           dsID,
@@ -888,8 +896,7 @@ func ExportArms(ctx context.Context, db *store.DB, cfg RegradeRebuildConfig, ora
 			DiscountGamma:       cfg.DiscountGamma,
 			SOLFloorFactor:      cfg.SOLFloorFactor,
 			RescueResidualHints: cfg.RescueResidualHints,
-			Verifier:            cfg.Verifier,
-		})
+		}, vc)
 		if eerr != nil {
 			return nil, eerr
 		}

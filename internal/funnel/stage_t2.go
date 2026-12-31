@@ -57,7 +57,7 @@ func (s *screenRun) benchmarkT2() (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	hasGain, hasBad := s.applyAggregate(agg)
+	s.applyAggregate(agg)
 	if s.checkPhysics() {
 		physicsReason := s.rep.Reason
 		s.vres.Verdicts = append(s.vres.Verdicts[:0], s.rep.Verdicts...)
@@ -72,12 +72,11 @@ func (s *screenRun) benchmarkT2() (bool, error) {
 		}
 		s.rep.PromotionStats.AuditFalseNegatives = 0
 		s.vres.Markdown = renderVerdictMarkdown(s.rep.Verdicts, "VERDICT")
-		hasGain, hasBad = s.applyAggregate(newAgg)
+		s.applyAggregate(newAgg)
 		if physicsReason != "" {
 			s.rep.Reason = physicsReason
 		}
 	}
-	s.updateUQ(hasGain, hasBad)
 	if err := s.writeVerdict(); err != nil {
 		return false, err
 	}

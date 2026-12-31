@@ -296,7 +296,11 @@ func buildOnlineResidualDiagnosis(subs []store.Submission, hasChampion bool, tra
 	if len(trajs) == 0 {
 		return nil
 	}
-	diag, err := datarsi.SynthesizeResidualDiagnosis(trajs, nil)
+	vc, err := sharedAutonomyVerifier()
+	if err != nil {
+		return nil // the diagnosis quotes a trace, so there is none without redaction
+	}
+	diag, err := datarsi.SynthesizeResidualDiagnosis(trajs, vc)
 	if err != nil {
 		return nil
 	}

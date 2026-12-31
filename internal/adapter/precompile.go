@@ -27,7 +27,7 @@ func (r *Runner) CompileResults(req MultiMeasureRequest) (map[int]MeasureResult,
 		calls++
 		res, err := r.runJSON("compile", MeasureRequest{
 			Ctx: req.Ctx, SourcePath: req.SourcePath, Case: id, Mode: req.Mode, Seed: req.Seed + id,
-			CacheRoot: req.CacheRoot, Timeout: req.Timeout,
+			CacheRoot: req.CacheRoot,
 		}, deviceArgs(req.DeviceIndex))
 		if err != nil {
 			return out, calls, err

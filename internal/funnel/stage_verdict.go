@@ -473,11 +473,11 @@ func (s *screenRun) timeExtraSubset(schedule []int, targetCases []int) error {
 	return nil
 }
 
-func (s *screenRun) applyAggregate(agg Aggregate) (hasGain, hasBad bool) {
+func (s *screenRun) applyAggregate(agg Aggregate) {
 	rep := &s.rep
 	rep.Aggregate = &agg
-	hasGain = agg.HasGain
-	hasBad = agg.HasBad || agg.HasNoisy || agg.HasRegression || agg.GainPct <= 0
+	hasGain := agg.HasGain
+	hasBad := agg.HasBad || agg.HasNoisy || agg.HasRegression || agg.GainPct <= 0
 	rep.Passed = agg.Pass()
 	if agg.Guardrail != nil {
 		hasGain, hasBad = rep.Passed, !rep.Passed
@@ -504,7 +504,7 @@ func (s *screenRun) applyAggregate(agg Aggregate) (hasGain, hasBad bool) {
 		if v.Verdict == "INCORRECT" {
 			for _, r := range v.Reasons {
 				matchedStage := ""
-				for _, st := range []string{StatefulIntegrityStage, "storage_overlap", "output_layout", "dtype_mismatch", "candidate_oom", "post_bench_replay"} {
+				for _, st := range adapterFailureStages {
 					if strings.Contains(r, st) {
 						matchedStage = st
 						break
@@ -523,5 +523,4 @@ func (s *screenRun) applyAggregate(agg Aggregate) (hasGain, hasBad bool) {
 			}
 		}
 	}
-	return hasGain, hasBad
 }

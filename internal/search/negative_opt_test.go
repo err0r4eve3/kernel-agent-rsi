@@ -58,28 +58,6 @@ func TestUntimedCandidateHasNoParentDelta(t *testing.T) {
 	}
 }
 
-func TestUntimedCandidateIsNotStaged(t *testing.T) {
-	ctrlUs, candUs := 100.0, 104.0
-	near := funnel.ScreenReport{StageReached: "T2", Verdicts: []verify.VerdictResult{{Case: 1, Verdict: "REGRESSION", ControlUs: &ctrlUs, CandidateUs: &candUs}}}
-	stopped := funnel.ScreenReport{StageReached: "T1", Reason: "T1 early-stopped at shape 3"}
-	for _, tc := range []struct {
-		rep  funnel.ScreenReport
-		want bool
-	}{{near, true}, {stopped, false}} {
-		r := negOptRun(t)
-		c := &candidateEval{
-			snap: loopSnapshot{iter: 1, parentID: "root", parentSource: "root"}, stagingTTL: 2,
-			fam: "tiling", id: "c", src: "child", path: filepath.Join(r.outDir, "c.txt"),
-			outcome: &evalOutcome{}, rep: tc.rep,
-		}
-		r.scoreCandidate(context.Background(), c)
-		r.recordCandidate(context.Background(), c)
-		if got := r.arch.PeekActiveStaged() != nil; got != tc.want {
-			t.Errorf("%s: staged=%t, want %t", c.verdict, got, tc.want)
-		}
-	}
-}
-
 func TestBestConfirmedRanksByRetestGain(t *testing.T) {
 	a := NewArchive(StrategyHillClimb, 3, 1, 4)
 	yes, lucky, solid := true, 10.0, 28.0

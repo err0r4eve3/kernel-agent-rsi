@@ -76,7 +76,6 @@ type HardwareLimits struct {
 	MaxVGPRPerThread int64                      `json:"max_vgpr_per_thread,omitempty"`
 	MinSpeedup       float64                    `json:"min_speedup,omitempty"` // default 1.05
 	MaxSpreadPct     float64                    `json:"max_spread_pct,omitempty"`
-	RequireBoundary  bool                       `json:"require_boundary,omitempty"`
 	ExistingGuards   []verify.GuardedActionItem `json:"existing_guards,omitempty"`
 }
 
@@ -181,7 +180,7 @@ func EvaluateCandidateCard(card CandidateCard, ev ExtractedEvidence, limits Hard
 		}
 	}
 	bnd := strings.TrimSpace(card.Boundary)
-	if (limits.RequireBoundary || card.SchemaVersion == "karsi-kb-card/v2") && card.Type != "doc" && len([]rune(bnd)) < 15 {
+	if card.SchemaVersion == "karsi-kb-card/v2" && card.Type != "doc" && len([]rune(bnd)) < 15 {
 		return TrackGateResult{Verdict: VerdictReject, Reasons: []string{"boundary must be at least 15 characters stating when NOT to apply this card"}}
 	}
 	if bnd != "" {
@@ -311,17 +310,37 @@ func ReconcileToolchainLineage(card CandidateCard, env RuntimeEnv) string {
 	return card.Status
 }
 
-// KnownBenchmarkProblemIDs are names that a portable rule must not contain, because it would fit one problem.
+// KnownBenchmarkProblemIDs are the operators that campaigns and the corpus are about. A portable rule must not contain
+// one, because it would fit one problem. The corpus parsers name a run after the first one found in its path, so a
+// name stands before any shorter name that it contains.
 var KnownBenchmarkProblemIDs = []string{
-	"fused_qkv_rope",
-	"moe_topk_gating_softmax",
-	"silu_and_mul",
-	"fused_add_rms_norm",
-	"causal_conv1d",
+	"mla_paged_decode",
 	"mla_decode_attention",
-	"muse_swa_qknorm_gated_decode",
-	"dit_adaln_softcap_gate_residual",
+	"dsa_sparse_attention",
+	"dsa_lightning_indexer",
+	"chunk_gated_delta_rule_state",
+	"chunk_delta_rule_output",
+	"gated_delta_rule_update",
+	"moe_topk_gating_softmax",
 	"ds_fp8_block_scale_moe_h7168",
+	"fp8_blockscale_fused_moe",
+	"mxfp4_grouped_moe",
+	"ds_fused_add_rmsnorm_h7168",
+	"dit_adaln_softcap_gate_residual",
+	"muse_swa_qknorm_gated_decode",
+	"fused_add_rms_norm",
+	"hc_rmsnorm_mix",
+	"fused_qk_rmsnorm",
+	"fused_qkv_rope",
+	"glm53_prefill_dense",
+	"causal_conv1d",
+	"silu_and_mul",
+	"block_scaled_mm",
+	"native_sparse_attention",
+	"label_smoothing_cross_entropy",
+	"topp_renorm_probs",
+	"rms_norm",
+	"mrope",
 }
 
 var causalMechanismTokens = []string{

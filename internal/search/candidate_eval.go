@@ -26,11 +26,9 @@ type evalOutcome struct {
 
 // candidateEval tracks one submitted candidate source through deterministic gates, funnel, and recording.
 type candidateEval struct {
-	snap       loopSnapshot
-	stagingTTL int
-	expectRes  string
-	fam        string
-	outcome    *evalOutcome
+	snap    loopSnapshot
+	fam     string
+	outcome *evalOutcome
 
 	autofixCount int
 	prop         ProposalResponse

@@ -6,10 +6,6 @@ use std::io::{BufRead, Write};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-fn default_alpha() -> f64 {
-    0.10
-}
-
 fn default_delta() -> f64 {
     0.05
 }
@@ -38,9 +34,7 @@ use crate::profiler::{
     align_stage_trace, analyze_profile, selftest_profiler, ArchSpec, ProfileAnalyzeRequest,
     StageTraceAlignRequest,
 };
-use crate::uq::{
-    fit_router, BettingEProcessMonitor, ConformalRiskCalibrator, ShapeEarlyStopper, ShapeRouter,
-};
+use crate::uq::{fit_router, ConformalRiskCalibrator, ShapeEarlyStopper, ShapeRouter};
 use crate::verdict::{
     evaluate_results, exit_code_for_verdicts, regrade_diff, render_verdict_markdown,
     selftest_verdict_formal, PairedRow, Verdict, VerdictOptions,
@@ -392,76 +386,6 @@ fn handle_op(op: &str, payload: Value) -> Result<Value, String> {
                 &inp.config,
             );
             serde_json::to_value(res).map_err(|e| e.to_string())
-        }
-
-        "calibrate_crc" => {
-            #[derive(Deserialize)]
-            struct In {
-                losses: Vec<Vec<f64>>,
-                #[serde(default = "default_alpha")]
-                alpha: f64,
-                #[serde(default = "default_true")]
-                use_mix: bool,
-                #[serde(default = "default_seed")]
-                seed: u64,
-            }
-            fn default_true() -> bool {
-                true
-            }
-            fn default_seed() -> u64 {
-                42
-            }
-            let inp: In = serde_json::from_value(payload).map_err(|e| e.to_string())?;
-            let n_grid = inp
-                .losses
-                .first()
-                .map(Vec::len)
-                .filter(|&n| n > 0)
-                .ok_or_else(|| "losses must be a nonempty list of nonempty vectors".to_string())?;
-            let mut cal =
-                ConformalRiskCalibrator::new(n_grid, inp.alpha, 0, 0.0, inp.use_mix, inp.seed)?;
-            for vec in &inp.losses {
-                cal.update(vec)?;
-            }
-            serde_json::to_value(cal.state()).map_err(|e| e.to_string())
-        }
-
-        "monitor_loss" => {
-            #[derive(Deserialize)]
-            struct In {
-                losses: Vec<f64>,
-                #[serde(default = "default_alpha")]
-                alpha: f64,
-                #[serde(default = "default_delta")]
-                delta: f64,
-                #[serde(default = "default_one")]
-                prior_weight: f64,
-                #[serde(default = "default_half")]
-                max_bet_alarm: f64,
-                #[serde(default = "default_cert")]
-                max_bet_cert: f64,
-            }
-            fn default_one() -> f64 {
-                1.0
-            }
-            fn default_half() -> f64 {
-                0.5
-            }
-            fn default_cert() -> f64 {
-                0.8
-            }
-            let inp: In = serde_json::from_value(payload).map_err(|e| e.to_string())?;
-            let mut mon = BettingEProcessMonitor::new(
-                inp.alpha,
-                inp.delta,
-                inp.prior_weight,
-                inp.max_bet_alarm,
-                inp.max_bet_cert,
-            )?;
-            for &x in &inp.losses {
-                mon.update(x)?;
-            }
-            serde_json::to_value(mon.state()).map_err(|e| e.to_string())
         }
 
         "early_stop" => {

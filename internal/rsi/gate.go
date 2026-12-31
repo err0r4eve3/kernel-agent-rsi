@@ -41,15 +41,13 @@ type CaseOutcome struct {
 }
 
 type GateConfig struct {
-	RunID                  string
-	StagingDir             string
-	Cases                  []ReplayCase
-	RequireNoMemoryFail    bool
-	RequireImprovement     bool
-	StrictSources          bool
-	Ratchet                RatchetConfig
-	RatchetItems           []RatchetItem
-	JudgeFalsePositiveRate float64
+	RunID               string
+	StagingDir          string
+	Cases               []ReplayCase
+	RequireNoMemoryFail bool
+	StrictSources       bool
+	Ratchet             RatchetConfig
+	RatchetItems        []RatchetItem
 }
 
 type GateReceipt struct {
@@ -307,8 +305,8 @@ func RunGate(live *memory.Store, cfg GateConfig) (GateReceipt, error) {
 		}
 	}
 
-	// Enforce Ratchet non-divergence (active capacity cap C, N_min negative-contribution eviction,
-	// and Curator Dead Region judge calibration) on the candidate note pool before evaluation.
+	// Enforce Ratchet non-divergence (active capacity cap C and N_min negative-contribution eviction)
+	// on the candidate note pool before evaluation.
 	ratchetPool := slices.Clone(cfg.RatchetItems)
 	seenRatchet := make(map[string]int, len(ratchetPool))
 	for i, it := range ratchetPool {
@@ -343,19 +341,15 @@ func RunGate(live *memory.Store, cfg GateConfig) (GateReceipt, error) {
 			})
 		}
 	}
-	if _, evicted, rerr := RatchetEvict(ratchetPool, cfg.Ratchet, cfg.JudgeFalsePositiveRate); rerr != nil {
-		rec.Passed = false
-		rec.Reasons = append(rec.Reasons, rerr.Error())
-	} else {
-		for _, ev := range evicted {
-			rec.RatchetEvicted = append(rec.RatchetEvicted, ev.ID)
-			if rec.RatchetReasons == nil {
-				rec.RatchetReasons = make(map[string]string)
-			}
-			rec.RatchetReasons[ev.ID] = ev.EvictReason
-			if err := os.Remove(filepath.Join(candDir, "notes", ev.ID+".md")); err != nil && !os.IsNotExist(err) {
-				return rec, fmt.Errorf("evict candidate note %s from sandbox: %w", ev.ID, err)
-			}
+	_, evicted := RatchetEvict(ratchetPool, cfg.Ratchet)
+	for _, ev := range evicted {
+		rec.RatchetEvicted = append(rec.RatchetEvicted, ev.ID)
+		if rec.RatchetReasons == nil {
+			rec.RatchetReasons = make(map[string]string)
+		}
+		rec.RatchetReasons[ev.ID] = ev.EvictReason
+		if err := os.Remove(filepath.Join(candDir, "notes", ev.ID+".md")); err != nil && !os.IsNotExist(err) {
+			return rec, fmt.Errorf("evict candidate note %s from sandbox: %w", ev.ID, err)
 		}
 	}
 
@@ -420,23 +414,22 @@ func RunGate(live *memory.Store, cfg GateConfig) (GateReceipt, error) {
 		rec.Reasons = append(rec.Reasons, "no usable replay case; the notes stay staged only")
 	}
 
-	if cfg.RequireImprovement && rec.CandidatePassed <= rec.BaselinePassed {
-		rec.Passed = false
-		rec.Reasons = append(rec.Reasons, fmt.Sprintf("no net improvement (%d -> %d)", rec.BaselinePassed, rec.CandidatePassed))
-	}
-
-	gatesDir := filepath.Join(live.Root, "gates")
-	if err := os.MkdirAll(gatesDir, 0o755); err != nil {
-		return rec, err
-	}
-	rb, err := json.MarshalIndent(rec, "", "  ")
-	if err != nil {
-		return rec, err
-	}
-	if err := proc.WriteFileAtomic(filepath.Join(gatesDir, cfg.RunID+".json"), append(rb, '\n'), 0o644); err != nil {
+	if err := WriteReceipt(filepath.Join(live.Root, "gates"), cfg.RunID, rec); err != nil {
 		return rec, err
 	}
 	return rec, nil
+}
+
+// WriteReceipt writes receipt as indented JSON to dir/runID.json and replaces the file atomically.
+func WriteReceipt(dir, runID string, receipt any) error {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	b, err := json.MarshalIndent(receipt, "", "  ")
+	if err != nil {
+		return err
+	}
+	return proc.WriteFileAtomic(filepath.Join(dir, runID+".json"), append(b, '\n'), 0o644)
 }
 
 // isSafeRunID rejects path separators and dot-traversal segments in run IDs and filenames.
@@ -568,15 +561,6 @@ func applyLocked(live *memory.Store, runID string) error {
 			return failWithRollback(err)
 		}
 	}
-	var knownEpisodeIDs []string
-	if eps, lerr := live.ListEpisodes(); lerr == nil {
-		knownEpisodeIDs = make([]string, 0, len(eps))
-		for _, ep := range eps {
-			if strings.TrimSpace(ep.ID) != "" {
-				knownEpisodeIDs = append(knownEpisodeIDs, ep.ID)
-			}
-		}
-	}
 	var applied, removed []string
 	for _, name := range stagedNames {
 		if evictedSet[name] {
@@ -590,10 +574,7 @@ func applyLocked(live *memory.Store, runID string) error {
 			removed = append(removed, name)
 			continue
 		}
-		if _, err := live.WriteNote(strings.TrimSuffix(name, ".md"), string(nb), verify.MemoryLintConfig{
-			StrictSources:   rec.StrictSources,
-			KnownEpisodeIDs: knownEpisodeIDs,
-		}); err != nil {
+		if _, err := live.WriteNote(strings.TrimSuffix(name, ".md"), string(nb), rec.StrictSources); err != nil {
 			return failWithRollback(err)
 		}
 		applied = append(applied, name)

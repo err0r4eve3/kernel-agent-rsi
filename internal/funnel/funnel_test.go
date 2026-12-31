@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
@@ -184,6 +185,10 @@ func TestTieredFunnelT0T1CacheEarlyStopAndT2(t *testing.T) {
 	}
 
 	// 5. Same-source allow-identical-cases passthrough produces CONTROL_ONLY (not CHECK_MEASUREMENT).
+	identStore, err := memory.Open(filepath.Join(tmp, "ident-memory"), client)
+	if err != nil {
+		t.Fatal(err)
+	}
 	ai, err := RunScreen(ScreenConfig{
 		ControlPath:   ctrl,
 		CandidatePath: fast,
@@ -197,9 +202,20 @@ func TestTieredFunnelT0T1CacheEarlyStopAndT2(t *testing.T) {
 		PairedSamples: 4,
 		FlushBytes:    1024 * 1024,
 		VerdictOpts:   verify.VerdictOptions{AllowIdenticalCases: []any{1}},
+		MemoryStore:   identStore,
 	})
 	if err != nil || ai.StageReached != "T2" || len(ai.Verdicts) != 1 || ai.Verdicts[0].Verdict != "CONTROL_ONLY" {
 		t.Fatalf("expected CONTROL_ONLY with AllowIdenticalCases=[1], got %+v err=%v", ai, err)
+	}
+	// A later regrade keeps the permission of the screen, so the same rows get the same verdict.
+	again, err := identStore.Regrade("same-rules", verify.VerdictOptions{FloorPct: 0.5, MinPairs: 3})
+	if err != nil || len(again.NewVerdicts) != 1 {
+		t.Fatalf("regrade: %+v err=%v", again, err)
+	}
+	for id, v := range again.NewVerdicts {
+		if v != "CONTROL_ONLY" {
+			t.Errorf("regrade of %s = %s, want CONTROL_ONLY as in the screen", id, v)
+		}
 	}
 
 	// 6. CaseSpecs Roofline + ByteFloor automatic cross-check flags impossibly fast runs.
@@ -246,26 +262,6 @@ func TestTieredFunnelT0T1CacheEarlyStopAndT2(t *testing.T) {
 		t.Fatalf("expected roofline SUSPICIOUS_TOO_FAST to fail pass gate, got %+v err=%v", rf, err)
 	}
 
-	// 7. UQStateFile persists audit losses and triggers drift reset.
-	uqFile := filepath.Join(tmp, "uq_state.json")
-	dr, err := RunScreen(ScreenConfig{
-		ControlPath:   ctrl,
-		CandidatePath: fast,
-		Cases:         []int{1},
-		Adapter:       ar,
-		Verifier:      client,
-		OutputDir:     filepath.Join(tmp, "out_uq"),
-		DeviceIndex:   dev,
-		UQStateFile:   uqFile,
-		AuditLosses:   []float64{0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9},
-		SkipT0:        true,
-		PairedProcs:   4,
-		PairedSamples: 4,
-		FlushBytes:    1024 * 1024,
-	})
-	if err != nil || !dr.DriftAlarmed || !dr.UQResetTriggered {
-		t.Fatalf("expected drift alarm and UQ reset, got %+v err=%v", dr, err)
-	}
 }
 
 func TestT1PreservesGraphCaptureErrorStage(t *testing.T) {

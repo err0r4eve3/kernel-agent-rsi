@@ -27,18 +27,21 @@ func TestExportFailsWhenItCannotRedact(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer vc.Close()
-	opts := ExportArmOptions{CampaignID: "c", Arm: ArmRaw, OutPath: filepath.Join(dir, "a.jsonl"), Verifier: vc}
-	if _, err := ExportDatasetArm(t.Context(), db, opts); err != nil {
+	opts := ExportArmOptions{CampaignID: "c", Arm: ArmRaw, OutPath: filepath.Join(dir, "a.jsonl")}
+	if _, err := exportArm(t.Context(), db, opts, vc); err != nil {
 		t.Fatal(err)
 	}
 	broken := filepath.Join(dir, "karsi-verify") // ends without an answer
 	if err := os.WriteFile(broken, []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if opts.Verifier, err = verify.NewClient(broken); err != nil {
+	bad, err := verify.NewClient(broken)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ExportDatasetArm(t.Context(), db, opts); err == nil {
-		t.Fatal("the export passed without redaction")
+	for _, unable := range []*verify.Client{bad, nil} {
+		if _, err := exportArm(t.Context(), db, opts, unable); err == nil {
+			t.Fatal("the export passed without redaction")
+		}
 	}
 }

@@ -73,15 +73,7 @@ func episodeMetadata(cfg *ScreenConfig, rep *ScreenReport) map[string]string {
 	} else if !cfg.Confirmed && cfg.Family == memory.FamilySweep {
 		meta[memory.MetaConfirmed] = "false"
 	}
-	if rep.NRegs != nil && *rep.NRegs > 0 {
-		meta[memory.MetaNRegs] = strconv.Itoa(*rep.NRegs)
-	}
-	if rep.NSpills != nil && *rep.NSpills > 0 {
-		meta[memory.MetaNSpills] = strconv.Itoa(*rep.NSpills)
-	}
-	if rep.SharedBytes != nil && *rep.SharedBytes > 0 {
-		meta[memory.MetaSharedBytes] = strconv.FormatInt(*rep.SharedBytes, 10)
-	}
+	rep.AddResourceMeta(meta)
 	if rep.ResourceDiff != nil && rep.ResourceDiff.Summary != "" {
 		meta[memory.MetaResourceDiff] = rep.ResourceDiff.Summary
 	}
@@ -103,6 +95,19 @@ func episodeMetadata(cfg *ScreenConfig, rep *ScreenReport) map[string]string {
 	step := memory.StepGainPct(cfg.Parent.GainPct, rep.Aggregate.GainPct)
 	meta[memory.StepGainKey] = strconv.FormatFloat(step, 'f', 4, 64)
 	return meta
+}
+
+// AddResourceMeta writes the compiled resource use of the candidate into the metadata of an episode.
+func (rep *ScreenReport) AddResourceMeta(meta map[string]string) {
+	if rep.NRegs != nil && *rep.NRegs > 0 {
+		meta[memory.MetaNRegs] = strconv.Itoa(*rep.NRegs)
+	}
+	if rep.NSpills != nil && *rep.NSpills > 0 {
+		meta[memory.MetaNSpills] = strconv.Itoa(*rep.NSpills)
+	}
+	if rep.SharedBytes != nil && *rep.SharedBytes > 0 {
+		meta[memory.MetaSharedBytes] = strconv.FormatInt(*rep.SharedBytes, 10)
+	}
 }
 
 func recordEpisodeIfEnabled(cfg *ScreenConfig, rep *ScreenReport, ctrlSrc, candSrc string, pairedJSON []byte) {

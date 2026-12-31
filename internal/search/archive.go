@@ -59,12 +59,6 @@ type Candidate struct {
 	ConfirmEvidence *funnel.RetestEvidence `json:"confirm_evidence,omitempty"`
 	// StaleSource says why the source file no longer holds the measured code (set on resume).
 	StaleSource string `json:"stale_source,omitempty"`
-	// Non-monotonic staging metadata (inspired by K-Search multi-step structural refactors).
-	Staged           bool   `json:"staged,omitempty"`
-	StagingTTL       int    `json:"staging_ttl,omitempty"`
-	StagingRemaining int    `json:"staging_remaining,omitempty"`
-	StagingReason    string `json:"staging_reason,omitempty"`
-	ResourceImproved bool   `json:"resource_improved,omitempty"`
 }
 
 func hashContent(s string) string {
@@ -257,7 +251,7 @@ func (a *Archive) dropStaleSources() (dropped int, missing []string) {
 		}
 		b, err := os.ReadFile(c.SourcePath)
 		if err != nil {
-			if c.Valid || c.Staged || specialist[c] {
+			if c.Valid || specialist[c] {
 				missing = append(missing, err.Error())
 			}
 			continue
@@ -273,8 +267,6 @@ func (a *Archive) dropStaleSources() (dropped int, missing []string) {
 			dropped++
 		}
 		c.Valid = false
-		c.Staged = false
-		c.StagingRemaining = 0
 		c.Verdict = ""
 		c.SpeedupPct = 0
 		c.ParentDeltaPct = 0
@@ -603,59 +595,6 @@ func (a *Archive) SelectParent(iter int) *Candidate {
 	default:
 		return a.Best()
 	}
-}
-
-// StageCandidate marks an evaluated candidate as a non-monotonic refactor staging state
-// that remains eligible as parent for ttl subsequent steps even without immediate speedup.
-func (a *Archive) StageCandidate(id string, ttl int, reason string, resourceImproved bool) bool {
-	if ttl <= 0 {
-		return false
-	}
-	c, ok := a.byID[id]
-	if !ok || c == nil {
-		return false
-	}
-	c.Staged = true
-	c.StagingTTL = ttl
-	c.StagingRemaining = ttl
-	c.StagingReason = reason
-	c.ResourceImproved = resourceImproved
-	return true
-}
-
-// PeekActiveStaged returns the most recent staged candidate with remaining TTL > 0.
-func (a *Archive) PeekActiveStaged() *Candidate {
-	for i := len(a.All) - 1; i >= 0; i-- {
-		c := a.All[i]
-		if c != nil && c.Staged && c.StagingRemaining > 0 {
-			return c
-		}
-	}
-	return nil
-}
-
-// PromoteStagedParent clears remaining staging TTL on parentID when a child achieves positive gain.
-func (a *Archive) PromoteStagedParent(parentID string) bool {
-	c, ok := a.byID[parentID]
-	if !ok || c == nil || !c.Staged {
-		return false
-	}
-	c.StagingRemaining = 0
-	c.Staged = false
-	return true
-}
-
-// PruneExpiredStaged clears expired staged flags and returns how many were pruned.
-func (a *Archive) PruneExpiredStaged() int {
-	pruned := 0
-	for _, c := range a.All {
-		if c != nil && c.Staged && c.StagingRemaining <= 0 {
-			c.Staged = false
-			c.StagingRemaining = 0
-			pruned++
-		}
-	}
-	return pruned
 }
 
 type persistedArchive struct {

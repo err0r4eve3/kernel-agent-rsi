@@ -9,8 +9,6 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
-	"github.com/err0r4eve3/kernel-agent-rsi/internal/probe"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/runner"
 )
@@ -44,7 +42,6 @@ type EnqueueRequest struct {
 	Transport       string
 	SSHHost         string
 	RemoteDir       string
-	WaitIdleCmd     string
 }
 
 type StatusReport struct {
@@ -58,8 +55,7 @@ type StatusReport struct {
 // Queue persists the FIFO execution order of detached worker processes in one queue directory,
 // protected by a POSIX flock file lock. At most one job may be RUNNING per queue directory at any instant.
 type Queue struct {
-	Dir       string
-	HostGuard *adapter.HostGuardConfig
+	Dir string
 }
 
 func Open(dir string) (*Queue, error) {
@@ -116,7 +112,7 @@ func (q *Queue) Enqueue(req EnqueueRequest) (Job, error) {
 			}
 		}
 		attemptDir := filepath.Join(q.Dir, "attempts", req.ID)
-		if _, err := runner.Prepare(attemptDir, req.ID, req.Command, req.Files, req.ExpectedOutputs, req.Transport, req.SSHHost, req.RemoteDir, req.WaitIdleCmd); err != nil {
+		if _, err := runner.Prepare(attemptDir, req.ID, req.Command, req.Files, req.ExpectedOutputs, req.Transport, req.SSHHost, req.RemoteDir); err != nil {
 			return err
 		}
 		out = Job{
@@ -165,31 +161,18 @@ func (q *Queue) Tick() (StatusReport, error) {
 		}
 
 		if running == 0 {
-			canStart := true
-			if q.HostGuard != nil && (q.HostGuard.MinFreeMemMB > 0 || q.HostGuard.MaxRunnableProcs > 0) {
-				repHost := probe.CheckHost(probe.HostConfig{
-					ID:               "host",
-					MinFreeMemMB:     q.HostGuard.MinFreeMemMB,
-					MaxRunnableProcs: q.HostGuard.MaxRunnableProcs,
-				})
-				if !repHost.Passed() {
-					canStart = false
-				}
-			}
-			if canStart {
-				for i := range *jobs {
-					j := &(*jobs)[i]
-					if j.State == StateQueued {
-						if _, err := runner.Start(j.AttemptDir); err != nil {
-							j.State = StateFailed
-							j.Error = err.Error()
-							j.FinishedAt = time.Now().UTC().Format(time.RFC3339Nano)
-							continue
-						}
-						j.State = StateRunning
-						j.StartedAt = time.Now().UTC().Format(time.RFC3339Nano)
-						break
+			for i := range *jobs {
+				j := &(*jobs)[i]
+				if j.State == StateQueued {
+					if _, err := runner.Start(j.AttemptDir); err != nil {
+						j.State = StateFailed
+						j.Error = err.Error()
+						j.FinishedAt = time.Now().UTC().Format(time.RFC3339Nano)
+						continue
 					}
+					j.State = StateRunning
+					j.StartedAt = time.Now().UTC().Format(time.RFC3339Nano)
+					break
 				}
 			}
 		}

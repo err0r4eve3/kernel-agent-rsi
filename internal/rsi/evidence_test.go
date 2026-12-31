@@ -34,7 +34,7 @@ func newEvidenceStore(t *testing.T, eps ...memory.EpisodeInput) *memory.Store {
 func writeLive(t *testing.T, st *memory.Store, slug, verified, body string, sources ...string) string {
 	t.Helper()
 	doc := "---\nverified: " + verified + "\nsources:\n  - " + strings.Join(sources, "\n  - ") + "\n---\n\n" + body
-	if _, err := st.WriteNote(slug, doc, verify.MemoryLintConfig{}); err != nil {
+	if _, err := st.WriteNote(slug, doc, false); err != nil {
 		t.Fatal(err)
 	}
 	return doc

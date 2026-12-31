@@ -47,7 +47,6 @@ func TestGatewayPersistsAuditLogAndClassifiesUpstreamErrors(t *testing.T) {
 		PlaceholderToken: "ph-tok-123",
 		AuditLogPath:     auditPath,
 		CampaignID:       "camp-gw",
-		SessionID:        "sess-1",
 	})
 	if err != nil {
 		t.Fatalf("Start gateway: %v", err)
@@ -58,6 +57,7 @@ func TestGatewayPersistsAuditLogAndClassifiesUpstreamErrors(t *testing.T) {
 		req, _ := http.NewRequest(http.MethodPost, gw.URL()+p, strings.NewReader(`{}`))
 		req.Header.Set("Authorization", "Bearer ph-tok-123")
 		req.Header.Set("X-Karsi-Logical-Host", "api.example.com")
+		req.Header.Set("X-Karsi-Session", "sess-1")
 		resp, err := http.DefaultClient.Do(req)
 		if err != nil {
 			t.Fatalf("POST %s: %v", p, err)

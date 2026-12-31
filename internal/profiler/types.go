@@ -9,7 +9,6 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
@@ -25,32 +24,28 @@ const (
 
 // RunConfig configures live capture or offline zero-GPU parsing for official profilers.
 type RunConfig struct {
-	Ctx            context.Context // cancels a live capture (default: background)
-	Env            []string        // extra environment of the profiled command
-	Backend        string
-	ProfilerBin    string
-	WorkDir        string
-	ParseFile      string
-	StageTracePath string
-	ArchSpecPath   string
-	ArchSpec       *verify.ArchSpec
-	Command        []string
-	CustomCmd      []string
-	ConfigPath     string
-	Metrics        string
-	KernelName     string
-	LaunchSkip     int
-	LaunchCount    int
-	CaptureRange   bool
-	DeviceIndex    int
-	TimeoutSec     int
-	HostGuard      *adapter.HostGuardConfig
-	MemoryStore    *memory.Store
-	EpisodeID      string
-	Family         string
-	Cases          []string
-	Verifier       *verify.Client
-	searchRoots    []string
+	Ctx          context.Context // cancels a live capture (default: background)
+	Env          []string        // extra environment of the profiled command
+	Backend      string
+	ProfilerBin  string
+	ParseFile    string
+	ArchSpecPath string
+	ArchSpec     *verify.ArchSpec
+	Command      []string
+	CustomCmd    []string
+	ConfigPath   string
+	Metrics      string
+	KernelName   string
+	CaptureRange bool
+	DeviceIndex  int
+	TimeoutSec   int
+	MemoryStore  *memory.Store
+	// test seam: a test makes two episodes collide; production gets a fresh ID
+	EpisodeID   string
+	Family      string
+	Cases       []string
+	Verifier    *verify.Client
+	searchRoots []string
 }
 
 type kernelTraceHint struct {

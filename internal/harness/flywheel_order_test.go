@@ -1,11 +1,28 @@
 package harness
 
 import (
+	"encoding/json"
+	"os"
 	"path/filepath"
 	"testing"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/datarsi"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 )
+
+// writeRegradeArtifact stores the new verdicts as a regrade artifact file and returns its path.
+func writeRegradeArtifact(t *testing.T, newVerdicts map[string]string) string {
+	t.Helper()
+	b, err := json.Marshal(memory.RegradeArtifact{NewVerdicts: newVerdicts})
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "regrade.json")
+	if err := os.WriteFile(path, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
 
 // A gain that the current oracle rejects must leave nothing behind, whether this cycle or an earlier one met it.
 func TestFlywheelRegradesBeforeItLearns(t *testing.T) {
@@ -25,7 +42,7 @@ func TestFlywheelRegradesBeforeItLearns(t *testing.T) {
 		}
 		rep, err := RunFlywheelCycle(ctx, db, FlywheelConfig{
 			RunID: "fw", CampaignID: "c", StateDir: t.TempDir(), OutDir: filepath.Join(t.TempDir(), "out"),
-			RegradeOverrides: map[string]string{"g": "CHECK_MEASUREMENT"},
+			RegradeArtifactPath: writeRegradeArtifact(t, map[string]string{"g": "CHECK_MEASUREMENT"}),
 		})
 		if err != nil {
 			t.Fatal(err)

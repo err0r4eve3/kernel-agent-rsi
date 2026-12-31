@@ -46,7 +46,7 @@ func TestRunnerPrepareStartFollowCollectAndEmptyExitCode(t *testing.T) {
 		[]string{"/bin/sh", "-c", "cp input.txt out.txt; sleep 0.05"},
 		map[string]string{"input.txt": inFile},
 		[]string{"out.txt"},
-		"local", "", "", "",
+		"local", "", "",
 	); err != nil {
 		t.Fatalf("Prepare: %v", err)
 	}
@@ -88,7 +88,7 @@ func TestRunnerPrepareStartFollowCollectAndEmptyExitCode(t *testing.T) {
 
 	// Empty exit_code file must never be misread as exit 0 / SUCCEEDED.
 	emptyAtt := filepath.Join(tmp, "att-empty")
-	if _, err := Prepare(emptyAtt, "job-empty", []string{"true"}, nil, nil, "local", "", "", ""); err != nil {
+	if _, err := Prepare(emptyAtt, "job-empty", []string{"true"}, nil, nil, "local", "", ""); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(emptyAtt, "exit_code"), []byte(""), 0o644); err != nil {
@@ -104,7 +104,7 @@ func TestStatusNeverLosesAJobThatEndsWhileItLooks(t *testing.T) {
 	t.Parallel()
 	for i := range 20 {
 		attempt := filepath.Join(t.TempDir(), strconv.Itoa(i))
-		if _, err := Prepare(attempt, "job", []string{"true"}, nil, nil, "local", "", "", ""); err != nil {
+		if _, err := Prepare(attempt, "job", []string{"true"}, nil, nil, "local", "", ""); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := Start(attempt); err != nil {
@@ -122,7 +122,7 @@ func TestRunnerKillCleansProcessGroup(t *testing.T) {
 	childPIDFile := filepath.Join(tmp, "grandchild.pid")
 	attempt := filepath.Join(tmp, "att-kill")
 	cmd := "sleep 30 & echo $! > " + childPIDFile + "; wait"
-	if _, err := Prepare(attempt, "job-kill", []string{"/bin/sh", "-c", cmd}, nil, nil, "local", "", "", ""); err != nil {
+	if _, err := Prepare(attempt, "job-kill", []string{"/bin/sh", "-c", cmd}, nil, nil, "local", "", ""); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := Start(attempt); err != nil {

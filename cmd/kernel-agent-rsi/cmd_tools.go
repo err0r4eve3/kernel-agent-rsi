@@ -32,6 +32,8 @@ func cmdProfile(args []string) error {
 	timeoutSec := fs.Int("timeout-sec", 180, "profiler timeout in seconds")
 	device := fs.Int("device", 0, "GPU device index for live profiler slot lock")
 	memRoot := fs.String("memory-root", "", "optional memory store root to archive profile episode")
+	family := fs.String("family", "", "operator family that the archived profile episode belongs to")
+	casesCSV := fs.String("cases", "", "comma-separated case IDs that the profiled command runs, kept in the archived episode")
 	customCmdJSON := fs.String("custom-cmd", "", "JSON array command template for custom backend")
 	_ = fs.Parse(args)
 
@@ -115,6 +117,8 @@ func cmdProfile(args []string) error {
 		DeviceIndex: devIdx,
 		MemoryStore: st,
 		Verifier:    c,
+		Family:      *family,
+		Cases:       strings.FieldsFunc(*casesCSV, func(r rune) bool { return r == ',' || r == ' ' }),
 	}
 	if strings.EqualFold(strings.TrimSpace(*backend), "auto") {
 		if *archSpec != "" {

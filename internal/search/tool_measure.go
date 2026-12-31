@@ -617,32 +617,17 @@ func (r *optimizeRun) quickEvalReport(draftPath string, cases []int, m caseMeasu
 			res["buckets"] = buckets
 			res["weighted_sol"] = overallSOL
 			res["weighted_sol_pct"] = math.Round(overallSOL*10000) / 100
-			var physSum float64
-			var physCnt int
-			for _, bp := range buckets {
-				if bp.PhysicalRooflinePct > 0 {
-					physSum += bp.PhysicalRooflinePct * float64(len(bp.Cases))
-					physCnt += len(bp.Cases)
-				}
+			gpuUs := 0.0
+			if gpuEventCnt > 0 {
+				gpuUs = math.Exp(gpuEventLogSum / float64(gpuEventCnt))
 			}
-			launchFloor := 14.0
-			if r.cfg.ArchSpec != nil && r.cfg.ArchSpec.LaunchFloorUs != nil && *r.cfg.ArchSpec.LaunchFloorUs > 0 {
-				launchFloor = *r.cfg.ArchSpec.LaunchFloorUs
-			}
-			isShortKernel := gpuEventCnt == 0 || math.Exp(gpuEventLogSum/float64(gpuEventCnt)) <= math.Max(120.0, 6.0*launchFloor)
-			if physCnt > 0 {
-				physPct := math.Round((physSum/float64(physCnt))*100) / 100
+			physPct, bound := r.launchBound(buckets, gpuUs)
+			if physPct > 0 {
 				res["physical_roofline_pct"] = physPct
-				if physPct < 5.0 && isShortKernel {
-					res["launch_bound"] = true
-					res["roofline_note"] = "Kernel is launch/dispatch-bound (<5% physical Roofline and short device duration; weighted_sol_pct only scores relative gain vs eager baseline) — cut host/Python dispatch, skip unnecessary copies via views, and use hardware SFU intrinsics."
-				}
-			} else if r.cfg.ArchSpec != nil && r.cfg.ArchSpec.LaunchFloorUs != nil && *r.cfg.ArchSpec.LaunchFloorUs > 0 && gpuEventCnt > 0 {
-				meanGPU := math.Exp(gpuEventLogSum / float64(gpuEventCnt))
-				if meanGPU < 3.0*(*r.cfg.ArchSpec.LaunchFloorUs) {
-					res["launch_bound"] = true
-					res["roofline_note"] = "Kernel runtime is near hardware launch floor (weighted_sol_pct only scores relative gain vs eager baseline) — minimize host/Python dispatch and extra launches."
-				}
+			}
+			if bound {
+				res["launch_bound"] = true
+				res["roofline_note"] = "Most of the time is launch and dispatch overhead (weighted_sol_pct only scores the gain over the eager baseline). Cut host and Python dispatch and extra launches, replace copies with views, and use hardware SFU intrinsics."
 			}
 		}
 		if len(tailRegs) > 0 {

@@ -42,7 +42,6 @@ type BuiltinConfig struct {
 	Policy               *verify.PreflightPolicy
 	ArchSpec             *verify.ArchSpec
 	EvolvedRules         []harness.VerifierRule
-	DefaultAutoFix       bool
 	AllowWholeFile       bool
 	SkipT0               bool
 	LockKernelSignatures bool
@@ -182,7 +181,7 @@ func NewBuiltinRegistry(cfg BuiltinConfig) *Registry {
 			Edits           []patch.EditOp     `json:"edits"`
 			HashlineEdits   []patch.HashlineOp `json:"hashline_edits"`
 			ParamOverrides  ParamValues        `json:"param_overrides"`
-			AutoFix         *bool              `json:"autofix"`
+			AutoFix         bool               `json:"autofix"`
 			Diagnostic      string             `json:"diagnostic"`
 			Source          string             `json:"source"`
 			Path            string             `json:"path"`
@@ -229,10 +228,6 @@ func NewBuiltinRegistry(cfg BuiltinConfig) *Registry {
 				snap.FilePath = args.FilePath
 			}
 		}
-		autoFix := effCfg.DefaultAutoFix
-		if args.AutoFix != nil {
-			autoFix = *args.AutoFix
-		}
 		res := LintAndCheckPatch(effCfg.Verifier, LintPatchRequest{
 			ParentSource:         snap.ParentSource,
 			BrokenSource:         snap.BrokenSource,
@@ -241,7 +236,7 @@ func NewBuiltinRegistry(cfg BuiltinConfig) *Registry {
 			Edits:                args.Edits,
 			HashlineEdits:        args.HashlineEdits,
 			ParamOverrides:       args.ParamOverrides,
-			AutoFix:              autoFix,
+			AutoFix:              args.AutoFix,
 			Diagnostic:           args.Diagnostic,
 			AllowWholeFile:       effCfg.AllowWholeFile,
 			SkipT0:               effCfg.SkipT0,

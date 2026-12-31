@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 
@@ -199,10 +200,11 @@ func cmdDoctor(args []string) error {
 	})
 
 	// 7. Compiler & tiered profiler readiness check (PATH + standard vendor SDK roots).
+	profReady := probe.DetectProfilerReadiness("", nil)
 	var foundTools []string
-	for _, tool := range []string{"cc", "nvcc", "hipcc", "mxcc", "python3", "ncu", "rocprofv3", "mcProfiler"} {
-		if p, err := proc.LookPath(tool); err == nil && p != "" {
-			foundTools = append(foundTools, tool)
+	for _, p := range slices.Concat(profReady.StaticCompilers, profReady.HardwarePMU, profReady.TimelineTracers) {
+		if !slices.Contains(profReady.UnlinkedVendorBins, p) {
+			foundTools = append(foundTools, filepath.Base(p))
 		}
 	}
 	if len(foundTools) == 0 {
@@ -211,7 +213,6 @@ func cmdDoctor(args []string) error {
 		add(doctorCheck{Name: "toolchains", Status: "ok", Detail: "available on PATH: " + strings.Join(foundTools, ", ")})
 	}
 
-	profReady := probe.DetectProfilerReadiness("", nil)
 	switch {
 	case profReady.Tier == "hardware_pmu":
 		st := "ok"

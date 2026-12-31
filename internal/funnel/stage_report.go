@@ -205,62 +205,10 @@ func renderVerdictMarkdown(results []verify.VerdictResult, title string) string 
 	return strings.Join(lines, "\n") + "\n"
 }
 
-// updateUQ feeds audit losses into CRC calibration and the drift monitor.
-func (s *screenRun) updateUQ(hasGain, hasBad bool) {
-	cfg, rep := &s.cfg, &s.rep
-	losses := cfg.AuditLosses
-	if cfg.UQStateFile != "" {
-		ust := loadUQState(cfg.UQStateFile)
-		if s.t1Rejected {
-			fnLoss := 0.0
-			if hasGain && !hasBad {
-				fnLoss = 1.0
-			}
-			ust.AuditLosses = append(ust.AuditLosses, fnLoss)
-			// Index 0 is the measure-all threshold (0 loss); index 1 is the early-stop threshold.
-			ust.CRCLosses = append(ust.CRCLosses, []float64{0.0, fnLoss})
-		}
-		if len(cfg.AuditLosses) > 0 {
-			ust.AuditLosses = append(ust.AuditLosses, cfg.AuditLosses...)
-		}
-		losses = ust.AuditLosses
-		if len(ust.CRCLosses) > 0 {
-			if crcRes, cerr := cfg.Verifier.CalibrateCRC(ust.CRCLosses, ust.Alpha, false, 42); cerr == nil {
-				if kv, ok := crcRes["k"].(float64); ok {
-					ust.LastK = int(kv)
-				}
-			}
-		}
-		if len(losses) > 0 {
-			if mon, merr := cfg.Verifier.MonitorLoss(losses, ust.Alpha, ust.Delta); merr == nil && mon.Alarmed {
-				rep.DriftAlarmed = true
-				rep.UQResetTriggered = true
-				ust.ResetCount++
-				ust.AuditLosses = nil
-				ust.CRCLosses = nil
-				ust.LastK = 0
-			}
-		}
-		saveUQState(cfg.UQStateFile, ust)
-	} else if len(losses) > 0 {
-		alpha := cfg.DriftAlpha
-		if alpha <= 0 {
-			alpha = 0.10
-		}
-		delta := cfg.DriftDelta
-		if delta <= 0 {
-			delta = 0.05
-		}
-		if mon, merr := cfg.Verifier.MonitorLoss(losses, alpha, delta); merr == nil {
-			rep.DriftAlarmed = mon.Alarmed
-		}
-	}
-}
-
 func (s *screenRun) writeVerdict() error {
 	cfg, rep := &s.cfg, &s.rep
 	ctrlBytes, candBytes, rows, vres := s.ctrlBytes, s.candBytes, s.rows, s.vres
-	pairedDoc, _ := json.MarshalIndent(map[string]any{"rows": rows, "verdicts": vres.Verdicts}, "", "  ")
+	pairedDoc, _ := json.MarshalIndent(map[string]any{"rows": rows, "verdicts": vres.Verdicts, "options": s.usedOpts}, "", "  ")
 	raw := append(pairedDoc, '\n')
 	if err := os.WriteFile(filepath.Join(cfg.OutputDir, "paired.json"), raw, 0o644); err != nil && cfg.Confirmation {
 		return fmt.Errorf("%w: keep the samples of the re-test: %w", adapter.ErrInfra, err)

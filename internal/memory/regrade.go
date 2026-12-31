@@ -27,8 +27,8 @@ type RegradeArtifact struct {
 	Skipped       []string              `json:"skipped,omitempty"`
 }
 
-// Regrade re-evaluates every L2 episode with an archived paired.json using the
-// Rust verdict engine under newOpts, writes a non-destructive 2x2 disagreement
+// Regrade re-evaluates every L2 episode with an archived paired.json using the Rust verdict engine under newOpts.
+// Where newOpts sets nothing, the options of the original screen apply. It writes a non-destructive 2x2 disagreement
 // report to regrades/<newOracleVersion>.json, and never modifies L2 episodes.
 func (s *Store) Regrade(newOracleVersion string, newOpts verify.VerdictOptions) (RegradeArtifact, error) {
 	eps, err := s.ListEpisodes()
@@ -46,7 +46,8 @@ func (s *Store) Regrade(newOracleVersion string, newOpts verify.VerdictOptions) 
 			continue
 		}
 		var doc struct {
-			Rows []map[string]any `json:"rows"`
+			Rows    []map[string]any      `json:"rows"`
+			Options verify.VerdictOptions `json:"options"`
 		}
 		if err := json.Unmarshal(raw, &doc); err != nil || len(doc.Rows) == 0 {
 			// Also accept bare array of rows.
@@ -58,7 +59,7 @@ func (s *Store) Regrade(newOracleVersion string, newOpts verify.VerdictOptions) 
 			doc.Rows = rows
 		}
 
-		res, err := s.Verifier.Verdict(doc.Rows, newOpts)
+		res, err := s.Verifier.Verdict(doc.Rows, newOpts.OrRecorded(doc.Options))
 		if err != nil {
 			return RegradeArtifact{}, fmt.Errorf("regrade %s failed: %w", ep.ID, err)
 		}

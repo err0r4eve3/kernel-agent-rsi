@@ -3,6 +3,7 @@ package verify
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -65,7 +66,8 @@ func (b *syncBuffer) String() string {
 // No CGO is used; the subprocess is kept warm in its own process group, killed
 // cleanly on timeout, and restarted on EOF/crash.
 type Client struct {
-	binPath     string
+	binPath string
+	// test seam: a test does not wait for the real limit
 	CallTimeout time.Duration
 	mu          sync.Mutex
 	cmd         *exec.Cmd
@@ -420,6 +422,21 @@ type VerdictOptions struct {
 	AnomalySpeedupThreshold float64 `json:"anomaly_speedup_threshold,omitempty"`
 }
 
+// OrRecorded fills each option that o leaves unset from the options that first judged the rows. Without them a
+// second judgment would call a permitted identical case a failure and would drop the multi-case correction.
+func (o VerdictOptions) OrRecorded(rec VerdictOptions) VerdictOptions {
+	o.FloorPct = cmp.Or(o.FloorPct, rec.FloorPct)
+	o.SigmaMult = cmp.Or(o.SigmaMult, rec.SigmaMult)
+	o.MinPairs = cmp.Or(o.MinPairs, rec.MinPairs)
+	o.ExpectedFlushBytes = cmp.Or(o.ExpectedFlushBytes, rec.ExpectedFlushBytes)
+	if o.AllowIdenticalCases == nil {
+		o.AllowIdenticalCases = rec.AllowIdenticalCases
+	}
+	o.FWERComparisons = cmp.Or(o.FWERComparisons, rec.FWERComparisons)
+	o.AnomalySpeedupThreshold = cmp.Or(o.AnomalySpeedupThreshold, rec.AnomalySpeedupThreshold)
+	return o
+}
+
 type VerdictResult struct {
 	Case                any       `json:"case"`
 	Verdict             string    `json:"verdict"`
@@ -573,17 +590,6 @@ func (c *Client) EarlyStop(lambda *float64, kMin int, delta float64, rule string
 	return out, err
 }
 
-func (c *Client) CalibrateCRC(losses [][]float64, alpha float64, useMix bool, seed uint64) (map[string]any, error) {
-	var out map[string]any
-	err := c.Call("calibrate_crc", map[string]any{
-		"losses":  losses,
-		"alpha":   alpha,
-		"use_mix": useMix,
-		"seed":    seed,
-	}, &out)
-	return out, err
-}
-
 func (c *Client) ByteFloor(measuredUs float64, requiredBytes uint64, bandwidthGbps, launchUs, tolerance float64) (ByteFloorResult, error) {
 	return c.ByteFloorDirectional(measuredUs, requiredBytes, nil, nil, bandwidthGbps, 0, 0, launchUs, tolerance)
 }
@@ -653,25 +659,6 @@ func (c *Client) ZooAudit(expected []float64, variants any, config any) (map[str
 	}
 	var out map[string]any
 	err := c.Call("zoo_audit", payload, &out)
-	return out, err
-}
-
-type MonitorLossResult struct {
-	N         int     `json:"n"`
-	MeanLoss  float64 `json:"mean_loss"`
-	EAlarm    float64 `json:"e_alarm"`
-	ECert     float64 `json:"e_cert"`
-	Alarmed   bool    `json:"alarmed"`
-	Certified bool    `json:"certified"`
-}
-
-func (c *Client) MonitorLoss(losses []float64, alpha, delta float64) (MonitorLossResult, error) {
-	var out MonitorLossResult
-	err := c.Call("monitor_loss", map[string]any{
-		"losses": losses,
-		"alpha":  alpha,
-		"delta":  delta,
-	}, &out)
 	return out, err
 }
 
@@ -814,14 +801,13 @@ type CoverageSummary struct {
 }
 
 type ProfileAnalysisReport struct {
-	Schema     string                 `json:"schema"`
-	Backend    string                 `json:"backend"`
-	ArchName   *string                `json:"arch_name"`
-	Coverage   CoverageSummary        `json:"coverage"`
-	Warnings   []string               `json:"warnings"`
-	Kernels    []KernelDiagnosis      `json:"kernels"`
-	StageTrace *StageTraceAlignReport `json:"stage_trace,omitempty"`
-	EpisodeID  string                 `json:"episode_id,omitempty"`
+	Schema    string            `json:"schema"`
+	Backend   string            `json:"backend"`
+	ArchName  *string           `json:"arch_name"`
+	Coverage  CoverageSummary   `json:"coverage"`
+	Warnings  []string          `json:"warnings"`
+	Kernels   []KernelDiagnosis `json:"kernels"`
+	EpisodeID string            `json:"episode_id,omitempty"`
 }
 
 func (c *Client) LeakCheck(path, patternsFile string, selftest bool) (LeakReport, error) {

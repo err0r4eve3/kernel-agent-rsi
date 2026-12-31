@@ -348,6 +348,14 @@
       "findings": 7,
       "complete": true,
       "one_offs": []
+    },
+    {
+      "id": "2026-12-31-dead-options-r3",
+      "date": "2026-12-31",
+      "commit": "9b98bbc",
+      "findings": 12,
+      "complete": true,
+      "one_offs": []
     }
   ],
   "classes": [
@@ -363,7 +371,9 @@
         "internal/gateway/round1_gateway_breaks_test.go#TestSetDeadlineActivatesWallTailAndInjectsChatStreamOptions",
         "internal/adapter/round1_profile_artifact_test.go#TestResolveProfileCmdExpandsArtifactInExplicitProfileCmd",
         "internal/rsi/arch_audit_dream_test.go#TestAdHocScreenInCampaignStaysProvisional",
-        "internal/tools/arch_audit_tools_test.go#TestScopeTiesAdHocScreenToItsCampaign"
+        "internal/tools/arch_audit_tools_test.go#TestScopeTiesAdHocScreenToItsCampaign",
+        "scripts/defect_seam_check.go#testSeams",
+        "cmd/kernel-agent-rsi/subcommand_flags_test.go#TestQueueJobCarriesItsFiles"
       ],
       "occurrences": [
         {
@@ -413,6 +423,20 @@
           "finding": "3",
           "what": "an ad-hoc screen inside a campaign set no CampaignID, so Dream took its GAIN as a confirmed gain",
           "missed_by": "D3 compared only pointers, slices, maps, interfaces and funcs, and skipped entries that start from a builder function",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-dead-options-r3",
+          "finding": "1",
+          "what": "about eighty options and fields were read by production code and set by nothing, so the code behind them could not run; queue enqueue --file and --output, the split of harness evaluation tasks, and the parent of a harness version were such inputs",
+          "missed_by": "the lines were in the baseline of D1, and D1 accepted a field that only a test set",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-dead-options-r3",
+          "finding": "2",
+          "what": "the profile command built its request without family and cases, so a profile outside the first case was not possible",
+          "missed_by": "D3 listed the inputs as known",
           "status": "fixed"
         }
       ]
@@ -624,7 +648,8 @@
         "internal/patch/lock_and_identity_test.go#TestPythonWithEmbeddedCKeepsItsIdentity",
         "internal/datarsi/public_id_test.go#TestSecondHarvestDoesNotDuplicateAnAliasedRun",
         "internal/funnel/t1_fallback_route_test.go#TestT1FallbackKeepsTimingRoutesSeparate",
-        "internal/search/arch_audit_remediation_test.go#TestAutotuneTwiceKeepsBothRuns"
+        "internal/search/arch_audit_remediation_test.go#TestAutotuneTwiceKeepsBothRuns",
+        "cmd/kernel-agent-rsi/cmd_rsi_test.go#TestUnifiedRSIFlywheelDistillRollbackAndFrictionExport"
       ],
       "occurrences": [
         {
@@ -765,6 +790,27 @@
           "finding": "11",
           "what": "autotune used fixed episode IDs, so a second run lost its memory records without a message; it also ran without preflight and receipts",
           "missed_by": "no test ran autotune twice, and the write error was dropped in recordEpisodeIfEnabled",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-dead-options-r3",
+          "finding": "3",
+          "what": "memory regrade judged a paired record again without the options of the first judgment, so a control with identical cases became GAIN",
+          "missed_by": "no check reads which options a stored verdict was made with",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-dead-options-r3",
+          "finding": "4",
+          "what": "the automatic promotion before finish made a card without its evidence references",
+          "missed_by": "the line was in the baseline of D3",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-dead-options-r3",
+          "finding": "11",
+          "what": "the rollback of a harness version left the version recorded as adopted, so the next version could take it as its parent",
+          "missed_by": "no check follows a record after its rollback",
           "status": "fixed"
         }
       ]
@@ -1301,6 +1347,13 @@
           "what": "an evaluation that broke off earned half of the correctness maturity",
           "missed_by": "the switch gave every name that it did not list the same credit as a checked kernel",
           "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-dead-options-r3",
+          "finding": "10",
+          "what": "the export of a dataset without a verifier removed only what a regular expression knows, and did not say that the leak scan did not run",
+          "missed_by": "D9 reads results, not a missing collaborator",
+          "status": "fixed"
         }
       ]
     },
@@ -1330,7 +1383,8 @@
         "scripts/defect_outcome_check.go#scanHalfOutcome",
         "internal/verify/verdict_names_test.go#TestWorstVerdictPrefersAWrongResult",
         "scripts/defect_closed_set_check.go#scanOwnLogWriters",
-        "internal/proc/atomicfile_test.go#TestAppendLineKeepsEveryLineWhole"
+        "internal/proc/atomicfile_test.go#TestAppendLineKeepsEveryLineWhole",
+        "scripts/defect_twin_code_check.go#scanTwinCode"
       ],
       "occurrences": [
         {
@@ -1542,6 +1596,34 @@
           "what": "eight functions appended a line to a log with their own steps; only one of them kept a cut-off last line apart, and two ignored the error of Write",
           "missed_by": "D6 compares lists of names, not steps",
           "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-dead-options-r3",
+          "finding": "7",
+          "what": "quick and score judged launch-bound kernels with different floors",
+          "missed_by": "D6 compares lists of names, not steps",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-dead-options-r3",
+          "finding": "8",
+          "what": "a failed compile in a multi-case run dropped the raw ptxas report that a single-case run keeps",
+          "missed_by": "D6 compares lists of names, not steps",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-dead-options-r3",
+          "finding": "9",
+          "what": "four packages had their own line diff, and other helpers for tokens, JSONL files, and preprocessor words had two or three copies",
+          "missed_by": "D6 compares lists of names, not steps",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-dead-options-r3",
+          "finding": "12",
+          "what": "doctor listed profiler tools from its own list, not from the probe that finds them",
+          "missed_by": "the lists were in the baseline of D6",
+          "status": "fixed"
         }
       ]
     },
@@ -1645,7 +1727,8 @@
         "scripts/defect_outcome_check.go#scanHalfOutcome",
         "scripts/defect_outcome_check.go#scanUnknownNames",
         "internal/verify/verdict_names_test.go#TestVerdictVocabularyIsClosed",
-        "scripts/defect_closed_set_check.go#scanClosedSets"
+        "scripts/defect_closed_set_check.go#scanClosedSets",
+        "internal/funnel/adapter_stage_test.go#TestT2KeepsTheStageThatTheAdapterNamed"
       ],
       "occurrences": [
         {
@@ -1723,6 +1806,20 @@
           "finding": "1",
           "what": "two engine frictions had the kinds infra-error and tool-error, which the ledger refuses, so a probe that could not store its events and a session without telemetry left no friction",
           "missed_by": "D11 read verdict and stage names only, and D2 listed the lost error of the write as known",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-dead-options-r3",
+          "finding": "5",
+          "what": "T2 gave no failure stage for corner_check and graph_capture, so the episode did not say what failed",
+          "missed_by": "D11 reads verdict names and stage names, not the switch from adapter stages to funnel stages",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-dead-options-r3",
+          "finding": "6",
+          "what": "the portability gate knew 9 of the 27 operator names, so a card that names one of the other 18 passed as portable",
+          "missed_by": "D6 listed the two lists as known",
           "status": "fixed"
         }
       ]

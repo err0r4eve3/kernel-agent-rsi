@@ -1566,12 +1566,12 @@ func (c *corpusCollector) finalizeAndWrite(scannedRoots []string) (CorpusCatalog
 		rel   string
 		write func(string) (string, error)
 	}{
-		{VisibilityPublic + "/" + CorpusRunsFile, func(p string) (string, error) { return writeJSONLAtomic(p, pubRuns) }},
-		{VisibilityPublic + "/" + CorpusStepsFile, func(p string) (string, error) { return writeJSONLAtomic(p, pubSteps) }},
-		{VisibilityPublic + "/" + CorpusMeasurementsFile, func(p string) (string, error) { return writeJSONLAtomic(p, pubMeas) }},
-		{VisibilityPrivate + "/" + CorpusRunsFile, func(p string) (string, error) { return writeJSONLAtomic(p, privRuns) }},
-		{VisibilityPrivate + "/" + CorpusStepsFile, func(p string) (string, error) { return writeJSONLAtomic(p, privSteps) }},
-		{VisibilityPrivate + "/" + CorpusMeasurementsFile, func(p string) (string, error) { return writeJSONLAtomic(p, privMeas) }},
+		{VisibilityPublic + "/" + CorpusRunsFile, func(p string) (string, error) { return proc.WriteJSONL(p, pubRuns) }},
+		{VisibilityPublic + "/" + CorpusStepsFile, func(p string) (string, error) { return proc.WriteJSONL(p, pubSteps) }},
+		{VisibilityPublic + "/" + CorpusMeasurementsFile, func(p string) (string, error) { return proc.WriteJSONL(p, pubMeas) }},
+		{VisibilityPrivate + "/" + CorpusRunsFile, func(p string) (string, error) { return proc.WriteJSONL(p, privRuns) }},
+		{VisibilityPrivate + "/" + CorpusStepsFile, func(p string) (string, error) { return proc.WriteJSONL(p, privSteps) }},
+		{VisibilityPrivate + "/" + CorpusMeasurementsFile, func(p string) (string, error) { return proc.WriteJSONL(p, privMeas) }},
 	}
 	for _, tbl := range tables {
 		sum, werr := tbl.write(filepath.Join(c.datasetAbs, filepath.FromSlash(tbl.rel)))

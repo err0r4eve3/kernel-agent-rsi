@@ -102,21 +102,16 @@ func TestRunRetroPipelineStratifiesAndSelfLints(t *testing.T) {
 	defer vc.Close()
 
 	outDir := filepath.Join(tmp, "out")
-	emitKBDir := filepath.Join(tmp, "emitted_kb")
 	pkt, md, err := RunRetroPipeline(ctx, RetroPipelineConfig{
 		DBPaths:          []string{dbPath},
 		ArchTag:          "gfx1100",
 		OutDir:           outDir,
-		EmitKBCardsDir:   emitKBDir,
 		EnforcerRegistry: enfPath,
 		Strict:           true,
 		Verifier:         vc,
 	})
 	if err != nil {
 		t.Fatalf("RunRetroPipeline failed: %v\nmd:\n%s", err, md)
-	}
-	if len(pkt.DistilledCards) != 1 {
-		t.Fatalf("expected 1 distilled KB card from CONFIRMED campaign, got %+v", pkt.DistilledCards)
 	}
 	if pkt.EvidenceBoundary.ConfirmedCampaigns != 1 || pkt.EvidenceBoundary.VaGIsolatedCount < 1 {
 		t.Fatalf("expected 1 confirmed and >=1 VaG isolated, got %+v", pkt.EvidenceBoundary)
@@ -253,14 +248,14 @@ func TestDistillCampaignReadOnlyLegacyDBAndRound4(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer ro.Close()
-	// Legacy DB has no datarsi_trajectories table: ReadOnly distill must succeed without DDL errors.
+	// Legacy DB has no datarsi_trajectories table: a dry-run distill must succeed without DDL errors.
 	rep, err := DistillCampaign(ctx, ro, DistillConfig{
 		CampaignID: "legacy-camp",
 		Hardware:   HardwareContext{Arch: "gfx1100"},
-		ReadOnly:   true,
+		DryRun:     true,
 	}, nil)
 	if err != nil {
-		t.Fatalf("ReadOnly DistillCampaign failed on legacy DB: %v", err)
+		t.Fatalf("dry-run DistillCampaign failed on legacy DB: %v", err)
 	}
 	if rep.Processed != 0 || rep.Admitted != 0 {
 		t.Fatalf("unexpected legacy distill report: %+v", rep)

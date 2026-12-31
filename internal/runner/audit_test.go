@@ -12,7 +12,7 @@ func TestLocalJobCredentials(t *testing.T) {
 	t.Setenv("KARSI_LLM_API_KEY", "dummy-value")
 	run := func() (out, log string) {
 		dir := t.TempDir()
-		if _, err := Prepare(dir, "j", []string{"/bin/sh", "-c", "printf %s \"${KARSI_LLM_API_KEY:-none}\" > out"}, nil, []string{"out"}, "local", "", "", ""); err != nil {
+		if _, err := Prepare(dir, "j", []string{"/bin/sh", "-c", "printf %s \"${KARSI_LLM_API_KEY:-none}\" > out"}, nil, []string{"out"}, "local", "", ""); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := Start(dir); err != nil {

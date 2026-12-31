@@ -27,6 +27,8 @@ type HarnessEvalTask struct {
 	Query        string `json:"query"`
 	KernelSource string `json:"kernel_source,omitempty"`
 	ExpectReject *bool  `json:"expect_reject,omitempty"`
+	// Split is "" or "screen", "expand", or "selection".
+	Split string `json:"split,omitempty"`
 }
 
 // StageAGateReceipt captures deterministic static/corpus verification performed before Stage B/C replay.
@@ -67,33 +69,22 @@ type HarnessArmOutcome struct {
 
 // HarnessRSIConfig configures one end-to-end Harness RSI evolution cycle.
 type HarnessRSIConfig struct {
-	VersionID                 string
-	ParentVersionID           string
-	CampaignID                string
-	StateDir                  string
-	LiveDir                   string // optional live harness directory to update on approval
-	Spec                      SurfaceSpec
-	BaseTree                  Tree
-	ExtraCandidates           map[string]Tree // optional caller-supplied candidates (e.g. from LLM)
-	Tasks                     []HarnessEvalTask
-	ExpansionTasks            []HarnessEvalTask // optional m-task expansion split (Screen n -> Expand n+m)
-	SelectionTasks            []HarnessEvalTask // optional disjoint frozen Selection split (Cawley & Talbot 2010)
-	RequireNoHarnessFail      bool
-	EnforceCostGate           bool    // enforce RSI-Efficiency token ceilings (1.03x on Evolve, <=1.00x on Selection)
-	MaxCostRatio              float64 // optional explicit cost ceiling vs baseline (defaults to 1.00 when EnforceCostGate=true)
-	ScreenCostCeilingRatio    float64 // optional Screen/Expand ceiling vs baseline (defaults to 1.03 when EnforceCostGate=true)
-	ScoreAllowance            float64 // allowed total score deficit vs baseline (0 = strict non-regression; RSI-Efficiency uses 2.0)
-	RequireJointSolvedSavings bool    // reject fail-faster token illusions where jointly-solved tasks do not save tokens
-	ImproverTokens            int     // tokens spent proposing candidate edits (included in BreakEvenTasks)
-	MaxBreakEvenTasks         int     // optional maximum projected future tasks to amortize search+selection cost
-	CleanKernelDir            string  // optional directory of real legal kernels requiring zero false positives
-	AdversarialKernelDir      string  // optional directory of real adversarial/buggy kernels for T0+rule recall
-	LintPolicyPath            string  // optional verify.PreflightPolicy JSON path for corpus evaluation
-	RequireCorpusGate         bool    // fail closed if CleanKernelDir or AdversarialKernelDir is missing
-	StageAOnly                bool    // restrict promotion to verified verifier_rules.json changes against real kernel corpus
-	DisableAblationPrune      bool    // disable RRSI leave-one-file-out pruning of zero-gain bundled edits
-	EvaluateArm               func(ctx context.Context, label, sandboxDir string, tree Tree, tasks []HarnessEvalTask) (map[int]float64, error)
-	EvaluateArmMetrics        func(ctx context.Context, label, sandboxDir string, tree Tree, tasks []HarnessEvalTask) (map[int]HarnessCaseMetric, error)
+	VersionID            string
+	CampaignID           string
+	StateDir             string
+	LiveDir              string // optional live harness directory to update on approval
+	Spec                 SurfaceSpec
+	BaseTree             Tree            // test seam: tests hand in the base tree
+	ExtraCandidates      map[string]Tree // test seam: tests hand in candidate trees
+	Tasks                []HarnessEvalTask
+	RequireNoHarnessFail bool
+	EnforceCostGate      bool   // enforce RSI-Efficiency token ceilings (1.03x on Evolve, <=1.00x on Selection)
+	CleanKernelDir       string // optional directory of real legal kernels requiring zero false positives
+	AdversarialKernelDir string // optional directory of real adversarial/buggy kernels for T0+rule recall
+	LintPolicyPath       string // optional verify.PreflightPolicy JSON path for corpus evaluation
+	RequireCorpusGate    bool   // fail closed if CleanKernelDir or AdversarialKernelDir is missing
+	StageAOnly           bool   // restrict promotion to verified verifier_rules.json changes against real kernel corpus
+	EvaluateArmMetrics   func(ctx context.Context, label, sandboxDir string, tree Tree, tasks []HarnessEvalTask) (map[int]HarnessCaseMetric, error)
 }
 
 // HarnessRSIGateReceipt persists the full 3-arm + GEPA Pareto + RSI-Efficiency cost decision trail.
@@ -111,12 +102,9 @@ type HarnessRSIGateReceipt struct {
 	ParetoWinners          []string                     `json:"pareto_winners,omitempty"`
 	ScreenSkippedExpansion []string                     `json:"screen_skipped_expansion,omitempty"`
 	Finalists              []string                     `json:"finalists,omitempty"`
-	PrunedPaths            []string                     `json:"pruned_paths,omitempty"`
 	InvalidTasksNoHarm     []string                     `json:"invalid_tasks_no_harness,omitempty"`
 	Regressions            int                          `json:"regressions"`
-	ImproverTokens         int                          `json:"improver_tokens,omitempty"`
 	EvaluationTokens       int                          `json:"evaluation_tokens,omitempty"`
-	SearchTotalTokens      int                          `json:"search_total_tokens,omitempty"`
 	MeanTokensSavedPerTask float64                      `json:"mean_tokens_saved_per_task,omitempty"`
 	BreakEvenTasks         *int                         `json:"break_even_tasks,omitempty"`
 	Arms                   map[string]HarnessArmOutcome `json:"arms"`
@@ -231,6 +219,26 @@ func materializeTree(root string, tree Tree) error {
 
 func isCorpusOnlyTask(tk HarnessEvalTask) bool {
 	return tk.ExpectReject != nil && strings.TrimSpace(tk.KernelSource) != ""
+}
+
+// splitEvalTasks groups tasks by their Split field. The screen group must not be empty.
+func splitEvalTasks(tasks []HarnessEvalTask) (screen, expand, selection []HarnessEvalTask, err error) {
+	for _, tk := range tasks {
+		switch tk.Split {
+		case "", "screen":
+			screen = append(screen, tk)
+		case "expand":
+			expand = append(expand, tk)
+		case "selection":
+			selection = append(selection, tk)
+		default:
+			return nil, nil, nil, fmt.Errorf("task %q has unknown split %q (want screen, expand, or selection)", tk.ID, tk.Split)
+		}
+	}
+	if len(screen) == 0 {
+		return nil, nil, nil, fmt.Errorf("no screen task: at least one task needs an empty split or split \"screen\"")
+	}
+	return screen, expand, selection, nil
 }
 
 func allCorpusTasks(tasks []HarnessEvalTask) bool {
@@ -406,6 +414,10 @@ func runHarnessRSI(ctx context.Context, db *store.DB, cfg HarnessRSIConfig) (Har
 	if len(cfg.Tasks) == 0 {
 		cfg.Tasks = synthesizeEvalTasksFromDB(ctx, db, cfg.CampaignID)
 	}
+	screenTasks, expansionTasks, selectionTasks, err := splitEvalTasks(cfg.Tasks)
+	if err != nil {
+		return HarnessRSIGateReceipt{}, err
+	}
 
 	sandbox, outsideHome, err := rsi.CreateSandboxOutsideHome()
 	if err != nil {
@@ -430,7 +442,7 @@ func runHarnessRSI(ctx context.Context, db *store.DB, cfg HarnessRSIConfig) (Har
 	}
 
 	// Fail closed immediately if real-boundary evaluator requirements are unmet.
-	hasExternalEval := cfg.EvaluateArmMetrics != nil || cfg.EvaluateArm != nil
+	hasExternalEval := cfg.EvaluateArmMetrics != nil
 	if !hasExternalEval && !allCorpusTasks(cfg.Tasks) {
 		return rec, fmt.Errorf("real evaluator required for non-corpus tasks: substring self-grading has been removed; supply EvaluateArmMetrics (--eval-cmd / --shadow-config) or KernelSource+ExpectReject corpus tasks")
 	}
@@ -561,81 +573,63 @@ func runHarnessRSI(ctx context.Context, db *store.DB, cfg HarnessRSIConfig) (Har
 		if err := materializeTree(armDir, tree); err != nil {
 			return HarnessArmOutcome{}, err
 		}
+		var metrics map[int]HarnessCaseMetric
 		if cfg.EvaluateArmMetrics != nil {
-			metrics, merr := cfg.EvaluateArmMetrics(ctx, label, armDir, tree.Clone(), splitTasks)
-			if merr != nil {
-				return HarnessArmOutcome{}, merr
-			}
-			out := SummarizeCaseMetrics(label, metrics, len(splitTasks))
-			evalTokens += out.TotalTokens
-			return out, nil
-		}
-		var scores map[int]float64
-		if cfg.EvaluateArm != nil {
-			scores, err = cfg.EvaluateArm(ctx, label, armDir, tree.Clone(), splitTasks)
+			m, err := cfg.EvaluateArmMetrics(ctx, label, armDir, tree.Clone(), splitTasks)
 			if err != nil {
 				return HarnessArmOutcome{}, err
 			}
+			metrics = m
 		} else {
-			policy, perr := loadPolicyFile(cfg.LintPolicyPath)
-			if perr != nil {
-				return HarnessArmOutcome{}, perr
-			}
-			scores, err = evaluateCorpusTasks(tree, liveRules, policy, splitTasks)
+			policy, err := loadPolicyFile(cfg.LintPolicyPath)
 			if err != nil {
 				return HarnessArmOutcome{}, err
 			}
-		}
-		metrics := make(map[int]HarnessCaseMetric, len(scores))
-		for idx, sc := range scores {
-			metrics[idx] = HarnessCaseMetric{Score: sc, Calls: 1}
+			scores, err := evaluateCorpusTasks(tree, liveRules, policy, splitTasks)
+			if err != nil {
+				return HarnessArmOutcome{}, err
+			}
+			metrics = make(map[int]HarnessCaseMetric, len(scores))
+			for idx, sc := range scores {
+				metrics[idx] = HarnessCaseMetric{Score: sc, Calls: 1}
+			}
 		}
 		out := SummarizeCaseMetrics(label, metrics, len(splitTasks))
 		evalTokens += out.TotalTokens
 		return out, nil
 	}
 
-	syncSearchTokens := func() {
-		rec.ImproverTokens = cfg.ImproverTokens
-		rec.EvaluationTokens = evalTokens
-		rec.SearchTotalTokens = cfg.ImproverTokens + evalTokens
-	}
-
-	noHarm, err := evalArm("no_harness", "screen", Tree{}, cfg.Tasks)
+	noHarm, err := evalArm("no_harness", "screen", Tree{}, screenTasks)
 	if err != nil {
 		return rec, err
 	}
 	rec.Arms["no_harness"] = noHarm
 	if cfg.RequireNoHarnessFail {
-		for i, tk := range cfg.Tasks {
+		for i, tk := range screenTasks {
 			if noHarm.CaseScores[i] >= 1.0 {
 				rec.InvalidTasksNoHarm = append(rec.InvalidTasksNoHarm, tk.ID)
 			}
 		}
 		if len(rec.InvalidTasksNoHarm) > 0 {
-			syncSearchTokens()
+			rec.EvaluationTokens = evalTokens
 			rec.Reasons = append(rec.Reasons, fmt.Sprintf("task(s) trivially passed under no_harness: %v", rec.InvalidTasksNoHarm))
 			return rec, nil
 		}
 	}
 
-	screenCeil := cfg.ScreenCostCeilingRatio
-	if screenCeil <= 0 && cfg.EnforceCostGate {
-		screenCeil = DefaultScreenCostCeilingRatio
-	}
-	finalCeil := cfg.MaxCostRatio
-	if finalCeil <= 0 && cfg.EnforceCostGate {
-		finalCeil = DefaultSelectionCostRatio
+	screenCeil, finalCeil := 0.0, 0.0 // zero means no token ceiling
+	if cfg.EnforceCostGate {
+		screenCeil, finalCeil = DefaultScreenCostCeilingRatio, DefaultSelectionCostRatio
 	}
 
-	baseScreen, err := evalArm("baseline", "screen", candidates["baseline"], cfg.Tasks)
+	baseScreen, err := evalArm("baseline", "screen", candidates["baseline"], screenTasks)
 	if err != nil {
 		return rec, err
 	}
 	baseCombined := baseScreen
-	combinedTaskLen := len(cfg.Tasks)
+	combinedTaskLen := len(screenTasks)
 	var baseExpand HarnessArmOutcome
-	hasExpand := len(cfg.ExpansionTasks) > 0
+	hasExpand := len(expansionTasks) > 0
 
 	labels := make([]string, 0, len(candidates))
 	for l := range candidates {
@@ -645,20 +639,20 @@ func runHarnessRSI(ctx context.Context, db *store.DB, cfg HarnessRSIConfig) (Har
 	}
 	sort.Strings(labels)
 
-	// Stage 1: Screen(n) — fast reject candidates failing quality floor or 1.03x token ceiling BEFORE running ExpansionTasks(m).
+	// Stage 1: Screen(n) — fast reject candidates failing quality floor or 1.03x token ceiling BEFORE running the expansion tasks (m).
 	screenPassed := make([]string, 0, len(labels))
 	screenOutcomes := make(map[string]HarnessArmOutcome, len(labels))
 	for _, lbl := range labels {
-		out, eerr := evalArm(lbl, "screen", candidates[lbl], cfg.Tasks)
+		out, eerr := evalArm(lbl, "screen", candidates[lbl], screenTasks)
 		if eerr != nil {
 			return rec, eerr
 		}
 		screenOutcomes[lbl] = out
 		rec.Arms[lbl] = out
 		if hasExpand {
-			if out.TotalScore+cfg.ScoreAllowance+1e-9 < baseScreen.TotalScore {
+			if out.TotalScore+1e-9 < baseScreen.TotalScore {
 				rec.ScreenSkippedExpansion = append(rec.ScreenSkippedExpansion, lbl)
-				rec.Reasons = append(rec.Reasons, fmt.Sprintf("candidate %s skipped expansion: failed screen(n) quality floor (%.2f < %.2f - %.2f)", lbl, out.TotalScore, baseScreen.TotalScore, cfg.ScoreAllowance))
+				rec.Reasons = append(rec.Reasons, fmt.Sprintf("candidate %s skipped expansion: failed screen(n) quality floor (%.2f < %.2f)", lbl, out.TotalScore, baseScreen.TotalScore))
 				continue
 			}
 			if screenCeil > 0 && baseScreen.TotalTokens > 0 && float64(out.TotalTokens) > screenCeil*float64(baseScreen.TotalTokens)+1e-9 {
@@ -670,14 +664,14 @@ func runHarnessRSI(ctx context.Context, db *store.DB, cfg HarnessRSIConfig) (Har
 		screenPassed = append(screenPassed, lbl)
 	}
 
-	// Stage 2: Expand(n+m) when ExpansionTasks is provided and >=1 candidate passed Screen(n).
+	// Stage 2: Expand(n+m) when there are expansion tasks and >=1 candidate passed Screen(n).
 	if hasExpand && len(screenPassed) > 0 {
-		baseExpand, err = evalArm("baseline", "expand", candidates["baseline"], cfg.ExpansionTasks)
+		baseExpand, err = evalArm("baseline", "expand", candidates["baseline"], expansionTasks)
 		if err != nil {
 			return rec, err
 		}
-		baseCombined = combineArmOutcomes("baseline", baseScreen, len(cfg.Tasks), baseExpand, len(cfg.ExpansionTasks))
-		combinedTaskLen = len(cfg.Tasks) + len(cfg.ExpansionTasks)
+		baseCombined = combineArmOutcomes("baseline", baseScreen, len(screenTasks), baseExpand, len(expansionTasks))
+		combinedTaskLen = len(screenTasks) + len(expansionTasks)
 	}
 	rec.Arms["baseline"] = baseCombined
 
@@ -690,11 +684,11 @@ func runHarnessRSI(ctx context.Context, db *store.DB, cfg HarnessRSIConfig) (Har
 	for _, lbl := range screenPassed {
 		comb := screenOutcomes[lbl]
 		if hasExpand {
-			expOut, eerr := evalArm(lbl, "expand", candidates[lbl], cfg.ExpansionTasks)
+			expOut, eerr := evalArm(lbl, "expand", candidates[lbl], expansionTasks)
 			if eerr != nil {
 				return rec, eerr
 			}
-			comb = combineArmOutcomes(lbl, comb, len(cfg.Tasks), expOut, len(cfg.ExpansionTasks))
+			comb = combineArmOutcomes(lbl, comb, len(screenTasks), expOut, len(expansionTasks))
 		}
 		js := ComputeJointSolvedEfficiency(baseCombined, comb, combinedTaskLen)
 		comb.JointSolved = &js
@@ -718,10 +712,9 @@ func runHarnessRSI(ctx context.Context, db *store.DB, cfg HarnessRSIConfig) (Har
 	}
 
 	evolveCostCap := finalCeil
-	if len(cfg.SelectionTasks) > 0 && screenCeil > 0 {
+	if len(selectionTasks) > 0 && screenCeil > 0 {
 		evolveCostCap = screenCeil
 	}
-	costMode := cfg.EnforceCostGate || cfg.MaxCostRatio > 0 || cfg.RequireJointSolvedSavings || cfg.MaxBreakEvenTasks > 0
 
 	var eligible []CaseScoreCandidate
 	for _, lbl := range screenPassed {
@@ -738,28 +731,28 @@ func runHarnessRSI(ctx context.Context, db *store.DB, cfg HarnessRSIConfig) (Har
 				improvedQuality = true
 			}
 		}
-		if cfg.ScoreAllowance <= 0 && reg {
+		if reg {
 			rec.Regressions++
 			rec.Reasons = append(rec.Reasons, fmt.Sprintf("candidate %s regressed on baseline-passing task", lbl))
 			continue
 		}
-		if candOut.TotalScore+cfg.ScoreAllowance+1e-9 < baseOutcome.TotalScore {
+		if candOut.TotalScore+1e-9 < baseOutcome.TotalScore {
 			rec.Regressions++
-			rec.Reasons = append(rec.Reasons, fmt.Sprintf("candidate %s fell below evolve quality floor (%.2f < %.2f - %.2f)", lbl, candOut.TotalScore, baseOutcome.TotalScore, cfg.ScoreAllowance))
+			rec.Reasons = append(rec.Reasons, fmt.Sprintf("candidate %s fell below evolve quality floor (%.2f < %.2f)", lbl, candOut.TotalScore, baseOutcome.TotalScore))
 			continue
 		}
-		effOK, _, effReason := CheckCandidateEfficiencyGate(lbl, baseOutcome, candOut, combinedTaskLen, evolveCostCap, cfg.RequireJointSolvedSavings && len(cfg.SelectionTasks) == 0)
+		effOK, _, effReason := CheckCandidateEfficiencyGate(lbl, baseOutcome, candOut, combinedTaskLen, evolveCostCap)
 		if !effOK {
 			rec.Reasons = append(rec.Reasons, effReason)
 			continue
 		}
 		lowerCost := baseOutcome.TokenAccountingComplete && candOut.TokenAccountingComplete && baseOutcome.TotalTokens > 0 && candOut.TotalTokens < baseOutcome.TotalTokens
-		if !costMode {
+		if !cfg.EnforceCostGate {
 			if !paretoSet[lbl] || !improvedQuality {
 				continue
 			}
 		} else {
-			if !improvedQuality && !lowerCost && len(cfg.SelectionTasks) == 0 {
+			if !improvedQuality && !lowerCost && len(selectionTasks) == 0 {
 				rec.Reasons = append(rec.Reasons, fmt.Sprintf("candidate %s neither improved quality nor reduced token cost", lbl))
 				continue
 			}
@@ -772,50 +765,48 @@ func runHarnessRSI(ctx context.Context, db *store.DB, cfg HarnessRSIConfig) (Har
 		})
 	}
 
-	// Stage 3: Frozen Selection split (arXiv:2612.22689 §3.3 & Cawley & Talbot 2010) when SelectionTasks is provided.
+	// Stage 3: Frozen Selection split (arXiv:2612.22689 §3.3 & Cawley & Talbot 2010) when there are selection tasks.
 	activeOutcomes := rec.Arms
 	activeBase := baseOutcome
 	activeTaskLen := combinedTaskLen
-	if len(cfg.SelectionTasks) > 0 && len(eligible) > 0 {
-		activeTaskLen = len(cfg.SelectionTasks)
+	if len(selectionTasks) > 0 && len(eligible) > 0 {
+		activeTaskLen = len(selectionTasks)
 		rec.SelectionArms = make(map[string]HarnessArmOutcome, len(eligible)+1)
-		selBase, serr := evalArm("baseline", "selection", candidates["baseline"], cfg.SelectionTasks)
+		selBase, serr := evalArm("baseline", "selection", candidates["baseline"], selectionTasks)
 		if serr != nil {
 			return rec, serr
 		}
 		rec.SelectionArms["baseline"] = selBase
 		var selQualified []CaseScoreCandidate
 		for _, cand := range eligible {
-			selOut, cerr := evalArm(cand.ID, "selection", cand.Tree, cfg.SelectionTasks)
+			selOut, cerr := evalArm(cand.ID, "selection", cand.Tree, selectionTasks)
 			if cerr != nil {
 				return rec, cerr
 			}
-			effOK, js, effReason := CheckCandidateEfficiencyGate(cand.ID, selBase, selOut, len(cfg.SelectionTasks), finalCeil, cfg.RequireJointSolvedSavings)
+			effOK, js, effReason := CheckCandidateEfficiencyGate(cand.ID, selBase, selOut, len(selectionTasks), finalCeil)
 			selOut.JointSolved = &js
 			rec.SelectionArms[cand.ID] = selOut
-			if cfg.ScoreAllowance <= 0 {
-				selReg := false
-				for i := 0; i < len(cfg.SelectionTasks); i++ {
-					if selOut.CaseScores[i]+1e-9 < selBase.CaseScores[i] || (selBase.CaseScores[i] >= 1.0 && selOut.CaseScores[i] < 1.0) {
-						selReg = true
-						break
-					}
-				}
-				if selReg {
-					rec.Regressions++
-					rec.Reasons = append(rec.Reasons, fmt.Sprintf("candidate %s regressed on frozen selection baseline-passing task", cand.ID))
-					continue
+			selReg := false
+			for i := range selectionTasks {
+				if selOut.CaseScores[i]+1e-9 < selBase.CaseScores[i] || (selBase.CaseScores[i] >= 1.0 && selOut.CaseScores[i] < 1.0) {
+					selReg = true
+					break
 				}
 			}
-			if selOut.TotalScore+cfg.ScoreAllowance+1e-9 < selBase.TotalScore {
-				rec.Reasons = append(rec.Reasons, fmt.Sprintf("candidate %s failed frozen selection quality floor (%.2f < %.2f - %.2f)", cand.ID, selOut.TotalScore, selBase.TotalScore, cfg.ScoreAllowance))
+			if selReg {
+				rec.Regressions++
+				rec.Reasons = append(rec.Reasons, fmt.Sprintf("candidate %s regressed on frozen selection baseline-passing task", cand.ID))
+				continue
+			}
+			if selOut.TotalScore+1e-9 < selBase.TotalScore {
+				rec.Reasons = append(rec.Reasons, fmt.Sprintf("candidate %s failed frozen selection quality floor (%.2f < %.2f)", cand.ID, selOut.TotalScore, selBase.TotalScore))
 				continue
 			}
 			if !effOK {
 				rec.Reasons = append(rec.Reasons, "selection: "+effReason)
 				continue
 			}
-			if costMode && selOut.TotalScore <= selBase.TotalScore && (!selBase.TokenAccountingComplete || !selOut.TokenAccountingComplete || selBase.TotalTokens <= 0 || selOut.TotalTokens >= selBase.TotalTokens) {
+			if cfg.EnforceCostGate && selOut.TotalScore <= selBase.TotalScore && (!selBase.TokenAccountingComplete || !selOut.TokenAccountingComplete || selBase.TotalTokens <= 0 || selOut.TotalTokens >= selBase.TotalTokens) {
 				rec.Reasons = append(rec.Reasons, fmt.Sprintf("candidate %s neither improved quality nor lowered tokens on frozen selection", cand.ID))
 				continue
 			}
@@ -826,7 +817,7 @@ func runHarnessRSI(ctx context.Context, db *store.DB, cfg HarnessRSIConfig) (Har
 		activeBase = selBase
 	}
 
-	syncSearchTokens()
+	rec.EvaluationTokens = evalTokens
 	if len(eligible) == 0 {
 		rec.Approved = false
 		if len(rec.Reasons) == 0 {
@@ -836,7 +827,7 @@ func runHarnessRSI(ctx context.Context, db *store.DB, cfg HarnessRSIConfig) (Har
 	}
 
 	// Deterministic blinded selection across eligible finalists.
-	// In costMode, select lowest token cost first, breaking ties by higher quality (RSI-Efficiency search.py:588);
+	// With the cost gate, select lowest token cost first, breaking ties by higher quality (RSI-Efficiency search.py:588);
 	// otherwise select highest passed count as before.
 	blindLabels := []string{"baseline"}
 	for _, e := range eligible {
@@ -848,7 +839,7 @@ func runHarnessRSI(ctx context.Context, db *store.DB, cfg HarnessRSIConfig) (Har
 	for _, e := range eligible[1:] {
 		eo := activeOutcomes[e.ID]
 		bo := activeOutcomes[best.ID]
-		if costMode && eo.TotalTokens > 0 && bo.TotalTokens > 0 {
+		if cfg.EnforceCostGate && eo.TotalTokens > 0 && bo.TotalTokens > 0 {
 			if eo.TotalTokens < bo.TotalTokens || (eo.TotalTokens == bo.TotalTokens && eo.TotalScore > bo.TotalScore) {
 				best = e
 			}
@@ -857,26 +848,11 @@ func runHarnessRSI(ctx context.Context, db *store.DB, cfg HarnessRSIConfig) (Har
 		}
 	}
 
-	// Compute search cost amortization (BreakEvenTasks) and enforce MaxBreakEvenTasks when set.
+	// Report how many future tasks amortize the evaluation cost.
 	bestOut := activeOutcomes[best.ID]
 	rec.MeanTokensSavedPerTask = activeBase.MeanTokens - bestOut.MeanTokens
-	if be, hasSavings := ComputeBreakEvenTasks(rec.SearchTotalTokens, activeBase.MeanTokens, bestOut.MeanTokens); hasSavings {
+	if be, hasSavings := ComputeBreakEvenTasks(rec.EvaluationTokens, activeBase.MeanTokens, bestOut.MeanTokens); hasSavings {
 		rec.BreakEvenTasks = &be
-		if cfg.MaxBreakEvenTasks > 0 && be > cfg.MaxBreakEvenTasks {
-			rec.Approved = false
-			rec.Reasons = append(rec.Reasons, fmt.Sprintf(
-				"break_even_exceeded: candidate %s requires %d future tasks to amortize %d search tokens (cap %d)",
-				best.ID, be, rec.SearchTotalTokens, cfg.MaxBreakEvenTasks,
-			))
-			return rec, nil
-		}
-	} else if cfg.MaxBreakEvenTasks > 0 {
-		rec.Approved = false
-		rec.Reasons = append(rec.Reasons, fmt.Sprintf(
-			"break_even_exceeded: candidate %s saves %.2f tokens/task <= 0; cannot amortize %d search tokens within cap %d",
-			best.ID, rec.MeanTokensSavedPerTask, rec.SearchTotalTokens, cfg.MaxBreakEvenTasks,
-		))
-		return rec, nil
 	}
 
 	for anonID, lbl := range idMap {
@@ -886,36 +862,20 @@ func runHarnessRSI(ctx context.Context, db *store.DB, cfg HarnessRSIConfig) (Har
 		}
 	}
 
-	// RRSI Leave-One-File-Out Ablation Pruner (arXiv:2609.24972): strip redundant bundled
-	// file edits that contribute zero per-case score or token savings.
-	if !cfg.DisableAblationPrune && cfg.EvaluateArmMetrics == nil {
-		prunedTree, prunedPaths, perr := ablateRedundantFiles(cfg.Spec, base, best.Tree, activeOutcomes[best.ID], activeTaskLen, func(t Tree) (HarnessArmOutcome, error) {
-			if len(cfg.SelectionTasks) > 0 {
-				return evalArm(best.ID+"-prune", "selection", t, cfg.SelectionTasks)
-			}
-			scr, err := evalArm(best.ID+"-prune", "screen", t, cfg.Tasks)
-			if err != nil {
-				return HarnessArmOutcome{}, err
-			}
-			if hasExpand {
-				exp, err := evalArm(best.ID+"-prune", "expand", t, cfg.ExpansionTasks)
-				if err != nil {
-					return HarnessArmOutcome{}, err
-				}
-				return combineArmOutcomes(best.ID+"-prune", scr, len(cfg.Tasks), exp, len(cfg.ExpansionTasks)), nil
-			}
-			return scr, nil
-		})
-		if perr == nil && len(prunedPaths) > 0 {
-			best.Tree = prunedTree
-			rec.PrunedPaths = prunedPaths
-		}
-	}
-
 	rec.Approved = true
 	rec.AdoptedLabel = best.ID
 	rec.SurfaceHash = SurfaceHash(best.Tree)
 	rec.Diff = DiffTrees(base, best.Tree)
+
+	// Read the parent before any write, so that a failed read needs no rollback.
+	parentID := ""
+	if db != nil {
+		var err error
+		if parentID, err = newestAdoptedVersion(ctx, db, cfg.VersionID); err != nil {
+			rec.Approved = false
+			return rec, err
+		}
+	}
 
 	var receiptPath string
 	rollbackOnPersistErr := func(cause error) (HarnessRSIGateReceipt, error) {
@@ -958,7 +918,7 @@ func runHarnessRSI(ctx context.Context, db *store.DB, cfg HarnessRSIConfig) (Har
 		}
 		if err := db.SaveHarnessVersion(ctx, store.HarnessVersion{
 			ID:          cfg.VersionID,
-			ParentID:    cfg.ParentVersionID,
+			ParentID:    parentID,
 			SurfaceHash: rec.SurfaceHash,
 			DiffJSON:    string(diffJSON),
 			Adopted:     true,
@@ -983,89 +943,28 @@ func runHarnessRSI(ctx context.Context, db *store.DB, cfg HarnessRSIConfig) (Har
 	return rec, nil
 }
 
-func ablateRedundantFiles(
-	spec SurfaceSpec,
-	base, winner Tree,
-	bestOut HarnessArmOutcome,
-	taskLen int,
-	evalFn func(Tree) (HarnessArmOutcome, error),
-) (Tree, []string, error) {
-	changed := make([]string, 0)
-	keys := make(map[string]bool, len(base)+len(winner))
-	for k := range base {
-		keys[k] = true
+// newestAdoptedVersion returns the ID of the latest adopted harness version other than self, or "".
+func newestAdoptedVersion(ctx context.Context, db *store.DB, self string) (string, error) {
+	versions, err := db.ListHarnessVersions(ctx)
+	if err != nil {
+		return "", fmt.Errorf("read parent harness version: %w", err)
 	}
-	for k := range winner {
-		keys[k] = true
-	}
-	for k := range keys {
-		if base[k] != winner[k] {
-			changed = append(changed, k)
-		}
-	}
-	sort.Strings(changed)
-	if len(changed) < 2 {
-		return winner, nil, nil
-	}
-
-	cur := winner.Clone()
-	var pruned []string
-	for _, path := range changed {
-		// Skip pruning the auto-trigger file if it still has base content modified only by skill triggers.
-		if spec.AutoTriggerFile != "" && path == spec.AutoTriggerFile {
-			baseClone := base.Clone()
-			updates := Tree{}
-			for k, v := range cur {
-				if k != path && base[k] != v {
-					updates[k] = v
-				}
-			}
-			cand := ApplyDiff(baseClone, updates, nil)
-			AutoTrigger(spec, cand)
-			if cand[path] == cur[path] {
-				continue
-			}
-		}
-		// Preserve referential integrity: never prune a file referenced by another surviving file.
-		referenced := false
-		for other, content := range cur {
-			if other != path && strings.Contains(content, path) {
-				referenced = true
-				break
-			}
-		}
-		if referenced {
+	id := ""
+	var newest time.Time
+	for _, v := range versions {
+		if !v.Adopted || v.ID == self {
 			continue
 		}
-		trial := cur.Clone()
-		if bv, existed := base[path]; existed {
-			trial[path] = bv
-		} else {
-			delete(trial, path)
-		}
-		AutoTrigger(spec, trial)
-		if len(ValidateSurface(spec, trial)) > 0 {
-			continue
-		}
-		out, err := evalFn(trial)
+		// Compare times, not strings. RFC3339Nano strings do not sort by time.
+		at, err := time.Parse(time.RFC3339Nano, v.CreatedAt)
 		if err != nil {
-			return cur, pruned, err
+			return "", fmt.Errorf("harness version %s: %w", v.ID, err)
 		}
-		regressed := false
-		for i := 0; i < taskLen; i++ {
-			if out.CaseScores[i] < bestOut.CaseScores[i]-1e-9 {
-				regressed = true
-				break
-			}
+		if at.After(newest) {
+			id, newest = v.ID, at
 		}
-		if regressed || out.TotalTokens > bestOut.TotalTokens {
-			continue
-		}
-		cur = trial
-		bestOut = out
-		pruned = append(pruned, path)
 	}
-	return cur, pruned, nil
+	return id, nil
 }
 
 const (

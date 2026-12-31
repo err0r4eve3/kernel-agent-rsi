@@ -1,6 +1,7 @@
 package adapter
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -9,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
@@ -99,51 +101,27 @@ func formatCornerError(msg string) string {
 
 func applyMeasureExtras(res *MeasureResult, bo *benchOutput) {
 	if bo != nil {
-		if bo.GPUEventUs != nil {
-			res.GPUEventUs = bo.GPUEventUs
-		}
-		if bo.WallUs != nil {
-			res.WallUs = bo.WallUs
-		}
-		if bo.NRegs != nil {
-			res.NRegs = bo.NRegs
-		}
-		if bo.NSpills != nil {
-			res.NSpills = bo.NSpills
-		}
-		if bo.SharedBytes != nil {
-			res.SharedBytes = bo.SharedBytes
-		}
-		if bo.HotPathAllocs != nil {
-			res.HotPathAllocs = bo.HotPathAllocs
-		}
-		if bo.CornerChecksPassed != nil {
-			res.CornerChecksPassed = bo.CornerChecksPassed
-		}
+		takeSet(&res.GPUEventUs, bo.GPUEventUs)
+		takeSet(&res.WallUs, bo.WallUs)
+		takeSet(&res.NRegs, bo.NRegs)
+		takeSet(&res.NSpills, bo.NSpills)
+		takeSet(&res.SharedBytes, bo.SharedBytes)
+		takeSet(&res.HotPathAllocs, bo.HotPathAllocs)
+		takeSet(&res.CornerChecksPassed, bo.CornerChecksPassed)
 		if bo.CornerError != "" {
 			res.CornerError = bo.CornerError
 		}
-		if bo.HistoryCanaryPassed != nil {
-			res.HistoryCanaryPassed = bo.HistoryCanaryPassed
-		}
-		if bo.RestoredReplayExact != nil {
-			res.RestoredReplayExact = bo.RestoredReplayExact
-		}
+		takeSet(&res.HistoryCanaryPassed, bo.HistoryCanaryPassed)
+		takeSet(&res.RestoredReplayExact, bo.RestoredReplayExact)
 		if bo.ContinuousStepsChecked > 0 {
 			res.ContinuousStepsChecked = bo.ContinuousStepsChecked
 		}
-		if bo.ContinuousStepsPassed != nil {
-			res.ContinuousStepsPassed = bo.ContinuousStepsPassed
-		}
+		takeSet(&res.ContinuousStepsPassed, bo.ContinuousStepsPassed)
 		if bo.StatefulError != "" {
 			res.StatefulError = bo.StatefulError
 		}
-		if bo.StorageAliasFree != nil {
-			res.StorageAliasFree = bo.StorageAliasFree
-		}
-		if bo.OutputLayoutPassed != nil {
-			res.OutputLayoutPassed = bo.OutputLayoutPassed
-		}
+		takeSet(&res.StorageAliasFree, bo.StorageAliasFree)
+		takeSet(&res.OutputLayoutPassed, bo.OutputLayoutPassed)
 		if bo.OOMKind != "" {
 			res.OOMKind = bo.OOMKind
 		}
@@ -289,18 +267,7 @@ func usesVar(tmpl []string, name string) bool {
 }
 
 func safeFileToken(s string) string {
-	var b strings.Builder
-	for _, r := range s {
-		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
-			b.WriteRune(r)
-		} else {
-			b.WriteByte('_')
-		}
-	}
-	if b.Len() == 0 {
-		return "default"
-	}
-	return b.String()
+	return cmp.Or(proc.SafeToken(s), "default")
 }
 
 // stderrThenStdout joins subprocess diagnostics with a newline and bounds the result.

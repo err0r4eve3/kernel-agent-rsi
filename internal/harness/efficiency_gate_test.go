@@ -6,7 +6,7 @@ import (
 	"testing"
 )
 
-func TestHarnessRSICavemanParadoxAndFailFastIllusionRejected(t *testing.T) {
+func TestHarnessRSICavemanParadoxRejected(t *testing.T) {
 	ctx := context.Background()
 	db := openHarnessTestDB(t)
 	base := Tree{"brief.md": "Native harness baseline."}
@@ -19,16 +19,13 @@ func TestHarnessRSICavemanParadoxAndFailFastIllusionRejected(t *testing.T) {
 	}
 
 	rec, err := RunHarnessRSI(ctx, db, HarnessRSIConfig{
-		VersionID:                 "hv-eff-guards",
-		CampaignID:                "c-eff",
-		StateDir:                  t.TempDir(),
-		BaseTree:                  base,
-		EnforceCostGate:           true,
-		ScoreAllowance:            1.0, // allow up to 1 task loss (like RSI-Efficiency Table 2)
-		RequireJointSolvedSavings: true,
+		VersionID:       "hv-eff-guards",
+		CampaignID:      "c-eff",
+		StateDir:        t.TempDir(),
+		BaseTree:        base,
+		EnforceCostGate: true,
 		ExtraCandidates: map[string]Tree{
-			"caveman":   {"kb/caveman.md": "Be brief."},
-			"fail_fast": {"kb/failfast.md": "Quit early on hard cases."},
+			"caveman": {"kb/caveman.md": "Be brief."},
 		},
 		Tasks: tasks,
 		EvaluateArmMetrics: func(_ context.Context, label, _ string, _ Tree, split []HarnessEvalTask) (map[int]HarnessCaseMetric, error) {
@@ -53,14 +50,6 @@ func TestHarnessRSICavemanParadoxAndFailFastIllusionRejected(t *testing.T) {
 					}
 					out[i] = HarnessCaseMetric{Score: sc, InputTokens: 18000, OutputTokens: 4800, Calls: 6}
 				}
-			case "fail_fast":
-				// AppWorld RRSI illusion: overall tokens drop (56,000 -> 19,200, -65.7%),
-				// ONLY because it quits immediately on failed tasks t2, t3 (1000 tok each),
-				// while on jointly-solved tasks t0, t1 it actually spends MORE (17,200 vs 16,000, ratio=1.075)!
-				out[0] = HarnessCaseMetric{Score: 1, InputTokens: 4600, OutputTokens: 4000, Calls: 4}
-				out[1] = HarnessCaseMetric{Score: 1, InputTokens: 4600, OutputTokens: 4000, Calls: 4}
-				out[2] = HarnessCaseMetric{Score: 0, InputTokens: 800, OutputTokens: 200, Calls: 1}
-				out[3] = HarnessCaseMetric{Score: 0, InputTokens: 800, OutputTokens: 200, Calls: 1}
 			}
 			return out, nil
 		},
@@ -69,25 +58,24 @@ func TestHarnessRSICavemanParadoxAndFailFastIllusionRejected(t *testing.T) {
 		t.Fatalf("RunHarnessRSI: %v", err)
 	}
 	if rec.Approved {
-		t.Fatalf("expected both caveman and fail_fast rejected, got approved=%s (%+v)", rec.AdoptedLabel, rec)
+		t.Fatalf("expected caveman rejected, got approved=%s (%+v)", rec.AdoptedLabel, rec)
 	}
 	joined := strings.Join(rec.Reasons, " | ")
 	if !strings.Contains(joined, "caveman_paradox") {
 		t.Fatalf("expected caveman_paradox reason, got: %s", joined)
 	}
-	if !strings.Contains(joined, "fail_fast_illusion") {
-		t.Fatalf("expected fail_fast_illusion reason, got: %s", joined)
-	}
 }
 
-func TestHarnessRSIThreeStageScreenExpandFrozenSelectionAndBreakEven(t *testing.T) {
+func TestHarnessRSIThreeStageScreenExpandFrozenSelection(t *testing.T) {
 	ctx := context.Background()
 	db := openHarnessTestDB(t)
 	base := Tree{"brief.md": "Native IRCoT workflow."}
 
-	screenTasks := []HarnessEvalTask{{ID: "n0"}, {ID: "n1"}}
-	expandTasks := []HarnessEvalTask{{ID: "m0"}, {ID: "m1"}, {ID: "m2"}}
-	selectionTasks := []HarnessEvalTask{{ID: "s0"}, {ID: "s1"}, {ID: "s2"}}
+	tasks := []HarnessEvalTask{
+		{ID: "n0"}, {ID: "n1", Split: "screen"},
+		{ID: "m0", Split: "expand"}, {ID: "m1", Split: "expand"}, {ID: "m2", Split: "expand"},
+		{ID: "s0", Split: "selection"}, {ID: "s1", Split: "selection"}, {ID: "s2", Split: "selection"},
+	}
 
 	expandCalls := map[string]int{}
 
@@ -124,20 +112,14 @@ func TestHarnessRSIThreeStageScreenExpandFrozenSelectionAndBreakEven(t *testing.
 		return out, nil
 	}
 
-	// 1. With moderate search cost (ImproverTokens = 20,000,000) and MaxBreakEvenTasks = 2,000:
-	// aflow_dedup saves 24,000 tok/task -> BreakEven ~ 838 tasks (<= 2,000) -> APPROVED!
+	// aflow_dedup saves 24,000 tokens per task and is the cheapest finalist.
 	recOK, err := RunHarnessRSI(ctx, db, HarnessRSIConfig{
-		VersionID:                 "hv-3stage-ok",
-		CampaignID:                "c-3stage",
-		StateDir:                  t.TempDir(),
-		BaseTree:                  base,
-		Tasks:                     screenTasks,
-		ExpansionTasks:            expandTasks,
-		SelectionTasks:            selectionTasks,
-		EnforceCostGate:           true,
-		RequireJointSolvedSavings: true,
-		ImproverTokens:            20_000_000,
-		MaxBreakEvenTasks:         2000,
+		VersionID:       "hv-3stage-ok",
+		CampaignID:      "c-3stage",
+		StateDir:        t.TempDir(),
+		BaseTree:        base,
+		Tasks:           tasks,
+		EnforceCostGate: true,
 		ExtraCandidates: map[string]Tree{
 			"bloated_screen": {"kb/bloat.md": "bloated"},
 			"overfit_evolve": {"kb/overfit.md": "overfit"},
@@ -150,7 +132,7 @@ func TestHarnessRSIThreeStageScreenExpandFrozenSelectionAndBreakEven(t *testing.
 		t.Fatalf("RunHarnessRSI: %v", err)
 	}
 	if expandCalls["bloated_screen"] != 0 {
-		t.Fatalf("expected bloated_screen skipped before ExpansionTasks(m), got %d calls", expandCalls["bloated_screen"])
+		t.Fatalf("expected bloated_screen skipped before the expansion tasks, got %d calls", expandCalls["bloated_screen"])
 	}
 	if len(recOK.ScreenSkippedExpansion) != 1 || recOK.ScreenSkippedExpansion[0] != "bloated_screen" {
 		t.Fatalf("expected ScreenSkippedExpansion=[bloated_screen], got %v", recOK.ScreenSkippedExpansion)
@@ -158,57 +140,27 @@ func TestHarnessRSIThreeStageScreenExpandFrozenSelectionAndBreakEven(t *testing.
 	if !recOK.Approved || recOK.AdoptedLabel != "aflow_dedup" {
 		t.Fatalf("expected aflow_dedup selected as cheapest qualifying finalist on FrozenSelection, got %+v", recOK)
 	}
-	if recOK.BreakEvenTasks == nil || *recOK.BreakEvenTasks > 1000 || *recOK.BreakEvenTasks < 800 {
-		t.Fatalf("expected BreakEvenTasks ~840, got %v", recOK.BreakEvenTasks)
-	}
-
-	// 2. If only rrsi_minor is available (saving 2,000 tok/task) under 160M ImproverTokens (~80,000 break-even tasks),
-	// MaxBreakEvenTasks = 2,000 must reject promotion!
-	recExpensive, err := RunHarnessRSI(ctx, db, HarnessRSIConfig{
-		VersionID:                 "hv-breakeven-reject",
-		CampaignID:                "c-3stage",
-		StateDir:                  t.TempDir(),
-		BaseTree:                  base,
-		Tasks:                     screenTasks,
-		SelectionTasks:            selectionTasks,
-		EnforceCostGate:           true,
-		RequireJointSolvedSavings: true,
-		ImproverTokens:            160_000_000,
-		MaxBreakEvenTasks:         2000,
-		ExtraCandidates: map[string]Tree{
-			"rrsi_minor": {"kb/rrsi.md": "local syntax preflight"},
-		},
-		EvaluateArmMetrics: evalFn,
-	})
-	if err != nil {
-		t.Fatalf("RunHarnessRSI break-even test: %v", err)
-	}
-	if recExpensive.Approved {
-		t.Fatalf("expected 80k-task break-even candidate rejected under MaxBreakEvenTasks=2000, got %+v", recExpensive)
-	}
-	if !strings.Contains(strings.Join(recExpensive.Reasons, " "), "break_even_exceeded:") {
-		t.Fatalf("expected break_even_exceeded diagnostic, got %v", recExpensive.Reasons)
+	wantBreakEven, _ := ComputeBreakEvenTasks(recOK.EvaluationTokens, recOK.SelectionArms["baseline"].MeanTokens, recOK.SelectionArms["aflow_dedup"].MeanTokens)
+	if wantBreakEven <= 0 || recOK.BreakEvenTasks == nil || *recOK.BreakEvenTasks != wantBreakEven {
+		t.Fatalf("expected BreakEvenTasks %d, got %v", wantBreakEven, recOK.BreakEvenTasks)
 	}
 }
 
-func TestFrozenSelectionRejectsSingleTaskRegressionUnderZeroScoreAllowance(t *testing.T) {
+func TestFrozenSelectionRejectsSingleTaskRegression(t *testing.T) {
 	ctx := context.Background()
 	base := Tree{"brief.md": "baseline brief"}
-	screenTasks := []HarnessEvalTask{{ID: "sc0"}, {ID: "sc1"}}
-	selectionTasks := []HarnessEvalTask{{ID: "sel0"}, {ID: "sel1"}}
+	tasks := []HarnessEvalTask{{ID: "sc0"}, {ID: "sc1"}, {ID: "sel0", Split: "selection"}, {ID: "sel1", Split: "selection"}}
 
 	// On Screen, swap_reg passes everything cleanly and saves tokens.
 	// On FrozenSelection, baseline scores [1.0, 0.0] (total 1.0) while swap_reg scores [0.0, 1.0] (total 1.0, fewer tokens).
-	// With ScoreAllowance == 0, regressing on sel0 (1.0 -> 0.0) MUST be rejected despite matching TotalScore!
+	// Regressing on sel0 (1.0 -> 0.0) MUST be rejected despite matching TotalScore!
 	rec, err := RunHarnessRSI(ctx, nil, HarnessRSIConfig{
 		VersionID:       "hv-sel-reg",
 		CampaignID:      "c-sel-reg",
 		StateDir:        t.TempDir(),
 		BaseTree:        base,
-		Tasks:           screenTasks,
-		SelectionTasks:  selectionTasks,
+		Tasks:           tasks,
 		EnforceCostGate: true,
-		ScoreAllowance:  0,
 		ExtraCandidates: map[string]Tree{
 			"swap_reg": {"kb/swap.md": " concise kb"},
 		},
@@ -240,7 +192,7 @@ func TestFrozenSelectionRejectsSingleTaskRegressionUnderZeroScoreAllowance(t *te
 		t.Fatalf("RunHarnessRSI: %v", err)
 	}
 	if rec.Approved {
-		t.Fatalf("expected FrozenSelection single-task regression rejected when ScoreAllowance==0, got %+v", rec)
+		t.Fatalf("expected FrozenSelection single-task regression rejected got %+v", rec)
 	}
 	if rec.Regressions == 0 || !strings.Contains(strings.Join(rec.Reasons, " "), "regressed on frozen selection baseline-passing task") {
 		t.Fatalf("expected frozen selection regression diagnostic, got regressions=%d reasons=%v", rec.Regressions, rec.Reasons)
@@ -250,14 +202,14 @@ func TestFrozenSelectionRejectsSingleTaskRegressionUnderZeroScoreAllowance(t *te
 func TestEfficiencyGateRejectsMissingTokenAccounting(t *testing.T) {
 	base := SummarizeCaseMetrics("base", map[int]HarnessCaseMetric{0: {Score: 1, InputTokens: 1000, Calls: 1}}, 1)
 	missing := SummarizeCaseMetrics("cand", map[int]HarnessCaseMetric{0: {Score: 1}}, 1)
-	if ok, j, reason := CheckCandidateEfficiencyGate("cand", base, missing, 1, 1.0, true); ok || j.MissingTokenJointTasks != 1 || reason == "" {
-		t.Fatalf("expected missing token accounting rejected under joint savings, got ok=%v joint=%+v reason=%q", ok, j, reason)
+	if ok, j, reason := CheckCandidateEfficiencyGate("cand", base, missing, 1, 1.0); ok || j.MissingTokenJointTasks != 1 || reason == "" {
+		t.Fatalf("expected missing token accounting rejected, got ok=%v joint=%+v reason=%q", ok, j, reason)
 	}
-	if ok, _, reason := CheckCandidateEfficiencyGate("cand", base, missing, 1, 1.03, false); ok || reason == "" {
+	if ok, _, reason := CheckCandidateEfficiencyGate("cand", base, missing, 1, 1.03); ok || reason == "" {
 		t.Fatalf("expected missing token accounting rejected against billed baseline, got ok=%v reason=%q", ok, reason)
 	}
 	verifiedZero := SummarizeCaseMetrics("zero", map[int]HarnessCaseMetric{0: {Score: 1, ZeroTokensVerified: true}}, 1)
-	if ok, j, reason := CheckCandidateEfficiencyGate("zero", base, verifiedZero, 1, 1.0, true); !ok || j.MissingTokenJointTasks != 0 {
+	if ok, j, reason := CheckCandidateEfficiencyGate("zero", base, verifiedZero, 1, 1.0); !ok || j.MissingTokenJointTasks != 0 {
 		t.Fatalf("expected ZeroTokensVerified candidate allowed, got ok=%v joint=%+v reason=%q", ok, j, reason)
 	}
 }

@@ -295,6 +295,8 @@ func (s *CampaignService) tryPreFinishBestQuickPromote(ctx context.Context, o *o
 		Family:      bestSub.Family,
 		Hypothesis:  hyp,
 		WaitSeconds: waitSec,
+		// The score settles the credit of the cards that the quick draft cited.
+		EvidenceRefs: bestSub.EvidenceRefs,
 	}, submitInternalOpts{quotaExempt: true, exemptReason: store.ExemptPreFinishQuick, skipWorkspaceRegister: true})
 	if err != nil {
 		return false

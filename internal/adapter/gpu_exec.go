@@ -1,6 +1,7 @@
 package adapter
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -53,21 +54,22 @@ func (f cmdFlags) normalizeTimingMode() {
 // cmdExec is the per-invocation state shared by the single-case and multi-case step functions.
 type cmdExec struct {
 	cmdFlags
-	ctx        context.Context // canceled by SIGTERM/SIGINT
-	guardCfg   HostGuardConfig
-	buildFP    string // spec inputs that change the built artifact
-	checkFP    string // spec inputs that change the check verdict
-	refFP      string // spec inputs that change the reference output
-	stdout     io.Writer
-	specPath   string
-	spec       CmdAdapterSpec
-	absSource  string
-	srcSHA     string
-	workCache  string
-	harnessSHA string
-	timeout    time.Duration
-	env        []string
-	truncated  bool // the last step's stdout exceeded the capture limit
+	ctx          context.Context // canceled by SIGTERM/SIGINT
+	guardCfg     HostGuardConfig
+	buildFP      string // spec inputs that change the built artifact
+	checkFP      string // spec inputs that change the check verdict
+	refFP        string // spec inputs that change the reference output
+	stdout       io.Writer
+	specPath     string
+	spec         CmdAdapterSpec
+	absSource    string
+	srcSHA       string
+	workCache    string
+	evalStateDir string
+	harnessSHA   string
+	timeout      time.Duration
+	env          []string
+	truncated    bool // the last step's stdout exceeded the capture limit
 
 	// Compile step results.
 	nativeSig      *string
@@ -297,6 +299,71 @@ func (e *cmdExec) runCompile(vars map[string]string) error {
 		e.compileStderr = strings.TrimSpace(e.compileStderr + "\ncompile step " + err.Error())
 	}
 	return err
+}
+
+// buildArtifact compiles the source for one case, or reuses an artifact with the same cache key. It returns the result
+// to report when the candidate does not compile.
+func (e *cmdExec) buildArtifact(artifact string, caseID int, vars map[string]string) (*MeasureResult, error) {
+	stampPath := filepath.Join(e.evalStateDir, filepath.Base(artifact)+".karsi-stamp")
+	diagPath := stampPath + ".diag"
+	key := compileCacheKey(e.srcSHA, caseID, e.spec.CompileCmd, e.buildFP)
+	unlock, err := proc.LockFile(e.ctx, artifact+".lock")
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	sig, reused := reusableArtifactSig(artifact, stampPath, key)
+	e.artifactReused = reused
+	if reused {
+		if diag, derr := os.ReadFile(diagPath); derr == nil {
+			e.compileStderr = string(diag)
+		}
+	} else {
+		_ = os.Remove(artifact)
+		_ = os.Remove(stampPath)
+		_ = os.Remove(diagPath)
+		if err := e.runCompile(vars); err != nil {
+			return e.compileFailure(err)
+		}
+		if e.compileStderr != "" {
+			// best-effort: a later reuse of this artifact then reports no compiler diagnostics
+			_ = os.WriteFile(diagPath, []byte(e.compileStderr), 0o644)
+		}
+		if sig, err = stampArtifact(artifact, stampPath, key); err != nil {
+			return nil, err
+		}
+	}
+	e.nativeSig = &sig
+	e.compileOK = new(true)
+	if hasCompilerResourceDiag(e.compileStderr) {
+		e.ptxasRaw = e.compileStderr
+	}
+	if e.nRegs == nil && e.sharedBytes == nil && e.nSpills == nil {
+		if regs, _, spills, shared, sum := ExtractELFResourceSummary(artifact); sum != "" {
+			e.nRegs, e.nSpills, e.sharedBytes = regs, spills, shared
+			e.ptxasRaw = cmp.Or(e.ptxasRaw, sum)
+		}
+	}
+	return nil, nil
+}
+
+// compileFailure turns a failed compile step into the result of the candidate, or into an error when the machine or
+// the adapter is at fault.
+func (e *cmdExec) compileFailure(err error) (*MeasureResult, error) {
+	stage := classifyCheckErrorStage(e.compileStderr)
+	switch {
+	case stage == infraStage:
+		return nil, infraf("compile_cmd OOM: %s", e.compileStderr)
+	case !e.spec.StructuredErrors || e.fatal(err):
+		return nil, fmt.Errorf("compile_cmd failed: %w (stderr=%s)", err, e.compileStderr)
+	case stage == "candidate_oom":
+		return &MeasureResult{CompileOK: new(true), CompileStderr: e.compileStderr, CheckStderr: e.compileStderr,
+			OOMKind: stage, ErrorStage: stage}, nil
+	}
+	if hasCompilerResourceDiag(e.compileStderr) {
+		e.ptxasRaw = e.compileStderr
+	}
+	return &MeasureResult{CompileOK: new(false), CompileStderr: e.compileStderr, PtxasRaw: e.ptxasRaw, ErrorStage: "compile"}, nil
 }
 
 // fatal reports step errors that must abort the invocation instead of judging the candidate.

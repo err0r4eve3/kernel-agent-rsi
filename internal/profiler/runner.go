@@ -9,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -141,20 +140,6 @@ func captureLive(cfg RunConfig) (RawProfile, error) {
 	scope, _ := parentCtx.Value(scheduledProfileScopeKey{}).(scheduledProfileScope)
 	pReg := probe.NewRegistry()
 	preflight := append([]string(nil), scope.preflightIDs...)
-	if cfg.HostGuard != nil && (cfg.HostGuard.MinFreeMemMB > 0 || cfg.HostGuard.MaxRunnableProcs > 0) {
-		reg := pReg
-		if scope.sched != nil && scope.sched.Probes != nil {
-			reg = scope.sched.Probes
-		}
-		reg.Register(probe.HostProbe{Config: probe.HostConfig{
-			ID:               "host",
-			MinFreeMemMB:     cfg.HostGuard.MinFreeMemMB,
-			MaxRunnableProcs: cfg.HostGuard.MaxRunnableProcs,
-		}})
-		if !slices.Contains(preflight, "host") {
-			preflight = append(preflight, "host")
-		}
-	}
 	effSched := scope.sched
 	if effSched == nil {
 		effSched = scheduler.New(pReg, nil)
@@ -264,10 +249,7 @@ func captureLiveLocked(cfg RunConfig) (RawProfile, error) {
 		if resolvedBin != "" {
 			runCfg.ProfilerBin = resolvedBin
 		}
-		workDir := cfg.WorkDir
-		if workDir == "" && installDir != "" {
-			workDir = installDir
-		}
+		workDir := installDir
 		serverPort, stopServer := maybeStartEphemeralMcProfilerServer(ctx, workDir, runCfg.Env)
 		defer stopServer()
 
@@ -296,16 +278,8 @@ func captureLiveLocked(cfg RunConfig) (RawProfile, error) {
 		}
 
 	case BackendMcTracer:
-		traceWorkDir := cfg.WorkDir
-		odArg := "trace"
-		if traceWorkDir == "" {
-			traceWorkDir = outDir
-		} else if rel, rerr := filepath.Rel(traceWorkDir, outDir); rerr == nil && !strings.HasPrefix(rel, "/") {
-			odArg = filepath.Join(rel, "trace")
-		}
-		_ = os.MkdirAll(filepath.Join(traceWorkDir, filepath.Dir(odArg)), 0o755)
-		argv := BuildMcTracerCommand(cfg, odArg)
-		if stdout, stderr, err := cfg.runIsolated(ctx, traceWorkDir, argv); err != nil {
+		argv := BuildMcTracerCommand(cfg, "trace")
+		if stdout, stderr, err := cfg.runIsolated(ctx, outDir, argv); err != nil {
 			return RawProfile{}, formatCmdFailure("mctracer failed", err, stdout, stderr)
 		}
 		return ParseMcProfilerPath(outDir)
@@ -414,20 +388,6 @@ func runWithRaw(cfg RunConfig) (verify.ProfileAnalysisReport, RawProfile, error)
 	})
 	if err != nil {
 		return verify.ProfileAnalysisReport{}, rawProf, err
-	}
-
-	if strings.TrimSpace(cfg.StageTracePath) != "" {
-		stRep, stErr := LoadAndAlignStageTrace(cfg.Verifier, cfg.StageTracePath)
-		if stErr != nil {
-			return verify.ProfileAnalysisReport{}, rawProf, stErr
-		}
-		rep.StageTrace = stRep
-		if len(rep.Kernels) > 0 && len(stRep.TopBlockers) > 0 {
-			rep.Kernels[0].RecommendedLevers = dedupStrings(append(
-				rep.Kernels[0].RecommendedLevers,
-				formatStageTraceLever(stRep.TopBlockers[0]),
-			))
-		}
 	}
 
 	if cfg.MemoryStore != nil {

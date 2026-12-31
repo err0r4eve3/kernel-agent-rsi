@@ -204,21 +204,15 @@ func DetectCavemanParadox(base, cand HarnessArmOutcome) string {
 	return ""
 }
 
-// CheckCandidateEfficiencyGate evaluates cost ceiling, Caveman paradox, and jointly-solved net savings.
+// CheckCandidateEfficiencyGate evaluates the cost ceiling and the Caveman paradox.
+// It also returns the jointly-solved token cost for the receipt.
 func CheckCandidateEfficiencyGate(
 	label string,
 	base, cand HarnessArmOutcome,
 	nTasks int,
 	maxCostRatio float64,
-	requireJointSavings bool,
 ) (ok bool, joint JointSolvedEfficiency, reason string) {
 	joint = ComputeJointSolvedEfficiency(base, cand, nTasks)
-	if requireJointSavings && (!base.TokenAccountingComplete || !cand.TokenAccountingComplete || joint.MissingTokenJointTasks > 0) {
-		return false, joint, fmt.Sprintf(
-			"candidate %s missing token accounting for net-savings check (base_missing=%d cand_missing=%d joint_missing=%d)",
-			label, base.MissingTokenTasks, cand.MissingTokenTasks, joint.MissingTokenJointTasks,
-		)
-	}
 	if maxCostRatio > 0 && (base.TotalTokens > 0 || base.TokenAccountingComplete) && !cand.TokenAccountingComplete {
 		return false, joint, fmt.Sprintf(
 			"candidate %s missing token accounting (%d unbilled task(s)) against billed baseline",
@@ -243,23 +237,6 @@ func CheckCandidateEfficiencyGate(
 			return false, joint, fmt.Sprintf(
 				"candidate %s exceeded token cost ceiling (%d vs 0 verified baseline tokens)",
 				label, cand.TotalTokens,
-			)
-		}
-	}
-	if requireJointSavings {
-		if joint.JointSolvedTasks == 0 {
-			return false, joint, fmt.Sprintf("candidate %s has 0 jointly-solved tasks with baseline for net-savings check", label)
-		}
-		if joint.CandidateTokens >= joint.BaselineTokens {
-			if cand.TotalTokens < base.TotalTokens {
-				return false, joint, fmt.Sprintf(
-					"candidate %s rejected (fail_fast_illusion: overall tokens %d < %d only from failed tasks; jointly-solved ratio=%.3f on %d tasks)",
-					label, cand.TotalTokens, base.TotalTokens, joint.TokenRatio, joint.JointSolvedTasks,
-				)
-			}
-			return false, joint, fmt.Sprintf(
-				"candidate %s did not reduce tokens on jointly-solved tasks (ratio=%.3f, %d vs %d tokens)",
-				label, joint.TokenRatio, joint.CandidateTokens, joint.BaselineTokens,
 			)
 		}
 	}

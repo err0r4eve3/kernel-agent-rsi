@@ -15,6 +15,7 @@ import (
 	"strings"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/rsi"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
@@ -210,40 +211,10 @@ func inferMachineFromPath(originPath, archTag string) string {
 	}
 }
 
-var knownOperators = []string{
-	"mla_paged_decode",
-	"mla_decode_attention",
-	"dsa_sparse_attention",
-	"dsa_lightning_indexer",
-	"chunk_gated_delta_rule_state",
-	"chunk_delta_rule_output",
-	"gated_delta_rule_update",
-	"moe_topk_gating_softmax",
-	"ds_fp8_block_scale_moe_h7168",
-	"fp8_blockscale_fused_moe",
-	"mxfp4_grouped_moe",
-	"ds_fused_add_rmsnorm_h7168",
-	"dit_adaln_softcap_gate_residual",
-	"muse_swa_qknorm_gated_decode",
-	"fused_add_rms_norm",
-	"hc_rmsnorm_mix",
-	"fused_qk_rmsnorm",
-	"fused_qkv_rope",
-	"glm53_prefill_dense",
-	"causal_conv1d",
-	"silu_and_mul",
-	"block_scaled_mm",
-	"native_sparse_attention",
-	"label_smoothing_cross_entropy",
-	"topp_renorm_probs",
-	"rms_norm",
-	"mrope",
-}
-
 func inferOperatorName(candidates ...string) string {
 	for _, raw := range candidates {
 		low := strings.ToLower(raw)
-		for _, op := range knownOperators {
+		for _, op := range rsi.KnownBenchmarkProblemIDs {
 			if strings.Contains(low, op) {
 				return op
 			}

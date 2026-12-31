@@ -27,62 +27,51 @@ func NewScreenConfig(ctx context.Context, controlPath, candidatePath string, cas
 
 type ScreenConfig struct {
 	// Ctx cancels the screen and every process it started; nil means context.Background().
-	Ctx            context.Context
-	ControlPath    string
-	CandidatePath  string
-	Cases          []int
-	Adapter        *adapter.Runner
-	T1Resident     *adapter.ResidentWorker // optional persistent T1 worker; T2 uses Adapter unless ResidentT2 is true
-	ResidentT2     bool                    // allow search-phase T2 to reuse T1Resident (confirmChampion always sets false)
-	ObjectiveMode  string                  // "total_time" (default) | "geomean"
-	Verifier       *verify.Client
-	MemoryStore    *memory.Store
-	EpisodeID      string
-	SubmissionID   string // candidate or submission that the episode belongs to
-	CampaignID     string // owning campaign ID when recorded inside a campaign
-	Task           string // operator task name for same-task holdout
-	Hypothesis     string // agent hypothesis persisted into L2 episode content
-	Confirmed      bool   // true after fresh-seed confirm or standalone endorsement
-	Family         string
-	Parent         *EpisodeParent // candidate that this one was edited from; nil means the control
-	OracleVersion  string
-	Policy         *verify.PreflightPolicy
-	SkipT0         bool
-	CompileOnly    bool
-	T1Only         bool
-	CacheFile      string
-	UQStateFile    string
-	CaseSpecs      map[int]CasePhysicsSpec
-	ArchSpec       *verify.ArchSpec
-	EnvFingerprint string
-	OutputDir      string
+	Ctx           context.Context
+	ControlPath   string
+	CandidatePath string
+	Cases         []int
+	Adapter       *adapter.Runner
+	T1Resident    *adapter.ResidentWorker // optional persistent T1 worker; T2 uses Adapter unless ResidentT2 is true
+	ResidentT2    bool                    // allow search-phase T2 to reuse T1Resident (confirmChampion always sets false)
+	ObjectiveMode string                  // "total_time" (default) | "geomean"
+	Verifier      *verify.Client
+	MemoryStore   *memory.Store
+	EpisodeID     string
+	SubmissionID  string // candidate or submission that the episode belongs to
+	CampaignID    string // owning campaign ID when recorded inside a campaign
+	Task          string // operator task name for same-task holdout
+	Hypothesis    string // agent hypothesis persisted into L2 episode content
+	Confirmed     bool   // true after fresh-seed confirm or standalone endorsement
+	Family        string
+	Parent        *EpisodeParent // candidate that this one was edited from; nil means the control
+	OracleVersion string
+	Policy        *verify.PreflightPolicy
+	SkipT0        bool
+	CompileOnly   bool
+	T1Only        bool
+	CacheFile     string
+	CaseSpecs     map[int]CasePhysicsSpec
+	ArchSpec      *verify.ArchSpec
+	OutputDir     string
 	// SharedCacheRoot reuses compile artifacts, references, and check stamps across screens
 	// (isolated by source SHA, case, mode, seed, and harness SHA under flock).
-	SharedCacheRoot  string
-	Mode             string
-	Seed             int
-	TimingMode       string
-	FlushBytes       int64
-	Monitor          string
-	DeviceIndex      int
-	ScreenSamples    int
-	PairedProcs      int
-	PairedSamples    int
-	EarlyStopLambda  *float64
-	EarlyStopKMin    int
-	EarlyStopDelta   float64
-	AuditAllRejected bool
-	AuditLosses      []float64
-	DriftAlpha       float64
-	DriftDelta       float64
-	VerdictOpts      verify.VerdictOptions
+	SharedCacheRoot string
+	Mode            string
+	Seed            int
+	TimingMode      string
+	FlushBytes      int64
+	Monitor         string
+	DeviceIndex     int
+	ScreenSamples   int
+	PairedProcs     int
+	PairedSamples   int
+	EarlyStopLambda *float64
+	EarlyStopKMin   int
+	EarlyStopDelta  float64
+	VerdictOpts     verify.VerdictOptions
 	// CaseWeights weights each case's latency in the objective (default 1 = total time).
 	CaseWeights map[int]float64
-	// DisableIdenticalBinaryShortCircuit keeps timing candidates whose native binary
-	// equals the control's (for adapters whose signature does not cover the whole binary).
-	DisableIdenticalBinaryShortCircuit bool
-	// DisableISAGate skips post-compile canonical ISA no-op and resource-cliff pre-gating.
-	DisableISAGate bool
 	// ISAGate configures spill-explosion and shared/LDS residency-cliff thresholds.
 	ISAGate ISAGateConfig
 	// OracleConfig overrides the harness-provided tolerance for oracle samples.

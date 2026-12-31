@@ -676,13 +676,20 @@ func isPythonLineComment(source string, idx int) bool {
 		return false
 	}
 	rest := strings.TrimLeft(source[idx+1:], " \t")
-	cPreprocs := []string{"include", "define", "ifdef", "ifndef", "if ", "if(", "elif", "else", "endif", "pragma", "undef", "error", "warning", "line"}
-	for _, kw := range cPreprocs {
-		if strings.HasPrefix(rest, kw) {
-			return false
-		}
+	end := strings.IndexFunc(rest, func(r rune) bool { return r < 'a' || r > 'z' })
+	if end < 0 {
+		end = len(rest)
 	}
-	return true
+	return !IsPreprocessorWord(rest[:end])
+}
+
+// IsPreprocessorWord reports whether word after a `#` makes the line a C preprocessor directive.
+func IsPreprocessorWord(word string) bool {
+	switch word {
+	case "include", "define", "undef", "if", "ifdef", "ifndef", "elif", "else", "endif", "pragma", "error", "warning", "line":
+		return true
+	}
+	return false
 }
 
 func pairs(open, closeCh byte) bool {

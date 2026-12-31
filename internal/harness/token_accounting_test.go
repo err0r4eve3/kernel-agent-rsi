@@ -11,7 +11,7 @@ func TestSplitOnlyTokensAreCounted(t *testing.T) {
 	}
 	for name, m := range map[string]HarnessCaseMetric{"parsed": parsed, "constructed": {Score: 1, UncachedInputTokens: 900}} {
 		cand := SummarizeCaseMetrics("cand", map[int]HarnessCaseMetric{0: m}, 1)
-		ok, joint, _ := CheckCandidateEfficiencyGate("cand", base, cand, 1, 1, true)
+		ok, joint, _ := CheckCandidateEfficiencyGate("cand", base, cand, 1, 1)
 		if ok || cand.TotalTokens != 900 || cand.TotalInputTokens != 900 || joint.CandidateTokens != 900 || m.TotalTokens() != 900 {
 			t.Errorf("%s: allowed=%t total=%d joint=%+v", name, ok, cand.TotalTokens, joint)
 		}

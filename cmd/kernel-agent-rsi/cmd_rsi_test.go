@@ -76,9 +76,13 @@ func TestUnifiedRSIFlywheelDistillRollbackAndFrictionExport(t *testing.T) {
 	} else {
 		var n int
 		err := hdb.Raw().QueryRow(`SELECT COUNT(*) FROM rsi_events WHERE layer = ? AND kind = 'rollback' AND subject_id = 'cli-hv-1'`, store.RSILayerHarness).Scan(&n)
-		hdb.Close()
 		if err != nil || n != 1 {
 			t.Fatalf("rollback without --db recorded %d events, want 1: %v", n, err)
+		}
+		hv, err := hdb.GetHarnessVersion(context.Background(), "cli-hv-1")
+		hdb.Close()
+		if err != nil || hv.Adopted {
+			t.Fatalf("a rolled-back version is still recorded as adopted: %+v, %v", hv, err)
 		}
 	}
 	if err := dispatch([]string{"rsi", "rollback", "--kind", "harness", "--db", dbPath, "--state-dir", stateDir, "--live-dir", liveDir, "--run-id", "nonexistent-hv"}); err == nil {

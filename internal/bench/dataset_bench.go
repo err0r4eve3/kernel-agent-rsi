@@ -1,7 +1,6 @@
 package bench
 
 import (
-	"bufio"
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
@@ -278,19 +277,19 @@ func BuildBenchmarkSuite(cfg BenchmarkSuiteConfig) (BenchmarkSuiteManifest, erro
 	}
 
 	checksums := make(map[string]string, 3)
-	s1, err := writeBenchJSONL(filepath.Join(outDir, filepath.FromSlash(CalibCasesRelPath)), calibCases)
+	s1, err := proc.WriteJSONL(filepath.Join(outDir, filepath.FromSlash(CalibCasesRelPath)), calibCases)
 	if err != nil {
 		return BenchmarkSuiteManifest{}, err
 	}
 	checksums[CalibCasesRelPath] = s1
 
-	s2, err := writeBenchJSONL(filepath.Join(outDir, filepath.FromSlash(CampaignTasksRel)), tasks)
+	s2, err := proc.WriteJSONL(filepath.Join(outDir, filepath.FromSlash(CampaignTasksRel)), tasks)
 	if err != nil {
 		return BenchmarkSuiteManifest{}, err
 	}
 	checksums[CampaignTasksRel] = s2
 
-	s3, err := writeBenchJSONL(filepath.Join(outDir, filepath.FromSlash(EvolSamplesRel)), evol)
+	s3, err := proc.WriteJSONL(filepath.Join(outDir, filepath.FromSlash(EvolSamplesRel)), evol)
 	if err != nil {
 		return BenchmarkSuiteManifest{}, err
 	}
@@ -578,48 +577,6 @@ func sha256Hex(b []byte) string {
 	return hex.EncodeToString(s[:])
 }
 
-func writeBenchJSONL[T any](path string, rows []T) (string, error) {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return "", err
-	}
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	enc.SetEscapeHTML(false)
-	for _, r := range rows {
-		if err := enc.Encode(r); err != nil {
-			return "", err
-		}
-	}
-	raw := buf.Bytes()
-	if err := proc.WriteFileAtomic(path, raw, 0o644); err != nil {
-		return "", err
-	}
-	return sha256Hex(raw), nil
-}
-
-func readBenchJSONL[T any](path string) ([]T, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	var out []T
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 64*1024), 16*1024*1024)
-	for sc.Scan() {
-		line := bytes.TrimSpace(sc.Bytes())
-		if len(line) == 0 {
-			continue
-		}
-		var item T
-		if err := json.Unmarshal(line, &item); err != nil {
-			return nil, err
-		}
-		out = append(out, item)
-	}
-	return out, sc.Err()
-}
-
 // VerifyBenchmarkSuite checks BENCH_MANIFEST.json checksums, schema versions, restricted-arch absence,
 // and Evol-Corpus anti-contamination invariants (zero prewritten_stress / synthetic_ci rows).
 func VerifyBenchmarkSuite(suiteDir string) (BenchmarkSuiteManifest, error) {
@@ -649,7 +606,7 @@ func VerifyBenchmarkSuite(suiteDir string) (BenchmarkSuiteManifest, error) {
 		}
 	}
 
-	calibs, err := readBenchJSONL[BenchCalibCase](filepath.Join(suiteDir, filepath.FromSlash(CalibCasesRelPath)))
+	calibs, err := proc.ReadJSONL[BenchCalibCase](filepath.Join(suiteDir, filepath.FromSlash(CalibCasesRelPath)))
 	if err != nil {
 		return m, err
 	}
@@ -677,7 +634,7 @@ func VerifyBenchmarkSuite(suiteDir string) (BenchmarkSuiteManifest, error) {
 		return m, fmt.Errorf("calib reversal pairs=%d, manifest=%d", revPairs, m.CalibReversalPairs)
 	}
 
-	tasks, err := readBenchJSONL[BenchCampaignTask](filepath.Join(suiteDir, filepath.FromSlash(CampaignTasksRel)))
+	tasks, err := proc.ReadJSONL[BenchCampaignTask](filepath.Join(suiteDir, filepath.FromSlash(CampaignTasksRel)))
 	if err != nil {
 		return m, err
 	}
@@ -708,7 +665,7 @@ func VerifyBenchmarkSuite(suiteDir string) (BenchmarkSuiteManifest, error) {
 		return m, fmt.Errorf("campaign core8 count=%d, manifest=%d", core8Cnt, m.CampaignCore8Count)
 	}
 
-	evol, err := readBenchJSONL[BenchEvolSample](filepath.Join(suiteDir, filepath.FromSlash(EvolSamplesRel)))
+	evol, err := proc.ReadJSONL[BenchEvolSample](filepath.Join(suiteDir, filepath.FromSlash(EvolSamplesRel)))
 	if err != nil {
 		return m, err
 	}
@@ -783,7 +740,7 @@ func ExportPublicCatalogDoc(datasetDir, suiteDir, outDocPath string) (PublicData
 		byArch[ak]++
 	}
 
-	tasks, err := readBenchJSONL[BenchCampaignTask](filepath.Join(suiteDir, filepath.FromSlash(CampaignTasksRel)))
+	tasks, err := proc.ReadJSONL[BenchCampaignTask](filepath.Join(suiteDir, filepath.FromSlash(CampaignTasksRel)))
 	if err != nil {
 		return PublicDatasetCatalogDoc{}, err
 	}

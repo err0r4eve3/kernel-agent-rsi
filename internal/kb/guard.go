@@ -53,7 +53,7 @@ func cardEligibleForEcosystemSlot(card Card, ok bool, heldOut func(Card) bool, o
 }
 
 func cardPassesSearchPrefilters(c Card, effWave, queryLow string, qset map[string]bool, opts SearchOptions) (string, bool) {
-	if !cardMatchesWaveMode(c, effWave) || !cardMatchesTypes(c, opts.CardTypes) || !cardPassesSignalVeto(c, queryLow, qset, opts.ActiveSignals) {
+	if !cardMatchesWaveMode(c, effWave) || !cardPassesSignalVeto(c, queryLow, qset, opts.ActiveSignals) {
 		return "", false
 	}
 	disp := evalCardGuard(c, opts.GuardState)

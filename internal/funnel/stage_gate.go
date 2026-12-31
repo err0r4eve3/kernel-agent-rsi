@@ -25,7 +25,7 @@ func (s *screenRun) gateT1() (bool, error) {
 		}
 	}
 
-	if s.t1Rejected && !cfg.AuditAllRejected && !prunedAuditSample {
+	if s.t1Rejected && !prunedAuditSample {
 		rep.StageReached = "T1"
 		rep.Reason = s.t1RejectReason
 		if rep.PromotionStats.T1RegressionPruned > 0 {

@@ -213,7 +213,7 @@ func (r *optimizeRun) applyLedger(ctx context.Context) error {
 	for _, c := range r.arch.All {
 		if c.ID != "root" && !vouched[c.ID] {
 			c.StaleSource = "the ledger has no accepted result for it"
-			c.Valid, c.Staged, c.Confirmed, c.CaseVerdicts = false, false, nil, nil
+			c.Valid, c.Confirmed, c.CaseVerdicts = false, nil, nil
 			continue
 		}
 		t, ok := retests[c.ID]
@@ -548,26 +548,7 @@ func (r *optimizeRun) evalScore(ctx context.Context, s store.Submission, path, s
 			out.Buckets = buckets
 			out.WeightedSOL = wsol
 			out.WeightedSOLPct = math.Round(wsol*10000) / 100
-			var physSum float64
-			var physCnt int
-			for _, bp := range buckets {
-				if bp.PhysicalRooflinePct > 0 {
-					physSum += bp.PhysicalRooflinePct * float64(len(bp.Cases))
-					physCnt += len(bp.Cases)
-				}
-			}
-			launchFloor := 14.0
-			if r.cfg.ArchSpec != nil && r.cfg.ArchSpec.LaunchFloorUs != nil && *r.cfg.ArchSpec.LaunchFloorUs > 0 {
-				launchFloor = *r.cfg.ArchSpec.LaunchFloorUs
-			}
-			if physCnt > 0 {
-				out.PhysicalRooflinePct = math.Round((physSum/float64(physCnt))*100) / 100
-				if out.PhysicalRooflinePct < 5.0 && (out.GPUEventUs == 0 || out.GPUEventUs <= math.Max(120.0, 6.0*launchFloor)) {
-					out.LaunchBound = true
-				}
-			} else if out.GPUEventUs > 0 && out.GPUEventUs < 3.0*launchFloor {
-				out.LaunchBound = true
-			}
+			out.PhysicalRooflinePct, out.LaunchBound = r.launchBound(buckets, out.GPUEventUs)
 		}
 	}
 	if cand := r.arch.byID[s.ID]; cand != nil {
@@ -576,6 +557,28 @@ func (r *optimizeRun) evalScore(ctx context.Context, s store.Submission, path, s
 	so, err := outcomeJSON(store.SubmissionDone, retryable, start, out)
 	finalizeScoreGPUMillis(&so, isZeroGPUT0, c.rep.PreLockCPUMillis)
 	return so, err
+}
+
+// launchBound returns the mean physical roofline share of the timed cases, and whether the time is mostly launch
+// overhead: a short kernel that uses under 5 percent of the roofline, or, when no case has a roofline, a kernel near
+// the measured launch floor. gpuEventUs is 0 when the adapter reports no device time.
+func (r *optimizeRun) launchBound(buckets []BucketPerf, gpuEventUs float64) (rooflinePct float64, bound bool) {
+	var sum, floor float64
+	n := 0
+	for _, bp := range buckets {
+		if bp.PhysicalRooflinePct > 0 {
+			sum += bp.PhysicalRooflinePct * float64(len(bp.Cases))
+			n += len(bp.Cases)
+		}
+	}
+	if r.cfg.ArchSpec != nil && r.cfg.ArchSpec.LaunchFloorUs != nil {
+		floor = max(0, *r.cfg.ArchSpec.LaunchFloorUs)
+	}
+	if n == 0 {
+		return 0, gpuEventUs > 0 && gpuEventUs < 3*floor
+	}
+	rooflinePct = math.Round(sum/float64(n)*100) / 100
+	return rooflinePct, rooflinePct < 5 && gpuEventUs <= max(120, 6*floor)
 }
 
 func summarizeMeasurementReasons(verdicts []verify.VerdictResult) string {

@@ -88,12 +88,7 @@ func TestRound2PhysicsCRCAndBalancedOrderOffset(t *testing.T) {
 		t.Fatalf("expected SUSPICIOUS_TOO_FAST downgraded to CHECK_MEASUREMENT, got %+v", s.rep)
 	}
 
-	// 2. CalibrateCRC accepts 2-element monotone grid with fnLoss == 1.0 (from updateUQ).
-	if _, err := vc.CalibrateCRC([][]float64{{0.0, 1.0}, {0.0, 0.0}}, 0.1, false, 42); err != nil {
-		t.Fatalf("expected CalibrateCRC to succeed on 2-element monotone grid: %v", err)
-	}
-
-	// 3. BalancedOrderOffset continues alternating schedule without bias and honors offset.
+	// 2. BalancedOrderOffset continues alternating schedule without bias and honors offset.
 	off := BalancedOrderOffset(4, 8)
 	if len(off) != 8 {
 		t.Fatalf("expected 8 entries, got %d", len(off))

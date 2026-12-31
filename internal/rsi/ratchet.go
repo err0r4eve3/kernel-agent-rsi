@@ -2,7 +2,6 @@ package rsi
 
 import (
 	"cmp"
-	"fmt"
 	"slices"
 )
 
@@ -61,32 +60,6 @@ func (c RatchetConfig) withDefaults() RatchetConfig {
 	return c
 }
 
-// MaxJudgeFalsePositiveRate returns the Curator Dead Region boundary \pi_\tau = (1 - \tau) / 2.
-// Once an open-ended evaluator's false-positive rate \rho_{F->P} reaches or exceeds \pi_\tau,
-// harmful items have their empirical pass rate padded above the eviction cutoff regardless of sample size.
-func MaxJudgeFalsePositiveRate(tau float64) float64 {
-	if tau <= 0 {
-		tau = DefaultRatchetEvictMargin
-	}
-	if tau >= 1 {
-		return 0
-	}
-	return (1.0 - tau) / 2.0
-}
-
-// ValidateJudgeCalibration verifies that an evaluator's measured false-positive rate lies strictly
-// below the Curator Dead Region threshold \pi_\tau = (1 - \tau) / 2.
-func ValidateJudgeCalibration(falsePositiveRate, tau float64) error {
-	if falsePositiveRate < 0 || falsePositiveRate > 1 {
-		return fmt.Errorf("judge false-positive rate %.4f must lie in [0, 1]", falsePositiveRate)
-	}
-	limit := MaxJudgeFalsePositiveRate(tau)
-	if falsePositiveRate >= limit {
-		return fmt.Errorf("judge false-positive rate %.4f >= curator dead-region limit %.4f for tau=%.3f", falsePositiveRate, limit, tau)
-	}
-	return nil
-}
-
 // Eviction reasons. A capacity eviction without trials ranks by recency only and says nothing about
 // the item's contribution.
 const (
@@ -96,15 +69,12 @@ const (
 	evictLowPlacement = "capacity_low_contribution"
 )
 
-// RatchetEvict validates judge calibration (\rho_{F->P} < (1-\tau)/2) and enforces non-divergence
+// RatchetEvict enforces non-divergence
 // on an active pool by (1) deduplicating repeated IDs and evicting items with >= MinTrials whose
 // empirical contribution \hat{c}(s) <= -EvictMargin (protecting under-sampled items from Hoeffding
 // small-sample collapse), and (2) capping the surviving pool to Capacity by evicting lowest contributors.
-func RatchetEvict(items []RatchetItem, cfg RatchetConfig, judgeFalsePositiveRate float64) (kept, evicted []RatchetItem, err error) {
+func RatchetEvict(items []RatchetItem, cfg RatchetConfig) (kept, evicted []RatchetItem) {
 	cfg = cfg.withDefaults()
-	if err := ValidateJudgeCalibration(judgeFalsePositiveRate, cfg.EvictMargin); err != nil {
-		return nil, nil, err
-	}
 	type indexedItem struct {
 		idx int
 		it  RatchetItem
@@ -132,7 +102,7 @@ func RatchetEvict(items []RatchetItem, cfg RatchetConfig, judgeFalsePositiveRate
 		for _, s := range survivors {
 			kept = append(kept, s.it)
 		}
-		return kept, evicted, nil
+		return kept, evicted
 	}
 	ranked := slices.Clone(survivors)
 	slices.SortFunc(ranked, func(a, b indexedItem) int {
@@ -159,7 +129,7 @@ func RatchetEvict(items []RatchetItem, cfg RatchetConfig, judgeFalsePositiveRate
 			evicted = append(evicted, s.it)
 		}
 	}
-	return kept, evicted, nil
+	return kept, evicted
 }
 
 // compareBool orders false before true.

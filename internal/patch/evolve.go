@@ -1,85 +1,65 @@
 package patch
 
-type lineHunk struct {
-	start int // 0-indexed inclusive in base
-	end   int // 0-indexed exclusive in base (insertion when start == end)
-	repl  []string
+// DiffHunk is one line range where two texts differ. Ends are exclusive, and an empty range means a pure insertion or
+// a pure deletion.
+type DiffHunk struct {
+	BaseStart, BaseEnd int
+	CandStart, CandEnd int
 }
 
-func computeLineHunks(base, cand []string) []lineHunk {
-	// Trim common prefix and suffix first for speed and clean boundaries.
+// DiffLines returns the ranges where cand differs from base, in order. The equal lines at both ends are trimmed first,
+// so a small edit in a large file stays cheap. When the rest needs more than maxCells table cells, the whole rest is
+// one hunk.
+func DiffLines(base, cand []string, maxCells int) []DiffHunk {
 	n, m := len(base), len(cand)
 	pre := 0
 	for pre < n && pre < m && base[pre] == cand[pre] {
 		pre++
 	}
-	suf := 0
-	for suf < n-pre && suf < m-pre && base[n-1-suf] == cand[m-1-suf] {
-		suf++
+	for n > pre && m > pre && base[n-1] == cand[m-1] {
+		n--
+		m--
 	}
 	if pre == n && pre == m {
 		return nil
 	}
-	bMid := base[pre : n-suf]
-	cMid := cand[pre : m-suf]
-	bm, cm := len(bMid), len(cMid)
-
-	// Guard against pathological huge diffs: fall back to one middle hunk.
-	if bm*cm > 160_000 {
-		return []lineHunk{{start: pre, end: n - suf, repl: append([]string{}, cMid...)}}
+	b, c := base[pre:n], cand[pre:m]
+	if len(b)*len(c) > maxCells {
+		return []DiffHunk{{pre, n, pre, m}}
 	}
 
-	// LCS DP over middle slices to isolate minimal orthogonal hunks.
-	dp := make([][]int, bm+1)
-	for i := range dp {
-		dp[i] = make([]int, cm+1)
+	// lcs[i][j] is the length of the longest common subsequence of b[i:] and c[j:].
+	lcs := make([][]int, len(b)+1)
+	for i := range lcs {
+		lcs[i] = make([]int, len(c)+1)
 	}
-	for i := bm - 1; i >= 0; i-- {
-		for j := cm - 1; j >= 0; j-- {
-			if bMid[i] == cMid[j] {
-				dp[i][j] = dp[i+1][j+1] + 1
-			} else if dp[i+1][j] >= dp[i][j+1] {
-				dp[i][j] = dp[i+1][j]
+	for i := len(b) - 1; i >= 0; i-- {
+		for j := len(c) - 1; j >= 0; j-- {
+			if b[i] == c[j] {
+				lcs[i][j] = lcs[i+1][j+1] + 1
 			} else {
-				dp[i][j] = dp[i][j+1]
+				lcs[i][j] = max(lcs[i+1][j], lcs[i][j+1])
 			}
 		}
 	}
 
-	type anchor struct{ bi, cj int }
-	var anchors []anchor
-	i, j := 0, 0
-	for i < bm && j < cm {
-		if bMid[i] == cMid[j] {
-			anchors = append(anchors, anchor{i, j})
+	var hunks []DiffHunk
+	for i, j := 0, 0; i < len(b) || j < len(c); {
+		if i < len(b) && j < len(c) && b[i] == c[j] {
 			i++
 			j++
-		} else if dp[i+1][j] >= dp[i][j+1] {
-			i++
-		} else {
-			j++
+			continue
 		}
-	}
-
-	var hunks []lineHunk
-	bi, cj := 0, 0
-	for _, a := range anchors {
-		if bi < a.bi || cj < a.cj {
-			hunks = append(hunks, lineHunk{
-				start: pre + bi,
-				end:   pre + a.bi,
-				repl:  append([]string{}, cMid[cj:a.cj]...),
-			})
+		h := DiffHunk{BaseStart: pre + i, CandStart: pre + j}
+		for (i < len(b) || j < len(c)) && (i == len(b) || j == len(c) || b[i] != c[j]) {
+			if j == len(c) || i < len(b) && lcs[i+1][j] >= lcs[i][j+1] {
+				i++
+			} else {
+				j++
+			}
 		}
-		bi = a.bi + 1
-		cj = a.cj + 1
-	}
-	if bi < bm || cj < cm {
-		hunks = append(hunks, lineHunk{
-			start: pre + bi,
-			end:   pre + bm,
-			repl:  append([]string{}, cMid[cj:cm]...),
-		})
+		h.BaseEnd, h.CandEnd = pre+i, pre+j
+		hunks = append(hunks, h)
 	}
 	return hunks
 }

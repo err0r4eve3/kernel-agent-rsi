@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
 func TestCompareDualBudgetArmsFlip(t *testing.T) {
@@ -106,6 +107,11 @@ func TestInScribeResidualRescueAndNoLeak(t *testing.T) {
 		}
 	}
 
+	vc, err := verify.NewClient("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer vc.Close()
 	infraOnly := []Trajectory{{EpisodeID: "e-infra", Verdict: "INFRA_ERROR", MaskSample: true}}
 	if _, err := SynthesizeResidualDiagnosis(infraOnly, nil); err == nil {
 		t.Fatal("expected error for infra-only residual group")
@@ -114,7 +120,7 @@ func TestInScribeResidualRescueAndNoLeak(t *testing.T) {
 	if _, err := SynthesizeResidualDiagnosis(ctrlOnly, nil); err == nil {
 		t.Fatal("expected error for CONTROL_ONLY anchor group")
 	}
-	regDiag, err := SynthesizeResidualDiagnosis([]Trajectory{{EpisodeID: "e-reg", Verdict: "REGRESSION_VS_PARENT", FailClass: "regression", BottleneckTag: "memory_bw"}}, nil)
+	regDiag, err := SynthesizeResidualDiagnosis([]Trajectory{{EpisodeID: "e-reg", Verdict: "REGRESSION_VS_PARENT", FailClass: "regression", BottleneckTag: "memory_bw"}}, vc)
 	if err != nil || regDiag.FailureType != "planning" {
 		t.Fatalf("expected regression to map to planning, got err=%v diag=%+v", err, regDiag)
 	}

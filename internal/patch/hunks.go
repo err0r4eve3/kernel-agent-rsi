@@ -11,14 +11,15 @@ import (
 // HunkSet is a line diff that can be applied hunk by hunk.
 type HunkSet struct {
 	base  []string
-	hunks []lineHunk
+	cand  []string
+	hunks []DiffHunk
 }
 
 // SplitHunks splits the change from base to cand into independent line hunks. A very large change
 // is one hunk.
 func SplitHunks(base, cand string) HunkSet {
-	b := strings.Split(base, "\n")
-	return HunkSet{base: b, hunks: computeLineHunks(b, strings.Split(cand, "\n"))}
+	b, c := strings.Split(base, "\n"), strings.Split(cand, "\n")
+	return HunkSet{base: b, cand: c, hunks: DiffLines(b, c, 160_000)}
 }
 
 // Len returns the number of hunks.
@@ -32,9 +33,9 @@ func (h HunkSet) Apply(keep []int) string {
 		if !slices.Contains(keep, i) {
 			continue
 		}
-		out = append(out, h.base[pos:hk.start]...)
-		out = append(out, hk.repl...)
-		pos = hk.end
+		out = append(out, h.base[pos:hk.BaseStart]...)
+		out = append(out, h.cand[hk.CandStart:hk.CandEnd]...)
+		pos = hk.BaseEnd
 	}
 	return strings.Join(append(out, h.base[pos:]...), "\n")
 }
@@ -46,11 +47,11 @@ func (h HunkSet) Render(keep []int, maxBytes int) string {
 		if !slices.Contains(keep, i) {
 			continue
 		}
-		fmt.Fprintf(&sb, "@@ parent line %d\n", hk.start+1)
-		for _, l := range h.base[hk.start:hk.end] {
+		fmt.Fprintf(&sb, "@@ parent line %d\n", hk.BaseStart+1)
+		for _, l := range h.base[hk.BaseStart:hk.BaseEnd] {
 			sb.WriteString("-" + l + "\n")
 		}
-		for _, l := range hk.repl {
+		for _, l := range h.cand[hk.CandStart:hk.CandEnd] {
 			sb.WriteString("+" + l + "\n")
 		}
 	}

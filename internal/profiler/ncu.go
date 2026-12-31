@@ -5,7 +5,6 @@ import (
 	"encoding/csv"
 	"fmt"
 	"sort"
-	"strconv"
 	"strings"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
@@ -48,14 +47,7 @@ func BuildNCUCommand(cfg RunConfig) []string {
 	if cfg.KernelName != "" {
 		args = append(args, "--kernel-name", cfg.KernelName)
 	}
-	if cfg.LaunchSkip > 0 {
-		args = append(args, "--launch-skip", strconv.Itoa(cfg.LaunchSkip))
-	}
-	launchCount := cfg.LaunchCount
-	if launchCount <= 0 {
-		launchCount = 8
-	}
-	args = append(args, "--launch-count", strconv.Itoa(launchCount))
+	args = append(args, "--launch-count", "8")
 	args = append(args, "--")
 	args = append(args, cfg.Command...)
 	return args

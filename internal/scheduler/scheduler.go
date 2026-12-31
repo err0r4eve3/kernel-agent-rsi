@@ -335,16 +335,7 @@ func (s *Scheduler) Submit(ctx context.Context, item WorkItem) (Receipt, error) 
 			s.persistLockWaitSpans(tracedCtx, item.CampaignID, item.LockWaitPrefix, proc.CompletedLockWaitSpans(trackCtx))
 		}
 		if err != nil {
-			rec.State = "CANCELED"
-			if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
-				rec.State = "FAILED"
-			}
-			rec.Error = err.Error()
-			rec.DurationMs = time.Since(start).Milliseconds()
-			s.saveJob(context.Background(), rec)
-			if !errors.Is(err, ErrLockTimeout) && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
-				return rec, &SlotLockError{Setup: errors.Is(err, proc.ErrLockDir), Err: err}
-			}
+			err = s.failLocked(&rec, start, err)
 			return rec, err
 		}
 		defer release()
@@ -446,16 +437,7 @@ func (s *Scheduler) RunExclusiveBatch(
 		lockedCtx, rel, err := proc.LockSlot(runCtx, sl)
 		if err != nil {
 			releaseAll()
-			rec.State = "CANCELED"
-			if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
-				rec.State = "FAILED"
-			}
-			rec.Error = err.Error()
-			rec.DurationMs = time.Since(start).Milliseconds()
-			s.saveJob(context.Background(), rec)
-			if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
-				return 0, &SlotLockError{Setup: errors.Is(err, proc.ErrLockDir), Err: err}
-			}
+			err = s.failLocked(&rec, start, err)
 			return 0, err
 		}
 		releases = append(releases, rel)
@@ -499,4 +481,21 @@ func (s *Scheduler) RunExclusiveBatch(
 	rec.State = "SUCCEEDED"
 	s.saveJob(runCtx, rec)
 	return int(succeeded.Load()), nil
+}
+
+// failLocked saves a job that did not get its slot and returns the error for the caller. A cancel or a timeout keeps
+// its own error; every other failure is a fault of the lock.
+func (s *Scheduler) failLocked(rec *Receipt, start time.Time, err error) error {
+	stopped := errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+	rec.State = "FAILED"
+	if stopped {
+		rec.State = "CANCELED"
+	}
+	rec.Error = err.Error()
+	rec.DurationMs = time.Since(start).Milliseconds()
+	s.saveJob(context.Background(), *rec)
+	if stopped || errors.Is(err, ErrLockTimeout) {
+		return err
+	}
+	return &SlotLockError{Setup: errors.Is(err, proc.ErrLockDir), Err: err}
 }

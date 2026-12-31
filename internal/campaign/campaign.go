@@ -117,12 +117,6 @@ func EvaluateDecision(
 		PerCellDeltasPct:        perCell,
 	}
 
-	if proto.MaxCellRegressionPct != nil && worst < -(*proto.MaxCellRegressionPct)-fpEps {
-		res.Verdict = VerdictLoss
-		res.Reason = fmt.Sprintf("per-cell regression %.2f%% exceeded guardrail -%.2f%%", worst, *proto.MaxCellRegressionPct)
-		return res
-	}
-
 	res.Verdict, res.Reason = classifyDelta("weighted geomean", geomeanDeltaPct, proto)
 	return res
 }

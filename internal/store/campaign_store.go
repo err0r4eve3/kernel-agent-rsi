@@ -10,11 +10,10 @@ import (
 
 // Protocol defines multi-cell comparison parameters for critical claim reviews.
 type Protocol struct {
-	Direction            string // "minimize" | "maximize"
-	MinReplicates        int
-	MinWinPct            float64
-	MaxCellRegressionPct *float64
-	NoiseFloorPct        float64
+	Direction     string // "minimize" | "maximize"
+	MinReplicates int
+	MinWinPct     float64
+	NoiseFloorPct float64
 }
 
 // ProtocolCell defines one weighted workload cell inside a Protocol.

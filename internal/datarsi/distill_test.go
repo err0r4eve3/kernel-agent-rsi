@@ -108,7 +108,7 @@ func TestDistillCampaignDeterministicAndLLMAntiFabrication(t *testing.T) {
 	repFab, err := DistillCampaign(ctx, db, DistillConfig{
 		CampaignID: "c1",
 		Hardware:   HardwareContext{Vendor: "amd", Arch: "gfx1100", WaveMode: "wave32", DSL: "triton", Compiler: "triton-3.5.1"},
-		Limits:     rsi.HardwareLimits{MaxLDSBytes: 65536, RequireBoundary: true},
+		Limits:     rsi.HardwareLimits{MaxLDSBytes: 65536},
 		OutDir:     fabDir,
 	}, badCaller)
 	if err != nil {

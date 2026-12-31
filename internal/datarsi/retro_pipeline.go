@@ -57,7 +57,6 @@ type RetroPacket struct {
 	MetricsSummary      TrajectorySuiteSummary  `json:"metrics_summary"`
 	AdverseAndCost      RetroAdverseAndCost     `json:"adverse_and_cost"`
 	LayeredActions      []RetroActionItem       `json:"layered_actions"`
-	DistilledCards      []string                `json:"distilled_cards,omitempty"`
 	EnforcerEscalations []string                `json:"enforcer_escalations,omitempty"`
 	DefectClassHealth   *rsi.DefectClassSummary `json:"defect_class_health,omitempty"`
 	LintReport          *verify.LintReport      `json:"lint_report,omitempty"`
@@ -69,7 +68,6 @@ type RetroPipelineConfig struct {
 	CampaignID       string
 	ArchTag          string
 	OutDir           string
-	EmitKBCardsDir   string
 	EnforcerRegistry string
 	Strict           bool
 	Verifier         *verify.Client
@@ -389,7 +387,7 @@ func RenderRetroMarkdown(pkt RetroPacket) string {
 	return sb.String()
 }
 
-// RunRetroPipeline runs read-only audit -> VaG isolation -> 5-layer stratification -> optional KB distill -> self-lint.
+// RunRetroPipeline runs read-only audit -> VaG isolation -> 5-layer stratification -> self-lint.
 func RunRetroPipeline(ctx context.Context, cfg RetroPipelineConfig) (RetroPacket, string, error) {
 	if len(cfg.DBPaths) == 0 {
 		return RetroPacket{}, "", fmt.Errorf("retro pipeline requires at least one DB path")
@@ -412,88 +410,6 @@ func RunRetroPipeline(ctx context.Context, cfg RetroPipelineConfig) (RetroPacket
 		escalations = reg.FindEscalationCandidates(recurringCampaigns)
 	}
 	pkt := buildRetroPacketFromSuite(suite, cfg.CampaignID, cfg.ArchTag, escalations)
-
-	// Optional VaG-guarded deterministic KB card emission from CONFIRMED campaigns only.
-	if strings.TrimSpace(cfg.EmitKBCardsDir) != "" {
-		paths, perr := DiscoverLedgerDBPaths(cfg.DBPaths)
-		if perr != nil {
-			return pkt, "", perr
-		}
-		confirmedByDB := make(map[string][]string)
-		for _, c := range suite.Campaigns {
-			if c.Confirm.Status == "CONFIRMED" {
-				if cfg.CampaignID != "" && c.CampaignID != cfg.CampaignID {
-					continue
-				}
-				confirmedByDB[filepath.Clean(c.DBPath)] = append(confirmedByDB[filepath.Clean(c.DBPath)], c.CampaignID)
-			}
-		}
-		cleanupWrittenCards := func() {
-			for _, cardPath := range pkt.DistilledCards {
-				_ = os.Remove(cardPath)
-			}
-			pkt.DistilledCards = nil
-		}
-		var validateCard func(string, []byte) error
-		if cfg.Verifier != nil {
-			validateCard = func(cardPath string, raw []byte) error {
-				lrep, lerr := cfg.Verifier.LintKB(string(raw), verify.KbLintConfig{})
-				if lerr != nil {
-					return lerr
-				}
-				if !lrep.Passed {
-					return fmt.Errorf("distilled KB card %s failed lint kb: %+v", cardPath, lrep.Diagnostics)
-				}
-				return nil
-			}
-		}
-		for _, p := range paths {
-			cids := confirmedByDB[filepath.Clean(p)]
-			if len(cids) == 0 {
-				continue
-			}
-			db, oerr := store.OpenReadOnly(p)
-			if oerr != nil {
-				cleanupWrittenCards()
-				return pkt, "", oerr
-			}
-			for _, cid := range cids {
-				rep, derr := DistillCampaign(ctx, db, DistillConfig{
-					CampaignID:       cid,
-					Hardware:         HardwareContext{Arch: strings.TrimSpace(cfg.ArchTag)},
-					Limits:           rsi.HardwareLimits{RequireBoundary: true},
-					OutDir:           cfg.EmitKBCardsDir,
-					ReadOnly:         true,
-					ValidateCardJSON: validateCard,
-				}, nil)
-				if derr != nil {
-					_ = db.Close()
-					cleanupWrittenCards()
-					return pkt, "", fmt.Errorf("distill confirmed campaign %s in %s: %w", cid, p, derr)
-				}
-				pkt.DistilledCards = append(pkt.DistilledCards, rep.WrittenFiles...)
-			}
-			_ = db.Close()
-		}
-		if cfg.Verifier != nil {
-			for _, cardPath := range pkt.DistilledCards {
-				raw, rerr := os.ReadFile(cardPath)
-				if rerr != nil {
-					cleanupWrittenCards()
-					return pkt, "", rerr
-				}
-				lrep, lerr := cfg.Verifier.LintKB(string(raw), verify.KbLintConfig{})
-				if lerr != nil {
-					cleanupWrittenCards()
-					return pkt, "", lerr
-				}
-				if !lrep.Passed {
-					cleanupWrittenCards()
-					return pkt, "", fmt.Errorf("distilled KB card %s failed lint kb: %+v", cardPath, lrep.Diagnostics)
-				}
-			}
-		}
-	}
 
 	md := RenderRetroMarkdown(pkt)
 	if cfg.Verifier != nil {

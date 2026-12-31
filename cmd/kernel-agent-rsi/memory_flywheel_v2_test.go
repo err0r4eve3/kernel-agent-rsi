@@ -37,13 +37,13 @@ func TestMemoryFlywheelArchHoldoutAndCitationRatchet(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := ms.WriteNote("sm89-good", "---\nverified: 2026-12-29\narch: sm_89\nsources:\n  - ep-sm89-other\nsummary: Shared tile optimization on sm89\n---\n\n# SM89 Good Note\nUse shared tile optimization.\n", verify.MemoryLintConfig{}); err != nil {
+	if _, err := ms.WriteNote("sm89-good", "---\nverified: 2026-12-29\narch: sm_89\nsources:\n  - ep-sm89-other\nsummary: Shared tile optimization on sm89\n---\n\n# SM89 Good Note\nUse shared tile optimization.\n", false); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ms.WriteNote("sm89-same", "---\nverified: 2026-12-29\narch: sm_89\nsources:\n  - ep-sm89-same\nsummary: Same task secret\n---\n\n# SM89 Same Task\nShould be held out.\n", verify.MemoryLintConfig{}); err != nil {
+	if _, err := ms.WriteNote("sm89-same", "---\nverified: 2026-12-29\narch: sm_89\nsources:\n  - ep-sm89-same\nsummary: Same task secret\n---\n\n# SM89 Same Task\nShould be held out.\n", false); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ms.WriteNote("gfx-other", "---\nverified: 2026-12-29\narch: gfx1100\nsources:\n  - ep-gfx\nsummary: Foreign gfx1100 optimization\n---\n\n# GFX1100 Note\nShould never leak to sm89.\n", verify.MemoryLintConfig{}); err != nil {
+	if _, err := ms.WriteNote("gfx-other", "---\nverified: 2026-12-29\narch: gfx1100\nsources:\n  - ep-gfx\nsummary: Foreign gfx1100 optimization\n---\n\n# GFX1100 Note\nShould never leak to sm89.\n", false); err != nil {
 		t.Fatal(err)
 	}
 	if err := ms.SetPolicy(memory.Policy{NoteWriter: "dream"}); err != nil {

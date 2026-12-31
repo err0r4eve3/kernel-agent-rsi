@@ -25,9 +25,6 @@ func (t *tuner) trialPath(idx int) string {
 // with the compiler load. It only fills the shared cache: a trial that does not compile is reported by its own screen.
 func (t *tuner) precompile(firstIdx int, assignments []map[string]string) {
 	limit := min(maxParallelCompiles, runtime.NumCPU()/2)
-	if t.cfg.T1Resident != nil { // T1 runs in the resident worker, so most trials never need this binary
-		return
-	}
 	if t.sched == nil || t.cfg.SharedCacheRoot == "" || limit < 2 || !t.cfg.Adapter.CanPrecompile() {
 		return
 	}

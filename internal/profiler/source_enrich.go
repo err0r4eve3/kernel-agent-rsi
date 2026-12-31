@@ -94,9 +94,6 @@ func normalizeSearchRoots(roots []string) []string {
 func collectDefaultSearchRoots(cfg RunConfig) []string {
 	var roots []string
 	roots = append(roots, cfg.searchRoots...)
-	if strings.TrimSpace(cfg.WorkDir) != "" {
-		roots = append(roots, cfg.WorkDir)
-	}
 	if strings.TrimSpace(cfg.ParseFile) != "" {
 		roots = append(roots, cfg.ParseFile)
 	}

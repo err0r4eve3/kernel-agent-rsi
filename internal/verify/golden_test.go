@@ -17,12 +17,6 @@ type goldenFile struct {
 		ExpectedVerdict      string         `json:"expected_verdict"`
 		ExpectedReasonSubstr string         `json:"expected_reason_substr"`
 	} `json:"verdict_cases"`
-	UQCRC map[string]struct {
-		Alpha     float64 `json:"alpha"`
-		NSamples  int     `json:"n_samples"`
-		GridLen   int     `json:"grid_len"`
-		ExpectedK int     `json:"expected_k"`
-	} `json:"uq_crc"`
 	UQEarlyStop []struct {
 		Name            string        `json:"name"`
 		Lambda          *float64      `json:"lambda"`
@@ -33,13 +27,6 @@ type goldenFile struct {
 		ExpectedStopped bool          `json:"expected_stopped"`
 		ExpectedStopAt  *int          `json:"expected_stop_at"`
 	} `json:"uq_early_stop"`
-	UQMonitorLoss []struct {
-		Name            string    `json:"name"`
-		Alpha           float64   `json:"alpha"`
-		Delta           float64   `json:"delta"`
-		Losses          []float64 `json:"losses"`
-		ExpectedAlarmed bool      `json:"expected_alarmed"`
-	} `json:"uq_monitor_loss"`
 	OracleByteFloor []struct {
 		Name               string  `json:"name"`
 		MeasuredUs         float64 `json:"measured_us"`
@@ -80,11 +67,11 @@ func TestGoldenVectorsViaGoIPC(t *testing.T) {
 	if g.Schema != "karsi-golden/v1" {
 		t.Fatalf("unexpected schema: %s", g.Schema)
 	}
-	if len(g.VerdictCases) == 0 || len(g.UQCRC) == 0 || len(g.UQEarlyStop) == 0 ||
-		len(g.UQMonitorLoss) == 0 || len(g.OracleByteFloor) == 0 ||
+	if len(g.VerdictCases) == 0 || len(g.UQEarlyStop) == 0 ||
+		len(g.OracleByteFloor) == 0 ||
 		len(g.OracleRoofline) == 0 || len(g.LintKernel) == 0 {
-		t.Fatalf("golden vector groups must all be non-empty: verdicts=%d crc=%d early=%d monitor=%d bytefloor=%d roofline=%d lint=%d",
-			len(g.VerdictCases), len(g.UQCRC), len(g.UQEarlyStop), len(g.UQMonitorLoss),
+		t.Fatalf("golden vector groups must all be non-empty: verdicts=%d early=%d bytefloor=%d roofline=%d lint=%d",
+			len(g.VerdictCases), len(g.UQEarlyStop),
 			len(g.OracleByteFloor), len(g.OracleRoofline), len(g.LintKernel))
 	}
 
@@ -117,22 +104,7 @@ func TestGoldenVectorsViaGoIPC(t *testing.T) {
 		}
 	}
 
-	// 2. CRC
-	for name, tc := range g.UQCRC {
-		losses := make([][]float64, tc.NSamples)
-		for i := range losses {
-			losses[i] = make([]float64, tc.GridLen)
-		}
-		res, err := c.CalibrateCRC(losses, tc.Alpha, false, 42)
-		if err != nil {
-			t.Fatalf("crc %s error: %v", name, err)
-		}
-		if int(res["k"].(float64)) != tc.ExpectedK {
-			t.Fatalf("crc %s mismatch: got %v want %d", name, res["k"], tc.ExpectedK)
-		}
-	}
-
-	// 3. Early stop
+	// 2. Early stop
 	for _, tc := range g.UQEarlyStop {
 		res, err := c.EarlyStop(tc.Lambda, tc.KMin, tc.Delta, tc.Rule, nil, tc.Pairs)
 		if err != nil {
@@ -146,18 +118,7 @@ func TestGoldenVectorsViaGoIPC(t *testing.T) {
 		}
 	}
 
-	// 4. Monitor loss
-	for _, tc := range g.UQMonitorLoss {
-		res, err := c.MonitorLoss(tc.Losses, tc.Alpha, tc.Delta)
-		if err != nil {
-			t.Fatalf("monitor_loss %s error: %v", tc.Name, err)
-		}
-		if res.Alarmed != tc.ExpectedAlarmed {
-			t.Fatalf("monitor_loss %s alarmed mismatch: got %v want %v", tc.Name, res.Alarmed, tc.ExpectedAlarmed)
-		}
-	}
-
-	// 5. Byte floor & roofline
+	// 3. Byte floor & roofline
 	for _, tc := range g.OracleByteFloor {
 		res, err := c.ByteFloor(tc.MeasuredUs, tc.RequiredBytes, tc.CopyBandwidthGbps, tc.LaunchFloorUs, tc.Tolerance)
 		if err != nil {
@@ -177,7 +138,7 @@ func TestGoldenVectorsViaGoIPC(t *testing.T) {
 		}
 	}
 
-	// 6. Lint kernel
+	// 4. Lint kernel
 	for _, tc := range g.LintKernel {
 		rep, err := c.LintKernel(tc.Source, nil)
 		if err != nil {

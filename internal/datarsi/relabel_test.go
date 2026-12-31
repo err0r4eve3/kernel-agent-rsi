@@ -1,18 +1,34 @@
 package datarsi
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 )
 
+// writeRegradeArtifact stores the new verdicts as a regrade artifact file and returns its path.
+func writeRegradeArtifact(t *testing.T, newVerdicts map[string]string) string {
+	t.Helper()
+	b, err := json.Marshal(memory.RegradeArtifact{NewVerdicts: newVerdicts})
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "regrade.json")
+	if err := os.WriteFile(path, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
 func regradeArms(t *testing.T, db *store.DB, overrides map[string]string) map[string]map[string]DataSampleV2 {
 	t.Helper()
-	rb, err := RegradeAndRebuild(t.Context(), db, RegradeRebuildConfig{CampaignID: "c", OracleVersion: "v2", OutDir: t.TempDir(), RegradeOverrides: overrides})
+	rb, err := RegradeAndRebuild(t.Context(), db, RegradeRebuildConfig{CampaignID: "c", OracleVersion: "v2", OutDir: t.TempDir(), RegradeArtifactPath: writeRegradeArtifact(t, overrides)})
 	if err != nil {
 		t.Fatal(err)
 	}

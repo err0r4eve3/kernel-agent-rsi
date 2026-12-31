@@ -249,7 +249,7 @@ func memoryEpisodeCmd(vc *verify.Client, st *memory.Store, sub string, o *memory
 		if err != nil {
 			return err
 		}
-		rep, err := st.WriteNote(o.slug, string(b), verify.MemoryLintConfig{StrictSources: o.strict})
+		rep, err := st.WriteNote(o.slug, string(b), o.strict)
 		_ = printJSON(rep)
 		return err
 	case "ad-hoc":

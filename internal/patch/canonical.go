@@ -15,44 +15,10 @@ func StripSourceComments(src string) string {
 	isPy := IsPython(src)
 	for i := 0; i < n; i++ {
 		c := src[i]
-		// Triple-quoted strings in Python preserved as literals.
-		if (c == '"' || c == '\'') && i+2 < n && src[i+1] == c && src[i+2] == c {
-			q := c
-			b.WriteByte(q)
-			b.WriteByte(q)
-			b.WriteByte(q)
-			i += 3
-			for i < n {
-				ch := src[i]
-				b.WriteByte(ch)
-				if ch == '\\' && i+1 < n {
-					i++
-					b.WriteByte(src[i])
-				} else if ch == q && i+2 < n && src[i+1] == q && src[i+2] == q {
-					b.WriteByte(q)
-					b.WriteByte(q)
-					i += 2
-					break
-				}
-				i++
-			}
-			continue
-		}
 		if c == '"' || c == '\'' {
-			q := c
-			b.WriteByte(c)
-			i++
-			for i < n {
-				ch := src[i]
-				b.WriteByte(ch)
-				if ch == '\\' && i+1 < n {
-					i++
-					b.WriteByte(src[i])
-				} else if ch == q {
-					break
-				}
-				i++
-			}
+			end := literalEnd(src, i)
+			b.WriteString(src[i:end])
+			i = end - 1
 			continue
 		}
 		if !isPy && c == '/' && i+1 < n && src[i+1] == '/' {
@@ -83,6 +49,23 @@ func StripSourceComments(src string) string {
 	return b.String()
 }
 
+// literalEnd returns the index after the string literal that starts at src[i], or len(src) when it has no end. Three
+// equal quotes start a Python triple-quoted literal.
+func literalEnd(src string, i int) int {
+	quote := src[i : i+1]
+	if triple := strings.Repeat(quote, 3); strings.HasPrefix(src[i:], triple) {
+		quote = triple
+	}
+	for i += len(quote); i < len(src); i++ {
+		if src[i] == '\\' {
+			i++
+		} else if strings.HasPrefix(src[i:], quote) {
+			return i + len(quote)
+		}
+	}
+	return len(src)
+}
+
 // normalizeStrippedSource collapses non-literal horizontal whitespace and drops blank lines
 // while preserving string literals verbatim (including Python triple-quoted strings) and,
 // when keepIndent is true, preserving leading indentation on non-blank lines.
@@ -109,54 +92,15 @@ func normalizeStrippedSource(stripped string, keepIndent bool) string {
 	pendingWS := false
 	for i := 0; i < n; i++ {
 		c := stripped[i]
-		// Python triple-quoted string literal: copy verbatim including internal whitespace and newlines.
-		if (c == '"' || c == '\'') && i+2 < n && stripped[i+1] == c && stripped[i+2] == c {
-			q := c
-			if pendingWS {
-				line.WriteByte(' ')
-				pendingWS = false
-			}
-			line.WriteByte(q)
-			line.WriteByte(q)
-			line.WriteByte(q)
-			i += 3
-			for i < n {
-				ch := stripped[i]
-				line.WriteByte(ch)
-				if ch == '\\' && i+1 < n {
-					i++
-					line.WriteByte(stripped[i])
-				} else if ch == q && i+2 < n && stripped[i+1] == q && stripped[i+2] == q {
-					line.WriteByte(q)
-					line.WriteByte(q)
-					i += 2
-					break
-				}
-				i++
-			}
-			atLineStart = false
-			continue
-		}
-		// Single- or double-quoted string literal: copy verbatim including internal spaces.
+		// A string literal keeps its spaces and its newlines.
 		if c == '"' || c == '\'' {
-			q := c
 			if pendingWS {
 				line.WriteByte(' ')
 				pendingWS = false
 			}
-			line.WriteByte(q)
-			i++
-			for i < n {
-				ch := stripped[i]
-				line.WriteByte(ch)
-				if ch == '\\' && i+1 < n {
-					i++
-					line.WriteByte(stripped[i])
-				} else if ch == q {
-					break
-				}
-				i++
-			}
+			end := literalEnd(stripped, i)
+			line.WriteString(stripped[i:end])
+			i = end - 1
 			atLineStart = false
 			continue
 		}

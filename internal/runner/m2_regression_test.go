@@ -24,7 +24,7 @@ func TestN238_KillSkipsCompletedAttemptWithReusedPID(t *testing.T) {
 	}()
 
 	attempt := filepath.Join(tmp, "att-done")
-	if _, err := Prepare(attempt, "job-done", []string{"true"}, nil, nil, "local", "", "", ""); err != nil {
+	if _, err := Prepare(attempt, "job-done", []string{"true"}, nil, nil, "local", "", ""); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(attempt, "exit_code"), []byte("0\n"), 0o644); err != nil {
@@ -74,7 +74,7 @@ func TestN239_SSHStartGuardsRunningAndCleansStaleOutputsOnReusedRemoteDir(t *tes
 	_ = os.WriteFile(filepath.Join(remDir, "job.pid"), []byte(strconv.Itoa(live.Process.Pid)+"\n"), 0o644)
 
 	att1 := filepath.Join(tmp, "att1")
-	if _, err := Prepare(att1, "j1", []string{"sh", "-c", "echo ok > out.txt"}, nil, []string{"out.txt"}, "ssh", "dummy", remDir, ""); err != nil {
+	if _, err := Prepare(att1, "j1", []string{"sh", "-c", "echo ok > out.txt"}, nil, []string{"out.txt"}, "ssh", "dummy", remDir); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := Start(att1); err == nil || !strings.Contains(err.Error(), "already running") {
@@ -90,7 +90,7 @@ func TestN239_SSHStartGuardsRunningAndCleansStaleOutputsOnReusedRemoteDir(t *tes
 
 	att2 := filepath.Join(tmp, "att2")
 	// Command exits 0 WITHOUT writing out.txt.
-	if _, err := Prepare(att2, "j2", []string{"true"}, nil, []string{"out.txt"}, "ssh", "dummy", remDir, ""); err != nil {
+	if _, err := Prepare(att2, "j2", []string{"true"}, nil, []string{"out.txt"}, "ssh", "dummy", remDir); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := Start(att2); err != nil {

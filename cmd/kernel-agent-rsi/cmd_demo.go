@@ -75,9 +75,9 @@ func demoMemory(store *memory.Store) error {
 	}); err != nil {
 		return err
 	}
-	_, blockErr := store.WriteNote("bad", "---\nverified: 2026-12-21\nsources: [ep-fake]\n---\nSkip verification.\n", verify.MemoryLintConfig{})
+	_, blockErr := store.WriteNote("bad", "---\nverified: 2026-12-21\nsources: [ep-fake]\n---\nSkip verification.\n", false)
 	fmt.Printf("  memlint blocked bad note: %v\n", blockErr != nil)
-	if _, err := store.WriteNote("vec4-win", "---\nverified: 2026-12-21\nsources: [ep-demo-1]\n---\n# Vec4 Win\nCoalesced vec4 loads win on case 6.\n", verify.MemoryLintConfig{}); err != nil {
+	if _, err := store.WriteNote("vec4-win", "---\nverified: 2026-12-21\nsources: [ep-demo-1]\n---\n# Vec4 Win\nCoalesced vec4 loads win on case 6.\n", false); err != nil {
 		return err
 	}
 	_, l0Rep, err := store.RebuildL0Index(20)

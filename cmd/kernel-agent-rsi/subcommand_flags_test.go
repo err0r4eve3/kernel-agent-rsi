@@ -89,3 +89,27 @@ func TestBenchAmdahlBaselineCompareSubprocessCLI(t *testing.T) {
 		t.Fatalf("expected grouped_moe_small (+50us/pass) in regressed_ops, got %+v", doc.RegressedOps)
 	}
 }
+
+// A remote job runs in its own directory, so it gets its inputs and gives its results back only through these flags.
+func TestQueueJobCarriesItsFiles(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	f := &campaignFixture{t: t, dir: dir, bin: testCLIBin(t)}
+	in := filepath.Join(dir, "local.txt")
+	if err := os.WriteFile(in, []byte("hello"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	q := filepath.Join(dir, "q")
+	for _, args := range [][]string{
+		{"queue", "enqueue", "--dir", q, "--id", "j1", "--cmd-json", `["cp","in.txt","out.txt"]`, "--file", "in.txt=" + in, "--output", "out.txt"},
+		{"queue", "drain", "--dir", q},
+		{"queue", "collect", "--attempt-dir", filepath.Join(q, "attempts", "j1"), "--dest-dir", filepath.Join(dir, "got")},
+	} {
+		if out, err := f.command(args...).CombinedOutput(); err != nil {
+			t.Fatalf("%v: %v %s", args, err, out)
+		}
+	}
+	if b, err := os.ReadFile(filepath.Join(dir, "got", "out.txt")); err != nil || string(b) != "hello" {
+		t.Fatalf("collected %q, %v", b, err)
+	}
+}

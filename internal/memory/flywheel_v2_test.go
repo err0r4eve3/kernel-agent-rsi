@@ -103,12 +103,12 @@ func TestRecallWithOptionsAndReadItemIsolation(t *testing.T) {
 	}
 	// gfx1100 note derived from ep-gfx-spill (same-task mla_paged_decode)
 	noteGFX := "---\nverified: 2026-12-29\narch: gfx1100\nsources:\n  - ep-gfx-spill\n---\n\n# Split KV Spill Note\nReduce BLOCK_N to clear register spills on split kv.\n"
-	if _, err := st.WriteNote("gfx-spill-note", noteGFX, verify.MemoryLintConfig{}); err != nil {
+	if _, err := st.WriteNote("gfx-spill-note", noteGFX, false); err != nil {
 		t.Fatalf("WriteNote gfx: %v", err)
 	}
 	// c600 note
 	noteC600 := "---\nverified: 2026-12-29\narch: xcore1500\nsources:\n  - ep-c600\n---\n\n# C600 Wave64 Note\nUse 64-lane masks on wave64 split kv.\n"
-	if _, err := st.WriteNote("c600-note", noteC600, verify.MemoryLintConfig{}); err != nil {
+	if _, err := st.WriteNote("c600-note", noteC600, false); err != nil {
 		t.Fatalf("WriteNote c600: %v", err)
 	}
 
@@ -174,10 +174,10 @@ func TestRoutesForScopeAndRebuildL0Hooks(t *testing.T) {
 	}
 	noteA := "---\nverified: 2026-12-28\narch: gfx1100\nsources:\n  - ep-1\nsummary: Lower-utility note hook\n---\n\n# Alpha Note\nAlpha body.\n"
 	noteB := "---\nverified: 2026-12-27\narch: gfx1100\nsources:\n  - ep-1\nsummary: Higher-utility note hook\n---\n\n# Beta Note\nBeta body.\n"
-	if _, err := st.WriteNote("alpha", noteA, verify.MemoryLintConfig{}); err != nil {
+	if _, err := st.WriteNote("alpha", noteA, false); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.WriteNote("beta", noteB, verify.MemoryLintConfig{}); err != nil {
+	if _, err := st.WriteNote("beta", noteB, false); err != nil {
 		t.Fatal(err)
 	}
 	if err := st.RecordLookup("note:beta"); err != nil {
@@ -274,13 +274,13 @@ func TestRoutesRankVerifiedGainsAndAdHocAboveBoilerplate(t *testing.T) {
 		"- [gfx1100] [ep-win] `GAIN`: Confirmed 8.23x with evict_first on streaming h/o and unscaled fp32 g_diff.",
 	}, "\n")
 
-	if _, err := st.WriteNote("family-gfx1100-fusion", boiler, verify.MemoryLintConfig{}); err != nil {
+	if _, err := st.WriteNote("family-gfx1100-fusion", boiler, false); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.WriteNote("family-gfx1100-layout", adhoc, verify.MemoryLintConfig{}); err != nil {
+	if _, err := st.WriteNote("family-gfx1100-layout", adhoc, false); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.WriteNote("family-gfx1100-tuning", winner, verify.MemoryLintConfig{}); err != nil {
+	if _, err := st.WriteNote("family-gfx1100-tuning", winner, false); err != nil {
 		t.Fatal(err)
 	}
 
@@ -340,11 +340,11 @@ func TestRecallSourceExcerptsFilterEvictedAndHoldoutSources(t *testing.T) {
 		t.Fatal(err)
 	}
 	holdoutNote := "---\nverified: 2026-12-29\narch: gfx1100\nsources:\n  - ep-ok\n  - ep-parent-holdout\n---\n\n# Holdout Tiling Note\ntiling shared lesson body\n"
-	if _, err := st.WriteNote("holdout-tiling", holdoutNote, verify.MemoryLintConfig{}); err != nil {
+	if _, err := st.WriteNote("holdout-tiling", holdoutNote, false); err != nil {
 		t.Fatal(err)
 	}
 	note := "---\nverified: 2026-12-29\narch: gfx1100\nsources:\n  - ep-ok\n  - ep-evict\n  - ep-foreign\n---\n\n# Shared Tiling Note\ntiling shared lesson body\n"
-	if _, err := st.WriteNote("shared-tiling", note, verify.MemoryLintConfig{}); err != nil {
+	if _, err := st.WriteNote("shared-tiling", note, false); err != nil {
 		t.Fatal(err)
 	}
 	hits, err := st.RecallWithOptions("tiling shared lesson", RecallOptions{

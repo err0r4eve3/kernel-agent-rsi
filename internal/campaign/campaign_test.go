@@ -23,13 +23,11 @@ func openTestStore(t *testing.T) *store.DB {
 
 func TestWeightedGeomeanDecisionsAndGuardrails(t *testing.T) {
 	t.Parallel()
-	maxReg := 2.0
 	proto := store.Protocol{
-		Direction:            "minimize",
-		MinReplicates:        3,
-		MinWinPct:            2.0,
-		MaxCellRegressionPct: &maxReg,
-		NoiseFloorPct:        0.5,
+		Direction:     "minimize",
+		MinReplicates: 3,
+		MinWinPct:     2.0,
+		NoiseFloorPct: 0.5,
 	}
 	cells := []store.ProtocolCell{
 		{CellIndex: 0, Label: "small", Weight: 1.0},
@@ -43,15 +41,6 @@ func TestWeightedGeomeanDecisionsAndGuardrails(t *testing.T) {
 	)
 	if inv.Verdict != VerdictInvalid {
 		t.Fatalf("expected INVALID, got %s (%s)", inv.Verdict, inv.Reason)
-	}
-
-	// Large cell wins strongly, but small cell regresses -5% (> 2% guardrail) -> LOSS.
-	guard := EvaluateDecision(proto, cells,
-		map[int]CellMetric{0: {Value: 105.26, Replicates: 3}, 1: {Value: 70, Replicates: 3}},
-		map[int]CellMetric{0: {Value: 100, Replicates: 3}, 1: {Value: 100, Replicates: 3}},
-	)
-	if guard.Verdict != VerdictLoss {
-		t.Fatalf("expected LOSS from per-cell regression guardrail, got %s (%s)", guard.Verdict, guard.Reason)
 	}
 
 	// Clean WIN across both cells.

@@ -49,7 +49,6 @@ type DistillEvidencePacket struct {
 	FailClass        string             `json:"fail_class,omitempty"`
 	CodeDiffSummary  string             `json:"code_diff_summary,omitempty"`
 	TraceExcerpt     string             `json:"trace_excerpt,omitempty"`
-	AdoptedWikiIDs   []string           `json:"adopted_wiki_ids,omitempty"`
 	MeasuredEvidence map[string]float64 `json:"measured_evidence"`
 }
 
@@ -75,14 +74,10 @@ type DistillConfig struct {
 	Scope            string
 	Hardware         HardwareContext
 	Limits           rsi.HardwareLimits
-	AdoptedBulletIDs []string
 	OutDir           string
 	DryRun           bool
-	ReadOnly         bool
-	MaxTrajectories  int
 	MaxActiveBullets int
 	MinHarmfulPrune  int
-	ValidateCardJSON func(cardPath string, raw []byte) error
 }
 
 // DistillReport summarizes admitted, confirmed, rejected, and drifted cards from one distill run.
@@ -99,7 +94,7 @@ type DistillReport struct {
 }
 
 // BuildEvidencePacket builds a strictly bounded objective JSON packet from one Trajectory.
-func BuildEvidencePacket(t Trajectory, hw HardwareContext, adoptedIDs []string, maxChars int) DistillEvidencePacket {
+func BuildEvidencePacket(t Trajectory, hw HardwareContext, maxChars int) DistillEvidencePacket {
 	if maxChars <= 0 {
 		maxChars = DefaultEvidenceMaxChars
 	}
@@ -122,7 +117,6 @@ func BuildEvidencePacket(t Trajectory, hw HardwareContext, adoptedIDs []string, 
 		FailClass:        t.FailClass,
 		CodeDiffSummary:  clipChars(firstNonEmpty(t.DiffHunk, t.Summary), diffBudget),
 		TraceExcerpt:     clipChars(t.TraceExcerpt, traceBudget),
-		AdoptedWikiIDs:   adoptedIDs,
 		MeasuredEvidence: measured,
 	}
 }
@@ -227,9 +221,6 @@ func DistillCampaign(ctx context.Context, db *store.DB, cfg DistillConfig, calle
 	if err != nil {
 		return rep, err
 	}
-	if cfg.MaxTrajectories > 0 && len(trajs) > cfg.MaxTrajectories {
-		trajs = trajs[:cfg.MaxTrajectories]
-	}
 	var sessionAdmittedGuards []verify.GuardedActionItem
 
 	for _, t := range trajs {
@@ -247,7 +238,7 @@ func DistillCampaign(ctx context.Context, db *store.DB, cfg DistillConfig, calle
 			rep.RejectReasons = append(rep.RejectReasons, fmt.Sprintf("%s: measured on %s, not on %s", t.EpisodeID, t.ArchTag, cfg.Hardware.Arch))
 			continue
 		}
-		pkt := BuildEvidencePacket(t, cfg.Hardware, cfg.AdoptedBulletIDs, DefaultEvidenceMaxChars)
+		pkt := BuildEvidencePacket(t, cfg.Hardware, DefaultEvidenceMaxChars)
 		ev := buildExtractedEvidence(t, pkt)
 
 		var out DistillOutput
@@ -279,7 +270,7 @@ func DistillCampaign(ctx context.Context, db *store.DB, cfg DistillConfig, calle
 				tagDeltas = append(tagDeltas, store.PlaybookDelta{Action: "bump_harmful", ID: bt.ID})
 			}
 		}
-		if len(tagDeltas) > 0 && !cfg.DryRun && !cfg.ReadOnly {
+		if len(tagDeltas) > 0 && !cfg.DryRun {
 			if derr := db.ApplyPlaybookDeltas(ctx, tagDeltas); derr != nil {
 				return rep, fmt.Errorf("apply playbook bullet tags for %s: %w", t.EpisodeID, derr)
 			}
@@ -340,15 +331,6 @@ func DistillCampaign(ctx context.Context, db *store.DB, cfg DistillConfig, calle
 			if merr != nil {
 				return rep, merr
 			}
-			if cfg.ValidateCardJSON != nil {
-				if verr := cfg.ValidateCardJSON(outPath, payload); verr != nil {
-					for _, written := range rep.WrittenFiles {
-						_ = os.Remove(written)
-					}
-					rep.WrittenFiles = nil
-					return rep, verr
-				}
-			}
 			if werr := proc.WriteFileAtomic(outPath, payload, 0o644); werr != nil {
 				return rep, werr
 			}
@@ -356,7 +338,7 @@ func DistillCampaign(ctx context.Context, db *store.DB, cfg DistillConfig, calle
 		}
 	}
 
-	if !cfg.DryRun && !cfg.ReadOnly && rep.BulletsTagged > 0 {
+	if !cfg.DryRun && rep.BulletsTagged > 0 {
 		if _, perr := db.PrunePlaybook(ctx, cfg.Scope, cfg.MaxActiveBullets, cfg.MinHarmfulPrune); perr != nil {
 			return rep, fmt.Errorf("prune playbook for %s: %w", cfg.Scope, perr)
 		}
@@ -398,15 +380,6 @@ func deterministicDistill(t Trajectory, pkt DistillEvidencePacket, ev rsi.Extrac
 		ErrorOrGainIdentification: clipChars(firstNonEmpty(t.Summary, t.Verdict), 200),
 		RootCauseAnalysis:         "INSUFFICIENT_EVIDENCE",
 		CorrectApproach:           "Inspect hardware counters and verify within target architecture bounds.",
-	}
-	for _, id := range pkt.AdoptedWikiIDs {
-		tag := "neutral"
-		if ev.CorrectnessPass && ev.SpeedupMedian >= 1.05 {
-			tag = "helpful"
-		} else if ev.DeterministicCompileFail || (ev.CorrectnessPass && ev.SpeedupMedian <= 0.92) {
-			tag = "harmful"
-		}
-		out.BulletTags = append(out.BulletTags, BulletTag{ID: id, Tag: tag})
 	}
 	if ev.IsSyntaxOrNameTypo {
 		return out

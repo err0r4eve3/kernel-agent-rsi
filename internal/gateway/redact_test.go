@@ -4,8 +4,6 @@ import (
 	"context"
 	"errors"
 	"net/http"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -25,10 +23,8 @@ func TestGatewayURLQuerySecretNeverLeaksOnTransportFailure(t *testing.T) {
 		t.Fatalf("RedactURL leaked query or userinfo: %q", got)
 	}
 
-	tracePath := filepath.Join(t.TempDir(), "llm_trace.jsonl")
 	client := &LLMClient{
 		HTTPClient: &http.Client{Transport: failingRoundTripper{}},
-		TracePath:  tracePath,
 		Roles: map[string]RoleProfile{
 			"executor": {
 				Name:       "executor",
@@ -49,15 +45,6 @@ func TestGatewayURLQuerySecretNeverLeaksOnTransportFailure(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), secret) || strings.Contains(err.Error(), "pass123") {
 		t.Fatalf("Chat error leaked URL secret: %v", err)
-	}
-
-	// Check TracePath JSONL
-	traceRaw, rerr := os.ReadFile(tracePath)
-	if rerr != nil {
-		t.Fatalf("read trace file: %v", rerr)
-	}
-	if strings.Contains(string(traceRaw), secret) || strings.Contains(string(traceRaw), "pass123") {
-		t.Fatalf("trace JSONL leaked URL secret: %s", string(traceRaw))
 	}
 
 }

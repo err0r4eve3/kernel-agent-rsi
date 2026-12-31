@@ -263,7 +263,7 @@ func (w *ResidentWorker) MeasureMulti(req MultiMeasureRequest) (map[int]MeasureR
 		return nil, err
 	}
 	sha, cacheDir := residentCache(req.CacheRoot, req.SourcePath)
-	resp, err := w.exchangeLocked(ctx, req.Timeout, residentRequest{
+	resp, err := w.exchangeLocked(ctx, 0, residentRequest{
 		SourcePath:  req.SourcePath,
 		Cases:       req.Cases,
 		Mode:        req.Mode,

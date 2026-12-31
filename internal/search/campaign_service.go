@@ -60,7 +60,8 @@ type CampaignService struct {
 	Connect   func(CampaignSpec) (cfg OptimizeConfig, closeAll func(), err error)
 	WorkerCmd []string      // command prefix of a worker; the campaign ID and the job ID are appended
 	MaxWait   time.Duration // default MaxToolWait
-	FastWait  time.Duration // server-directed wait for quick/ablate when wait_seconds is nil (default DefaultFastSubmitWait; <0 disables)
+	// test seam: a test runs the worker in its own process, so it must not wait for one
+	FastWait time.Duration // server-directed wait for quick/ablate when wait_seconds is nil (default DefaultFastSubmitWait; <0 disables)
 	// AllowSynthetic permits the built-in fake adapter, for tests and demos.
 	AllowSynthetic bool
 	// WorkerID names the agent of a parallel "campaign run" that this process serves. It keeps what one

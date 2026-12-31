@@ -216,9 +216,9 @@ func TestOfflineAuditRegradeAndFourArms(t *testing.T) {
 		OracleVersion:      "oracle-v2",
 		OutDir:             outDir,
 		MaxPerTemplateHash: 1,
-		RegradeOverrides: map[string]string{
+		RegradeArtifactPath: writeRegradeArtifact(t, map[string]string{
 			"g-sneaky": "CHECK_MEASUREMENT",
-		},
+		}),
 	})
 	if err != nil {
 		t.Fatalf("RegradeAndRebuild: %v", err)

@@ -147,7 +147,7 @@ var rsiFlags = map[string]string{
 	"harvest":         "root db out-dir out strict",
 	"evolve-rules":    "db campaign state-dir run-id clean-dir adversarial-dir lint-policy eval-only enforcers",
 	"evolve-harness":  "db campaign state-dir live-dir run-id eval-cmd shadow-config corpus-only tasks clean-dir adversarial-dir lint-policy",
-	"flywheel":        "db campaign arch oracle-version regrade-file state-dir live-dir out-dir run-id eval-cmd shadow-config clean-dir adversarial-dir lint-policy campaign-dir root summaries",
+	"flywheel":        "db campaign arch oracle-version regrade-file state-dir live-dir out-dir run-id eval-cmd shadow-config tasks clean-dir adversarial-dir lint-policy campaign-dir root summaries",
 	"retro":           "db campaign arch state-dir out-dir enforcers format strict",
 	"rollback":        "kind root state-dir live-dir run-id db",
 }
@@ -327,11 +327,16 @@ func cmdRSIRollback(o *rsiOptions) error {
 			return err
 		}
 		defer db.Close()
-		if _, err := db.GetHarnessVersion(context.Background(), o.runID); err != nil {
+		hv, err := db.GetHarnessVersion(context.Background(), o.runID)
+		if err != nil {
 			return fmt.Errorf("harness version %q not recorded in %s: %w", o.runID, db.Path(), err)
 		}
 		if err := harness.RollbackHarness(o.stateDir, o.liveDir, o.runID); err != nil {
 			return err
+		}
+		hv.Adopted = false // the next version must not take a rolled-back one as its parent
+		if err := db.SaveHarnessVersion(context.Background(), hv); err != nil {
+			return fmt.Errorf("live files are rolled back, but the record of %s still says adopted: %w", o.runID, err)
 		}
 		warnRSIHistory(db.AppendRSIEvents(context.Background(), store.RSIEvent{Layer: store.RSILayerHarness, Kind: "rollback", SubjectID: o.runID, Delta: 1}))
 		return printJSON(map[string]any{"rolled_back": o.runID, "kind": "harness"})
@@ -759,15 +764,9 @@ func cmdRSIEvolveHarness(ctx context.Context, o *rsiOptions) error {
 	if o.corpusOnly && (strings.TrimSpace(o.cleanDir) == "" || strings.TrimSpace(o.advDir) == "") {
 		return errors.New("--corpus-only requires both --clean-dir and --adversarial-dir for Stage A zero-FP verification")
 	}
-	var tasks []harness.HarnessEvalTask
-	if strings.TrimSpace(o.tasksFile) != "" {
-		b, err := os.ReadFile(o.tasksFile)
-		if err != nil {
-			return err
-		}
-		if err := json.Unmarshal(b, &tasks); err != nil {
-			return fmt.Errorf("parse --tasks %s: %w", o.tasksFile, err)
-		}
+	tasks, err := loadHarnessTasks(o.tasksFile)
+	if err != nil {
+		return err
 	}
 	shadowCfg, err := loadShadowCampaignConfig(o.shadowCfgPath)
 	if err != nil {
@@ -805,6 +804,22 @@ func cmdRSIEvolveHarness(ctx context.Context, o *rsiOptions) error {
 	return printJSON(rec)
 }
 
+// loadHarnessTasks reads the --tasks file. An empty path gives no tasks.
+func loadHarnessTasks(path string) ([]harness.HarnessEvalTask, error) {
+	if strings.TrimSpace(path) == "" {
+		return nil, nil
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var tasks []harness.HarnessEvalTask
+	if err := json.Unmarshal(b, &tasks); err != nil {
+		return nil, fmt.Errorf("parse --tasks %s: %w", path, err)
+	}
+	return tasks, nil
+}
+
 func loadShadowCampaignConfig(path string) (*harness.ShadowCampaignConfig, error) {
 	if strings.TrimSpace(path) == "" {
 		return nil, nil
@@ -821,6 +836,10 @@ func loadShadowCampaignConfig(path string) (*harness.ShadowCampaignConfig, error
 }
 
 func cmdRSIFlywheel(ctx context.Context, o *rsiOptions) error {
+	tasks, err := loadHarnessTasks(o.tasksFile)
+	if err != nil {
+		return err
+	}
 	shadowCfg, err := loadShadowCampaignConfig(o.shadowCfgPath)
 	if err != nil {
 		return err
@@ -845,6 +864,7 @@ func cmdRSIFlywheel(ctx context.Context, o *rsiOptions) error {
 		EvalCmd:              o.evalCmd,
 		EvalTimeout:          10 * time.Minute,
 		ShadowConfig:         shadowCfg,
+		HarnessTasks:         tasks,
 		CampaignDir:          o.campaignDir,
 		MemoryRoot:           o.root,
 		SummaryPaths:         splitCSV(o.summaries),

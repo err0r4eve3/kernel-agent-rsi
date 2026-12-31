@@ -105,7 +105,6 @@ func TestV4FunnelT1MultiBatchAndRegressionPrune(t *testing.T) {
 	}
 
 	// With T1PruneAuditRate=1.0, candidate is still marked pruned but promoted to T2 audit.
-	uqFile := filepath.Join(dir, "uq.json")
 	repAudit, err := RunScreen(ScreenConfig{
 		ControlPath:             ctrl,
 		CandidatePath:           cand,
@@ -113,7 +112,6 @@ func TestV4FunnelT1MultiBatchAndRegressionPrune(t *testing.T) {
 		Adapter:                 ar,
 		Verifier:                vc,
 		CacheFile:               filepath.Join(dir, "t1-cache.json"),
-		UQStateFile:             uqFile,
 		OutputDir:               filepath.Join(dir, "out-audit"),
 		SkipT0:                  true,
 		PairedProcs:             4,

@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/datarsi"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 )
 
 func TestDA71_VerifyBenchmarkSuiteRejectsMissingChecksumsSplitsAndRowSchemas(t *testing.T) {
@@ -30,15 +31,15 @@ func TestDA71_VerifyBenchmarkSuiteRejectsMissingChecksumsSplitsAndRowSchemas(t *
 		SourceSHA256: "abc", BlobRelPath: "blobs/abc.py",
 	}}
 	writeValid := func(suite string) BenchmarkSuiteManifest {
-		s1, err := writeBenchJSONL(filepath.Join(suite, filepath.FromSlash(CalibCasesRelPath)), calib)
+		s1, err := proc.WriteJSONL(filepath.Join(suite, filepath.FromSlash(CalibCasesRelPath)), calib)
 		if err != nil {
 			t.Fatal(err)
 		}
-		s2, err := writeBenchJSONL(filepath.Join(suite, filepath.FromSlash(CampaignTasksRel)), tasks)
+		s2, err := proc.WriteJSONL(filepath.Join(suite, filepath.FromSlash(CampaignTasksRel)), tasks)
 		if err != nil {
 			t.Fatal(err)
 		}
-		s3, err := writeBenchJSONL(filepath.Join(suite, filepath.FromSlash(EvolSamplesRel)), evol)
+		s3, err := proc.WriteJSONL(filepath.Join(suite, filepath.FromSlash(EvolSamplesRel)), evol)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -86,9 +87,9 @@ func TestDA71_VerifyBenchmarkSuiteRejectsMissingChecksumsSplitsAndRowSchemas(t *
 	// 3. Invalid calib row schema must fail.
 	badRowDir := filepath.Join(dir, "bad-row")
 	badCalib := []BenchCalibCase{{Schema: "", CaseID: "", Category: "unknown"}}
-	s1, _ := writeBenchJSONL(filepath.Join(badRowDir, filepath.FromSlash(CalibCasesRelPath)), badCalib)
-	s2, _ := writeBenchJSONL(filepath.Join(badRowDir, filepath.FromSlash(CampaignTasksRel)), tasks)
-	s3, _ := writeBenchJSONL(filepath.Join(badRowDir, filepath.FromSlash(EvolSamplesRel)), evol)
+	s1, _ := proc.WriteJSONL(filepath.Join(badRowDir, filepath.FromSlash(CalibCasesRelPath)), badCalib)
+	s2, _ := proc.WriteJSONL(filepath.Join(badRowDir, filepath.FromSlash(CampaignTasksRel)), tasks)
+	s3, _ := proc.WriteJSONL(filepath.Join(badRowDir, filepath.FromSlash(EvolSamplesRel)), evol)
 	m3 := baseM
 	m3.TrackChecksums = map[string]string{CalibCasesRelPath: s1, CampaignTasksRel: s2, EvolSamplesRel: s3}
 	b3, _ := json.Marshal(m3)

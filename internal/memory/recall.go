@@ -351,15 +351,7 @@ func (s *Store) RecallWithOptions(query string, opts RecallOptions) ([]RecallHit
 		}
 		hits = append(hits, h)
 	}
-	sort.Slice(hits, func(i, j int) bool {
-		if hits[i].Score != hits[j].Score {
-			return hits[i].Score > hits[j].Score
-		}
-		return hits[i].Layer+":"+hits[i].ID < hits[j].Layer+":"+hits[j].ID
-	})
-	if len(hits) > limit {
-		hits = hits[:limit]
-	}
+	hits = bestHits(hits, limit)
 
 	for i := range hits {
 		hits[i].Ref = CitationRef(hits[i].Layer, hits[i].ID)

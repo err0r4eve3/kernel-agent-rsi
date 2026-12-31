@@ -39,8 +39,9 @@ type MeasureRequest struct {
 	Monitor     string
 	DeviceIndex int
 	CacheRoot   string
-	Timeout     time.Duration
-	Ablate      bool // see AblationStage
+	// test seam: a test does not wait for the real limit; zero takes the limit of the adapter spec
+	Timeout time.Duration
+	Ablate  bool // see AblationStage
 }
 
 // MeasureResult is the JSON contract emitted by any adapter command.
@@ -98,7 +99,6 @@ func mustAbs(p string) string {
 // subprocess per measurement (no CGO, no Python dependency required).
 type Runner struct {
 	BridgeCmd         []string // e.g. [selfExe, "adapter-synthetic"] or [selfExe, "adapter-cmd", "--spec", "spec.json"]
-	AdapterPath       string   // optional; passed as --adapter when nonempty
 	SupportsMultiCase bool     // true when adapter-cmd spec defines bench_multi_cmd / check_multi_cmd
 }
 
@@ -115,16 +115,12 @@ type MultiMeasureRequest struct {
 	Monitor     string
 	DeviceIndex int
 	CacheRoot   string
-	Timeout     time.Duration
 	Ablate      bool // see AblationStage
 }
 
 func (r *Runner) bridgeArgs(action, sourcePath, caseFlag, caseVal, mode string, seed int, cacheDir string, extra []string) []string {
 	args := append([]string{}, r.BridgeCmd[1:]...)
 	args = append(args, action)
-	if r.AdapterPath != "" {
-		args = append(args, "--adapter", r.AdapterPath)
-	}
 	args = append(args,
 		"--source", sourcePath,
 		caseFlag, caseVal,
@@ -167,7 +163,7 @@ func (r *Runner) runMultiJSON(action string, req MultiMeasureRequest, extra []st
 	args := r.bridgeArgs(action, req.SourcePath, "--cases", strings.Join(caseParts, ","), req.Mode, req.Seed, cacheDir, extra)
 
 	call := bridgeCall{action: action, cases: len(req.Cases), samples: sampleCount(action, req.Samples), timingMode: req.TimingMode}
-	stdout, err := r.invoke(req.Ctx, req.Timeout, call, args)
+	stdout, err := r.invoke(req.Ctx, 0, call, args)
 	if err != nil {
 		return nil, err
 	}

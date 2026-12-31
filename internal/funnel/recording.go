@@ -110,7 +110,8 @@ func measurementProtocol(cfg *ScreenConfig) string {
 		return ""
 	}
 	raw, err := json.Marshal([]any{
-		fp, cfg.EnvFingerprint, cfg.Monitor, cfg.Mode, cfg.TimingMode, cfg.FlushBytes, cfg.PairedSamples,
+		fp, "", // the empty item keeps the digests of older recordings valid
+		cfg.Monitor, cfg.Mode, cfg.TimingMode, cfg.FlushBytes, cfg.PairedSamples,
 		cfg.ObjectiveMode, cfg.CaseWeights, cfg.resolvedPhysicsSpecs(),
 	})
 	if err != nil {

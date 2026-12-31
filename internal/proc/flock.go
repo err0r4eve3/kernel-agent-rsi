@@ -286,15 +286,17 @@ func NormalizeSlotToken(slot string) string {
 			break
 		}
 	}
-	var b strings.Builder
-	for _, r := range s {
+	return SafeToken(s)
+}
+
+// SafeToken replaces every character that is not an ASCII letter, a digit, "-" or "_", so s can name a file.
+func SafeToken(s string) string {
+	return strings.Map(func(r rune) rune {
 		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
-			b.WriteRune(r)
-		} else {
-			b.WriteByte('_')
+			return r
 		}
-	}
-	return b.String()
+		return '_'
+	}, s)
 }
 
 func heldSlots(ctx context.Context) []string {

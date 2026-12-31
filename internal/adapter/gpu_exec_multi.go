@@ -11,21 +11,18 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-
-	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 )
 
 // multiRun carries one multi-case preflight-multi/measure-multi invocation across its steps.
 type multiRun struct {
 	cmdExec
-	action       string
-	casesStr     *string
-	seed         *int
-	cases        []int
-	refDir       string
-	evalStateDir string
-	oracleDir    string
-	baseVars     map[string]string
+	action    string
+	casesStr  *string
+	seed      *int
+	cases     []int
+	refDir    string
+	oracleDir string
+	baseVars  map[string]string
 
 	// Check and sanitizer step results, keyed by case ID.
 	checkStamps        map[int]string
@@ -233,74 +230,13 @@ func (r *multiRun) compile() (done bool, err error) {
 	if usesVar(r.spec.CompileCmd, "case") {
 		return false, setupf("adapter spec: multi-case mode cannot share an artifact when compile_cmd uses {case}")
 	}
-	stampPath := filepath.Join(r.evalStateDir, filepath.Base(artifact)+".karsi-stamp")
-	diagPath := stampPath + ".diag"
-	cKey := compileCacheKey(r.srcSHA, r.cases[0], r.spec.CompileCmd, r.buildFP)
-	unlock, lerr := proc.LockFile(r.ctx, artifact+".lock")
-	if lerr != nil {
-		return false, lerr
+	cVars := maps.Clone(r.baseVars)
+	cVars["case"] = strconv.Itoa(r.cases[0])
+	failed, err := r.buildArtifact(artifact, r.cases[0], cVars)
+	if err != nil || failed == nil {
+		return false, err
 	}
-	if sig, ok := reusableArtifactSig(artifact, stampPath, cKey); ok {
-		r.nativeSig = &sig
-		t := true
-		r.compileOK = &t
-		r.artifactReused = true
-		if cachedDiag, derr := os.ReadFile(diagPath); derr == nil && len(cachedDiag) > 0 {
-			r.compileStderr = string(cachedDiag)
-			if hasCompilerResourceDiag(r.compileStderr) {
-				r.ptxasRaw = r.compileStderr
-			}
-		}
-	}
-	if !r.artifactReused {
-		_ = os.Remove(artifact)
-		_ = os.Remove(stampPath)
-		_ = os.Remove(diagPath)
-		cVars := maps.Clone(r.baseVars)
-		cVars["case"] = strconv.Itoa(r.cases[0])
-		err := r.runCompile(cVars)
-		if hasCompilerResourceDiag(r.compileStderr) {
-			r.ptxasRaw = r.compileStderr
-		}
-		if err == nil && r.compileStderr != "" {
-			// best-effort: a later reuse of this artifact then reports no compiler diagnostics
-			_ = os.WriteFile(diagPath, []byte(r.compileStderr), 0o644)
-		}
-		if err != nil {
-			unlock()
-			cStage := classifyCheckErrorStage(r.compileStderr)
-			if cStage == infraStage {
-				return false, infraf("compile_cmd OOM: %s", r.compileStderr)
-			}
-			if r.spec.StructuredErrors && !r.fatal(err) {
-				if cStage == "candidate_oom" {
-					t := true
-					return true, r.emitSame(MeasureResult{CompileOK: &t, CompileStderr: r.compileStderr, CheckStderr: r.compileStderr, OOMKind: "candidate_oom", ErrorStage: "candidate_oom"})
-				}
-				f := false
-				return true, r.emitSame(MeasureResult{CompileOK: &f, CompileStderr: r.compileStderr, ErrorStage: "compile"})
-			}
-			return false, fmt.Errorf("compile_cmd failed: %w (stderr=%s)", err, r.compileStderr)
-		}
-		sig, serr := stampArtifact(artifact, stampPath, cKey)
-		if serr != nil {
-			unlock()
-			return false, serr
-		}
-		r.nativeSig = &sig
-		t := true
-		r.compileOK = &t
-	}
-	if r.nRegs == nil && r.sharedBytes == nil && r.nSpills == nil {
-		if regs, _, spills, shared, sum := ExtractELFResourceSummary(artifact); sum != "" {
-			r.nRegs, r.nSpills, r.sharedBytes = regs, spills, shared
-			if r.ptxasRaw == "" {
-				r.ptxasRaw = sum
-			}
-		}
-	}
-	unlock()
-	return false, nil
+	return true, r.emitSame(*failed)
 }
 
 // emitSame reports the same result for every case.

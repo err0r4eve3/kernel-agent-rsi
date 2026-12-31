@@ -21,52 +21,51 @@ import (
 
 // OptimizeConfig configures the deterministic evaluation, autotune, and campaign engine.
 type OptimizeConfig struct {
-	ControlPath             string                         `json:"control_path,omitempty"`
-	Cases                   []int                          `json:"cases,omitempty"`
-	CaseFeatures            [][]float64                    `json:"case_features,omitempty"`
-	CaseWorkloads           []verify.AttentionWorkloadSpec `json:"case_workloads,omitempty"`
-	CaseSpecs               map[int]verify.CasePhysicsSpec `json:"case_specs,omitempty"`
-	Strategy                Strategy                       `json:"strategy,omitempty"`
-	BeamWidth               int                            `json:"-"`
-	NumIslands              int                            `json:"-"`
-	MigrationInterval       int                            `json:"-"`
-	WallBudgetSec           int                            `json:"-"`
-	MaxRepairAttempts       int                            `json:"-"`
-	DisableEarlyStop        bool                           `json:"disable_early_stop,omitempty"`
-	AvailableFamilies       []string                       `json:"available_families,omitempty"`
-	Adapter                 *adapter.Runner                `json:"-"`
-	T1Resident              *adapter.ResidentWorker        `json:"-"`
-	Verifier                *verify.Client                 `json:"-"`
-	MemoryStore             *memory.Store                  `json:"-"`
-	KBStore                 *kb.Store                      `json:"-"`
-	ArchSpec                *verify.ArchSpec               `json:"arch_spec,omitempty"`
-	HostGuard               *adapter.HostGuardConfig       `json:"host_guard,omitempty"`
-	EnableAutoRouter        bool                           `json:"-"`
-	StateFile               string                         `json:"-"`
-	OutputDir               string                         `json:"-"`
-	CacheFile               string                         `json:"-"`
-	SkipT0                  bool                           `json:"skip_t0,omitempty"`
-	TimingMode              string                         `json:"timing_mode,omitempty"`
-	FlushBytes              int64                          `json:"flush_bytes,omitempty"`
-	PairedProcs             int                            `json:"paired_procs,omitempty"`
-	PairedSamples           int                            `json:"paired_samples,omitempty"`
-	Monitor                 string                         `json:"monitor,omitempty"`
-	DeviceIndices           []int                          `json:"devices,omitempty"`
-	ProfileSummary          string                         `json:"-"`
-	CaseWeights             map[int]float64                `json:"case_weights,omitempty"`
-	SkipChampionConfirm     bool                           `json:"-"`
-	ProfileCmd              []string                       `json:"profile_cmd,omitempty"`
-	Seed                    int                            `json:"seed,omitempty"`
-	OracleConfig            map[string]any                 `json:"oracle_config,omitempty"`
-	LintPolicy              *verify.PreflightPolicy        `json:"lint_policy,omitempty"`
-	ResidentCmd             []string                       `json:"resident_cmd,omitempty"`
-	LockKernelSignatures    bool                           `json:"-"`
-	DisableAntiTrivialGate  bool                           `json:"-"`
-	MaxStagingRegressionPct float64                        `json:"-"`
-	ProtectedPatterns       []string                       `json:"protected_patterns,omitempty"`
-	ForbidWholeFile         bool                           `json:"-"`
-	MaxEdits                int                            `json:"-"`
-	MaxReplaceBytes         int                            `json:"-"`
+	ControlPath            string                         `json:"control_path,omitempty"`
+	Cases                  []int                          `json:"cases,omitempty"`
+	CaseFeatures           [][]float64                    `json:"case_features,omitempty"`
+	CaseWorkloads          []verify.AttentionWorkloadSpec `json:"case_workloads,omitempty"`
+	CaseSpecs              map[int]verify.CasePhysicsSpec `json:"case_specs,omitempty"`
+	Strategy               Strategy                       `json:"strategy,omitempty"`
+	BeamWidth              int                            `json:"-"`
+	NumIslands             int                            `json:"-"`
+	MigrationInterval      int                            `json:"-"`
+	WallBudgetSec          int                            `json:"-"`
+	MaxRepairAttempts      int                            `json:"-"`
+	DisableEarlyStop       bool                           `json:"disable_early_stop,omitempty"`
+	AvailableFamilies      []string                       `json:"available_families,omitempty"`
+	Adapter                *adapter.Runner                `json:"-"`
+	T1Resident             *adapter.ResidentWorker        `json:"-"`
+	Verifier               *verify.Client                 `json:"-"`
+	MemoryStore            *memory.Store                  `json:"-"`
+	KBStore                *kb.Store                      `json:"-"`
+	ArchSpec               *verify.ArchSpec               `json:"arch_spec,omitempty"`
+	HostGuard              *adapter.HostGuardConfig       `json:"host_guard,omitempty"`
+	EnableAutoRouter       bool                           `json:"-"`
+	StateFile              string                         `json:"-"`
+	OutputDir              string                         `json:"-"`
+	CacheFile              string                         `json:"-"`
+	SkipT0                 bool                           `json:"skip_t0,omitempty"`
+	TimingMode             string                         `json:"timing_mode,omitempty"`
+	FlushBytes             int64                          `json:"flush_bytes,omitempty"`
+	PairedProcs            int                            `json:"paired_procs,omitempty"`
+	PairedSamples          int                            `json:"paired_samples,omitempty"`
+	Monitor                string                         `json:"monitor,omitempty"`
+	DeviceIndices          []int                          `json:"devices,omitempty"`
+	ProfileSummary         string                         `json:"-"`
+	CaseWeights            map[int]float64                `json:"case_weights,omitempty"`
+	SkipChampionConfirm    bool                           `json:"-"`
+	ProfileCmd             []string                       `json:"profile_cmd,omitempty"`
+	Seed                   int                            `json:"seed,omitempty"`
+	OracleConfig           map[string]any                 `json:"oracle_config,omitempty"`
+	LintPolicy             *verify.PreflightPolicy        `json:"lint_policy,omitempty"`
+	ResidentCmd            []string                       `json:"resident_cmd,omitempty"`
+	LockKernelSignatures   bool                           `json:"-"`
+	DisableAntiTrivialGate bool                           `json:"-"`
+	ProtectedPatterns      []string                       `json:"protected_patterns,omitempty"`
+	ForbidWholeFile        bool                           `json:"-"`
+	MaxEdits               int                            `json:"-"`
+	MaxReplaceBytes        int                            `json:"-"`
 
 	Store            *store.DB            `json:"-"`
 	CampaignID       string               `json:"campaign_id,omitempty"`
@@ -280,8 +279,6 @@ type SlowLLMTelemetry struct {
 	ProfileRuns            int     `json:"profile_runs"`
 	LockRejects            int     `json:"lock_rejects"`
 	TrivialNoopRejects     int     `json:"trivial_noop_rejects"`
-	StagedCandidates       int     `json:"staged_candidates"`
-	StagedPromotions       int     `json:"staged_promotions"`
 	T1PrunedT2Skips        int     `json:"t1_pruned_t2_skips,omitempty"`
 	T2ProcsSaved           int     `json:"t2_procs_saved,omitempty"`
 	AutoRepairsApplied     int     `json:"auto_repairs_applied,omitempty"`

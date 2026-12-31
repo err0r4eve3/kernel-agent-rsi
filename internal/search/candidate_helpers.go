@@ -106,9 +106,7 @@ func (r *optimizeRun) buildSnapshotLocked(iter int) loopSnapshot {
 	rec := recommend(nil)
 	parentID := rec.ParentID
 	var parentNode *Candidate
-	if staged := r.arch.PeekActiveStaged(); staged != nil {
-		parentNode = staged
-	} else if esc := r.lh.SelectEscapeParent(r.arch); esc != nil {
+	if esc := r.lh.SelectEscapeParent(r.arch); esc != nil {
 		parentNode = esc
 	} else {
 		parentNode = r.arch.byID[parentID]
@@ -297,29 +295,4 @@ func materializeProposal(parentSource, brokenSource string, prop ProposalRespons
 		}
 	}
 	return "", 0, firstErr
-}
-
-func checkStagingResourceExpect(rd *verify.ResourceDiffReport, expect string) (ok bool, improved bool) {
-	exp := strings.ToLower(strings.TrimSpace(expect))
-	if rd == nil {
-		return true, false
-	}
-	ldsDown := rd.DeltaSmemBytes < 0
-	spillDown := rd.DeltaSpillBytes < 0
-	regsDown := rd.DeltaRegs != nil && *rd.DeltaRegs < 0
-	anyDown := ldsDown || spillDown || regsDown
-	switch exp {
-	case "":
-		return true, anyDown
-	case "lds_down":
-		return ldsDown, ldsDown
-	case "spill_down":
-		return spillDown, spillDown
-	case "regs_down":
-		return regsDown, regsDown
-	case "any_down":
-		return anyDown, anyDown
-	default:
-		return true, anyDown
-	}
 }

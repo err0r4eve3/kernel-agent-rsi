@@ -52,7 +52,6 @@ type ActiveContextRequest struct {
 	MaxPairs              int
 	MaxPitfalls           int
 	MaxBullets            int
-	MaxImportedBullets    int             // cap on cross-scope / provisional bullets when applicability context is present (default 6)
 	HoldoutTask           string          // exclude pairs, edges, and bullets originating from the same canonical task
 	ExcludedExperienceIDs map[string]bool // optional ratchet-evicted IDs (bare, "exp:", "pair:", or "pb-" prefixed)
 }
@@ -479,10 +478,7 @@ func (d *DB) AssembleActiveContext(ctx context.Context, req ActiveContextRequest
 	addScope("global")
 
 	hasContext := strings.TrimSpace(req.ArchTag) != "" || strings.TrimSpace(req.BottleneckTag) != "" || len(req.WorkloadTags) > 0
-	maxImported := req.MaxImportedBullets
-	if maxImported <= 0 {
-		maxImported = 6
-	}
+	const maxImported = 6 // bullets of another scope, or provisional ones, when the caller gives a context
 	localScope := strings.TrimSpace(req.CampaignID)
 	if localScope == "" {
 		localScope = strings.TrimSpace(req.Scope)

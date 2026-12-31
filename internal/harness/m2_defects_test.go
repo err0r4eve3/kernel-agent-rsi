@@ -89,13 +89,8 @@ func TestM2SurfaceAndParseRulesRejectInvalidRulesAndAliases(t *testing.T) {
 
 func TestM2EfficiencyGateZeroTokenBaselineEdgeCases(t *testing.T) {
 	zeroBase := SummarizeCaseMetrics("base", map[int]HarnessCaseMetric{0: {Score: 1, ZeroTokensVerified: true}}, 1)
-	zeroCand := SummarizeCaseMetrics("cand", map[int]HarnessCaseMetric{0: {Score: 1, ZeroTokensVerified: true}}, 1)
-	if ok, _, _ := CheckCandidateEfficiencyGate("cand", zeroBase, zeroCand, 1, 1.0, true); ok {
-		t.Fatalf("N196: 0 vs 0 tokens must NOT satisfy strict requireJointSavings")
-	}
-
 	paidCand := SummarizeCaseMetrics("paid", map[int]HarnessCaseMetric{0: {Score: 1, InputTokens: 500, Calls: 1}}, 1)
-	if ok, _, _ := CheckCandidateEfficiencyGate("paid", zeroBase, paidCand, 1, 1.0, false); ok {
+	if ok, _, _ := CheckCandidateEfficiencyGate("paid", zeroBase, paidCand, 1, 1.0); ok {
 		t.Fatalf("N196: positive candidate tokens against verified zero-token baseline must exceed maxCostRatio")
 	}
 }
@@ -205,12 +200,11 @@ func TestM2HarnessRSICorpusGateContinuousScoresAndRollbackOnDBError(t *testing.T
 		t.Fatalf("N210: expected empty AdversarialKernelDir rejection, got %+v err=%v", recEmptyAdv, err)
 	}
 
-	// N211: ScoreAllowance=0 must reject continuous score regression [0.9, 0.0] -> [0.0, 0.1].
+	// N211: the gate must reject continuous score regression [0.9, 0.0] -> [0.0, 0.1].
 	recCont, err := RunHarnessRSI(ctx, nil, HarnessRSIConfig{
-		VersionID:      "hv-n211",
-		CampaignID:     "c-n211",
-		BaseTree:       Tree{"brief.md": "base"},
-		ScoreAllowance: 0,
+		VersionID:  "hv-n211",
+		CampaignID: "c-n211",
+		BaseTree:   Tree{"brief.md": "base"},
 		ExtraCandidates: map[string]Tree{
 			"worse": {"kb/tip.md": "tip"},
 		},
@@ -227,12 +221,13 @@ func TestM2HarnessRSICorpusGateContinuousScoresAndRollbackOnDBError(t *testing.T
 		},
 	})
 	if err != nil || recCont.Approved {
-		t.Fatalf("N211: expected continuous score regression [0.9,0]->[0,0.1] rejected under ScoreAllowance=0, got %+v err=%v", recCont, err)
+		t.Fatalf("N211: expected continuous score regression [0.9,0]->[0,0.1] rejected, got %+v err=%v", recCont, err)
 	}
 
 	// N214: DB failure after live update must roll back liveDir and receipt.
 	db := openHarnessTestDB(t)
-	if _, err := db.Raw().Exec(`DROP TABLE harness_versions`); err != nil {
+	// The parent read must succeed, so only the write fails.
+	if _, err := db.Raw().Exec(`CREATE TRIGGER no_version BEFORE INSERT ON harness_versions BEGIN SELECT RAISE(FAIL, 'no write'); END`); err != nil {
 		t.Fatal(err)
 	}
 	stateDir := t.TempDir()
@@ -259,7 +254,7 @@ func TestM2HarnessRSICorpusGateContinuousScoresAndRollbackOnDBError(t *testing.T
 		},
 	})
 	if err == nil {
-		t.Fatalf("N214: expected DB error when harness_versions is dropped")
+		t.Fatalf("N214: expected DB error when harness_versions rejects the write")
 	}
 	if recDBErr.Approved {
 		t.Fatalf("N214: rec.Approved must be false after rollback")

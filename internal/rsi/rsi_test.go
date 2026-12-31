@@ -95,7 +95,6 @@ func TestDreamGateApplyAndRollback(t *testing.T) {
 		StagingDir:          goodDream.StagingDir,
 		Cases:               []ReplayCase{{ID: "c-vec4", Query: "coalesced_vec4_magic", Contains: "case 6"}},
 		RequireNoMemoryFail: true,
-		RequireImprovement:  true,
 		StrictSources:       true,
 	})
 	if err != nil {
@@ -335,26 +334,26 @@ func TestEvaluateCandidateCardFourTracksAndAntiFabrication(t *testing.T) {
 		t.Fatalf("expected generic arch rejection reason for non-doc card, got %+v", got)
 	}
 
-	// 7. Boundary counter-condition enforcement under RequireBoundary / v2 and anti-copy check.
-	strictLimits := limits
-	strictLimits.RequireBoundary = true
+	// 7. Boundary counter-condition enforcement on v2 cards and anti-copy check.
+	noBoundary := tech
+	noBoundary.SchemaVersion, noBoundary.Boundary = "karsi-kb-card/v2", ""
 	evOK := ExtractedEvidence{
 		CorrectnessPass: true, ErrRatio: new(0.01), EngagementVerified: true,
 		SpeedupMedian: 1.32, SpreadPct: new(0.8),
 		MeasuredEvidence: map[string]float64{"speedup_median": 1.32},
 	}
-	if got := EvaluateCandidateCard(tech, evOK, strictLimits); got.Verdict != VerdictReject {
-		t.Fatalf("expected missing boundary rejected when RequireBoundary=true, got %+v", got)
+	if got := EvaluateCandidateCard(noBoundary, evOK, limits); got.Verdict != VerdictReject || !strings.Contains(strings.Join(got.Reasons, "; "), "boundary") {
+		t.Fatalf("expected missing boundary rejected on a v2 card, got %+v", got)
 	}
-	copied := tech
+	copied := noBoundary
 	copied.WhenNarrow = "decode batch<=4 on gfx1100"
 	copied.Boundary = "decode batch<=4 on gfx1100"
-	if got := EvaluateCandidateCard(copied, evOK, strictLimits); got.Verdict != VerdictReject {
+	if got := EvaluateCandidateCard(copied, evOK, limits); got.Verdict != VerdictReject {
 		t.Fatalf("expected boundary duplicating when_narrow to be rejected, got %+v", got)
 	}
 	withBnd := copied
 	withBnd.Boundary = "Do not apply when prefill seq_len >= 1024 or LDS exceeds 48 KiB."
-	if got := EvaluateCandidateCard(withBnd, evOK, strictLimits); got.Verdict != VerdictInsert {
+	if got := EvaluateCandidateCard(withBnd, evOK, limits); got.Verdict != VerdictInsert {
 		t.Fatalf("expected distinct >=10-char boundary admitted, got %+v", got)
 	}
 
@@ -365,9 +364,11 @@ func TestEvaluateCandidateCardFourTracksAndAntiFabrication(t *testing.T) {
 		t.Fatalf("expected unstable status rejected, got %+v", got)
 	}
 	hardcoded := tech
-	hardcoded.WhenNarrow = "fused_qkv_rope on gfx1100"
-	if got := EvaluateCandidateCard(hardcoded, evOK, limits); got.Verdict != VerdictReject {
-		t.Fatalf("expected hardcoded benchmark ID rejected, got %+v", got)
+	for _, op := range []string{"fused_qkv_rope", "dsa_sparse_attention"} { // the second is one that only the corpus knew
+		hardcoded.WhenNarrow = op + " on gfx1100"
+		if got := EvaluateCandidateCard(hardcoded, evOK, limits); got.Verdict != VerdictReject {
+			t.Fatalf("expected hardcoded benchmark ID rejected, got %+v", got)
+		}
 	}
 	shortAnti := anti
 	shortAnti.Mechanism = "LDS overflow hit on gfx1100 wave32."

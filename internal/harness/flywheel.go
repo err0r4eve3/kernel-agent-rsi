@@ -27,11 +27,8 @@ type FlywheelConfig struct {
 	MemoryRoot           string
 	SummaryPaths         []string
 	MinClusterRepeats    int
-	ExtraReplayCases     []RuleReplayCase
-	BaseTree             Tree
 	Spec                 SurfaceSpec
 	HarnessTasks         []HarnessEvalTask
-	ExtraCandidates      map[string]Tree
 	CleanKernelDir       string
 	AdversarialKernelDir string
 	LintPolicyPath       string
@@ -39,7 +36,6 @@ type FlywheelConfig struct {
 	EvalTimeout          time.Duration
 	ShadowConfig         *ShadowCampaignConfig
 	RegradeArtifactPath  string
-	RegradeOverrides     map[string]string
 	MaxPerTemplateHash   int
 	ActiveContextBytes   int
 }
@@ -130,7 +126,6 @@ func RunFlywheelCycle(ctx context.Context, db *store.DB, cfg FlywheelConfig) (Fl
 		OracleVersion:       cfg.OracleVersion,
 		OutDir:              armsDir,
 		RegradeArtifactPath: cfg.RegradeArtifactPath,
-		RegradeOverrides:    cfg.RegradeOverrides,
 		MaxPerTemplateHash:  cfg.MaxPerTemplateHash,
 		RescueResidualHints: true,
 	}
@@ -159,7 +154,6 @@ func RunFlywheelCycle(ctx context.Context, db *store.DB, cfg FlywheelConfig) (Fl
 		CampaignID:           cfg.CampaignID,
 		StateDir:             cfg.StateDir,
 		MinRepeats:           cfg.MinClusterRepeats,
-		ExtraReplayCases:     cfg.ExtraReplayCases,
 		CleanKernelDir:       cfg.CleanKernelDir,
 		AdversarialKernelDir: cfg.AdversarialKernelDir,
 		LintPolicyPath:       cfg.LintPolicyPath,
@@ -178,8 +172,6 @@ func RunFlywheelCycle(ctx context.Context, db *store.DB, cfg FlywheelConfig) (Fl
 		StateDir:             cfg.StateDir,
 		LiveDir:              cfg.LiveDir,
 		Spec:                 cfg.Spec,
-		BaseTree:             cfg.BaseTree,
-		ExtraCandidates:      cfg.ExtraCandidates,
 		Tasks:                cfg.HarnessTasks,
 		CleanKernelDir:       cfg.CleanKernelDir,
 		AdversarialKernelDir: cfg.AdversarialKernelDir,

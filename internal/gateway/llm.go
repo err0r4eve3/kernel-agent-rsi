@@ -196,11 +196,10 @@ type LLMClient struct {
 	Roles      map[string]RoleProfile
 	Caps       *CapabilityCache
 	HTTPClient *http.Client
-	TracePath  string // optional JSONL file that receives every request and raw reply
 
 	mu    sync.Mutex
 	sems  map[string]chan struct{}
-	sleep func(context.Context, time.Duration) error // test seam; nil waits on a timer
+	sleep func(context.Context, time.Duration) error // test seam: a test counts the waits; nil waits on a timer
 }
 
 // NewLLMClient creates an LLMClient with the given role profiles.
@@ -528,15 +527,6 @@ func (c *LLMClient) executeOnceWithStrip(ctx context.Context, profile RoleProfil
 			return ChatResponse{}, merr
 		}
 		resp, status, errBody, callErr := c.doHTTP(ctx, profile, base, apiKey, body, stream, mode)
-		trace := TraceRecord{
-			Role: profile.Name, Model: profile.Model, Status: status, Request: body,
-			Content: resp.Content, Reasoning: resp.Reasoning, FinishReason: resp.FinishReason,
-			AbortedReason: resp.AbortedReason, Usage: resp.Usage, TotalMs: resp.TotalMs,
-		}
-		if callErr != nil {
-			trace.Error = callErr.Error()
-		}
-		appendTrace(c.TracePath, trace)
 		if callErr == nil {
 			resp.Usage.add(spent)
 			resp.StrippedParams = stripped

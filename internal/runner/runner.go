@@ -55,7 +55,6 @@ type Spec struct {
 	ExpectedOutputs []string `json:"expected_outputs"`
 	SSHHost         string   `json:"ssh_host,omitempty"`
 	RemoteDir       string   `json:"remote_dir,omitempty"`
-	WaitIdleCmd     string   `json:"wait_idle_cmd,omitempty"`
 }
 
 type Manifest struct {
@@ -120,7 +119,7 @@ func copyFile(src, dst string) error {
 	return out.Close()
 }
 
-func Prepare(attemptDir, jobID string, command []string, files map[string]string, expectedOutputs []string, transport, sshHost, remoteDir, waitIdleCmd string) (Spec, error) {
+func Prepare(attemptDir, jobID string, command []string, files map[string]string, expectedOutputs []string, transport, sshHost, remoteDir string) (Spec, error) {
 	if transport == "" {
 		transport = "local"
 	}
@@ -174,7 +173,6 @@ func Prepare(attemptDir, jobID string, command []string, files map[string]string
 		ExpectedOutputs: outputs,
 		SSHHost:         sshHost,
 		RemoteDir:       remoteDir,
-		WaitIdleCmd:     waitIdleCmd,
 	}
 	manifest := Manifest{
 		Schema: "kernel-agent-rsi-manifest/v1",
@@ -351,11 +349,7 @@ func Start(attemptDir string) (StatusResult, error) {
 	for i, a := range spec.Command {
 		quoted[i] = proc.ShellQuote(a)
 	}
-	prefix := ""
-	if spec.WaitIdleCmd != "" {
-		prefix = spec.WaitIdleCmd + " && "
-	}
-	inner := prefix + strings.Join(quoted, " ") + "; echo $? > exit_code.tmp && mv exit_code.tmp exit_code"
+	inner := strings.Join(quoted, " ") + "; echo $? > exit_code.tmp && mv exit_code.tmp exit_code"
 	remote := fmt.Sprintf(
 		"cd %s || exit 1; nohup sh -c %s > job.log 2>&1 < /dev/null & pid=$!; printf '%%s\\n' \"$pid\" > job.pid.tmp && mv job.pid.tmp job.pid && [ -s job.pid ] && (kill -0 \"$pid\" 2>/dev/null || [ -f exit_code ])",
 		proc.ShellQuote(spec.RemoteDir),

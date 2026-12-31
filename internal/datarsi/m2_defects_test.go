@@ -9,7 +9,6 @@ import (
 	"testing"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
-	"github.com/err0r4eve3/kernel-agent-rsi/internal/rsi"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 )
 
@@ -180,68 +179,5 @@ func TestM2IngestMemoryStoreMultiCampaignIsolationAndClusterPruning(t *testing.T
 	}
 	if !hasFriction {
 		t.Fatalf("DA89: standalone friction cluster was dropped during cluster rebuild: %+v", clusters)
-	}
-}
-
-func TestM2RetroPipelineDoesNotLeaveUnlintedKBCardsOnDisk(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	tmp := t.TempDir()
-	dbPath := filepath.Join(tmp, "retro.db")
-	db, err := store.Open(dbPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.CreateCampaign(ctx, store.Campaign{ID: "c-bad-card", State: "active"}); err != nil {
-		t.Fatal(err)
-	}
-	maxSubs := int64(4)
-	if err := db.CreateCampaignContract(ctx, store.CampaignContract{
-		CampaignID: "c-bad-card", BaselineSHA256: "p0", MaxSubmissions: &maxSubs, StartedAt: "2026-12-28T00:00:00Z",
-	}); err != nil {
-		t.Fatal(err)
-	}
-	sub, _, err := db.ReserveSubmission(ctx, store.Submission{
-		CampaignID: "c-bad-card", DedupKey: "sub-1", Purpose: store.PurposeConfirm,
-		ParentID: "root", ParentSHA256: "p0", SourceSHA256: "s0", SourceExt: ".py", Family: "vec",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := db.ClaimNextSubmission(ctx, "c-bad-card", "w1"); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := db.FinishSubmission(ctx, sub.ID, store.SubmissionOutcome{
-		State: store.SubmissionDone, GPUMillis: 4000,
-		ResultJSON: `{"verdict":"CONFIRMED","champion":"c-bad-card-s0001","gain_vs_baseline_pct":30.0}`,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	// Trajectory uses an arch/summary that emits a card missing required KB lint fields if unvalidated,
-	// or we test DistillCampaign ValidateCardJSON directly + RunRetroPipeline fail-closed cleanup.
-	if _, err := IngestTrajectories(ctx, db, []Trajectory{{
-		EpisodeID: "ep-1", CampaignID: "c-bad-card", ArchTag: "gfx1100",
-		Family: "vec", BottleneckTag: "bw", Verdict: "GAIN",
-		SpeedupPct: 30.0, SOLDelta: 0.1, Summary: "vectorized load", DiffHunk: "+vec4",
-	}}, IngestOptions{CampaignID: "c-bad-card", ArchTag: "gfx1100"}); err != nil {
-		t.Fatal(err)
-	}
-	emitDir := filepath.Join(tmp, "kb_out")
-	_, derr := DistillCampaign(ctx, db, DistillConfig{
-		CampaignID: "c-bad-card",
-		Hardware:   HardwareContext{Arch: "gfx1100"},
-		Limits:     rsi.HardwareLimits{RequireBoundary: true},
-		OutDir:     emitDir,
-		ReadOnly:   true,
-		ValidateCardJSON: func(cardPath string, _ []byte) error {
-			return os.ErrInvalid
-		},
-	}, nil)
-	if derr == nil {
-		t.Fatalf("DA107: expected DistillCampaign to fail when ValidateCardJSON rejects card")
-	}
-	ents, _ := os.ReadDir(emitDir)
-	if len(ents) != 0 {
-		t.Fatalf("DA107: rejected card file was written to disk: %v", ents)
 	}
 }

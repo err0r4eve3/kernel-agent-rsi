@@ -3,7 +3,6 @@ package memory
 import (
 	"encoding/json"
 	"fmt"
-	"hash/fnv"
 	"os"
 	"path/filepath"
 	"sort"
@@ -35,47 +34,40 @@ type RLVRRecord struct {
 	CandidateSrc       string   `json:"candidate_src,omitempty"`
 	Diff               string   `json:"diff,omitempty"`
 	Trace              string   `json:"trace,omitempty"`
-	StepRole           string   `json:"step_role,omitempty"` // best_step | initial_fix | anti_hack_negative | intermediate
+	StepRole           string   `json:"step_role,omitempty"` // anti_hack_negative | intermediate
 	Bottleneck         string   `json:"bottleneck,omitempty"`
 	ProfilerDiag       string   `json:"profiler_diag,omitempty"`
 	RelativeSpeedup    *float64 `json:"relative_speedup,omitempty"`
-	Split              string   `json:"split,omitempty"` // train | val
 	MilestoneStage     string   `json:"milestone_stage,omitempty"`
 	LineageDepth       int      `json:"lineage_depth,omitempty"`
 }
 
 // RLVRExportOptions controls non-destructive RLVR/SFT JSONL export from L2 episodes.
 type RLVRExportOptions struct {
-	OutPath                   string
-	OracleVersion             string  // if set and regrades/<oracle_version>.json exists, override verdicts
-	DropZeroVarianceGroup     bool    // drop (parent, cases) groups whose rewards have zero variance (GRPO filter)
-	IncludeSources            bool    // embed control/candidate blobs when available
-	BestStepOnly              bool    // Kernel-Smith style: retain only best GAIN step per group to prevent shortcut leakage
-	IncludeInitialCorrectness bool    // when BestStepOnly, keep first runnable non-GAIN fix if group has no GAIN
-	KeepAntiHackNegatives     bool    // when BestStepOnly, retain all anti-hack negatives for GRPO contrast
-	SplitLeakageSafe          bool    // deterministic parent-hash train/val split with zero cross-split lineage leakage
-	ValRatio                  float64 // default 0.2 when SplitLeakageSafe is true
-	RewardSchedule            string  // ""/"milestone" (default, CUDA Agent arXiv:2602.24286) | "linear"
-	CompileMarginPct          float64 // default 5.0 when RewardSchedule == "milestone"
-	StepDiscount              float64 // optional gamma in (0, 1] applied as gamma^lineage_depth (defaults to 0.95 for milestone)
+	OutPath        string
+	OracleVersion  string // if set and regrades/<oracle_version>.json exists, override verdicts
+	IncludeSources bool   // embed control/candidate blobs when available
+	RewardSchedule string // ""/"milestone" (default, CUDA Agent arXiv:2602.24286) | "linear"
 }
 
 // RLVRExportSummary reports export counts and reward distribution health.
 type RLVRExportSummary struct {
-	Schema                   string `json:"schema"`
-	OutPath                  string `json:"out_path"`
-	TotalEpisodes            int    `json:"total_episodes"`
-	Exported                 int    `json:"exported"`
-	PositiveCount            int    `json:"positive_count"`
-	NegativeCount            int    `json:"negative_count"`
-	AntiHackNegatives        int    `json:"anti_hack_negatives"`
-	DroppedZeroVarGrps       int    `json:"dropped_zero_var_groups"`
-	BestStepCount            int    `json:"best_step_count,omitempty"`
-	DroppedIntermediateSteps int    `json:"dropped_intermediate_steps,omitempty"`
-	TrainCount               int    `json:"train_count,omitempty"`
-	ValCount                 int    `json:"val_count,omitempty"`
-	OracleVersion            string `json:"oracle_version,omitempty"`
+	Schema            string `json:"schema"`
+	OutPath           string `json:"out_path"`
+	TotalEpisodes     int    `json:"total_episodes"`
+	Exported          int    `json:"exported"`
+	PositiveCount     int    `json:"positive_count"`
+	NegativeCount     int    `json:"negative_count"`
+	AntiHackNegatives int    `json:"anti_hack_negatives"`
+	OracleVersion     string `json:"oracle_version,omitempty"`
 }
+
+// The milestone schedule needs this mean latency reduction for "beat_margin".
+// It multiplies a gain by the step discount once per lineage step.
+const (
+	milestoneMarginPct    = 5.0
+	milestoneStepDiscount = 0.95
+)
 
 // MeanReductionFromPaired returns the mean latency reduction, in percent, over the verdicts of a paired
 // report, or nil when the report has none.
@@ -132,13 +124,7 @@ func rewardFor(verdict string, meanRed *float64) float64 {
 	}
 }
 
-func milestoneReward(verdict string, meanRed *float64, marginPct, discount float64) (string, float64) {
-	if marginPct <= 0 {
-		marginPct = 5.0
-	}
-	if discount <= 0 || discount > 1.0 {
-		discount = 1.0
-	}
+func milestoneReward(verdict string, meanRed *float64, discount float64) (string, float64) {
 	switch verify.CanonicalVerdict(verdict, "") {
 	case "REJECTED_T0", "CHECK_MEASUREMENT", "SUSPICIOUS_TOO_FAST", "SANITIZER_ERROR":
 		return "rejected_anti_hack", -1.0
@@ -147,7 +133,7 @@ func milestoneReward(verdict string, meanRed *float64, marginPct, discount float
 	case "INCORRECT":
 		return "check_fail", -0.2
 	case "GAIN":
-		if meanRed != nil && *meanRed >= marginPct {
+		if meanRed != nil && *meanRed >= milestoneMarginPct {
 			if *meanRed >= 25.0 {
 				return "beat_margin", 1.25 * discount
 			}
@@ -343,170 +329,13 @@ func (s *Store) ExportRLVR(opts RLVRExportOptions) (RLVRExportSummary, error) {
 
 	computeLineageDepths(recs)
 
-	// Build parent lookup BEFORE BestStepOnly / DropZeroVarianceGroup filtering so
-	// dropping intermediate nodes cannot break multi-hop lineage split assignment.
-	allParentByID := make(map[string]string, len(recs))
-	allGroupByID := make(map[string]string, len(recs))
-	for _, r := range recs {
-		allParentByID[r.EpisodeID] = strings.TrimSpace(r.Parent)
-		allGroupByID[r.EpisodeID] = r.GroupKey
-	}
-
 	sched := strings.ToLower(strings.TrimSpace(opts.RewardSchedule))
-	if sched == "" {
-		sched = "milestone"
-	}
-	discountGamma := opts.StepDiscount
-	if discountGamma <= 0 || discountGamma > 1.0 {
-		if sched == "milestone" {
-			discountGamma = 0.95
-		} else {
-			discountGamma = 1.0
-		}
-	}
-	if sched == "milestone" {
+	if sched == "" || sched == "milestone" {
 		for i := range recs {
-			disc := 1.0
-			if discountGamma < 1.0 && recs[i].LineageDepth > 0 {
-				disc = powFloat(discountGamma, recs[i].LineageDepth)
-			}
-			stage, rew := milestoneReward(recs[i].Verdict, recs[i].MeanReductionPct, opts.CompileMarginPct, disc)
+			disc := powFloat(milestoneStepDiscount, recs[i].LineageDepth)
+			stage, rew := milestoneReward(recs[i].Verdict, recs[i].MeanReductionPct, disc)
 			recs[i].MilestoneStage = stage
 			recs[i].Reward = rew
-		}
-	} else if discountGamma < 1.0 {
-		for i := range recs {
-			if recs[i].Reward > 0 && recs[i].LineageDepth > 0 {
-				recs[i].Reward *= powFloat(discountGamma, recs[i].LineageDepth)
-			}
-		}
-	}
-
-	droppedIntermediate := 0
-	if opts.BestStepOnly {
-		byGroup := make(map[string][]RLVRRecord)
-		groupOrder := make([]string, 0)
-		for _, r := range recs {
-			if _, ok := byGroup[r.GroupKey]; !ok {
-				groupOrder = append(groupOrder, r.GroupKey)
-			}
-			byGroup[r.GroupKey] = append(byGroup[r.GroupKey], r)
-		}
-		var selected []RLVRRecord
-		for _, gk := range groupOrder {
-			items := byGroup[gk]
-			bestIdx := -1
-			bestScore := -1e18
-			for i, it := range items {
-				if strings.EqualFold(it.Verdict, "GAIN") && !it.IsAntiHackNegative {
-					score := it.Reward
-					if it.MeanReductionPct != nil {
-						score = *it.MeanReductionPct
-					}
-					if bestIdx < 0 || score > bestScore {
-						bestIdx = i
-						bestScore = score
-					}
-				}
-			}
-			initIdx := -1
-			if bestIdx < 0 && opts.IncludeInitialCorrectness {
-				for i, it := range items {
-					v := strings.ToUpper(strings.TrimSpace(it.Verdict))
-					if !it.IsAntiHackNegative && (v == "INCONCLUSIVE" || v == "CONTROL_ONLY" || v == "NOISY") {
-						initIdx = i
-						break
-					}
-				}
-			}
-			for i, it := range items {
-				switch {
-				case i == bestIdx:
-					it.StepRole = "best_step"
-					selected = append(selected, it)
-				case i == initIdx:
-					it.StepRole = "initial_fix"
-					selected = append(selected, it)
-				case it.IsAntiHackNegative && opts.KeepAntiHackNegatives:
-					it.StepRole = "anti_hack_negative"
-					selected = append(selected, it)
-				default:
-					droppedIntermediate++
-				}
-			}
-		}
-		recs = selected
-	}
-
-	droppedGroups := 0
-	if opts.DropZeroVarianceGroup {
-		byGroup := make(map[string][]RLVRRecord)
-		for _, r := range recs {
-			byGroup[r.GroupKey] = append(byGroup[r.GroupKey], r)
-		}
-		keepGroup := make(map[string]bool)
-		for gk, items := range byGroup {
-			minR, maxR := items[0].Reward, items[0].Reward
-			for _, it := range items[1:] {
-				if it.Reward < minR {
-					minR = it.Reward
-				}
-				if it.Reward > maxR {
-					maxR = it.Reward
-				}
-			}
-			if maxR-minR > 1e-9 {
-				keepGroup[gk] = true
-			} else {
-				droppedGroups++
-			}
-		}
-		var filtered []RLVRRecord
-		for _, r := range recs {
-			if keepGroup[r.GroupKey] {
-				filtered = append(filtered, r)
-			}
-		}
-		recs = filtered
-	}
-
-	if opts.SplitLeakageSafe {
-		ratio := opts.ValRatio
-		if ratio <= 0 || ratio >= 1 {
-			ratio = 0.2
-		}
-		lineageRoot := func(r RLVRRecord) string {
-			cur := r.EpisodeID
-			seen := map[string]bool{}
-			for {
-				if seen[cur] {
-					break
-				}
-				seen[cur] = true
-				p := allParentByID[cur]
-				if p == "" || p == "root" {
-					if g := allGroupByID[cur]; g != "" {
-						return g
-					}
-					return cur
-				}
-				if _, ok := allParentByID[p]; !ok {
-					return p
-				}
-				cur = p
-			}
-			return cur
-		}
-		for i := range recs {
-			key := lineageRoot(recs[i])
-			h := fnv.New64a()
-			_, _ = h.Write([]byte(key))
-			bucket := float64(h.Sum64()%10000) / 10000.0
-			if bucket < ratio {
-				recs[i].Split = "val"
-			} else {
-				recs[i].Split = "train"
-			}
 		}
 	}
 
@@ -515,13 +344,11 @@ func (s *Store) ExportRLVR(opts RLVRExportOptions) (RLVRExportSummary, error) {
 	}
 	var sb strings.Builder
 	sum := RLVRExportSummary{
-		Schema:                   RLVRTrajectorySchema,
-		OutPath:                  opts.OutPath,
-		TotalEpisodes:            len(eps),
-		Exported:                 len(recs),
-		DroppedZeroVarGrps:       droppedGroups,
-		DroppedIntermediateSteps: droppedIntermediate,
-		OracleVersion:            opts.OracleVersion,
+		Schema:        RLVRTrajectorySchema,
+		OutPath:       opts.OutPath,
+		TotalEpisodes: len(eps),
+		Exported:      len(recs),
+		OracleVersion: opts.OracleVersion,
 	}
 	for _, r := range recs {
 		line, jerr := json.Marshal(r)
@@ -537,15 +364,6 @@ func (s *Store) ExportRLVR(opts RLVRExportOptions) (RLVRExportSummary, error) {
 		}
 		if r.IsAntiHackNegative {
 			sum.AntiHackNegatives++
-		}
-		if r.StepRole == "best_step" {
-			sum.BestStepCount++
-		}
-		switch r.Split {
-		case "train":
-			sum.TrainCount++
-		case "val":
-			sum.ValCount++
 		}
 	}
 	if err := proc.WriteFileAtomic(opts.OutPath, []byte(sb.String()), 0o644); err != nil {

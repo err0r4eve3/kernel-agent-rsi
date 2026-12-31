@@ -3,6 +3,7 @@ package funnel
 import (
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"time"
 
@@ -182,6 +183,13 @@ func (s *screenRun) t1Diagnose(candRes adapter.MeasureResult, ctrlLog string) {
 	}
 }
 
+// adapterFailureStages are the checks that an adapter names when a candidate is wrong. T1 and T2 keep the name, so the
+// agent learns which check failed and not only that one did.
+var adapterFailureStages = []string{
+	StatefulIntegrityStage, "storage_overlap", "output_layout", "dtype_mismatch", "candidate_oom", "post_bench_replay",
+	"corner_check", "graph_capture",
+}
+
 // t1CheckCandidate applies the compile, sanitizer, correctness and oracle rejections in order.
 func (s *screenRun) t1CheckCandidate(caseID int, candRes adapter.MeasureResult, ctrlHotPathAllocs ...int) {
 	cfg, rep := &s.cfg, &s.rep
@@ -261,8 +269,7 @@ func (s *screenRun) t1CheckCandidate(caseID int, candRes adapter.MeasureResult, 
 	if !candRes.Correct {
 		s.t1Rejected = true
 		stage := "check"
-		switch candRes.ErrorStage {
-		case "post_bench_replay", "corner_check", "storage_overlap", "output_layout", "dtype_mismatch", "candidate_oom", "graph_capture":
+		if slices.Contains(adapterFailureStages, candRes.ErrorStage) {
 			stage = candRes.ErrorStage
 		}
 		rep.ErrorStage = stage

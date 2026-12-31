@@ -76,27 +76,22 @@ func mergeStickyFalseBool(dst **bool, src *bool) {
 	}
 }
 
+// takeSet copies a measured value and keeps the old one when src measured nothing.
+func takeSet[T any](dst **T, src *T) {
+	if src != nil {
+		*dst = src
+	}
+}
+
 // mergeBenchStateful folds one bench round's metadata into dst across multi-round cold-flushed
 // benchmarking so any single-round stateful/corner/replay failure remains sticky-false.
 func mergeBenchStateful(dst *benchOutput, src benchOutput) {
-	if src.GPUEventUs != nil {
-		dst.GPUEventUs = src.GPUEventUs
-	}
-	if src.WallUs != nil {
-		dst.WallUs = src.WallUs
-	}
-	if src.NRegs != nil {
-		dst.NRegs = src.NRegs
-	}
-	if src.NSpills != nil {
-		dst.NSpills = src.NSpills
-	}
-	if src.SharedBytes != nil {
-		dst.SharedBytes = src.SharedBytes
-	}
-	if src.PreCallFlushes != nil {
-		dst.PreCallFlushes = src.PreCallFlushes
-	}
+	takeSet(&dst.GPUEventUs, src.GPUEventUs)
+	takeSet(&dst.WallUs, src.WallUs)
+	takeSet(&dst.NRegs, src.NRegs)
+	takeSet(&dst.NSpills, src.NSpills)
+	takeSet(&dst.SharedBytes, src.SharedBytes)
+	takeSet(&dst.PreCallFlushes, src.PreCallFlushes)
 	if dst.NativeSignature == nil && src.NativeSignature != nil {
 		dst.NativeSignature = src.NativeSignature
 	}

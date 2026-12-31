@@ -1,8 +1,6 @@
 package datarsi
 
 import (
-	"bufio"
-	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -25,58 +23,6 @@ func blobRelPathForSHA(sha, ext string) string {
 	return filepath.ToSlash(filepath.Join("blobs", "sha256", sha[:2], sha+ext))
 }
 
-func writeJSONLAtomic[T any](path string, rows []T) (string, error) {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return "", err
-	}
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	enc.SetEscapeHTML(false)
-	for _, r := range rows {
-		if err := enc.Encode(r); err != nil {
-			return "", err
-		}
-	}
-	raw := buf.Bytes()
-	sum := sha256HexBytes(raw)
-	if err := proc.WriteFileAtomic(path, raw, 0o644); err != nil {
-		return "", err
-	}
-	return sum, nil
-}
-
-func readJSONLFile[T any](path string) ([]T, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, nil
-		}
-		return nil, err
-	}
-	defer f.Close()
-
-	var out []T
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 64*1024), 32*1024*1024)
-	lineNo := 0
-	for sc.Scan() {
-		lineNo++
-		line := bytes.TrimSpace(sc.Bytes())
-		if len(line) == 0 {
-			continue
-		}
-		var item T
-		if err := json.Unmarshal(line, &item); err != nil {
-			return nil, fmt.Errorf("decode %s:%d: %w", path, lineNo, err)
-		}
-		out = append(out, item)
-	}
-	if err := sc.Err(); err != nil {
-		return nil, fmt.Errorf("scan %s: %w", path, err)
-	}
-	return out, nil
-}
-
 // LoadCorpusCatalog reads CATALOG.json from datasetDir.
 func LoadCorpusCatalog(datasetDir string) (CorpusCatalog, error) {
 	var cat CorpusCatalog
@@ -93,8 +39,8 @@ func LoadCorpusCatalog(datasetDir string) (CorpusCatalog, error) {
 func readCorpusPartitions[T any](datasetDir, visibility, file string) ([]T, error) {
 	var all []T
 	for _, vis := range resolveVisibilities(visibility) {
-		rows, err := readJSONLFile[T](filepath.Join(datasetDir, vis, file))
-		if err != nil {
+		rows, err := proc.ReadJSONL[T](filepath.Join(datasetDir, vis, file))
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			return nil, err
 		}
 		all = append(all, rows...)

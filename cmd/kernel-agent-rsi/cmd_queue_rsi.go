@@ -36,6 +36,20 @@ func cmdQueue(args []string) error {
 	transport := fs.String("transport", "local", "local|ssh")
 	sshHost := fs.String("ssh-host", "", "SSH host for remote transport")
 	remoteDir := fs.String("remote-dir", "", "remote directory for SSH transport")
+	files := map[string]string{}
+	fs.Func("file", "input for enqueue as name=path, repeatable; the job finds it as name in its work directory", func(v string) error {
+		name, path, ok := strings.Cut(v, "=")
+		if !ok || name == "" || path == "" {
+			return fmt.Errorf("want name=path, got %q", v)
+		}
+		files[name] = path
+		return nil
+	})
+	var outputs []string
+	fs.Func("output", "file that the job writes, repeatable; collect copies it back", func(v string) error {
+		outputs = append(outputs, v)
+		return nil
+	})
 	slotsStr := fs.String("slots", "slot-0", "comma-separated pool slot names")
 	attemptDir := fs.String("attempt-dir", "", "attempt directory for collect")
 	destDir := fs.String("dest-dir", "", "destination directory for collect")
@@ -77,11 +91,13 @@ func cmdQueue(args []string) error {
 			return err
 		}
 		job, err := q.Enqueue(queue.EnqueueRequest{
-			ID:        *id,
-			Command:   cmd,
-			Transport: *transport,
-			SSHHost:   *sshHost,
-			RemoteDir: *remoteDir,
+			ID:              *id,
+			Command:         cmd,
+			Files:           files,
+			ExpectedOutputs: outputs,
+			Transport:       *transport,
+			SSHHost:         *sshHost,
+			RemoteDir:       *remoteDir,
 		})
 		if err != nil {
 			return err

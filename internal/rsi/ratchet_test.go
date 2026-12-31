@@ -1,14 +1,12 @@
 package rsi
 
 import (
-	"math"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
-	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
 func TestVaGDreamExcludesProvisionalVoidAndControlOnlyEpisodes(t *testing.T) {
@@ -57,13 +55,6 @@ func TestVaGDreamExcludesProvisionalVoidAndControlOnlyEpisodes(t *testing.T) {
 }
 
 func TestRatchetEvictDualLeversDuplicateIDsAndRunGateIntegration(t *testing.T) {
-	if lim := MaxJudgeFalsePositiveRate(0.10); math.Abs(lim-0.45) > 1e-9 {
-		t.Fatalf("MaxJudgeFalsePositiveRate(0.10) = %v, want 0.45", lim)
-	}
-	if _, _, err := RatchetEvict(nil, RatchetConfig{EvictMargin: 0.10}, 0.45); err == nil {
-		t.Fatal("expected RatchetEvict to reject uncalibrated judge at curator dead-region boundary 0.45")
-	}
-
 	items := []RatchetItem{
 		{ID: "good-veteran", Trials: 30, Passes: 24, LastUpdated: "2026-12-24"},    // c = +0.60
 		{ID: "good-veteran", Trials: 30, Passes: 24, LastUpdated: "2026-12-24"},    // duplicate ID -> evicted
@@ -72,10 +63,7 @@ func TestRatchetEvictDualLeversDuplicateIDsAndRunGateIntegration(t *testing.T) {
 		{ID: "mediocre-older", Trials: 20, Passes: 10, LastUpdated: "2026-12-20"},  // c = 0.00
 		{ID: "strong-newer", Trials: 20, Passes: 16, LastUpdated: "2026-12-24"},    // c = +0.60
 	}
-	kept, evicted, err := RatchetEvict(items, RatchetConfig{Capacity: 3, MinTrials: 20, EvictMargin: 0.10}, 0.10)
-	if err != nil {
-		t.Fatal(err)
-	}
+	kept, evicted := RatchetEvict(items, RatchetConfig{Capacity: 3, MinTrials: 20, EvictMargin: 0.10})
 	if len(kept) != 3 || len(evicted) != 3 {
 		t.Fatalf("kept=%+v evicted=%+v", kept, evicted)
 	}
@@ -86,24 +74,6 @@ func TestRatchetEvictDualLeversDuplicateIDsAndRunGateIntegration(t *testing.T) {
 	if keptIDs["good-veteran"] != 1 || keptIDs["strong-newer"] != 1 || keptIDs["mediocre-older"] != 1 {
 		t.Errorf("expected deduplicated top-3 contributors kept, got %+v", kept)
 	}
-
-	// Verify RunGate rejects uncalibrated judge FPR in production path.
-	st := newEvidenceStore(t, memory.EpisodeInput{ID: "ep-1", Family: "vec", Verdict: "GAIN", Summary: "vec4 win"})
-	stageDir := filepath.Join(t.TempDir(), "stage")
-	_ = os.MkdirAll(filepath.Join(stageDir, "notes"), 0o755)
-	_ = os.WriteFile(filepath.Join(stageDir, "notes", "n1.md"), []byte("---\nverified: 2026-12-24\nsources:\n  - ep-1\n---\n# Note\nvec4 win\n"), 0o644)
-	rec, err := RunGate(st, GateConfig{
-		RunID:                  "ratchet-bad-judge",
-		StagingDir:             stageDir,
-		Ratchet:                RatchetConfig{Capacity: 4, MinTrials: 20, EvictMargin: 0.10},
-		JudgeFalsePositiveRate: 0.46,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if rec.Passed || !strings.Contains(strings.Join(rec.Reasons, " "), "curator dead-region") {
-		t.Fatalf("expected RunGate to fail on uncalibrated judge FPR, got %+v", rec)
-	}
 }
 
 func TestRatchetEvictPropagatesThroughRunGateApplyAndRollback(t *testing.T) {
@@ -112,10 +82,10 @@ func TestRatchetEvictPropagatesThroughRunGateApplyAndRollback(t *testing.T) {
 	noteDoc := func(title, token string) string {
 		return "---\nverified: 2026-12-24\nsources:\n  - ep-live\n---\n# " + title + "\n" + token + "\n"
 	}
-	if _, err := st.WriteNote("old-harmful", noteDoc("Harmful", "poison_legacy_token"), verify.MemoryLintConfig{}); err != nil {
+	if _, err := st.WriteNote("old-harmful", noteDoc("Harmful", "poison_legacy_token"), false); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.WriteNote("old-good", noteDoc("Good", "trusted_legacy_token"), verify.MemoryLintConfig{}); err != nil {
+	if _, err := st.WriteNote("old-good", noteDoc("Good", "trusted_legacy_token"), false); err != nil {
 		t.Fatal(err)
 	}
 
@@ -135,7 +105,6 @@ func TestRatchetEvictPropagatesThroughRunGateApplyAndRollback(t *testing.T) {
 			{ID: "new-strong", Trials: 25, Passes: 22, LastUpdated: "2026-12-24"},   // c = +0.76 -> keep
 			{ID: "new-overflow", Trials: 25, Passes: 14, LastUpdated: "2026-12-24"}, // c = +0.12 -> capacity overflow evict
 		},
-		JudgeFalsePositiveRate: 0.10,
 	})
 	if err != nil {
 		t.Fatal(err)

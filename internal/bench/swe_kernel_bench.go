@@ -43,8 +43,6 @@ type SWEKernelImportConfig struct {
 	EntriesPath string // repo root, src/swe_kernel_bench/entries, or a single entry dir
 	OutDir      string // optional output directory to materialize runnable campaign packages
 	TargetArch  string // e.g. "sm89", "sm80", "gfx1100", "c600"
-	SourceType  string // optional exact filter (e.g. "pytorch", "triton", "cuda")
-	TargetType  string // optional exact filter (e.g. "triton", "cuda")
 	Query       string // optional case-insensitive substring over entry_id / pr_title / description
 	PythonBin   string // python executable in generated adapter-spec.json (defaults to "python3")
 }
@@ -367,13 +365,7 @@ func ImportSWEKernelBench(cfg SWEKernelImportConfig) (SWEKernelImportSummary, er
 			task.NumWorkloads = 1
 		}
 
-		if cfg.SourceType != "" && !strings.EqualFold(task.SourceType, strings.TrimSpace(cfg.SourceType)) {
-			continue
-		}
-		if cfg.TargetType != "" && !strings.EqualFold(task.TargetType, strings.TrimSpace(cfg.TargetType)) {
-			continue
-		}
-		if !archMatches(task, cfg.TargetArch, strings.TrimSpace(cfg.TargetType)) {
+		if !archMatches(task, cfg.TargetArch, "") {
 			continue
 		}
 		if qLow != "" {

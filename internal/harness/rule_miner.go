@@ -25,13 +25,13 @@ type RuleEvolutionConfig struct {
 	RunID                string
 	CampaignID           string
 	StateDir             string
-	MinRepeats           int // default 2
-	ProposedOverrides    []VerifierRule
-	ExtraReplayCases     []RuleReplayCase
-	CleanKernelDir       string // optional real legal kernel corpus directory (zero-FP gate)
-	AdversarialKernelDir string // optional real adversarial kernel directory
-	LintPolicyPath       string // optional verify.PreflightPolicy JSON path for corpus gate
-	EnforcerPath         string // optional path to rsi.EnforcerRegistry JSON
+	MinRepeats           int              // default 2
+	ProposedOverrides    []VerifierRule   // test seam: tests hand in rule proposals
+	ExtraReplayCases     []RuleReplayCase // test seam: tests hand in replay cases
+	CleanKernelDir       string           // optional real legal kernel corpus directory (zero-FP gate)
+	AdversarialKernelDir string           // optional real adversarial kernel directory
+	LintPolicyPath       string           // optional verify.PreflightPolicy JSON path for corpus gate
+	EnforcerPath         string           // optional path to rsi.EnforcerRegistry JSON
 }
 
 // RuleEvolutionReceipt captures the audit trail of one declarative rule evolution step.
@@ -677,15 +677,7 @@ func EvolveVerifierRules(ctx context.Context, db *store.DB, cfg RuleEvolutionCon
 			return rec, err
 		}
 		rec.RulesPath = p
-		rdir := filepath.Join(cfg.StateDir, "rule_receipts")
-		if err := os.MkdirAll(rdir, 0o755); err != nil {
-			return rec, err
-		}
-		rb, err := json.MarshalIndent(rec, "", "  ")
-		if err != nil {
-			return rec, err
-		}
-		if err := proc.WriteFileAtomic(filepath.Join(rdir, cfg.RunID+".json"), append(rb, '\n'), 0o644); err != nil {
+		if err := rsi.WriteReceipt(filepath.Join(cfg.StateDir, "rule_receipts"), cfg.RunID, rec); err != nil {
 			return rec, err
 		}
 	}

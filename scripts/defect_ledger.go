@@ -321,7 +321,7 @@ func runDefectClassGate(rt *repoTypes, prune bool) int {
 	}
 
 	scan := runClassScan(rt)
-	for _, d := range []string{"D1", "D2", "D3", "D4", "D5", "D6", "D7", "D8", "D9", "D10", "D11", "D12"} {
+	for _, d := range []string{"D1", "D2", "D3", "D4", "D5", "D6", "D7", "D8", "D9", "D10", "D11", "D12", "D13"} {
 		if scan.checked[d] == 0 {
 			failf("class-scan] %s checked nothing; the check no longer matches the code", d)
 		}
@@ -367,8 +367,8 @@ func runDefectClassGate(rt *repoTypes, prune bool) int {
 		}
 	}
 	if fails == 0 {
-		fmt.Printf("PASS [C20 defect-classes] (%d classes; checked D1=%d fields D2=%d calls D3=%d inputs D4=%d builders D5=%d decisions D6=%d lists D7=%d cuts D8=%d loops D9=%d results D10=%d outcomes D11=%d names D12=%d logs; %d known violations)\n",
-			len(ledger.Classes), scan.checked["D1"], scan.checked["D2"], scan.checked["D3"], scan.checked["D4"], scan.checked["D5"], scan.checked["D6"], scan.checked["D7"], scan.checked["D8"], scan.checked["D9"], scan.checked["D10"], scan.checked["D11"], scan.checked["D12"], len(scan.hits)-fresh)
+		fmt.Printf("PASS [C20 defect-classes] (%d classes; checked D1=%d fields D2=%d calls D3=%d inputs D4=%d builders D5=%d decisions D6=%d lists D7=%d cuts D8=%d loops D9=%d results D10=%d outcomes D11=%d names D12=%d logs D13=%d functions; %d known violations)\n",
+			len(ledger.Classes), scan.checked["D1"], scan.checked["D2"], scan.checked["D3"], scan.checked["D4"], scan.checked["D5"], scan.checked["D6"], scan.checked["D7"], scan.checked["D8"], scan.checked["D9"], scan.checked["D10"], scan.checked["D11"], scan.checked["D12"], scan.checked["D13"], len(scan.hits)-fresh)
 	}
 	return fails
 }
@@ -386,10 +386,11 @@ var classNames = map[string]string{
 	"D10": "D10 half-outcome",
 	"D11": "D11 unknown-name",
 	"D12": "D12 own-log-writer",
+	"D13": "D13 twin-code",
 }
 
 var classAdvice = map[string]string{
-	"D1":  "Set the field on every production path, or delete it",
+	"D1":  "Set the field on every production path, or delete it with the code behind it; if only a test may set it, put \"// " + seamPrefix + "<reason>\" on the field",
 	"D2":  "Return or record the error; if losing it is correct, put \"" + waiverPrefix + "<reason>\" on the line above",
 	"D3":  "Set the field here too; if this entry must differ, add its line to " + defectBaselinePath + " in a new block under a comment with the reason",
 	"D4":  "Construct the struct through its exported New<TypeName> builder instead of a composite literal or zero-value var",
@@ -400,6 +401,7 @@ var classAdvice = map[string]string{
 	"D9":  "Return or report the error; if the empty result is correct, put \"" + waiverPrefix + "<reason>\" on the line above",
 	"D10": "Ask verify.OutcomeOf or a function that uses it, or name every verdict of the outcome",
 	"D12": "Call proc.AppendLine",
+	"D13": "Move the steps to one function that both call; if the copies must be free to differ, add the line to " + defectBaselinePath + " in a new block under a comment with the reason",
 	"D11": "Use a name of the set, or add the name to its table (verdicts: internal/verify/verdict_names.go); if it is no verdict of a candidate, add the line to " + defectBaselinePath + " in a new block under a comment with the reason",
 }
 
@@ -436,6 +438,7 @@ func runClassSelftest() int {
 
 	got := scanOf("bad", classFixture(false))
 	want := []string{
+		"D1 lib.Clock.Sleep",
 		"D1 lib.ScreenConfig.CaseSpecs",
 		"D10 lib.isLoss -> v oneSlow",
 		"D11 JobRow.State lost",
@@ -443,6 +446,7 @@ func runClassSelftest() int {
 		"D11 stage link",
 		"D11 verdict LOST_BADLY",
 		"D12 lib.logLine",
+		"D13 lib.scoreOf ~ lib.sumWeighted",
 		"D2 lib.PersistReview -> InsertReview",
 		"D2 lib.leaveGPU -> Run",
 		"D2 lib.leaveGPU -> RunHook",
@@ -647,6 +651,13 @@ type JobRow struct {
 	State    string
 }
 
+type Clock struct {
+	Now   func() int // test seam: a test sets the time
+	Sleep func() ` + pick("// test seam: no test sets it, so it is dead", "// test seam: a test counts the waits") + `
+}
+
+func Wait(c Clock) int { if c.Sleep != nil { c.Sleep() }; if c.Now != nil { return c.Now() }; return 0 }
+
 var JobRowStates = []string{"queued", "done"}
 
 func Enqueue() (JobRow, error) {
@@ -842,6 +853,41 @@ func isLowered(ext string) bool {
 
 func viaWrapper(v string) string { return canonical(v) }
 
+func sumWeighted(xs, ws []int) int {
+	total, weight := 0, 0
+	for i, x := range xs {
+		if i < len(ws) && ws[i] > 0 {
+			total += x * ws[i]
+			weight += ws[i]
+		} else if x > 0 {
+			total += x
+			weight++
+		}
+	}
+	if weight == 0 || total < 0 {
+		return 0
+	}
+	return total / weight
+}
+
+func scoreOf(costs, shares []int) int {
+` + pick(`	acc, div := 0, 0
+	for k, c := range costs {
+		if k < len(shares) && shares[k] > 0 {
+			acc += c * shares[k]
+			div += shares[k]
+		} else if c > 0 {
+			acc += c
+			div++
+		}
+	}
+	if div == 0 || acc < 0 {
+		return 0
+	}
+	return acc / div
+`, `	return sumWeighted(costs, shares)
+`) + `}
+
 func isWrong(v string) bool {
 ` + pick(`	switch v {
 	case "WRONG":
@@ -856,7 +902,18 @@ func isWrong(v string) bool {
 	return n == "WRONG" || v == "FAIL_A" || v == "FAIL_B" || v == "WRONG" || v == "OTHER"
 `) + `}
 
-func Screen(c ScreenConfig) int { if judge(c.Path).Verdict == judge("").ErrorStage || isWrong(c.Path) || isLowered(c.Path) || clip(c.Path, 9, box{max: 9}) == "" || clipHead(c.Path, 1) == "" || countLines(c.Path) < 0 || countReviews() < 0 { return 1 }; saveState(); if openChildLog() != nil || logLine(nil) != nil { return 2 }; _, _ = readCounts(nil); if leaveGPU() != nil { return 0 }; return len(c.CaseSpecs) + len(c.EvolvedRules) + len(c.Path) }
+func Screen(c ScreenConfig) int { if judge(c.Path).Verdict == judge("").ErrorStage || isWrong(c.Path) || isLowered(c.Path) || clip(c.Path, 9, box{max: 9}) == "" || clipHead(c.Path, 1) == "" || countLines(c.Path) < 0 || countReviews() < 0 { return 1 }; saveState(); if Wait(Clock{}) != 0 || openChildLog() != nil || logLine(nil) != nil { return 2 }; _, _ = readCounts(nil); if leaveGPU() != nil { return 0 }; return scoreOf(nil, nil) + len(c.CaseSpecs) + len(c.EvolvedRules) + len(c.Path) }
+`,
+		"internal/lib/lib_test.go": `package lib
+
+import "testing"
+
+func TestWait(t *testing.T) {
+	c := Clock{Now: func() int { return 1 }}
+` + pick("", "	c.Sleep = func() {}\n") + `	if Wait(c) != 1 {
+		t.Fatal("time")
+	}
+}
 `,
 		"cmd/app/main.go": `package main
 

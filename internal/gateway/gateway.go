@@ -153,16 +153,19 @@ type Config struct {
 	PlaceholderToken string // inbound credential headers must equal Prefix+PlaceholderToken; random when empty
 	AuditLogPath     string // optional JSONL path where every redacted AuditEvent is persisted
 	CampaignID       string // optional campaign attribution tag attached to emitted AuditEvents
-	SessionID        string // optional session tag attached to emitted AuditEvents
-	Client           *http.Client
+	// test seam: a test answers for the upstream without a network
+	Client *http.Client
 	// ResponseHeaderTimeout bounds the wait for upstream response headers (default 30m).
 	// Bodies have no hard wall deadline: they are protected by SSEHeartbeatInterval and StreamIdleTimeout.
+	// test seam: a test does not wait for the real limit
 	ResponseHeaderTimeout time.Duration
 	// SSEHeartbeatInterval sets how often the gateway sends `: keepalive\n\n` comments between SSE
 	// events while waiting on upstream chunks (default 15s; negative disables).
+	// test seam: a test does not wait for the real interval
 	SSEHeartbeatInterval time.Duration
 	// StreamIdleTimeout bounds silence between consecutive upstream response body chunks (default 10m;
 	// negative disables).
+	// test seam: a test does not wait for the real limit
 	StreamIdleTimeout time.Duration
 	// ShouldHandoverOnGeneration is consulted before forwarding a generation POST to the upstream.
 	// When it returns true, the gateway answers locally with a clean end-of-turn handover reply so
@@ -349,9 +352,6 @@ func (g *Gateway) record(ev AuditEvent) {
 	ev.Timestamp = time.Now().UTC().Format(time.RFC3339Nano)
 	if ev.CampaignID == "" {
 		ev.CampaignID = g.cfg.CampaignID
-	}
-	if ev.SessionID == "" {
-		ev.SessionID = g.cfg.SessionID
 	}
 	g.mu.Lock()
 	auditPath := strings.TrimSpace(g.cfg.AuditLogPath)

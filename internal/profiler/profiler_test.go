@@ -258,7 +258,6 @@ func TestMcProfilerAndMcTracerCLIAndDutyGuard(t *testing.T) {
 		ProfilerBin: "/opt/linux-perf-kit/mcProfiler",
 		EpisodeID:   "ep-mla-decode",
 		KernelName:  "flash_mla_decode",
-		LaunchCount: 1,
 		Command:     []string{"./bench", "--arg", "hello world"},
 	}, "/tmp/out")
 	joined := strings.Join(argv, " ")
@@ -268,7 +267,7 @@ func TestMcProfilerAndMcTracerCLIAndDutyGuard(t *testing.T) {
 	if strings.Contains(joined, "--single-pass") {
 		t.Fatalf("must not emit --single-pass by default: %v", argv)
 	}
-	for _, want := range []string{"--casename", "ep-mla-decode", "--kernelnames", "flash_mla_decode", "--counts", "1", "--output", "/tmp/out", "--cmdline", "./bench --arg 'hello world'"} {
+	for _, want := range []string{"--casename", "ep-mla-decode", "--kernelnames", "flash_mla_decode", "--counts", "4", "--output", "/tmp/out", "--cmdline", "./bench --arg 'hello world'"} {
 		if !slices.Contains(argv, want) {
 			t.Fatalf("missing %q in mcProfiler argv: %v", want, argv)
 		}

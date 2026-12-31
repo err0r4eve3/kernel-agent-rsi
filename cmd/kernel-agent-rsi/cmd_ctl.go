@@ -520,7 +520,8 @@ type TopOptions struct {
 	Replay     bool
 	ReplayStep time.Duration
 	Out        io.Writer
-	IsTTYFunc  func() bool
+	// test seam: a test has no terminal
+	IsTTYFunc func() bool
 }
 
 func cmdTop(args []string) error {

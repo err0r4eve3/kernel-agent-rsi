@@ -55,10 +55,8 @@ type ScreenReport struct {
 	MicroFailure        *harness.MicroEvalReport       `json:"micro_failure,omitempty"`
 	ContractWarning     string                         `json:"contract_warning,omitempty"`
 	ErrorStage          string                         `json:"error_stage,omitempty"`
-	UQResetTriggered    bool                           `json:"uq_reset_triggered,omitempty"`
 	PromotionStats      PromotionStats                 `json:"promotion_stats"`
 	AdapterCalls        int                            `json:"adapter_calls"`
-	DriftAlarmed        bool                           `json:"drift_alarmed,omitempty"`
 	EpisodeRecorded     string                         `json:"episode_recorded,omitempty"`
 	EpisodeError        string                         `json:"episode_error,omitempty"`
 	Reason              string                         `json:"reason,omitempty"`

@@ -13,7 +13,6 @@ import (
 	"strings"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/probe"
-	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 )
 
 // singleRun carries one single-case preflight/measure invocation across its steps.
@@ -22,7 +21,6 @@ type singleRun struct {
 	action       string
 	caseID, seed *int
 	refDir       string
-	evalStateDir string
 	refOut       string
 	artifact     string
 	vars         map[string]string
@@ -238,87 +236,12 @@ func (r *singleRun) compile() (done bool, err error) {
 	if len(r.spec.CompileCmd) == 0 {
 		return false, nil
 	}
-	stampPath := filepath.Join(r.evalStateDir, filepath.Base(r.artifact)+".karsi-stamp")
-	diagPath := stampPath + ".diag"
-	cKey := compileCacheKey(r.srcSHA, *r.caseID, r.spec.CompileCmd, r.buildFP)
-	unlockCompile, lerr := proc.LockFile(r.ctx, r.artifact+".lock")
-	if lerr != nil {
-		return false, lerr
+	failed, err := r.buildArtifact(r.artifact, *r.caseID, r.vars)
+	if err != nil || failed == nil {
+		return false, err
 	}
-	defer unlockCompile()
-	if sig, ok := reusableArtifactSig(r.artifact, stampPath, cKey); ok {
-		r.nativeSig = &sig
-		t := true
-		r.compileOK = &t
-		r.artifactReused = true
-		if cachedDiag, derr := os.ReadFile(diagPath); derr == nil && len(cachedDiag) > 0 {
-			r.compileStderr = string(cachedDiag)
-			if hasCompilerResourceDiag(r.compileStderr) {
-				r.ptxasRaw = r.compileStderr
-			}
-		}
-	}
-	if !r.artifactReused {
-		_ = os.Remove(r.artifact)
-		_ = os.Remove(stampPath)
-		_ = os.Remove(diagPath)
-		err := r.runCompile(r.vars)
-		if hasCompilerResourceDiag(r.compileStderr) {
-			r.ptxasRaw = r.compileStderr
-		}
-		if err == nil && r.compileStderr != "" {
-			// best-effort: a later reuse of this artifact then reports no compiler diagnostics
-			_ = os.WriteFile(diagPath, []byte(r.compileStderr), 0o644)
-		}
-		if err != nil {
-			cStage := classifyCheckErrorStage(r.compileStderr)
-			if cStage == infraStage {
-				return false, infraf("compile_cmd OOM: %s", r.compileStderr)
-			}
-			if r.spec.StructuredErrors && !r.fatal(err) {
-				if cStage == "candidate_oom" {
-					t := true
-					return true, json.NewEncoder(r.stdout).Encode(MeasureResult{
-						SourceSHA256:  r.srcSHA,
-						Correct:       false,
-						CacheDir:      r.workCache,
-						CompileOK:     &t,
-						CompileStderr: r.compileStderr,
-						CheckStderr:   r.compileStderr,
-						OOMKind:       "candidate_oom",
-						ErrorStage:    "candidate_oom",
-					})
-				}
-				f := false
-				return true, json.NewEncoder(r.stdout).Encode(MeasureResult{
-					SourceSHA256:  r.srcSHA,
-					Correct:       false,
-					CacheDir:      r.workCache,
-					CompileOK:     &f,
-					CompileStderr: r.compileStderr,
-					PtxasRaw:      r.ptxasRaw,
-					ErrorStage:    "compile",
-				})
-			}
-			return false, fmt.Errorf("compile_cmd failed: %w (stderr=%s)", err, r.compileStderr)
-		}
-		sig, serr := stampArtifact(r.artifact, stampPath, cKey)
-		if serr != nil {
-			return false, serr
-		}
-		r.nativeSig = &sig
-		t := true
-		r.compileOK = &t
-	}
-	if r.nRegs == nil && r.sharedBytes == nil && r.nSpills == nil {
-		if regs, _, spills, shared, sum := ExtractELFResourceSummary(r.artifact); sum != "" {
-			r.nRegs, r.nSpills, r.sharedBytes = regs, spills, shared
-			if r.ptxasRaw == "" {
-				r.ptxasRaw = sum
-			}
-		}
-	}
-	return false, nil
+	failed.SourceSHA256, failed.CacheDir = r.srcSHA, r.workCache
+	return true, json.NewEncoder(r.stdout).Encode(failed)
 }
 
 func (r *cmdExec) snapshotThreads() int {

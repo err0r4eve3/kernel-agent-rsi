@@ -191,35 +191,7 @@ func exactQueryUnits(q string) []queryUnit {
 		out = append(out, queryUnit{text: text, isCJK: isCJK})
 	}
 
-	var buf strings.Builder
-	var cjk []rune
-	flushWord := func() {
-		if buf.Len() > 0 {
-			add(buf.String(), false)
-			buf.Reset()
-		}
-	}
-	flushCJK := func() {
-		if len(cjk) > 0 {
-			add(string(cjk), true)
-			cjk = cjk[:0]
-		}
-	}
-	for _, r := range strings.ToLower(q) {
-		switch {
-		case unicode.Is(unicode.Han, r):
-			flushWord()
-			cjk = append(cjk, r)
-		case unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_' || r == '-':
-			flushCJK()
-			buf.WriteRune(r)
-		default:
-			flushWord()
-			flushCJK()
-		}
-	}
-	flushWord()
-	flushCJK()
+	splitRuns(q, func(w string) { add(w, false) }, func(han []rune) { add(string(han), true) })
 	return out
 }
 
@@ -357,6 +329,11 @@ func (b *bm25Index) scoreTier(units []queryUnit, requireAll bool, scoreToks, sni
 			})
 		}
 	}
+	return bestHits(hits, limit)
+}
+
+// bestHits sorts by score, with a fixed order for equal scores, and keeps the first limit hits.
+func bestHits(hits []RecallHit, limit int) []RecallHit {
 	sort.Slice(hits, func(i, j int) bool {
 		if hits[i].Score != hits[j].Score {
 			return hits[i].Score > hits[j].Score
@@ -445,45 +422,42 @@ func (b *bm25Index) Search(query string, limit int) ([]RecallHit, error) {
 
 func tokenize(s string) []string {
 	var out []string
-	var buf strings.Builder
-	var cjk []rune
-
-	flushWord := func() {
-		if buf.Len() > 0 {
-			out = append(out, buf.String())
-			buf.Reset()
-		}
-	}
-	flushCJK := func() {
-		if len(cjk) == 1 {
-			out = append(out, string(cjk[0]))
-		} else if len(cjk) > 1 {
-			for i := 0; i < len(cjk); i++ {
-				out = append(out, string(cjk[i]))
-				if i+1 < len(cjk) {
-					out = append(out, string(cjk[i:i+2]))
-				}
+	splitRuns(s, func(w string) { out = append(out, w) }, func(han []rune) {
+		for i := range han {
+			out = append(out, string(han[i]))
+			if i+1 < len(han) {
+				out = append(out, string(han[i:i+2]))
 			}
 		}
-		cjk = cjk[:0]
-	}
-
-	for _, r := range strings.ToLower(s) {
-		switch {
-		case unicode.Is(unicode.Han, r):
-			flushWord()
-			cjk = append(cjk, r)
-		case unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_' || r == '-':
-			flushCJK()
-			buf.WriteRune(r)
-		default:
-			flushWord()
-			flushCJK()
-		}
-	}
-	flushWord()
-	flushCJK()
+	})
 	return out
+}
+
+// splitRuns cuts lower-cased text into words and runs of Han characters, in order.
+func splitRuns(s string, word func(string), han func([]rune)) {
+	var buf []rune
+	inHan := false
+	flush := func() {
+		if len(buf) > 0 && inHan {
+			han(buf)
+		} else if len(buf) > 0 {
+			word(string(buf))
+		}
+		buf = buf[:0]
+	}
+	for _, r := range strings.ToLower(s) {
+		isHan := unicode.Is(unicode.Han, r)
+		if !isHan && !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '_' && r != '-' {
+			flush()
+			continue
+		}
+		if isHan != inHan {
+			flush()
+			inHan = isHan
+		}
+		buf = append(buf, r)
+	}
+	flush()
 }
 
 func uniqueStrings(in []string) []string {

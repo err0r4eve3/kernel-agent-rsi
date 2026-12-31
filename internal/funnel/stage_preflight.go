@@ -21,10 +21,7 @@ func (s *screenRun) loadBaseline() (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	baseFP := cfg.EnvFingerprint
-	if baseFP == "" {
-		baseFP = cfg.Monitor + ":" + strconv.Itoa(cfg.DeviceIndex)
-	}
+	baseFP := cfg.Monitor + ":" + strconv.Itoa(cfg.DeviceIndex)
 	// Baselines from another adapter spec, harness or worker are different measurements.
 	protocol, err := cfg.Adapter.ExecutionFingerprint()
 	if err != nil {
@@ -131,7 +128,7 @@ func (s *screenRun) precompileBeforeLock() (bool, error) {
 			} else {
 				s.t1CheckCandidate(cid, dr)
 			}
-			if s.t1Rejected && !cfg.AuditAllRejected {
+			if s.t1Rejected {
 				rep.StageReached = "T1"
 				rep.Reason = s.t1RejectReason
 				recordEpisodeIfEnabled(cfg, rep, string(s.ctrlBytes), string(s.candBytes), nil)
@@ -150,7 +147,7 @@ func (s *screenRun) shortCircuitIdentical() (bool, error) {
 	cfg, rep := &s.cfg, &s.rep
 	ctrlBytes, candBytes := s.ctrlBytes, s.candBytes
 	ctrlSHA := s.ctrlSHA
-	if cfg.DisableIdenticalBinaryShortCircuit || cfg.T1Resident != nil {
+	if cfg.T1Resident != nil {
 		return false, nil
 	}
 	ds, err := adapter.SHA256File(cfg.CandidatePath)
@@ -212,7 +209,7 @@ func (s *screenRun) shortCircuitIdentical() (bool, error) {
 		recordEpisodeIfEnabled(cfg, rep, string(ctrlBytes), string(candBytes), nil)
 		return true, nil
 	}
-	if res.compileOKBoth && !cfg.DisableISAGate && cfg.Verifier != nil {
+	if res.compileOKBoth && cfg.Verifier != nil {
 		var worstRD *verify.ResourceDiffReport
 		var worstGate *ISAGateReport
 		for _, cid := range cfg.Cases {
@@ -275,7 +272,7 @@ func (s *screenRun) shortCircuitIdentical() (bool, error) {
 			return false, nil
 		}
 	}
-	if len(res.isaRows) > 0 && !cfg.DisableISAGate {
+	if len(res.isaRows) > 0 {
 		last := res.isaRows[len(res.isaRows)-1]
 		rep.ISAGate = &ISAGateReport{
 			Action:        "pass",
@@ -310,7 +307,7 @@ func (s *screenRun) newPreflightCompare() preflightCompare {
 	cfg := &s.cfg
 	return preflightCompare{
 		allBinarySame: len(cfg.Cases) > 0,
-		allISASame:    !cfg.DisableISAGate && len(cfg.Cases) > 0,
+		allISASame:    len(cfg.Cases) > 0,
 		compileOKBoth: true,
 		ctrlLogs:      make(map[int]string, len(cfg.Cases)),
 		candLogs:      make(map[int]string, len(cfg.Cases)),
@@ -381,7 +378,7 @@ func (s *screenRun) recordPreflightCase(
 		return false
 	}
 	out.allBinarySame = false
-	if cfg.DisableISAGate || ctrlDir == "" {
+	if ctrlDir == "" {
 		out.allISASame = false
 		return stopOnMismatch
 	}

@@ -2,7 +2,6 @@ package search
 
 import (
 	"fmt"
-	"math"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
@@ -10,27 +9,23 @@ import (
 // SchedulePlanConfig configures MAGOS-inspired zero-recompile worker-FIFO schedule validation,
 // optional post-split byte-ratio cost rebasing, and deduplicated two-heap HEFT cost-grid search.
 type SchedulePlanConfig struct {
-	Verifier       *verify.Client
-	Graph          verify.TaskGraphSpec
-	InitialQueues  [][]int
-	CostSpec       verify.CostTableSpec
-	OldGraph       *verify.TaskGraphSpec
-	OldCostTable   *verify.ScalarCostTable
-	BandwidthGBPS  *float64
-	EvaluateQueues func(queueHash string, queues [][]int) (float64, error)
+	Verifier      *verify.Client
+	Graph         verify.TaskGraphSpec
+	InitialQueues [][]int
+	CostSpec      verify.CostTableSpec
+	OldGraph      *verify.TaskGraphSpec
+	OldCostTable  *verify.ScalarCostTable
+	BandwidthGBPS *float64
 }
 
 // SchedulePlanResult reports static deadlock checks, deduplicated cost-grid candidates,
 // and optional live zero-recompile GPU timings across unique queue sequences.
 type SchedulePlanResult struct {
-	InitialValidation   *verify.ScheduleValidationReport `json:"initial_validation,omitempty"`
-	RebasedCostTable    *verify.ScalarCostTable          `json:"rebased_cost_table,omitempty"`
-	Grid                verify.ScheduleGridReport        `json:"grid"`
-	MeasuredPlans       int                              `json:"measured_plans"`
-	MeasuredLatenciesUs map[string]float64               `json:"measured_latencies_us,omitempty"`
-	SelectedQueueHash   string                           `json:"selected_queue_hash"`
-	SelectedQueues      [][]int                          `json:"selected_queues"`
-	SelectedLatencyUs   *float64                         `json:"selected_latency_us,omitempty"`
+	InitialValidation *verify.ScheduleValidationReport `json:"initial_validation,omitempty"`
+	RebasedCostTable  *verify.ScalarCostTable          `json:"rebased_cost_table,omitempty"`
+	Grid              verify.ScheduleGridReport        `json:"grid"`
+	SelectedQueueHash string                           `json:"selected_queue_hash"`
+	SelectedQueues    [][]int                          `json:"selected_queues"`
 }
 
 // RunSchedulePlan validates initial queues for DAG+FIFO cycles, optionally rebases prior costs
@@ -89,33 +84,5 @@ func RunSchedulePlan(cfg SchedulePlanConfig) (SchedulePlanResult, error) {
 	out.SelectedQueueHash = grid.BestQueueHash
 	out.SelectedQueues = grid.BestQueues
 
-	if cfg.EvaluateQueues != nil {
-		out.MeasuredLatenciesUs = make(map[string]float64, grid.UniquePlans)
-		bestLat := math.Inf(1)
-		for _, cand := range grid.Candidates {
-			if cand.IsDuplicate {
-				continue
-			}
-			if _, seen := out.MeasuredLatenciesUs[cand.QueueHash]; seen {
-				continue
-			}
-			lat, err := cfg.EvaluateQueues(cand.QueueHash, cand.Queues)
-			if err != nil {
-				return out, fmt.Errorf("evaluate schedule %s (trial %d): %w", cand.QueueHash, cand.TrialIndex, err)
-			}
-			if !math.IsNaN(lat) && !math.IsInf(lat, 0) && lat > 0 {
-				out.MeasuredPlans++
-				out.MeasuredLatenciesUs[cand.QueueHash] = lat
-				if lat < bestLat {
-					bestLat = lat
-					out.SelectedQueueHash = cand.QueueHash
-					out.SelectedQueues = cand.Queues
-				}
-			}
-		}
-		if !math.IsInf(bestLat, 1) {
-			out.SelectedLatencyUs = &bestLat
-		}
-	}
 	return out, nil
 }

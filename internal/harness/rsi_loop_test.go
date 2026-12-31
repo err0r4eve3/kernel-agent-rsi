@@ -287,19 +287,17 @@ func TestFlywheelClosedLoop(t *testing.T) {
 	}
 
 	rep, err := RunFlywheelCycle(ctx, db, FlywheelConfig{
-		RunID:             "fw-test",
-		CampaignID:        "c-fw",
-		ArchTag:           "gfx90a",
-		OracleVersion:     "oracle-v2",
-		StateDir:          stateDir,
-		OutDir:            outDir,
-		SummaryPaths:      []string{summaryPath},
-		MinClusterRepeats: 2,
-		EvalCmd:           `sh -c 'if [ "$1" = "no_harness" ]; then echo "{\"score\":0,\"input_tokens\":500,\"output_tokens\":100,\"calls\":1}"; elif [ -f "$2/kb/slow-fast-lessons.md" ]; then echo "{\"score\":1,\"input_tokens\":420,\"output_tokens\":80,\"calls\":1}"; else echo "{\"score\":0,\"input_tokens\":600,\"output_tokens\":120,\"calls\":1}"; fi' _ {label} {arm_dir}`,
-		HarnessTasks:      []HarnessEvalTask{{ID: "fw-task-1", Query: "tiling-smem"}},
-		RegradeOverrides: map[string]string{
-			"c-fw:r1:it01-r0": "GAIN",
-		},
+		RunID:               "fw-test",
+		CampaignID:          "c-fw",
+		ArchTag:             "gfx90a",
+		OracleVersion:       "oracle-v2",
+		StateDir:            stateDir,
+		OutDir:              outDir,
+		SummaryPaths:        []string{summaryPath},
+		MinClusterRepeats:   2,
+		EvalCmd:             `sh -c 'if [ "$1" = "no_harness" ]; then echo "{\"score\":0,\"input_tokens\":500,\"output_tokens\":100,\"calls\":1}"; elif [ -f "$2/kb/slow-fast-lessons.md" ]; then echo "{\"score\":1,\"input_tokens\":420,\"output_tokens\":80,\"calls\":1}"; else echo "{\"score\":0,\"input_tokens\":600,\"output_tokens\":120,\"calls\":1}"; fi' _ {label} {arm_dir}`,
+		HarnessTasks:        []HarnessEvalTask{{ID: "fw-task-1", Query: "tiling-smem"}},
+		RegradeArtifactPath: writeRegradeArtifact(t, map[string]string{"c-fw:r1:it01-r0": "GAIN"}),
 	})
 	if err != nil {
 		t.Fatalf("RunFlywheelCycle: %v", err)
@@ -372,61 +370,44 @@ func TestHarnessRSIRejectsCorpusOnlyNonRuleEditAndTrivialNoHarness(t *testing.T)
 	}
 }
 
-func TestHarnessRSIAblationPrunesParasiticFileEdit(t *testing.T) {
+func TestHarnessRSINamesPreviousAdoptedVersionAsParent(t *testing.T) {
 	ctx := context.Background()
 	db := openHarnessTestDB(t)
-	stateDir := t.TempDir()
-	liveDir := t.TempDir()
-
-	base := Tree{
-		"brief.md":      "Optimize GPU kernels.",
-		"guardrails.md": "Keep oracle unchanged.",
-	}
-	if err := materializeTree(liveDir, base); err != nil {
-		t.Fatal(err)
-	}
-
-	rec, err := RunHarnessRSI(ctx, db, HarnessRSIConfig{
-		VersionID:            "hv-prune",
-		CampaignID:           "c-prune",
-		StateDir:             stateDir,
-		LiveDir:              liveDir,
-		BaseTree:             base,
-		RequireNoHarnessFail: true,
-		ExtraCandidates: map[string]Tree{
-			"bundled": {
-				"kb/causal-rule.md":  "CAUSAL_RULE",
-				"kb/unused-bloat.md": "UNUSED_BLOAT_LINE",
+	for _, id := range []string{"hv-first", "hv-second"} {
+		rec, err := RunHarnessRSI(ctx, db, HarnessRSIConfig{
+			VersionID:       id,
+			CampaignID:      "c-lineage",
+			BaseTree:        Tree{"brief.md": "base"},
+			ExtraCandidates: map[string]Tree{"win": {"kb/tip.md": "tip"}},
+			Tasks:           []HarnessEvalTask{{ID: "t0"}},
+			EvaluateArmMetrics: func(_ context.Context, label, _ string, _ Tree, _ []HarnessEvalTask) (map[int]HarnessCaseMetric, error) {
+				score := 0.0
+				if label == "win" {
+					score = 1.0
+				}
+				return map[int]HarnessCaseMetric{0: {Score: score, InputTokens: 10, Calls: 1}}, nil
 			},
-		},
-		Tasks: []HarnessEvalTask{
-			{ID: "t1", Query: "causal-rule"},
-		},
-		EvaluateArm: func(_ context.Context, label, armDir string, _ Tree, tasks []HarnessEvalTask) (map[int]float64, error) {
-			if label == "no_harness" {
-				return map[int]float64{0: 0.0}, nil
-			}
-			b, rerr := os.ReadFile(filepath.Join(armDir, "kb", "causal-rule.md"))
-			if rerr == nil && strings.Contains(string(b), "CAUSAL_RULE") {
-				return map[int]float64{0: 1.0}, nil
-			}
-			return map[int]float64{0: 0.0}, nil
-		},
-	})
-	if err != nil {
-		t.Fatalf("RunHarnessRSI: %v", err)
+		})
+		if err != nil || !rec.Approved {
+			t.Fatalf("%s: expected adoption, got %+v err=%v", id, rec, err)
+		}
 	}
-	if !rec.Approved || rec.AdoptedLabel != "bundled" {
-		t.Fatalf("expected bundled winner approved, got %+v", rec)
+	for id, parent := range map[string]string{"hv-first": "", "hv-second": "hv-first"} {
+		hv, err := db.GetHarnessVersion(ctx, id)
+		if err != nil || hv.ParentID != parent {
+			t.Fatalf("%s: parent = %q, want %q (err=%v)", id, hv.ParentID, parent, err)
+		}
 	}
-	if len(rec.PrunedPaths) != 1 || rec.PrunedPaths[0] != "kb/unused-bloat.md" {
-		t.Fatalf("expected kb/unused-bloat.md pruned, got %+v", rec.PrunedPaths)
-	}
-	if _, err := os.Stat(filepath.Join(liveDir, "kb", "causal-rule.md")); err != nil {
-		t.Fatalf("expected causal file kept in liveDir: %v", err)
-	}
-	if _, err := os.Stat(filepath.Join(liveDir, "kb", "unused-bloat.md")); !os.IsNotExist(err) {
-		t.Fatalf("expected parasitic file stripped from liveDir, err=%v", err)
+}
+
+func TestHarnessRSIRejectsBadSplits(t *testing.T) {
+	for want, tasks := range map[string][]HarnessEvalTask{
+		`task "typo" has unknown split "select"`: {{ID: "ok"}, {ID: "typo", Split: "select"}},
+		"no screen task":                         {{ID: "only-selection", Split: "selection"}},
+	} {
+		if _, err := RunHarnessRSI(context.Background(), nil, HarnessRSIConfig{Tasks: tasks}); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("want error %q, got %v", want, err)
+		}
 	}
 }
 

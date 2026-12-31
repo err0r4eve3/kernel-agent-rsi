@@ -95,11 +95,7 @@ func BuildMcProfilerCommand(cfg RunConfig, outDir string) []string {
 			args = append(args, metricArgs...)
 		}
 	}
-	launchCount := cfg.LaunchCount
-	if launchCount <= 0 {
-		launchCount = 4
-	}
-	args = append(args, "--counts", strconv.Itoa(launchCount))
+	args = append(args, "--counts", "4")
 	args = append(args, "--output", outDir)
 	if len(cfg.Command) > 0 {
 		args = append(args, "--cmdline", joinShellCommand(cfg.Command))

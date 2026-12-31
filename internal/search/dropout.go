@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/funnel"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/patch"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
@@ -35,81 +36,22 @@ type FinalAblation struct {
 	Details       []HunkAttribution `json:"details,omitempty"`
 }
 
-// diffHunk is one contiguous line range where candidate differs from parent.
-type diffHunk struct {
-	pStart, pEnd int
-	cStart, cEnd int
-}
-
-// computeDiffHunks finds contiguous differing line ranges between parent and candidate.
-// Trims common prefix/suffix lines first so large multi-kernel .cu files diff in O(changed^2).
-func computeDiffHunks(parentSrc, candSrc string) ([]string, []string, []diffHunk) {
+// computeDiffHunks splits both sources into lines and returns where they differ, or no hunk when a source is too long.
+func computeDiffHunks(parentSrc, candSrc string) ([]string, []string, []patch.DiffHunk) {
 	pLines := strings.Split(parentSrc, "\n")
 	cLines := strings.Split(candSrc, "\n")
-	n, m := len(pLines), len(cLines)
-	if n > maxDropoutLines || m > maxDropoutLines {
+	if len(pLines) > maxDropoutLines || len(cLines) > maxDropoutLines {
 		return pLines, cLines, nil
 	}
-	prefix := 0
-	for prefix < n && prefix < m && pLines[prefix] == cLines[prefix] {
-		prefix++
-	}
-	pEnd, cEnd := n, m
-	for pEnd > prefix && cEnd > prefix && pLines[pEnd-1] == cLines[cEnd-1] {
-		pEnd--
-		cEnd--
-	}
-	pMid := pLines[prefix:pEnd]
-	cMid := cLines[prefix:cEnd]
-	mn, mm := len(pMid), len(cMid)
-	if mn == 0 && mm == 0 {
-		return pLines, cLines, nil
-	}
-	dp := make([][]int, mn+1)
-	for i := range dp {
-		dp[i] = make([]int, mm+1)
-	}
-	for i := mn - 1; i >= 0; i-- {
-		for j := mm - 1; j >= 0; j-- {
-			if pMid[i] == cMid[j] {
-				dp[i][j] = dp[i+1][j+1] + 1
-			} else if dp[i+1][j] >= dp[i][j+1] {
-				dp[i][j] = dp[i+1][j]
-			} else {
-				dp[i][j] = dp[i][j+1]
-			}
-		}
-	}
-	var hunks []diffHunk
-	i, j := 0, 0
-	for i < mn || j < mm {
-		if i < mn && j < mm && pMid[i] == cMid[j] {
-			i++
-			j++
-			continue
-		}
-		ps, cs := i, j
-		for i < mn || j < mm {
-			if i < mn && j < mm && pMid[i] == cMid[j] {
-				break
-			}
-			if i < mn && (j == mm || dp[i+1][j] >= dp[i][j+1]) {
-				i++
-			} else if j < mm {
-				j++
-			}
-		}
-		hunks = append(hunks, diffHunk{pStart: prefix + ps, pEnd: prefix + i, cStart: prefix + cs, cEnd: prefix + j})
-	}
-	return pLines, cLines, hunks
+	return pLines, cLines, patch.DiffLines(pLines, cLines, maxDropoutLines*maxDropoutLines)
 }
 
 // revertHunk rebuilds candidate source with one diff hunk reverted to parent lines.
-func revertHunk(pLines, cLines []string, h diffHunk) string {
+func revertHunk(pLines, cLines []string, h patch.DiffHunk) string {
 	var out []string
-	out = append(out, cLines[:h.cStart]...)
-	out = append(out, pLines[h.pStart:h.pEnd]...)
-	out = append(out, cLines[h.cEnd:]...)
+	out = append(out, cLines[:h.CandStart]...)
+	out = append(out, pLines[h.BaseStart:h.BaseEnd]...)
+	out = append(out, cLines[h.CandEnd:]...)
 	return strings.Join(out, "\n")
 }
 
@@ -235,7 +177,7 @@ func (r *optimizeRun) runOptimizationDropout(ctx context.Context, best *Candidat
 	hunkAttrs := make([]HunkAttribution, len(hunks))
 	for idx, h := range hunks {
 		excerpt := ""
-		for k := h.cStart; k < h.cEnd && k < len(cLines); k++ {
+		for k := h.CandStart; k < h.CandEnd && k < len(cLines); k++ {
 			if s := strings.TrimSpace(cLines[k]); s != "" {
 				if len(s) > 60 {
 					s = verify.ClipHead(s, 57) + "..."
@@ -246,8 +188,8 @@ func (r *optimizeRun) runOptimizationDropout(ctx context.Context, best *Candidat
 		}
 		hunkAttrs[idx] = HunkAttribution{
 			HunkIndex:      idx,
-			ParentLines:    [2]int{h.pStart, h.pEnd},
-			CandidateLines: [2]int{h.cStart, h.cEnd},
+			ParentLines:    [2]int{h.BaseStart, h.BaseEnd},
+			CandidateLines: [2]int{h.CandStart, h.CandEnd},
 			Excerpt:        excerpt,
 			Kept:           true,
 			Unmeasured:     "the budget ended first",

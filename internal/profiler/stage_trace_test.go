@@ -52,24 +52,15 @@ func TestProfilerStageTraceAlignmentAndZeroOverheadHeader(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	rep, err := Run(RunConfig{
-		Backend:        BackendCustom,
-		ParseFile:      profPath,
-		StageTracePath: tracePath,
-		Verifier:       vc,
-	})
+	rep, err := LoadAndAlignStageTrace(vc, tracePath)
 	if err != nil {
-		t.Fatalf("profiler.Run with StageTracePath: %v", err)
+		t.Fatal(err)
 	}
-	if rep.StageTrace == nil || len(rep.StageTrace.TopBlockers) == 0 {
-		t.Fatalf("expected attached StageTrace with top blockers, got %+v", rep.StageTrace)
+	if len(rep.TopBlockers) == 0 || rep.TopBlockers[0].ProducerTaskID != 4 || rep.TopBlockers[0].RecommendedGOSAxis != "S" {
+		t.Fatalf("unexpected blocker attribution: %+v", rep.TopBlockers)
 	}
-	if rep.StageTrace.TopBlockers[0].ProducerTaskID != 4 || rep.StageTrace.TopBlockers[0].RecommendedGOSAxis != "S" {
-		t.Fatalf("unexpected blocker attribution: %+v", rep.StageTrace.TopBlockers[0])
-	}
-	levers := strings.Join(rep.Kernels[0].RecommendedLevers, "\n")
-	if !strings.Contains(levers, "GOS axis S") {
-		t.Fatalf("expected GOS axis S lever injected into kernel diagnosis, got %q", levers)
+	if lever := formatStageTraceLever(rep.TopBlockers[0]); !strings.Contains(lever, "GOS axis S") {
+		t.Fatalf("the lever does not name the axis: %q", lever)
 	}
 
 	// Verify karsi_stage_trace.h exists, compiles out to zero-overhead no-ops when disabled,

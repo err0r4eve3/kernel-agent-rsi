@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
@@ -54,8 +53,6 @@ func (r *optimizeRun) confirmChampion(ctx context.Context) error {
 		if best.StaleSource != "" {
 			r.mu.Lock()
 			best.Valid = false
-			best.Staged = false
-			best.StagingRemaining = 0
 			best.Verdict = ""
 			best.CaseVerdicts = nil
 			r.arch.rebuildDerived()
@@ -73,8 +70,6 @@ func (r *optimizeRun) confirmChampion(ctx context.Context) error {
 				r.mu.Lock()
 				best.StaleSource = "source file changed or unreadable before champion confirmation"
 				best.Valid = false
-				best.Staged = false
-				best.StagingRemaining = 0
 				best.Verdict = ""
 				best.CaseVerdicts = nil
 				r.arch.rebuildDerived()
@@ -263,15 +258,7 @@ func (r *optimizeRun) recordRetestEpisode(ctx context.Context, c *Candidate, rep
 			meta[memory.MetaTask] = tk
 		}
 	}
-	if rep.NRegs != nil && *rep.NRegs > 0 {
-		meta[memory.MetaNRegs] = strconv.Itoa(*rep.NRegs)
-	}
-	if rep.NSpills != nil && *rep.NSpills > 0 {
-		meta[memory.MetaNSpills] = strconv.Itoa(*rep.NSpills)
-	}
-	if rep.SharedBytes != nil && *rep.SharedBytes > 0 {
-		meta[memory.MetaSharedBytes] = strconv.FormatInt(*rep.SharedBytes, 10)
-	}
+	rep.AddResourceMeta(meta)
 	if confirmed && verdict == "GAIN" {
 		meta[memory.MetaConfirmed] = "true"
 	} else {

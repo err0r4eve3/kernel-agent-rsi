@@ -15,13 +15,12 @@ import (
 // A reason starts with "T2 reads it: " when the T2 code uses the field. Every other field must change the key. A new field therefore fails this test until it is in the key or here.
 var notInReuseKey = map[string]string{
 	// The key holds what the field stands for.
-	"ControlPath":    "the key has the SHA-256 of the control",
-	"CandidatePath":  "the key has the native signature of the candidate for each case",
-	"Adapter":        "T2 reads it: envFP has Adapter.Fingerprint",
-	"T1Resident":     "T2 reads it: envFP has the worker command",
-	"EnvFingerprint": "it is the start of envFP",
-	"Monitor":        "T2 reads it: it is in envFP when EnvFingerprint is empty",
-	"DeviceIndex":    "T2 reads it: it is in envFP when EnvFingerprint is empty",
+	"ControlPath":   "the key has the SHA-256 of the control",
+	"CandidatePath": "the key has the native signature of the candidate for each case",
+	"Adapter":       "T2 reads it: envFP has Adapter.Fingerprint",
+	"T1Resident":    "T2 reads it: envFP has the worker command",
+	"Monitor":       "T2 reads it: it is the start of envFP",
+	"DeviceIndex":   "T2 reads it: it is the start of envFP",
 
 	"ContractProblem": "T1 only copies it into the report",
 
@@ -32,20 +31,18 @@ var notInReuseKey = map[string]string{
 	"CompileOnly":      "the screen ends before T2", "T1Only": "the screen ends before T2",
 	// The T1 gain can change the number of T2 pairs. The reused result had enough pairs for its own verdict.
 	"ScreenSamples": "T1 only", "EarlyStopLambda": "T1 only", "EarlyStopKMin": "T1 only", "EarlyStopDelta": "T1 only",
-	"AuditAllRejected": "T1 only", "T1PruneMaxRegressionPct": "T1 only", "T1PruneAuditRate": "T1 only",
-	"DisableISAGate": "the ISA gate runs before the lookup", "ISAGate": "the ISA gate runs before the lookup",
+	"T1PruneMaxRegressionPct": "T1 only", "T1PruneAuditRate": "T1 only",
+	"ISAGate": "the ISA gate runs before the lookup",
 
 	// The field says who asked, or where files go.
 	"Ctx": "T2 reads it: cancellation", "Verifier": "T2 reads it: client handle", "MemoryStore": "episode output", "EpisodeID": "label",
 	"SubmissionID": "label", "CampaignID": "label", "Task": "label", "Hypothesis": "label", "Confirmed": "label",
 	"Family": "label", "Parent": "label", "OutputDir": "T2 reads it: output path", "RecordFile": "output path",
-	"CacheFile": "T1 baseline cache path", "SharedCacheRoot": "compile cache path", "UQStateFile": "T2 reads it: statistics kept across screens",
-	"AuditLosses": "T2 reads it: statistics that are not in the reused result", "DriftAlpha": "T2 reads it: statistics that are not in the reused result",
-	"DriftDelta": "T2 reads it: statistics that are not in the reused result",
+	"CacheFile": "T1 baseline cache path", "SharedCacheRoot": "compile cache path",
 
 	// The field decides if there is a lookup.
-	"ResultCacheFile": "the cache itself", "DisableIdenticalBinaryShortCircuit": "it turns the cache off",
-	"Confirmation": "T2 reads it: a confirmation must be fresh, so it has no ResultCacheFile",
+	"ResultCacheFile": "the cache itself",
+	"Confirmation":    "T2 reads it: a confirmation must be fresh, so it has no ResultCacheFile",
 }
 
 func reuseKeyOf(cfg ScreenConfig) string {

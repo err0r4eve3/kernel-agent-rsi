@@ -3,109 +3,7 @@
 # When you fix a line, run: go run ./scripts --classes --prune-baseline
 # To accept a new D1 or D3 violation, add a block at the end: a comment with the reason, then the line.
 # To accept a lost error (D2), put "// best-effort: <reason>" in the code.
-# legacy: 102
-D1 adapter.MultiMeasureRequest.Timeout
-D1 adapter.Runner.AdapterPath
-D1 bench.SWEKernelImportConfig.SourceType
-D1 bench.SWEKernelImportConfig.TargetType
-D1 datarsi.DistillConfig.AdoptedBulletIDs
-D1 datarsi.DistillConfig.MaxTrajectories
-D1 datarsi.ExportArmOptions.RegradeOverrides
-D1 datarsi.RegradeRebuildConfig.Verifier
-D1 datarsi.RetroPipelineConfig.EmitKBCardsDir
-D1 funnel.ScreenConfig.AuditAllRejected
-D1 funnel.ScreenConfig.AuditLosses
-D1 funnel.ScreenConfig.DisableISAGate
-D1 funnel.ScreenConfig.DisableIdenticalBinaryShortCircuit
-D1 funnel.ScreenConfig.DriftAlpha
-D1 funnel.ScreenConfig.DriftDelta
-D1 funnel.ScreenConfig.EnvFingerprint
-D1 funnel.ScreenConfig.UQStateFile
-D1 gateway.Config.Client
-D1 gateway.Config.ResponseHeaderTimeout
-D1 gateway.Config.SSEHeartbeatInterval
-D1 gateway.Config.SessionID
-D1 gateway.Config.StreamIdleTimeout
-D1 gateway.LLMClient.TracePath
-D1 gateway.LLMClient.sleep
-D1 harness.FlywheelConfig.BaseTree
-D1 harness.FlywheelConfig.ExtraCandidates
-D1 harness.FlywheelConfig.ExtraReplayCases
-D1 harness.FlywheelConfig.HarnessTasks
-D1 harness.FlywheelConfig.RegradeOverrides
-D1 harness.HarnessRSIConfig.DisableAblationPrune
-D1 harness.HarnessRSIConfig.EvaluateArm
-D1 harness.HarnessRSIConfig.ExpansionTasks
-D1 harness.HarnessRSIConfig.ImproverTokens
-D1 harness.HarnessRSIConfig.MaxBreakEvenTasks
-D1 harness.HarnessRSIConfig.MaxCostRatio
-D1 harness.HarnessRSIConfig.ParentVersionID
-D1 harness.HarnessRSIConfig.RequireJointSolvedSavings
-D1 harness.HarnessRSIConfig.ScoreAllowance
-D1 harness.HarnessRSIConfig.ScreenCostCeilingRatio
-D1 harness.HarnessRSIConfig.SelectionTasks
-D1 harness.RuleEvolutionConfig.ProposedOverrides
-D1 kb.SearchOptions.CardTypes
-D1 main.TopOptions.IsTTYFunc
-D1 memory.EpisodeInput.PolicySHA256
-D1 memory.RLVRExportOptions.BestStepOnly
-D1 memory.RLVRExportOptions.CompileMarginPct
-D1 memory.RLVRExportOptions.DropZeroVarianceGroup
-D1 memory.RLVRExportOptions.IncludeInitialCorrectness
-D1 memory.RLVRExportOptions.KeepAntiHackNegatives
-D1 memory.RLVRExportOptions.SplitLeakageSafe
-D1 memory.RLVRExportOptions.StepDiscount
-D1 memory.RLVRExportOptions.ValRatio
-D1 proc.RunOptions.MaxOutputBytes
-D1 proc.RunOptions.Stdin
-D1 profiler.RunConfig.EpisodeID
-D1 profiler.RunConfig.HostGuard
-D1 profiler.RunConfig.LaunchCount
-D1 profiler.RunConfig.LaunchSkip
-D1 profiler.RunConfig.StageTracePath
-D1 profiler.RunConfig.WorkDir
-D1 queue.EnqueueRequest.ExpectedOutputs
-D1 queue.EnqueueRequest.Files
-D1 queue.EnqueueRequest.WaitIdleCmd
-D1 queue.Queue.HostGuard
-D1 rsi.GateConfig.JudgeFalsePositiveRate
-D1 rsi.GateConfig.RequireImprovement
-D1 search.CampaignService.FastWait
-D1 search.SchedulePlanConfig.EvaluateQueues
-D1 search.TuneConfig.CacheFile
-D1 search.TuneConfig.EpisodeParent
-D1 search.TuneConfig.ResultCacheFile
-D1 search.TuneConfig.T1Resident
-D1 search.candidateEval.expectRes
-D1 search.candidateEval.stagingTTL
-D1 store.ActiveContextRequest.MaxImportedBullets
-D1 store.Protocol.MaxCellRegressionPct
-D1 tools.BuiltinConfig.DefaultAutoFix
-D1 verify.Client.CallTimeout
-D2 funnel.saveUQState -> atomicLockedWrite
-D3 adapter.residentRequest.Cases @ adapter.ResidentWorker.Measure
-D3 kb.SearchOptions.ActiveSignals @ kb.Store.Search
-D3 kb.SearchOptions.ActiveSignals @ search.firstScreenKBIndex
-D3 kb.SearchOptions.ExcludeBackends @ kb.Store.Search
-D3 kb.SearchOptions.ExcludeCardIDs @ kb.Store.Search
-D3 kb.SearchOptions.PreferBackends @ kb.Store.Search
-D3 kb.SearchOptions.RatchetMultipliers @ kb.Store.Search
-D3 memory.RecallOptions.ExcludedIDs @ memory.Store.RecallForArch
-D3 proc.RunOptions.Env @ funnel.runDisasm
-D3 proc.RunOptions.Env @ harness.NewCommandArmEvaluator
-D3 proc.RunOptions.Env @ main.cmdDoctor
-D3 proc.RunOptions.Env @ probe.CheckAgentCLIReadiness
-D3 profiler.RunConfig.ArchSpec @ main.demoProfiler
-D3 profiler.RunConfig.Cases @ main.cmdProfile
-D3 profiler.RunConfig.Cases @ main.demoProfiler
-D3 profiler.RunConfig.Command @ main.demoProfiler
-D3 profiler.RunConfig.MemoryStore @ main.demoProfiler
-D3 tools.CampaignSubmitArgs.EvidenceRefs @ search.CampaignService.tryPreFinishBestQuickPromote
-D3 tools.CampaignSweepArgs.WaitSeconds @ main.cmdCampaign
-D3 verify.MemoryLintConfig.KnownEpisodeIDs @ main.memoryEpisodeCmd
-D3 verify.MemoryLintConfig.KnownEpisodeIDs @ memory.Store.AppendAdHocNote
-D3 verify.MemoryLintConfig.KnownEpisodeIDs @ memory.Store.WriteL0Index
-D3 verify.VerdictOptions.AllowIdenticalCases @ main.memoryAnalysisCmd
+# legacy: 0
 
 # No active campaign scope exists when RatchetOnlyOptions runs, so campaign-derived signals and backend filters are intentionally absent.
 D3 kb.SearchOptions.ActiveSignals @ kb.RatchetOnlyOptions
@@ -118,15 +16,14 @@ D5 funnel.evaluateGuardrail -> v.Verdict
 D5 funnel.screenRun.applyAggregate -> v.Verdict
 D5 funnel.screenRun.checkPhysics -> v.Verdict
 
-# Pairs that existed when D6 was added on 2026-12-30. Most lists differ on purpose (kernel sources to seal, to harvest, or to compile; failures to punish, to stage, or to count). They were not judged one by one.
-# 2026-12-31: D6 now reports exact copies too. The first pair decides about different things (which episode gets a
-# diagnosis line, which score contradicts a quick pass). The second pair is the column names of two vendors' files.
-D6 datarsi.knownOperators ~ rsi.KnownBenchmarkProblemIDs
+# FindArtifactInCache picks one file to disassemble. specialistCompiledSig hashes the final binaries, so it leaves out .s, .ll and .mir.
 D6 funnel.FindArtifactInCache ~ search.specialistCompiledSig
-D6 funnel.screenRun.applyAggregate ~ funnel.screenRun.t1CheckCandidate
-D6 main.cmdDoctor ~ probe.detectProfilerReadinessWithVendorDirs
+
+# The first list says which tools a focused server offers. The second one says how to read the cited IDs from the reply of a tool,
+# and lint or hashline replies cite none.
 D6 mcp.focusedTools ~ search.CampaignService.ObserveContextReadWithResult
-D6 patch.isPythonLineComment ~ search.lexCodeWithoutComments
+
+# The column names in the CSV files of two vendors.
 D6 profiler.ParseNSysCSV ~ profiler.ParseRocprofCSV
 
 # The demo command screens one fixed example outside any campaign, so it has no campaign inputs.
@@ -158,7 +55,8 @@ D3 funnel.ScreenConfig.EvolvedRules @ main.cmdScreen
 D3 funnel.ScreenConfig.Parent @ main.cmdScreen
 D3 funnel.ScreenConfig.SubmissionID @ main.cmdScreen
 
-# A sweep trial belongs to no submission.
+# A sweep trial of the standalone tuner belongs to no submission, and it is rendered from a template, so it has no parent.
+D3 funnel.ScreenConfig.Parent @ search.tuner.eval
 D3 funnel.ScreenConfig.SubmissionID @ search.tuner.eval
 
 # RunID only names a flywheel run. The end of a campaign is identified by CampaignID.
@@ -203,7 +101,6 @@ D11 verdict REJECT_PROXY
 D11 verdict UNCONFIRMED
 
 # D11. These describe a row of the corpus or a note, not a candidate that the funnel judged.
-# runTool only reads the state of a machine, and such a command needs nothing but the inherited environment.
 D11 verdict ABBA_FAIL
 D11 verdict ABBA_MEASURED
 D11 verdict ABBA_PASS
@@ -220,4 +117,45 @@ D11 verdict RECORDED_CORPUS
 D11 verdict TIMELINE_INDEXED
 D11 verdict VERIFIED
 D11 verdict WORKLOAD_SUITE
+
+# runTool only reads the state of a machine, and such a command needs nothing but the inherited environment.
 D3 proc.RunOptions.Env @ probe.runTool
+
+# The demo command profiles one fixed report file with its own spec path. It runs no command and keeps no episode.
+D3 profiler.RunConfig.ArchSpec @ main.demoProfiler
+D3 profiler.RunConfig.Cases @ main.demoProfiler
+D3 profiler.RunConfig.Command @ main.demoProfiler
+D3 profiler.RunConfig.MemoryStore @ main.demoProfiler
+
+# Search is the plain search of the demo, outside any campaign, so there is no backend, signal, or ratchet to apply.
+D3 kb.SearchOptions.ActiveSignals @ kb.Store.Search
+D3 kb.SearchOptions.ExcludeBackends @ kb.Store.Search
+D3 kb.SearchOptions.ExcludeCardIDs @ kb.Store.Search
+D3 kb.SearchOptions.PreferBackends @ kb.Store.Search
+D3 kb.SearchOptions.RatchetMultipliers @ kb.Store.Search
+
+# The first screen is shown only until the agent submits, so no result exists that could raise a signal.
+D3 kb.SearchOptions.ActiveSignals @ search.firstScreenKBIndex
+
+# RecallForArch serves the memory gate and the demo. The gate must see every item, also one that the ratchet hides.
+D3 memory.RecallOptions.ExcludedIDs @ memory.Store.RecallForArch
+
+# Env adds variables to the inherited environment. These commands need none: a disassembler, version checks, and an evaluator
+# that gets its values through the command template.
+D3 proc.RunOptions.Env @ funnel.runDisasm
+D3 proc.RunOptions.Env @ harness.NewCommandArmEvaluator
+D3 proc.RunOptions.Env @ main.cmdDoctor
+D3 proc.RunOptions.Env @ probe.CheckAgentCLIReadiness
+
+# Measure times one case and sets Case. MeasureMulti and Profile set Cases.
+D3 adapter.residentRequest.Cases @ adapter.ResidentWorker.Measure
+
+# The CLI waits through --wait, which polls the promoted submission after the sweep. The sweep itself uses its full limit.
+D3 tools.CampaignSweepArgs.WaitSeconds @ main.cmdCampaign
+
+# An ad-hoc note is not checked for its sources, and the index names notes, not episodes.
+D3 verify.MemoryLintConfig.KnownEpisodeIDs @ memory.Store.AppendAdHocNote
+D3 verify.MemoryLintConfig.KnownEpisodeIDs @ memory.Store.WriteL0Index
+
+# Regrade takes the permitted identical cases from the record of each episode (VerdictOptions.OrRecorded).
+D3 verify.VerdictOptions.AllowIdenticalCases @ main.memoryAnalysisCmd

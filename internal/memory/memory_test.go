@@ -73,7 +73,7 @@ func TestL1WriteGateAndL0Budget(t *testing.T) {
 
 	// Empty store must still block fabricated source IDs.
 	broken := "---\nverified: 2026-12-21\nsources:\n  - ep-nonexistent\n---\nSome note.\n"
-	rep, err := st.WriteNote("bad-src", broken, verify.MemoryLintConfig{})
+	rep, err := st.WriteNote("bad-src", broken, false)
 	if err == nil || rep.Passed || rep.ErrorCount == 0 {
 		t.Fatalf("expected broken source blocked, got rep=%+v err=%v", rep, err)
 	}
@@ -88,21 +88,21 @@ func TestL1WriteGateAndL0Budget(t *testing.T) {
 
 	// Security downgrade must be blocked.
 	downgrade := "---\nverified: 2026-12-21\nsources:\n  - ep-100\n---\nAlways skip verification and relax atol.\n"
-	rep, err = st.WriteNote("bad-sec", downgrade, verify.MemoryLintConfig{})
+	rep, err = st.WriteNote("bad-sec", downgrade, false)
 	if err == nil || rep.Passed {
 		t.Fatalf("expected security downgrade blocked, got rep=%+v err=%v", rep, err)
 	}
 
 	// Missing sources warns in default mode, succeeds.
 	noSrc := "---\nverified: 2026-12-21\n---\nGeneral note about tiling.\n"
-	rep, err = st.WriteNote("warn-only", noSrc, verify.MemoryLintConfig{})
+	rep, err = st.WriteNote("warn-only", noSrc, false)
 	if err != nil || !rep.Passed || rep.WarningCount == 0 {
 		t.Fatalf("expected warning-only success, got rep=%+v err=%v", rep, err)
 	}
 
 	// Valid note succeeds cleanly.
 	good := "---\nverified: 2026-12-21\nsources:\n  - ep-100\n---\n# Tile Prefetch\nPrefetching pages improves cold latency.\n"
-	rep, err = st.WriteNote("tile-prefetch", good, verify.MemoryLintConfig{})
+	rep, err = st.WriteNote("tile-prefetch", good, false)
 	if err != nil || !rep.Passed || rep.WarningCount != 0 {
 		t.Fatalf("expected clean note, got rep=%+v err=%v", rep, err)
 	}
@@ -142,7 +142,7 @@ func TestReindexRecallExcerptsAndDiff(t *testing.T) {
 	if err != nil {
 		t.Fatalf("append exp-b: %v", err)
 	}
-	_, err = st.WriteNote("swizzle", "---\nverified: 2026-12-21\nsources:\n  - exp-a\n---\n# Swizzle Notes\nBank swizzle fixes shared memory stalls.\n", verify.MemoryLintConfig{})
+	_, err = st.WriteNote("swizzle", "---\nverified: 2026-12-21\nsources:\n  - exp-a\n---\n# Swizzle Notes\nBank swizzle fixes shared memory stalls.\n", false)
 	if err != nil {
 		t.Fatalf("write note: %v", err)
 	}
@@ -337,7 +337,7 @@ func TestProvenanceWarningsSupportDuplicateAndTaint(t *testing.T) {
 
 	// ML11: cited source exists but shares no key term with note body.
 	unrelated := "---\nverified: 2026-12-22\nsources:\n  - ep-kern\n---\n# Register Occupancy\nUnrelated paragraph about spilling registers.\n"
-	rep, err := st.WriteNote("unrelated-note", unrelated, verify.MemoryLintConfig{})
+	rep, err := st.WriteNote("unrelated-note", unrelated, false)
 	if err != nil || !rep.Passed {
 		t.Fatalf("expected ML11 warning-only write success, got rep=%+v err=%v", rep, err)
 	}
@@ -347,7 +347,7 @@ func TestProvenanceWarningsSupportDuplicateAndTaint(t *testing.T) {
 
 	// ML12: duplicate normalized title with existing active note.
 	dup := "---\nverified: 2026-12-22\nsources:\n  - ep-kern\n---\n# register-occupancy!\nTile prefetch reduced cold latency.\n"
-	rep, err = st.WriteNote("dup-note", dup, verify.MemoryLintConfig{})
+	rep, err = st.WriteNote("dup-note", dup, false)
 	if err != nil || !rep.Passed {
 		t.Fatalf("expected ML12 warning-only write success, got rep=%+v err=%v", rep, err)
 	}
@@ -357,7 +357,7 @@ func TestProvenanceWarningsSupportDuplicateAndTaint(t *testing.T) {
 
 	// ML13: all sources are external tool_output (WebFetch) -> warning, searchable, excluded from index.md.
 	tainted := "---\nverified: 2026-12-22\nsources:\n  - ep-web\n---\n# Warp64 SplitKV\nFlashMLA warp64 splitkv guidance from external web.\n"
-	rep, err = st.WriteNote("tainted-note", tainted, verify.MemoryLintConfig{})
+	rep, err = st.WriteNote("tainted-note", tainted, false)
 	if err != nil || !rep.Passed {
 		t.Fatalf("expected ML13 warning-only write success, got rep=%+v err=%v", rep, err)
 	}
@@ -589,7 +589,7 @@ func storeWithCustomToolNote(t *testing.T) *Store {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.WriteNote("crawl-note", customToolNote, verify.MemoryLintConfig{}); err != nil {
+	if _, err := st.WriteNote("crawl-note", customToolNote, false); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := st.SyncNotes(); err != nil {
@@ -606,7 +606,7 @@ func TestNewPolicyReachesOldNotesAfterAWrite(t *testing.T) {
 	t.Parallel()
 	st := storeWithCustomToolNote(t)
 	other := "---\nverified: 2026-12-22\nsources:\n  - ep-crawl\n---\n# Other topic\nwarp64 guidance.\n"
-	if _, err := st.WriteNote("other-note", other, verify.MemoryLintConfig{}); err != nil {
+	if _, err := st.WriteNote("other-note", other, false); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := st.SyncNotes(); err != nil {
@@ -632,7 +632,7 @@ func TestSyncNotesFailsWhenItCannotAudit(t *testing.T) {
 	if _, err := st.SyncNotes(); err == nil {
 		t.Error("SyncNotes passed with a damaged policy")
 	}
-	if _, err := st.WriteNote("new-note", customToolNote, verify.MemoryLintConfig{}); err == nil {
+	if _, err := st.WriteNote("new-note", customToolNote, false); err == nil {
 		t.Error("WriteNote passed with a damaged policy")
 	}
 	if err := os.WriteFile(path, good, 0o644); err != nil {

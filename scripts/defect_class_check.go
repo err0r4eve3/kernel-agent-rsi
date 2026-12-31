@@ -1,6 +1,6 @@
 // Defect-class gates. Each check states a property of a whole class of defects that code review found more
 // than once, so it must not list the functions, fields, or files of a known bug:
-//   - D1: a struct field that production code reads has a production writer
+//   - D1: a struct field that production code reads has a production writer, or it is a marked test seam that a test sets
 //   - D2: the error of a call that changes stored state reaches a handler, a log, or the caller
 //   - D3: a struct that several production entries build gets the same optional inputs from each of them
 //   - D4: an input struct with an exported New<Type> constructor is built only through that constructor
@@ -13,6 +13,7 @@
 //   - D11: every verdict and error stage that a producer writes is in the vocabulary, and a constant in a field with
 //     a closed set of values is in the set
 //   - D12: only package proc opens a file for append and writes to it
+//   - D13: two functions run the same long sequence of steps
 //
 // docs/defect-classes.json records the classes, their occurrences, and the known violations.
 package main
@@ -113,6 +114,7 @@ func runClassScan(rt *repoTypes) *classScan {
 	s.scanUnknownNames()
 	s.scanClosedSets()
 	s.scanOwnLogWriters()
+	s.scanTwinCode()
 	sort.SliceStable(s.hits, func(i, j int) bool {
 		a, b := s.hits[i], s.hits[j]
 		if a.Check != b.Check {
@@ -270,6 +272,7 @@ func (s *classScan) scanUnwiredFields() {
 			return true
 		})
 	})
+	seams := s.testSeams()
 	for _, d := range s.rt.dirs {
 		pi := s.rt.pkgs[d]
 		if pi.pkg == nil {
@@ -294,7 +297,7 @@ func (s *classScan) scanUnwiredFields() {
 					continue // C9 owns fields that nothing reads
 				}
 				s.checked["D1"]++
-				if !writes[fv] {
+				if !writes[fv] && !seams[fv] {
 					s.add("D1", typeLabel(n)+"."+fv.Name(), at, "production code reads this field, but only tests or nothing set it")
 				}
 			}

@@ -108,7 +108,6 @@ type SearchOptions struct {
 	PreferBackends     []string
 	RequireArch        string             // strict arch boundary (e.g. "gfx1100", "maca", "sm_90")
 	RequireWaveMode    string             // optional "wave32" | "wave64" | "warp128" (auto-inferred from RequireArch when omitted)
-	CardTypes          []string           // optional filter e.g. ["technique-card", "anti-strategy"]
 	Stage              string             // optional "draft" (Q1 feasibility) | "refine" (Q2 latency/bottleneck)
 	ActiveSignals      []string           // unlocked physical signals (e.g. "precision_fail", "high_cancellation", "register_spill")
 	DominantBound      string             // optional UnifiedBottleneckSignature tag (e.g. "REGISTER_OR_SRAM_SPILL")

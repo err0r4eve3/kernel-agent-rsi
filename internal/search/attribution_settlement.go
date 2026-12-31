@@ -379,10 +379,7 @@ func updateRatchetFiles(rsiDir, delivery string, ids []string, passed bool) ([]s
 		}
 		it.LastUpdated = now
 	}
-	kept, evicted, err := rsi.RatchetEvict(pool, rsi.RatchetConfig{}, 0.0)
-	if err != nil {
-		return nil, err
-	}
+	kept, evicted := rsi.RatchetEvict(pool, rsi.RatchetConfig{})
 	// The evicted cards are written first, so a stop between the two files loses no card. The next call, for any
 	// delivery, finishes the eviction above.
 	if len(evicted) > 0 {

@@ -84,10 +84,8 @@ type TuneConfig struct {
 	Cases           []int
 	Space           TuneSpace
 	Adapter         *adapter.Runner
-	T1Resident      *adapter.ResidentWorker
 	Verifier        *verify.Client
 	MemoryStore     *memory.Store
-	EpisodeParent   *funnel.EpisodeParent // see funnel.ScreenConfig.Parent
 	Store           *store.DB
 	CampaignID      string
 	StudyID         string
@@ -98,7 +96,6 @@ type TuneConfig struct {
 	ObjectiveMode   string
 	MultiFidelity   bool
 	PromoteTopK     int
-	CacheFile       string
 	OutputDir       string
 	SkipT0          bool
 	TimingMode      string
@@ -114,7 +111,6 @@ type TuneConfig struct {
 	// Scheduler, together with SharedCacheRoot, compiles trials in parallel before they are timed.
 	Scheduler         *scheduler.Scheduler
 	RecordFile        string
-	ResultCacheFile   string
 	PromotionRule     string
 	GuardrailPct      float64
 	GuardrailMaxPairs int
@@ -200,7 +196,6 @@ func newTuner(cfg TuneConfig) (*tuner, error) {
 		tmpl:       string(raw),
 		ext:        filepath.Ext(cfg.TemplatePath),
 		outDir:     cfg.OutputDir,
-		cacheFile:  cfg.CacheFile,
 		defaultDev: dev,
 		studyRunID: studyBase,
 		sched:      effSched,
@@ -215,9 +210,7 @@ func newTuner(cfg TuneConfig) (*tuner, error) {
 		}
 	}
 	_ = os.MkdirAll(t.outDir, 0o755)
-	if t.cacheFile == "" {
-		t.cacheFile = filepath.Join(t.outDir, "t1-cache.json")
-	}
+	t.cacheFile = filepath.Join(t.outDir, "t1-cache.json")
 	if t.ext == "" {
 		t.ext = ".txt"
 	}
@@ -306,7 +299,6 @@ func (t *tuner) screenConfig(idx int, candPath string, t1Only bool, devIdx int) 
 		ControlPath:       t.cfg.ControlPath,
 		Cases:             t.cfg.Cases,
 		Adapter:           t.cfg.Adapter,
-		T1Resident:        t.cfg.T1Resident,
 		Verifier:          t.cfg.Verifier,
 		MemoryStore:       t.cfg.MemoryStore,
 		ArchSpec:          t.cfg.ArchSpec,
@@ -325,7 +317,6 @@ func (t *tuner) screenConfig(idx int, candPath string, t1Only bool, devIdx int) 
 		GuardrailPct:      t.cfg.GuardrailPct,
 		GuardrailMaxPairs: t.cfg.GuardrailMaxPairs,
 	}.BuildScreenConfig(t.cfg.Ctx, candPath)
-	sc.Parent = t.cfg.EpisodeParent
 	sc.CampaignID = t.cfg.CampaignID
 	sc.Confirmed = false
 	sc.EvolvedRules = t.cfg.EvolvedRules
@@ -337,7 +328,6 @@ func (t *tuner) screenConfig(idx int, candPath string, t1Only bool, devIdx int) 
 	sc.DeviceIndex = devIdx
 	sc.EarlyStopLambda = &lam
 	sc.RecordFile = t.cfg.RecordFile
-	sc.ResultCacheFile = t.cfg.ResultCacheFile
 	if t1Only {
 		sc.MemoryStore = nil
 	}

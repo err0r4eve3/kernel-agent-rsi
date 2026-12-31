@@ -65,8 +65,7 @@ const waitDelay = 2 * time.Second
 type RunOptions struct {
 	Command []string
 	Dir     string
-	Env     []string // appended to the inherited environment
-	Stdin   []byte
+	Env     []string      // appended to the inherited environment
 	Timeout time.Duration // optional; combined with ctx when > 0
 
 	// InheritSecrets passes credential variables to the child. Only LLM proposer commands need it.
@@ -76,15 +75,13 @@ type RunOptions struct {
 	TermGrace time.Duration
 	// GuardOrphans kills the child's group even if this process is SIGKILLed.
 	GuardOrphans bool
-	// MaxOutputBytes caps each captured stream (0 = DefaultMaxOutputBytes).
-	MaxOutputBytes int
 	// Tee, when set, also receives both output streams as they arrive. Both write to it at the same time.
 	Tee io.Writer
 }
 
 // RunResult captures the completed subprocess outputs and exit status.
 type RunResult struct {
-	Stdout   []byte // the last MaxOutputBytes bytes
+	Stdout   []byte // the last DefaultMaxOutputBytes bytes
 	Stderr   []byte
 	ExitCode int
 	Duration time.Duration
@@ -137,14 +134,7 @@ func RunIsolated(ctx context.Context, opts RunOptions) (RunResult, error) {
 	cmd.Dir = opts.Dir
 	cmd.Env = ChildEnv(opts.InheritSecrets, opts.Env)
 	cmd.WaitDelay = waitDelay
-	if len(opts.Stdin) > 0 {
-		cmd.Stdin = bytes.NewReader(opts.Stdin)
-	}
-	limit := opts.MaxOutputBytes
-	if limit <= 0 {
-		limit = DefaultMaxOutputBytes
-	}
-	outBuf, errBuf := &tailBuffer{max: limit}, &tailBuffer{max: limit}
+	outBuf, errBuf := &tailBuffer{max: DefaultMaxOutputBytes}, &tailBuffer{max: DefaultMaxOutputBytes}
 	cmd.Stdout, cmd.Stderr = outBuf, errBuf
 	var outTee, errTee *lineStreamWriter
 	if opts.Tee != nil {

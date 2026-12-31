@@ -267,7 +267,6 @@ func TestProfileRunEnrichesOpNameAndSourceLocation(t *testing.T) {
 	rep, err := Run(RunConfig{
 		Backend:   BackendMcTracer,
 		ParseFile: tracePath,
-		WorkDir:   dir,
 		Verifier:  c,
 	})
 	if err != nil {

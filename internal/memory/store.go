@@ -50,7 +50,6 @@ type Episode struct {
 	Family        string            `json:"family,omitempty"`
 	Verdict       string            `json:"verdict,omitempty"`
 	OracleVersion string            `json:"oracle_version,omitempty"`
-	PolicySHA256  string            `json:"policy_sha256,omitempty"`
 	Summary       string            `json:"summary"`
 	Content       string            `json:"content,omitempty"`
 	Diff          string            `json:"diff,omitempty"`
@@ -72,7 +71,6 @@ type EpisodeInput struct {
 	Family        string
 	Verdict       string
 	OracleVersion string
-	PolicySHA256  string
 	Summary       string
 	Content       string
 	ControlSrc    string
@@ -477,7 +475,6 @@ func (s *Store) appendEpisodeLocked(in EpisodeInput) (Episode, error) {
 		Family:        in.Family,
 		Verdict:       in.Verdict,
 		OracleVersion: in.OracleVersion,
-		PolicySHA256:  in.PolicySHA256,
 		Summary:       summary,
 		Content:       content,
 		Diff:          diffRedacted,
@@ -738,7 +735,7 @@ func (s *Store) DiffEpisodes(idA, idB string) (string, error) {
 // WriteNote validates an L1 Markdown note through Rust `memlint` and provenance
 // warnings before writing. Any error-level diagnostic blocks the write and
 // returns both the LintReport and an error.
-func (s *Store) WriteNote(slug, content string, cfg verify.MemoryLintConfig) (verify.LintReport, error) {
+func (s *Store) WriteNote(slug, content string, strictSources bool) (verify.LintReport, error) {
 	eps, err := s.ListEpisodes()
 	if err != nil {
 		return verify.LintReport{}, err
@@ -749,13 +746,10 @@ func (s *Store) WriteNote(slug, content string, cfg verify.MemoryLintConfig) (ve
 		epMap[ep.ID] = ep
 		ids = append(ids, ep.ID)
 	}
-	if len(cfg.KnownEpisodeIDs) == 0 {
-		cfg.KnownEpisodeIDs = ids
-		cfg.CheckKnownEpisodes = true
-	}
-	cfg.IsL0Index = false
 
-	report, err := s.Verifier.LintMemory(content, cfg)
+	report, err := s.Verifier.LintMemory(content, verify.MemoryLintConfig{
+		StrictSources: strictSources, KnownEpisodeIDs: ids, CheckKnownEpisodes: true,
+	})
 	if err != nil {
 		return verify.LintReport{}, err
 	}

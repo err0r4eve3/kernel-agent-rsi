@@ -7,10 +7,9 @@ import (
 	"time"
 )
 
-func TestRunIsolatedStdoutAndStdin(t *testing.T) {
+func TestRunIsolatedStdout(t *testing.T) {
 	res, err := RunIsolated(context.Background(), RunOptions{
-		Command: []string{"sh", "-c", "cat"},
-		Stdin:   []byte("hello-proc"),
+		Command: []string{"sh", "-c", "printf hello-proc"},
 		Timeout: 5 * time.Second,
 	})
 	if err != nil {

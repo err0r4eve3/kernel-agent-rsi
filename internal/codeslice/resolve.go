@@ -337,14 +337,18 @@ func lookupSymbolInGraph(g *Graph, baseName, targetArch string) (Symbol, bool) {
 		if ki != kj {
 			return ki < kj
 		}
-		ai := archLow != "" && strings.Contains(strings.ToLower(cands[i].File), archLow)
-		aj := archLow != "" && strings.Contains(strings.ToLower(cands[j].File), archLow)
-		if ai != aj {
-			return ai
-		}
-		return len(cands[i].File) < len(cands[j].File)
+		return closerFile(cands[i].File, cands[j].File, archLow)
 	})
 	return cands[0], true
+}
+
+// closerFile prefers a file of the target architecture, then the shorter path.
+func closerFile(a, b, archLow string) bool {
+	inA, inB := strings.Contains(strings.ToLower(a), archLow), strings.Contains(strings.ToLower(b), archLow)
+	if inA != inB {
+		return inA
+	}
+	return len(a) < len(b)
 }
 
 func symbolKindRank(kind string) int {
@@ -416,12 +420,7 @@ func lookupTritonSymbolInGraph(g *Graph, baseName, targetArch string) (Symbol, b
 		return Symbol{}, false
 	}
 	sort.SliceStable(cands, func(i, j int) bool {
-		ai := archLow != "" && strings.Contains(strings.ToLower(cands[i].File), archLow)
-		aj := archLow != "" && strings.Contains(strings.ToLower(cands[j].File), archLow)
-		if ai != aj {
-			return ai
-		}
-		return len(cands[i].File) < len(cands[j].File)
+		return closerFile(cands[i].File, cands[j].File, archLow)
 	})
 	return cands[0], true
 }

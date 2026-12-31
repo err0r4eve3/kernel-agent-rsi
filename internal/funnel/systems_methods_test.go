@@ -494,9 +494,9 @@ func TestReplayKeepsPhysicsVeto(t *testing.T) {
 func TestGuardrailPassCountsAsAuditFalseNegative(t *testing.T) {
 	t.Parallel()
 	s := &screenRun{t1Rejected: true}
-	hasGain, hasBad := s.applyAggregate(Aggregate{GainPct: 17, Guardrail: &GuardrailReport{Passed: true}})
-	if !hasGain || hasBad || s.rep.PromotionStats.AuditFalseNegatives != 1 {
-		t.Errorf("gain=%t bad=%t stats=%+v", hasGain, hasBad, s.rep.PromotionStats)
+	s.applyAggregate(Aggregate{GainPct: 17, Guardrail: &GuardrailReport{Passed: true}})
+	if !s.rep.Passed || s.rep.PromotionStats.AuditFalseNegatives != 1 {
+		t.Errorf("passed=%t stats=%+v", s.rep.Passed, s.rep.PromotionStats)
 	}
 }
 

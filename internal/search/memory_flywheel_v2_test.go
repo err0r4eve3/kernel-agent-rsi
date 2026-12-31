@@ -39,7 +39,7 @@ func TestSettleLockedUpdatesMemoryUsageAndRatchet(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ms.WriteNote("attr-note", "---\nverified: 2026-12-29\narch: sm_89\nsources:\n  - ep-attr\nsummary: Attributed note\n---\n\n# Attributed Note\nBody.\n", verify.MemoryLintConfig{}); err != nil {
+	if _, err := ms.WriteNote("attr-note", "---\nverified: 2026-12-29\narch: sm_89\nsources:\n  - ep-attr\nsummary: Attributed note\n---\n\n# Attributed Note\nBody.\n", false); err != nil {
 		t.Fatal(err)
 	}
 	_ = ms.Close()

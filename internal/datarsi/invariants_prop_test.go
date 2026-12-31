@@ -184,7 +184,7 @@ func TestPropertyLineagePermutationAndRawArmImmutability(t *testing.T) {
 			}
 		}
 
-		// ArmRaw must stay immutable after random RegradeOverrides and a shuffled re-ingest.
+		// ArmRaw must stay immutable after a random regrade and a shuffled re-ingest.
 		rawBefore := regradeArms(t, dbWhole, nil)[ArmRaw]
 		overrides := map[string]string{}
 		for range min(3, n) {

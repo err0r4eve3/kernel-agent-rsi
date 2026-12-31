@@ -178,8 +178,7 @@ func lexCodeWithoutComments(src string) []lexTok {
 				for k < n && (unicode.IsLetter(rune(src[k])) || src[k] == '_') {
 					k++
 				}
-				switch src[j:k] {
-				case "pragma", "define", "include", "if", "ifdef", "ifndef", "elif", "else", "endif", "undef":
+				if patch.IsPreprocessorWord(src[j:k]) {
 					toks = append(toks, lexTok{kind: "op", val: "#"})
 					i = j
 					continue

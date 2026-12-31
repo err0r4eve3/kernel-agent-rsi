@@ -31,7 +31,7 @@ func (s *screenRun) screenT1() (bool, error) {
 	for attempt := range 2 {
 		startedResident := tr.ResidentActive()
 		t = &t1Loop{
-			allSameNativeSig: !cfg.DisableIdenticalBinaryShortCircuit && len(cfg.Cases) > 0,
+			allSameNativeSig: len(cfg.Cases) > 0,
 		}
 		useT1Multi := tr.SupportsBatch(len(cfg.Cases))
 		chunkSize := len(cfg.Cases)

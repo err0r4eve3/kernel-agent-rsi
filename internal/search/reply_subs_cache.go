@@ -133,7 +133,7 @@ func reconcileArchiveCandidates(arch *Archive, vouched map[string]bool, retests 
 	for _, c := range arch.All {
 		if c.ID != "root" && !vouched[c.ID] {
 			c.StaleSource = "the ledger has no accepted result for it"
-			c.Valid, c.Staged, c.Confirmed, c.CaseVerdicts = false, false, nil, nil
+			c.Valid, c.Confirmed, c.CaseVerdicts = false, nil, nil
 			continue
 		}
 		if t, ok := retests[c.ID]; ok {

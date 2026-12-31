@@ -28,7 +28,7 @@ type reusedResult struct {
 // binary is not fully known.
 func (s *screenRun) reuseKey() string {
 	cfg := &s.cfg
-	if cfg.ResultCacheFile == "" || cfg.DisableIdenticalBinaryShortCircuit {
+	if cfg.ResultCacheFile == "" {
 		return ""
 	}
 	sigs := make([]string, 0, len(cfg.Cases))

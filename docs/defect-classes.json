@@ -238,6 +238,17 @@
       "one_offs": [
         "7"
       ]
+    },
+    {
+      "id": "2026-12-31-goal-r13-review",
+      "date": "2026-12-31",
+      "commit": "c52444d",
+      "findings": 3,
+      "complete": true,
+      "one_offs": [
+        "1",
+        "2"
+      ]
     }
   ],
   "classes": [
@@ -409,6 +420,13 @@
           "finding": "3",
           "what": "a profile job that the scheduler refused gave no reason, so the agent read that no profiler works on the device",
           "missed_by": "D2 reported the line, and it was accepted in the baseline without a decision on it",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-goal-r13-review",
+          "finding": "3",
+          "what": "the collection of a finished job reported success when it could not write the log or the summary",
+          "missed_by": "known violations of D2 in the baseline",
           "status": "fixed"
         }
       ]

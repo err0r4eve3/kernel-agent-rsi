@@ -438,7 +438,9 @@ func Collect(attemptDir, destDir string) (CollectSummary, error) {
 		}
 		logPath := filepath.Join(abs, "job.log")
 		if _, err := os.Stat(logPath); err == nil {
-			_ = copyFile(logPath, filepath.Join(destDir, "job.log"))
+			if err := copyFile(logPath, filepath.Join(destDir, "job.log")); err != nil {
+				return CollectSummary{}, err
+			}
 		}
 	} else {
 		if err := validateRemoteDir(spec.RemoteDir); err != nil {
@@ -485,8 +487,13 @@ func Collect(attemptDir, destDir string) (CollectSummary, error) {
 		InputIssues:  issues,
 		Verified:     st.State == "SUCCEEDED" && len(issues) == 0,
 	}
-	sb, _ := json.MarshalIndent(summary, "", "  ")
-	_ = os.WriteFile(filepath.Join(destDir, "collect-summary.json"), append(sb, '\n'), 0o644)
+	sb, err := json.MarshalIndent(summary, "", "  ")
+	if err != nil {
+		return CollectSummary{}, err
+	}
+	if err := os.WriteFile(filepath.Join(destDir, "collect-summary.json"), append(sb, '\n'), 0o644); err != nil {
+		return CollectSummary{}, err
+	}
 	return summary, nil
 }
 

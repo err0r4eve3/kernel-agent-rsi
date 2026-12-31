@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"database/sql/driver"
 	_ "embed"
 	"encoding/hex"
 	"errors"
@@ -304,19 +305,30 @@ func (d *DB) WithTx(ctx context.Context, fn func(*sql.Conn) error) error {
 	if err != nil {
 		return err
 	}
-	defer conn.Close()
+	committed := false
+	// The rollback also runs after a panic of fn and after a BEGIN that failed: a context that ends during BEGIN
+	// gives an error, and the transaction can be open.
+	defer func() {
+		if !committed {
+			if _, rerr := conn.ExecContext(context.Background(), "ROLLBACK;"); rerr != nil && d.path != ":memory:" {
+				// No transaction was open, or it could not end. The pool closes the connection to be safe.
+				_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+			}
+		}
+		_ = conn.Close()
+	}()
 
 	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE;"); err != nil {
 		return err
 	}
 	if err := fn(conn); err != nil {
-		_, _ = conn.ExecContext(context.Background(), "ROLLBACK;")
 		return err
 	}
-	if _, err := conn.ExecContext(ctx, "COMMIT;"); err != nil {
-		_, _ = conn.ExecContext(context.Background(), "ROLLBACK;")
+	// A cancel here could report an error for a transaction that was stored.
+	if _, err := conn.ExecContext(context.WithoutCancel(ctx), "COMMIT;"); err != nil {
 		return err
 	}
+	committed = true
 	return nil
 }
 

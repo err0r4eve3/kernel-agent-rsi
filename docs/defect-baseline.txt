@@ -3,7 +3,7 @@
 # When you fix a line, run: go run ./scripts --classes --prune-baseline
 # To accept a new D1 or D3 violation, add a block at the end: a comment with the reason, then the line.
 # To accept a lost error (D2), put "// best-effort: <reason>" in the code.
-# legacy: 188
+# legacy: 184
 D1 adapter.MultiMeasureRequest.Timeout
 D1 adapter.Runner.AdapterPath
 D1 bench.SWEKernelImportConfig.SourceType
@@ -116,8 +116,6 @@ D2 main.setStopHookRollover -> WriteFileAtomic
 D2 mcp.Server.toolRecall -> RecordLookup
 D2 mcp.Server.toolRecall -> RecordLookup #2
 D2 profiler.runWithRaw -> AppendEpisode
-D2 runner.Collect -> WriteFile
-D2 runner.Collect -> copyFile
 D2 runner.Start -> WriteFile
 D2 scheduler.Scheduler.saveJob -> RecordFriction
 D2 search.CampaignService.Finish -> RecordFriction
@@ -150,8 +148,6 @@ D2 search.recordEngineRSIFailure -> RecordFriction
 D2 search.tuner.sweepEagle -> SaveToStore
 D2 store.DB.VacuumAndPruneTelemetry -> ExecContext
 D2 store.DB.VacuumAndPruneTelemetry -> ExecContext #2
-D2 store.DB.WithTx -> ExecContext
-D2 store.DB.WithTx -> ExecContext #2
 D3 adapter.residentRequest.Cases @ adapter.ResidentWorker.Measure
 D3 kb.SearchOptions.ActiveSignals @ kb.Store.Search
 D3 kb.SearchOptions.ActiveSignals @ search.firstScreenKBIndex

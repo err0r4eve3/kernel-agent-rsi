@@ -220,7 +220,7 @@ type ContextReadObserver interface {
 	ObserveContextRead(ctx context.Context, tool string, rawArgs json.RawMessage)
 }
 
-// AttemptQuery selects past submissions of the run root. Arch, holdout and ratchet exclusions are those of
+// AttemptQuery selects past submissions. Arch, holdout and ratchet exclusions are those of
 // memory recall.
 type AttemptQuery struct {
 	Query   string
@@ -228,9 +228,10 @@ type AttemptQuery struct {
 	Skip    map[string]bool // submissions that memory already holds as episodes
 }
 
-// AttemptReader reads the submissions that the campaign ledgers of one run root hold. Quick tests are only
-// there, because they write no episode.
+// AttemptReader reads the submissions in the campaign ledger of one run root and in the shared dataset. Quick
+// tests are only there, because they write no episode.
 type AttemptReader interface {
+	// SearchAttempts may give hits next to an error, when only some of its sources are readable.
 	SearchAttempts(ctx context.Context, q AttemptQuery) ([]memory.RecallHit, error)
 	// ReadAttempt gives nil when no submission has the ID or the options hide it.
 	ReadAttempt(ctx context.Context, id string, lineOffset, maxLines int, q AttemptQuery) (*memory.MemoryReadResult, error)

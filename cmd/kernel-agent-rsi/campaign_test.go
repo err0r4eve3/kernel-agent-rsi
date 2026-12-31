@@ -45,6 +45,7 @@ type campaignFixture struct {
 	t                         *testing.T
 	bin, dir, root, spec, cfg string
 	verify                    string
+	env                       []string // more variables for every command
 }
 
 func newCampaignFixture(t *testing.T) *campaignFixture {
@@ -94,7 +95,7 @@ func (f *campaignFixture) command(args ...string) *exec.Cmd {
 	cmd := exec.Command(f.bin, args...)
 	cmd.Dir = f.dir
 	for _, kv := range os.Environ() { // no LLM setting reaches the campaign
-		if !strings.Contains(kv, "API_KEY") && !strings.HasPrefix(kv, "KARSI_LLM") && !strings.HasPrefix(kv, "KARSI_MEMORY") {
+		if !strings.Contains(kv, "API_KEY") && !strings.HasPrefix(kv, "KARSI_LLM") && !strings.HasPrefix(kv, "KARSI_MEMORY") && !strings.HasPrefix(kv, store.SharedDatasetEnv) {
 			cmd.Env = append(cmd.Env, kv)
 		}
 	}
@@ -102,7 +103,7 @@ func (f *campaignFixture) command(args ...string) *exec.Cmd {
 		cmd.Env = append(cmd.Env, "KARSI_VERIFY_BIN="+f.verify)
 	}
 	// A real campaign on this machine must not hold up the tests.
-	cmd.Env = append(cmd.Env, "KARSI_GPU_LOCK_DIR="+filepath.Join(f.dir, "gpu-locks"))
+	cmd.Env = append(append(cmd.Env, "KARSI_GPU_LOCK_DIR="+filepath.Join(f.dir, "gpu-locks")), f.env...)
 	return cmd
 }
 

@@ -524,7 +524,7 @@ func (c *corpusCollector) skipDatasetCopy(path string, rows []map[string]any) bo
 	c.copies = append(c.copies, sanitizePublicPath(c.wsRoot, path))
 	for _, row := range rows {
 		if id := asString(row["run_id"]); id != "" {
-			c.copiedRuns[publicID(id)] = true
+			c.copiedRuns[PublicID(id)] = true
 		}
 	}
 	return true
@@ -1225,8 +1225,8 @@ func (c *corpusCollector) extractCampaignFromOpenDB(ctx context.Context, db *sto
 	return nil
 }
 
-// publicID replaces the host aliases in a run, step or measurement ID.
-func publicID(id string) string {
+// PublicID replaces the host aliases in a run, step or measurement ID.
+func PublicID(id string) string {
 	return rePxAlias.ReplaceAllString(reWinHomeAlias.ReplaceAllString(id, "amd-rx7900xtx"), "metax-n260")
 }
 
@@ -1236,9 +1236,9 @@ func (c *corpusCollector) usePublicIDs() {
 	for _, id := range slices.Sorted(maps.Keys(c.runs)) {
 		b := c.runs[id]
 		for i := range b.steps {
-			b.steps[i].RunID, b.steps[i].StepID = publicID(b.steps[i].RunID), publicID(b.steps[i].StepID)
+			b.steps[i].RunID, b.steps[i].StepID = PublicID(b.steps[i].RunID), PublicID(b.steps[i].StepID)
 		}
-		if clean := publicID(id); clean != id {
+		if clean := PublicID(id); clean != id {
 			delete(c.runs, id)
 			b.run.RunID = clean
 			c.upsertRunBundle(b)
@@ -1246,7 +1246,7 @@ func (c *corpusCollector) usePublicIDs() {
 	}
 	for _, id := range slices.Sorted(maps.Keys(c.meas)) {
 		m := c.meas[id]
-		clean, run := publicID(id), publicID(m.RunID)
+		clean, run := PublicID(id), PublicID(m.RunID)
 		if clean == id && run == m.RunID {
 			continue
 		}

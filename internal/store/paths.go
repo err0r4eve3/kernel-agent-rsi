@@ -13,6 +13,8 @@ const (
 	DefaultRuntimeDir = ".karsi"
 	// RuntimeRootEnv overrides the runtime root directory across all control-plane commands.
 	RuntimeRootEnv = "KARSI_ROOT"
+	// SharedDatasetEnv names a dataset that recall searches next to the one of the run root.
+	SharedDatasetEnv = "KARSI_DATASET_DIR"
 	// CampaignsDBFile is the canonical SQLite ledger file name.
 	CampaignsDBFile = "campaigns.db"
 	// EnforcersFile is the canonical rule->enforcer registry JSON file name.
@@ -136,6 +138,20 @@ func CampaignsDBPath(root string) string {
 // DatasetDir returns the canonical unified dataset & benchmark directory under root.
 func DatasetDir(root string) string {
 	return filepath.Join(ResolveRoot(root), "dataset")
+}
+
+// DatasetDirs returns the datasets that recall searches: the one of root, and the shared one that
+// KARSI_DATASET_DIR names, by default that of the workspace. "none" leaves only the one of root.
+func DatasetDirs(root string) []string {
+	own := DatasetDir(root)
+	shared := strings.TrimSpace(os.Getenv(SharedDatasetEnv))
+	if shared == "" {
+		shared = filepath.Join(DefaultRuntimeDir, "dataset")
+	}
+	if IsDisabledPath(shared) {
+		return []string{own}
+	}
+	return []string{own, shared} // the same directory twice gives no attempt twice
 }
 
 // MemoryDir returns the canonical L2/L1/L0 memory directory under root.

@@ -246,6 +246,7 @@ cd kernel-agent-rsi-<version>-linux-amd64
 | `KARSI_VERIFY_BIN` | 自动发现（`target/release/`、`bin/`、`PATH`） | 显式指定 `karsi-verify` Rust 二进制路径 |
 | `KARSI_KB_DIR` | 自动发现（`./kb`、`<安装目录>/kb`） | 只读硬件约束与 Kernel Zoo 参考卡目录 |
 | `KARSI_HARDWARE_DIR` | 自动发现（`./hardware/profiles`、`<安装目录>/hardware/profiles`） | 公开双指纹硬件档案目录（`karsi-hardware-profile/v1`） |
+| `KARSI_DATASET_DIR` | `./.karsi/dataset` | `recall` 除运行根自己的数据集外还检索的历史战役数据集；设为 `none` 关闭 |
 | `KARSI_GPU_LOCK_DIR` | `/tmp/karsi-gpu-locks-<uid>` | 跨进程每卡 `flock` 互斥锁目录 |
 | `KARSI_ADAPTER_TIMEOUT_SEC` | 适配器 `timeout_sec` | 覆盖适配器单步子进程超时秒数 |
 | `KARSI_ENV_PASSTHROUGH` | 自动放行非密钥变量 | 逗号分隔的额外环境变量名，允许透传进隔离子进程 |

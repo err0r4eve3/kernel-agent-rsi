@@ -2,11 +2,13 @@ package main
 
 import (
 	"encoding/json"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/search"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 )
 
 // An agent finds what earlier agents of the same run root tried, also when it was only a quick test.
@@ -109,5 +111,87 @@ func TestHardwareFactsComeFromTheCampaignChip(t *testing.T) {
 	got := callText(t, f.serve(), "hw_get", map[string]any{})
 	if !strings.Contains(got, "n260-xcore1020") || !strings.Contains(got, "1426.63") || len(got) > 1200 {
 		t.Errorf("hw_get() gave %d bytes: %s", len(got), got)
+	}
+}
+
+// A fresh run root finds what campaigns of other run roots and machines tried, under the same isolation.
+func TestRecallFindsAttemptsOfTheSharedDataset(t *testing.T) {
+	t.Parallel()
+	f := newCampaignFixture(t)
+	settings := func(arch, extra string) {
+		f.write("config.json", `{"cases":[1,2],"timing_mode":"warm","paired_procs":3,"paired_samples":2,"flush_bytes":1024,"adaptive_t2":false,"arch_spec":{"name":"`+arch+`","warp_size":32}`+extra+`}`)
+	}
+	start := func(id string) {
+		var next search.CampaignNextView
+		f.run(&next, "start", "--campaign", id, "--baseline", f.write("ring_shift.c", kernelSource(100, "")), "--adapter-spec", f.spec, "--config", f.cfg)
+	}
+	quick := func(src, hypothesis string) string {
+		var rep search.SubmissionReply
+		f.run(&rep, "submit", "--path", f.write("cand.c", src), "--purpose", "quick", "--parent", "root", "--family", "prefetch", "--hypothesis", hypothesis, "--wait")
+		return rep.ID
+	}
+	var rep search.CampaignReport
+	settings("gfx1100", "")
+	start("elsewhere")
+	slow := quick(kernelSource(130, "a += 1;"), "a deeper prefetch queue hides the load latency")
+	f.run(&rep, "finish", "--abandon")
+
+	f.env = []string{store.SharedDatasetEnv + "=" + filepath.Join(f.root, "dataset")}
+	f.root = filepath.Join(f.dir, "fresh")
+	recall := func(args map[string]any) string {
+		t.Helper()
+		return callText(t, f.serve(), "recall", args)
+	}
+	query := map[string]any{"query": "prefetch queue"}
+	start("one")
+	if got := recall(query); !strings.Contains(got, slow) || !strings.Contains(got, "PASS_SLOWER") || !strings.Contains(got, "dataset:elsewhere") {
+		t.Fatalf("a fresh run root does not find the attempt: %s", got)
+	}
+	if got := recall(map[string]any{"id": slow}); !strings.Contains(got, "latency_us = 130") || !strings.Contains(got, "arch: gfx1100") {
+		t.Errorf("recall by ID does not give the source: %s", got)
+	}
+	own := quick(kernelSource(140, "a += 2;"), "a second prefetch queue per lane")
+	f.run(&rep, "finish", "--abandon")
+
+	// The run root has a dataset of its own now. It must neither hide the shared one nor repeat the ledger.
+	start("two")
+	got := recall(query)
+	if !strings.Contains(got, slow) {
+		t.Errorf("the run root's own dataset hides the shared one: %s", got)
+	}
+	if strings.Count(got, `"`+own+`"`) != 1 || strings.Contains(got, "dataset:one") {
+		t.Errorf("an attempt of the ledger must appear once: %s", got)
+	}
+	f.run(&rep, "finish", "--abandon")
+
+	for _, c := range []struct{ id, arch, extra string }{
+		{"other-arch", "sm_89", ""},
+		{"held-out", "gfx1100", `,"kb_holdout_same_task":true`},
+	} {
+		settings(c.arch, c.extra)
+		start(c.id)
+		for _, id := range []string{slow, own} { // own is in the ledger too: its copy must not bring it back
+			if got := recall(query); strings.Contains(got, id) {
+				t.Errorf("%s: recall shows %s: %s", c.id, id, got)
+			}
+			if got := recall(map[string]any{"id": id}); !strings.HasPrefix(got, "ERROR") {
+				t.Errorf("%s: recall by ID shows %s: %s", c.id, id, got)
+			}
+		}
+		f.run(&rep, "finish", "--abandon")
+	}
+
+	// A damaged dataset costs neither the ledger's attempts nor a read by ID, and the reply says what is missing.
+	steps := filepath.Join(strings.TrimPrefix(f.env[0], store.SharedDatasetEnv+"="), "public", "steps.jsonl")
+	if err := os.WriteFile(steps, []byte("{broken\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	settings("gfx1100", "")
+	start("after-damage")
+	if got := recall(query); !strings.Contains(got, own) || !strings.Contains(got, "some past attempts are missing") {
+		t.Errorf("recall with a damaged dataset: %s", got)
+	}
+	if got := recall(map[string]any{"id": own}); !strings.Contains(got, "latency_us = 140") {
+		t.Errorf("recall by ID with a damaged dataset: %s", got)
 	}
 }

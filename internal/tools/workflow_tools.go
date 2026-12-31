@@ -77,7 +77,7 @@ func registerWorkflowAndMemoryTools(reg *Registry, cfg BuiltinConfig) {
 
 	reg.Register(ToolDef{
 		Name:        "recall",
-		Description: "Search L1 notes, L2 episodes and past attempts (every submission of this run root, quick tests included) with arch/same-task/ratchet isolation, or read one item by id with line_offset/max_lines; an attempt gives its hypothesis, result and source. Verify recalled items against current source before relying on them, and cite applied IDs (note:<slug>, ep:<id>) in evidence_refs. Attempts have no ref to cite.",
+		Description: "Search L1 notes, L2 episodes and past attempts (every submission of this run root and of the shared dataset, quick tests included) with arch/same-task/ratchet isolation, or read one item by id with line_offset/max_lines; an attempt gives its hypothesis, result and source. Verify recalled items against current source before relying on them, and cite applied IDs (note:<slug>, ep:<id>) in evidence_refs. Attempts have no ref to cite; a dataset: source is from another run root or machine, so measure it here.",
 		Annotations: ReadOnlyToolAnnotations(),
 		Parameters: map[string]any{
 			"type": "object",
@@ -139,6 +139,7 @@ func registerWorkflowAndMemoryTools(reg *Registry, cfg BuiltinConfig) {
 		)
 		opts.GuardState = cmp.Or(guardState, opts.GuardState)
 		attempts := AttemptQuery{Query: args.Query, Options: opts}
+		var readErr error
 		if cfg.Attempts != nil {
 			eps, lerr := mem.ListEpisodes()
 			if lerr != nil {
@@ -150,29 +151,29 @@ func registerWorkflowAndMemoryTools(reg *Registry, cfg BuiltinConfig) {
 			}
 			if id := strings.TrimSpace(args.ID); id != "" {
 				found, aerr := cfg.Attempts.ReadAttempt(ctx, strings.TrimPrefix(id, attemptPrefix), args.LineOffset, args.MaxLines, attempts)
-				if aerr != nil {
-					return nil, aerr
-				}
 				if found != nil {
 					return map[string]any{"item": found}, nil
 				}
+				readErr = aerr // the ID may still name a note or an episode
 			}
 		}
 		item, hits, err := mem.ExecuteScopedRecall(args.ID, args.Query, args.LineOffset, args.MaxLines, opts)
 		if err != nil {
-			return nil, err
+			return nil, errors.Join(err, readErr)
 		}
+		out := make(map[string]any)
 		if item == nil && cfg.Attempts != nil {
 			found, aerr := cfg.Attempts.SearchAttempts(ctx, attempts)
 			if aerr != nil {
-				return nil, aerr
+				out["warning"] = "some past attempts are missing: " + aerr.Error()
 			}
 			hits = withAttempts(hits, found, cmp.Or(max(args.Limit, 0), memory.DefaultRecallK))
 		}
 		if item != nil {
 			return map[string]any{"item": item}, nil
 		}
-		return map[string]any{"hits": hits}, nil
+		out["hits"] = hits
+		return out, nil
 	})
 
 	reg.Register(ToolDef{

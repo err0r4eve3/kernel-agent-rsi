@@ -162,6 +162,14 @@
       "one_offs": [
         "5"
       ]
+    },
+    {
+      "id": "2026-12-31-goal-r4-review",
+      "date": "2026-12-31",
+      "commit": "4b78c64",
+      "findings": 5,
+      "complete": true,
+      "one_offs": []
     }
   ],
   "classes": [
@@ -303,6 +311,13 @@
           "what": "inspectOnce dropped the error of sealing workloads.json, so the file had no tamper protection and nothing said so",
           "missed_by": "D2 reported the line, and it was accepted in the baseline without a decision",
           "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-goal-r4-review",
+          "finding": "5",
+          "what": "the dataset export dropped the error of writing its manifest, and the curation dropped the error of pruning the global playbook",
+          "missed_by": "D2 reported both lines, and they were accepted in the baseline without a decision on each one",
+          "status": "fixed"
         }
       ]
     },
@@ -318,7 +333,8 @@
         "internal/datarsi/corpus_harvest_test.go#TestHarvestScansTheGivenRuntimeRoot",
         "internal/search/campaign_autonomy_test.go#TestReceiptNeedsAContractVerifiedOnItsOwnControl",
         "internal/adapter/interpreter_test.go#TestJudgePythonDoesNotDependOnTheDirectory",
-        "internal/store/promotion_test.go#TestAPairWithASplitCharacterIsFoundAgain"
+        "internal/store/promotion_test.go#TestAPairWithASplitCharacterIsFoundAgain",
+        "internal/datarsi/complete_reads_test.go#TestPublicMapKeepsEveryEntry"
       ],
       "occurrences": [
         {
@@ -425,6 +441,13 @@
           "what": "the cut at a character gave slices that differ from the stored ones by a part of a character, so an overturned pair from before provenance stayed active",
           "missed_by": "no test had a row that an older version wrote",
           "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-goal-r4-review",
+          "finding": "4",
+          "what": "map keys that got one public name replaced each other in random order, so the dataset lost all but one probe hash of a record and changed between two runs",
+          "missed_by": "no test had two paths as keys",
+          "status": "fixed"
         }
       ]
     },
@@ -502,7 +525,12 @@
         "internal/search/window_reads_test.go#TestDecisionsSeeRowsBehindManyNewerOnes",
         "internal/store/trace_export_test.go#TestCampaignTraceIsCompleteOrFails",
         "internal/memory/bundle_test.go#TestBundleHoldsEveryRow",
-        "internal/datarsi/complete_reads_test.go#TestRewrittenArmFailsWhenItsHintsCannotBeRead"
+        "internal/datarsi/complete_reads_test.go#TestRewrittenArmFailsWhenItsHintsCannotBeRead",
+        "scripts/defect_read_end_check.go#scanReadEnds",
+        "internal/datarsi/complete_reads_test.go#TestLogReadersPassAVeryLongLine",
+        "internal/store/trace_export_test.go#TestCampaignTraceReadsTheWholeGatewayLog",
+        "internal/datarsi/complete_reads_test.go#TestHarvestNamesEveryInputThatItLeavesOut",
+        "internal/datarsi/complete_reads_test.go#TestIngestAndBoardFailWhenFrictionsCannotBeRead"
       ],
       "occurrences": [
         {
@@ -650,6 +678,27 @@
           "finding": "6",
           "what": "the experience bundle kept 200 rows of each table and the rewritten dataset arm read 50 rows and ignored read errors, so incomplete exports looked complete",
           "missed_by": "the trace export was fixed without a search for the other exports",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-goal-r4-review",
+          "finding": "1",
+          "what": "nine loops over log lines or database rows did not ask whether an error ended them, so one very long line or one damaged row hid all that came after it",
+          "missed_by": "tests had short lines and intact tables",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-goal-r4-review",
+          "finding": "2",
+          "what": "the harvest skipped files over its size limits, unreadable files and unreadable tables without an unparsed error, and zero unparsed errors allows the local originals to be deleted",
+          "missed_by": "the test of unparsed errors had only a file with broken JSON",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-goal-r4-review",
+          "finding": "3",
+          "what": "the ledger ingest and the board ignored a failed read of the frictions and showed none",
+          "missed_by": "the errors of reads are outside the scope of D2",
           "status": "fixed"
         }
       ]

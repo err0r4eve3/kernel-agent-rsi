@@ -8,6 +8,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -428,17 +429,24 @@ func ArchiveCampaignToDataset(ctx context.Context, db *store.DB, campaignID, cam
 	if strings.TrimSpace(campaignDir) != "" {
 		_ = filepath.WalkDir(campaignDir, func(p string, d fs.DirEntry, werr error) error {
 			if werr != nil || d.IsDir() {
+				col.miss(p, "walk", werr)
 				return nil
 			}
 			ext := strings.ToLower(filepath.Ext(d.Name()))
 			if isKernelSourceExt(ext) || filepath.Base(filepath.Dir(p)) == "sources" {
-				if raw, rerr := os.ReadFile(p); rerr == nil {
-					col.addSourceBytes(p, ext, raw)
+				raw, rerr := os.ReadFile(p)
+				if rerr != nil {
+					col.miss(p, "read", rerr)
+					return nil
 				}
+				col.addSourceBytes(p, ext, raw)
 			} else if strings.HasSuffix(d.Name(), ".jsonl") && strings.Contains(d.Name(), "gateway_audit") {
-				if raw, rerr := os.ReadFile(p); rerr == nil {
-					col.ingestTelemetryJSONL(p, raw)
+				raw, rerr := os.ReadFile(p)
+				if rerr != nil {
+					col.miss(p, "read", rerr)
+					return nil
 				}
+				col.ingestTelemetryJSONL(p, raw)
 			}
 			return nil
 		})
@@ -501,6 +509,33 @@ func shouldSkipWalkDir(slashed, rootSlashed, base, datasetAbs string) bool {
 	return false
 }
 
+// miss records an input that the dataset does not hold, or holds in part. A harvest without such records is what
+// allows the local originals to be deleted, so nothing may be skipped silently. A file that is gone is no loss.
+func (c *corpusCollector) miss(path, what string, err error) {
+	if err == nil || errors.Is(err, fs.ErrNotExist) {
+		return
+	}
+	c.unparsed = append(c.unparsed, fmt.Sprintf("%s: %s: %v", sanitizePublicPath(c.wsRoot, path), what, err))
+}
+
+func tooLarge(size, limit int64) error {
+	return fmt.Errorf("%d bytes are more than the limit of %d", size, limit)
+}
+
+const maxSourceBytes = 8 * 1024 * 1024
+
+// readUpTo reads a file, or fails when it has more than limit bytes.
+func readUpTo(path string, limit int64) ([]byte, error) {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if fi.Size() > limit {
+		return nil, tooLarge(fi.Size(), limit)
+	}
+	return os.ReadFile(path)
+}
+
 func (c *corpusCollector) walkRoot(ctx context.Context, root string, pass int) error {
 	absRoot, err := filepath.Abs(root)
 	if err != nil {
@@ -519,6 +554,9 @@ func (c *corpusCollector) walkRoot(ctx context.Context, root string, pass int) e
 	rootSlashed := filepath.ToSlash(absRoot)
 	return filepath.WalkDir(absRoot, func(p string, d fs.DirEntry, werr error) error {
 		if werr != nil {
+			if pass == 2 {
+				c.miss(p, "walk", werr)
+			}
 			return nil
 		}
 		if ctx.Err() != nil {
@@ -572,17 +610,21 @@ func (c *corpusCollector) handleFile(ctx context.Context, path string, pass int)
 
 	if pass == 1 {
 		if isKernelSourceExt(ext) || filepath.Base(filepath.Dir(slashed)) == "sources" {
-			if fi, err := os.Stat(path); err == nil && fi.Size() <= 8*1024*1024 {
-				if raw, rerr := os.ReadFile(path); rerr == nil {
-					c.addSourceBytes(path, ext, raw)
-				}
+			raw, err := readUpTo(path, maxSourceBytes)
+			if err != nil {
+				c.miss(path, "read", err)
+				return nil
 			}
+			c.addSourceBytes(path, ext, raw)
 			return nil
 		}
 		if ext == ".jsonl" && (strings.Contains(lowBase, "meter") || strings.Contains(lowBase, "gateway_audit")) {
-			if raw, rerr := os.ReadFile(path); rerr == nil {
-				c.ingestTelemetryJSONL(path, raw)
+			raw, err := os.ReadFile(path)
+			if err != nil {
+				c.miss(path, "read", err)
+				return nil
 			}
+			c.ingestTelemetryJSONL(path, raw)
 		}
 		return nil
 	}
@@ -594,13 +636,9 @@ func (c *corpusCollector) handleFile(ctx context.Context, path string, pass int)
 		return nil
 	}
 	if ext == ".jsonl" || ext == ".json" {
-		fi, err := os.Stat(path)
-		if err != nil || fi.Size() == 0 || fi.Size() > 64*1024*1024 {
-			return nil
-		}
-		raw, err := os.ReadFile(path)
-		if err != nil {
-			c.unparsed = append(c.unparsed, fmt.Sprintf("%s: read: %v", sanitizePublicPath(c.wsRoot, path), err))
+		raw, err := readUpTo(path, 64*1024*1024)
+		if err != nil || len(raw) == 0 {
+			c.miss(path, "read", err)
 			return nil
 		}
 		if ext == ".jsonl" {
@@ -616,7 +654,7 @@ func (c *corpusCollector) scanTarArchive(ctx context.Context, archivePath string
 	f, err := os.Open(archivePath)
 	if err != nil {
 		if pass == 2 {
-			c.unparsed = append(c.unparsed, fmt.Sprintf("%s: open archive: %v", sanitizePublicPath(c.wsRoot, archivePath), err))
+			c.miss(archivePath, "open archive", err)
 		}
 		return nil
 	}
@@ -631,7 +669,7 @@ func (c *corpusCollector) scanTarArchive(ctx context.Context, archivePath string
 		gz, gerr := gzip.NewReader(f)
 		if gerr != nil {
 			if pass == 2 {
-				c.unparsed = append(c.unparsed, fmt.Sprintf("%s: gunzip: %v", sanitizePublicPath(c.wsRoot, archivePath), gerr))
+				c.miss(archivePath, "gunzip", gerr)
 			}
 			return nil
 		}
@@ -649,11 +687,11 @@ func (c *corpusCollector) scanTarArchive(ctx context.Context, archivePath string
 		}
 		if terr != nil {
 			if pass == 2 {
-				c.unparsed = append(c.unparsed, fmt.Sprintf("%s: tar stream: %v", sanitizePublicPath(c.wsRoot, archivePath), terr))
+				c.miss(archivePath, "tar stream", terr)
 			}
 			break
 		}
-		if hdr.Typeflag != tar.TypeReg || hdr.Size <= 0 || hdr.Size > 32*1024*1024 {
+		if hdr.Typeflag != tar.TypeReg || hdr.Size <= 0 {
 			continue
 		}
 		inner := strings.TrimLeft(filepath.ToSlash(hdr.Name), "./")
@@ -667,48 +705,58 @@ func (c *corpusCollector) scanTarArchive(ctx context.Context, archivePath string
 		ext := strings.ToLower(filepath.Ext(innerBase))
 		vpath := archivePath + "::" + inner
 
-		if pass == 1 {
-			if isKernelSourceExt(ext) || filepath.Base(filepath.Dir(inner)) == "sources" {
-				if raw, rerr := io.ReadAll(io.LimitReader(tr, 8*1024*1024)); rerr == nil {
-					c.addSourceBytes(vpath, ext, raw)
-				}
-			} else if ext == ".jsonl" && (strings.Contains(strings.ToLower(innerBase), "meter") || strings.Contains(strings.ToLower(innerBase), "gateway_audit")) {
-				if raw, rerr := io.ReadAll(io.LimitReader(tr, 16*1024*1024)); rerr == nil {
-					c.ingestTelemetryJSONL(vpath, raw)
-				}
-			}
+		lowInner := strings.ToLower(innerBase)
+		isSource := isKernelSourceExt(ext) || filepath.Base(filepath.Dir(inner)) == "sources"
+		isTelemetry := !isSource && ext == ".jsonl" && (strings.Contains(lowInner, "meter") || strings.Contains(lowInner, "gateway_audit"))
+		isDB := ext == ".db" || ext == ".sqlite" || ext == ".sqlite3"
+		limit := int64(32 * 1024 * 1024)
+		switch {
+		case pass == 1 && isSource:
+			limit = maxSourceBytes
+		case pass == 1 && isTelemetry, pass == 2 && (isDB || ext == ".jsonl" || ext == ".json"):
+		default:
 			continue
 		}
-
-		// Pass 2 inside tar archives.
-		if ext == ".db" || ext == ".sqlite" || ext == ".sqlite3" {
-			tmp, cerr := os.CreateTemp("", "karsi-tar-db-*"+ext)
-			if cerr != nil {
-				continue
-			}
-			tmpName := tmp.Name()
-			_, copyErr := io.Copy(tmp, io.LimitReader(tr, 32*1024*1024))
-			_ = tmp.Close()
-			if copyErr == nil {
-				c.sqlitesSeen++
-				c.harvestSQLiteFile(ctx, tmpName, vpath)
-			}
-			_ = os.Remove(tmpName)
+		if hdr.Size > limit {
+			c.miss(vpath, "read", tooLarge(hdr.Size, limit))
 			continue
 		}
-		if ext == ".jsonl" || ext == ".json" {
-			raw, rerr := io.ReadAll(io.LimitReader(tr, 32*1024*1024))
-			if rerr != nil {
-				continue
-			}
-			if ext == ".jsonl" {
-				c.harvestJSONLBytes(vpath, raw)
-			} else {
-				c.harvestJSONBytes(vpath, raw)
-			}
+		raw, rerr := io.ReadAll(tr)
+		if rerr != nil {
+			c.miss(vpath, "read", rerr)
+			continue
+		}
+		switch {
+		case pass == 1 && isSource:
+			c.addSourceBytes(vpath, ext, raw)
+		case pass == 1:
+			c.ingestTelemetryJSONL(vpath, raw)
+		case isDB:
+			c.harvestArchivedSQLite(ctx, vpath, ext, raw)
+		case ext == ".jsonl":
+			c.harvestJSONLBytes(vpath, raw)
+		default:
+			c.harvestJSONBytes(vpath, raw)
 		}
 	}
 	return nil
+}
+
+// harvestArchivedSQLite reads a ledger that is a member of an archive through a temporary file.
+func (c *corpusCollector) harvestArchivedSQLite(ctx context.Context, vpath, ext string, raw []byte) {
+	tmp, err := os.CreateTemp("", "karsi-tar-db-*"+ext)
+	if err != nil {
+		c.miss(vpath, "extract", err)
+		return
+	}
+	defer os.Remove(tmp.Name())
+	_, err = tmp.Write(raw)
+	if err = errors.Join(err, tmp.Close()); err != nil {
+		c.miss(vpath, "extract", err)
+		return
+	}
+	c.sqlitesSeen++
+	c.harvestSQLiteFile(ctx, tmp.Name(), vpath)
 }
 
 func (c *corpusCollector) scanZipArchive(archivePath string, pass int) error {
@@ -717,13 +765,13 @@ func (c *corpusCollector) scanZipArchive(archivePath string, pass int) error {
 	}
 	zr, err := zip.OpenReader(archivePath)
 	if err != nil {
-		c.unparsed = append(c.unparsed, fmt.Sprintf("%s: open zip: %v", sanitizePublicPath(c.wsRoot, archivePath), err))
+		c.miss(archivePath, "open zip", err)
 		return nil
 	}
 	defer zr.Close()
 	c.tarsSeen++
 	for _, zf := range zr.File {
-		if zf.FileInfo().IsDir() || zf.UncompressedSize64 == 0 || zf.UncompressedSize64 > 8*1024*1024 {
+		if zf.FileInfo().IsDir() || zf.UncompressedSize64 == 0 {
 			continue
 		}
 		base := filepath.Base(zf.Name)
@@ -734,99 +782,104 @@ func (c *corpusCollector) scanZipArchive(archivePath string, pass int) error {
 		if !isKernelSourceExt(ext) {
 			continue
 		}
-		rc, oerr := zf.Open()
-		if oerr != nil {
+		vpath := archivePath + "::" + zf.Name
+		if zf.UncompressedSize64 > maxSourceBytes {
+			c.miss(vpath, "read", fmt.Errorf("%d bytes are more than the limit of %d", zf.UncompressedSize64, maxSourceBytes))
 			continue
 		}
-		raw, rerr := io.ReadAll(io.LimitReader(rc, 8*1024*1024))
-		_ = rc.Close()
-		if rerr == nil {
-			c.addSourceBytes(archivePath+"::"+zf.Name, ext, raw)
+		rc, oerr := zf.Open()
+		if oerr != nil {
+			c.miss(vpath, "read", oerr)
+			continue
 		}
+		raw, rerr := io.ReadAll(rc)
+		_ = rc.Close()
+		if rerr != nil {
+			c.miss(vpath, "read", rerr)
+			continue
+		}
+		c.addSourceBytes(vpath, ext, raw)
 	}
 	return nil
 }
 
 func sqliteTableSet(ctx context.Context, raw *sql.DB) (map[string]bool, error) {
-	rows, err := raw.QueryContext(ctx, `SELECT name FROM sqlite_master WHERE type='table'`)
+	names, err := queryStrings(ctx, raw, `SELECT name FROM sqlite_master WHERE type='table'`)
+	out := make(map[string]bool, len(names))
+	for _, n := range names {
+		out[n] = true
+	}
+	return out, err
+}
+
+func sqliteColumnSet(ctx context.Context, raw *sql.DB, table string) (map[string]bool, error) {
+	names, err := queryStrings(ctx, raw, `SELECT name FROM pragma_table_info(?)`, table)
+	cols := make(map[string]bool, len(names))
+	for _, n := range names {
+		cols[n] = true
+	}
+	return cols, err
+}
+
+// queryStrings returns the first column of every row, or fails.
+func queryStrings(ctx context.Context, raw *sql.DB, query string, args ...any) ([]string, error) {
+	rows, err := raw.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	out := make(map[string]bool)
+	var out []string
 	for rows.Next() {
-		var name string
-		if err := rows.Scan(&name); err == nil {
-			out[name] = true
+		var v string
+		if err := rows.Scan(&v); err != nil {
+			return nil, err
 		}
+		out = append(out, v)
 	}
 	return out, rows.Err()
-}
-
-func sqliteColumnSet(ctx context.Context, raw *sql.DB, table string) map[string]bool {
-	rows, err := raw.QueryContext(ctx, fmt.Sprintf(`SELECT name FROM pragma_table_info('%s')`, strings.ReplaceAll(table, "'", "''")))
-	if err != nil {
-		return nil
-	}
-	defer rows.Close()
-	cols := make(map[string]bool)
-	for rows.Next() {
-		var col string
-		if err := rows.Scan(&col); err == nil {
-			cols[col] = true
-		}
-	}
-	return cols
 }
 
 func (c *corpusCollector) harvestSQLiteFile(ctx context.Context, dbDiskPath, originPath string) {
 	ro, err := store.OpenReadOnly(dbDiskPath)
 	if err != nil {
-		c.unparsed = append(c.unparsed, fmt.Sprintf("%s: open sqlite: %v", sanitizePublicPath(c.wsRoot, originPath), err))
+		c.miss(originPath, "open sqlite", err)
 		return
 	}
 	defer ro.Close()
 
 	tabs, err := sqliteTableSet(ctx, ro.Raw())
 	if err != nil {
-		c.unparsed = append(c.unparsed, fmt.Sprintf("%s: list tables: %v", sanitizePublicPath(c.wsRoot, originPath), err))
+		c.miss(originPath, "list tables", err)
 		return
 	}
 
 	hasCampaigns := false
 	if tabs["campaign_contracts"] {
-		rows, qerr := ro.Raw().QueryContext(ctx, `SELECT campaign_id FROM campaign_contracts ORDER BY started_at ASC, campaign_id ASC`)
-		if qerr == nil {
-			var cids []string
-			for rows.Next() {
-				var cid string
-				if rows.Scan(&cid) == nil && strings.TrimSpace(cid) != "" {
-					cids = append(cids, cid)
+		cids, qerr := queryStrings(ctx, ro.Raw(), `SELECT campaign_id FROM campaign_contracts ORDER BY started_at ASC, campaign_id ASC`)
+		c.miss(originPath, "list campaigns", qerr)
+		for _, cid := range cids {
+			if strings.TrimSpace(cid) == "" {
+				continue
+			}
+			hasCampaigns = true
+			campDir := ""
+			if !strings.Contains(originPath, "::") {
+				candDir := filepath.Join(filepath.Dir(dbDiskPath), cid)
+				if st, serr := os.Stat(candDir); serr == nil && st.IsDir() {
+					campDir = candDir
+				} else {
+					campDir = filepath.Dir(dbDiskPath)
 				}
 			}
-			_ = rows.Close()
-			for _, cid := range cids {
-				hasCampaigns = true
-				campDir := ""
-				if !strings.Contains(originPath, "::") {
-					candDir := filepath.Join(filepath.Dir(dbDiskPath), cid)
-					if st, serr := os.Stat(candDir); serr == nil && st.IsDir() {
-						campDir = candDir
-					} else {
-						campDir = filepath.Dir(dbDiskPath)
-					}
-				}
-				if err := c.extractCampaignFromOpenDB(ctx, ro, cid, campDir, originPath, ""); err != nil {
-					c.unparsed = append(c.unparsed, fmt.Sprintf("%s[%s]: %v", sanitizePublicPath(c.wsRoot, originPath), cid, err))
-				}
-			}
+			c.miss(originPath, "campaign "+cid, c.extractCampaignFromOpenDB(ctx, ro, cid, campDir, originPath, ""))
 		}
 	}
 
 	// Standalone trajectory DB without campaign_contracts (e.g. legacy rsi.sqlite).
 	if !hasCampaigns && tabs["datarsi_trajectories"] {
 		trajs, terr := ListTrajectories(ctx, ro, "")
-		if terr == nil && len(trajs) > 0 {
+		c.miss(originPath, "trajectories", terr)
+		if len(trajs) > 0 {
 			c.ingestStandaloneTrajectories(trajs, originPath)
 		}
 	}
@@ -846,16 +899,23 @@ func (c *corpusCollector) extractCampaignFromOpenDB(ctx context.Context, db *sto
 	// 1. Load inline campaign_sources if present.
 	inlineSrcCount := 0
 	if tabs["campaign_sources"] {
-		srows, serr := db.Raw().QueryContext(ctx, `SELECT sha256, ext, content FROM campaign_sources WHERE campaign_id = ?`, cid)
-		if serr == nil {
-			for srows.Next() {
-				var sha, ext, content string
-				if srows.Scan(&sha, &ext, &content) == nil && content != "" {
-					c.addSourceBytes(originPath+"::campaign_sources/"+sha+ext, ext, []byte(content))
-					inlineSrcCount++
-				}
+		srows, err := db.Raw().QueryContext(ctx, `SELECT sha256, ext, content FROM campaign_sources WHERE campaign_id = ?`, cid)
+		if err != nil {
+			return fmt.Errorf("campaign sources: %w", err)
+		}
+		defer srows.Close()
+		for srows.Next() {
+			var sha, ext, content string
+			if err := srows.Scan(&sha, &ext, &content); err != nil {
+				return fmt.Errorf("campaign sources: %w", err)
 			}
-			_ = srows.Close()
+			if content != "" {
+				c.addSourceBytes(originPath+"::campaign_sources/"+sha+ext, ext, []byte(content))
+				inlineSrcCount++
+			}
+		}
+		if err := errors.Join(srows.Err(), srows.Close()); err != nil {
+			return fmt.Errorf("campaign sources: %w", err)
 		}
 	}
 
@@ -870,7 +930,10 @@ func (c *corpusCollector) extractCampaignFromOpenDB(ctx context.Context, db *sto
 	// 3. Read campaign state flexibly across Schema V5..V16.
 	state, closedAt, champNode, opName, hwID := "unknown", "", "", "", ""
 	if tabs["campaigns"] {
-		cols := sqliteColumnSet(ctx, db.Raw(), "campaigns")
+		cols, err := sqliteColumnSet(ctx, db.Raw(), "campaigns")
+		if err != nil {
+			return fmt.Errorf("campaign columns: %w", err)
+		}
 		champCol := "''"
 		if cols["champion_node_id"] {
 			champCol = "COALESCE(champion_node_id, '')"

@@ -1,7 +1,6 @@
 package datarsi
 
 import (
-	"bufio"
 	"bytes"
 	"encoding/json"
 	"math"
@@ -210,19 +209,16 @@ func ParseLatestTurnUsage(path string) (SessionTokenLedger, bool) {
 }
 
 func parseSessionLogUsage(path string, latestOnly bool, dst *SessionTokenLedger) bool {
-	f, err := os.Open(path)
+	raw, err := os.ReadFile(path)
 	if err != nil {
 		return false
 	}
-	defer f.Close()
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 	var resultLedger SessionTokenLedger
 	resultTurns := 0
 	foundAssistant := false
 	foundResult := false
-	for sc.Scan() {
-		line := bytes.TrimSpace(sc.Bytes())
+	for line := range bytes.Lines(raw) {
+		line = bytes.TrimSpace(line)
 		if len(line) == 0 || line[0] != '{' {
 			continue
 		}

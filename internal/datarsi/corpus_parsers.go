@@ -1,14 +1,15 @@
 package datarsi
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"math"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -56,9 +57,17 @@ func sanitizePublicMap(wsRoot string, m map[string]any) map[string]any {
 		return nil
 	}
 	out := make(map[string]any, len(m))
-	for k, v := range m {
-		cleanKey := sanitizePublicText(k)
-		out[cleanKey] = sanitizePublicValue(wsRoot, v)
+	for _, k := range slices.Sorted(maps.Keys(m)) {
+		clean, _ := sanitizePublicValue(wsRoot, k).(string)
+		// Two paths can get one public name. Each keeps its value, and the order makes the names stable.
+		name := clean
+		for n := 2; ; n++ {
+			if _, taken := out[name]; !taken {
+				break
+			}
+			name = fmt.Sprintf("%s#%d", clean, n)
+		}
+		out[name] = sanitizePublicValue(wsRoot, m[k])
 	}
 	return out
 }
@@ -343,10 +352,8 @@ func isAntiHackVerdict(verdict, resReason, subReason string) bool {
 }
 
 func (c *corpusCollector) ingestTelemetryJSONL(originPath string, raw []byte) {
-	sc := bufio.NewScanner(bytes.NewReader(raw))
-	sc.Buffer(make([]byte, 64*1024), 8*1024*1024)
-	for sc.Scan() {
-		line := bytes.TrimSpace(sc.Bytes())
+	for line := range bytes.Lines(raw) {
+		line = bytes.TrimSpace(line)
 		if len(line) == 0 {
 			continue
 		}
@@ -484,6 +491,7 @@ func (c *corpusCollector) ingestStandaloneTrajectories(trajs []Trajectory, origi
 func (c *corpusCollector) ingestProbeEventsTable(ctx context.Context, raw *sql.DB, originPath string) {
 	rows, err := raw.QueryContext(ctx, `SELECT id, probe_id, kind, status, metrics_json, created_at FROM probe_events ORDER BY id ASC`)
 	if err != nil {
+		c.miss(originPath, "probe events", err)
 		return
 	}
 	defer rows.Close()
@@ -495,7 +503,8 @@ func (c *corpusCollector) ingestProbeEventsTable(ctx context.Context, raw *sql.D
 	for rows.Next() {
 		var id int64
 		var probeID, kind, status, metricsStr, createdAt string
-		if rows.Scan(&id, &probeID, &kind, &status, &metricsStr, &createdAt) != nil {
+		if err := rows.Scan(&id, &probeID, &kind, &status, &metricsStr, &createdAt); err != nil {
+			c.miss(originPath, "probe event", err)
 			continue
 		}
 		var m map[string]any
@@ -518,6 +527,7 @@ func (c *corpusCollector) ingestProbeEventsTable(ctx context.Context, raw *sql.D
 		}
 		count++
 	}
+	c.miss(originPath, "probe events", rows.Err())
 	if count > 0 {
 		c.upsertRunBundle(&runBundle{
 			run: CorpusRun{
@@ -549,15 +559,12 @@ func (c *corpusCollector) harvestJSONLBytes(originPath string, raw []byte) {
 		}
 	}
 
-	sc := bufio.NewScanner(bytes.NewReader(raw))
-	sc.Buffer(make([]byte, 64*1024), 16*1024*1024)
-
 	type rawObj = map[string]any
 	var objs []rawObj
 	lineNo := 0
-	for sc.Scan() {
+	for line := range bytes.Lines(raw) {
 		lineNo++
-		line := bytes.TrimSpace(sc.Bytes())
+		line = bytes.TrimSpace(line)
 		if len(line) == 0 {
 			continue
 		}

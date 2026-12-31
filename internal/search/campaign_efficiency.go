@@ -1,7 +1,6 @@
 package search
 
 import (
-	"bufio"
 	"bytes"
 	"encoding/json"
 	"os"
@@ -197,15 +196,12 @@ func MeterGatewayEvents(evs []gateway.AuditEvent) GatewayMeter {
 
 // countSessionLogMetrics counts assistant turns and tool calls in a Codex or Claude Code JSONL session log.
 func countSessionLogMetrics(logPath string) (turns, toolCalls int) {
-	f, err := os.Open(logPath)
+	raw, err := os.ReadFile(logPath)
 	if err != nil {
 		return 0, 0
 	}
-	defer f.Close()
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
-	for sc.Scan() {
-		line := bytes.TrimSpace(sc.Bytes())
+	for line := range bytes.Lines(raw) {
+		line = bytes.TrimSpace(line)
 		if len(line) == 0 || line[0] != '{' {
 			continue
 		}

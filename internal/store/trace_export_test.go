@@ -193,3 +193,29 @@ func TestCampaignTraceIsCompleteOrFails(t *testing.T) {
 		t.Fatal("an unreadable job table gave a trace without an error")
 	}
 }
+
+// A gateway log that cannot be read must not give a trace without model requests, and a long line hides no other.
+func TestCampaignTraceReadsTheWholeGatewayLog(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	db, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.CreateCampaign(ctx, Campaign{ID: "c"}); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	row := `{"timestamp":"2026-12-31T00:00:01Z","campaign_id":"c","path":"/v1","status":200}` + "\n"
+	log := filepath.Join(dir, "gateway_audit.jsonl")
+	if err := os.WriteFile(log, []byte(row+`{"reason":"`+strings.Repeat("x", 2<<20)+`"}`+"\n"+row), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := db.BuildCampaignTrace(ctx, "c", log, filepath.Join(dir, "absent.jsonl")); err != nil || b.Summary.GatewaySpans < 2 {
+		t.Fatalf("want both requests, got %+v (err %v)", b.Summary, err)
+	}
+	if _, err := db.BuildCampaignTrace(ctx, "c", dir); err == nil {
+		t.Fatal("an unreadable gateway log gave a trace without an error")
+	}
+}

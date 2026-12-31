@@ -3,7 +3,7 @@
 # When you fix a line, run: go run ./scripts --classes --prune-baseline
 # To accept a new D1 or D3 violation, add a block at the end: a comment with the reason, then the line.
 # To accept a lost error (D2), put "// best-effort: <reason>" in the code.
-# legacy: 193
+# legacy: 191
 D1 adapter.MultiMeasureRequest.Timeout
 D1 adapter.Runner.AdapterPath
 D1 bench.SWEKernelImportConfig.SourceType
@@ -92,8 +92,6 @@ D2 campaign.Ledger.Pump -> CloseStaleSchedulerJobs
 D2 campaign.Ledger.Pump -> LockFile
 D2 campaign.Ledger.beat -> WriteFile
 D2 campaign.Ledger.isSettling -> Status
-D2 datarsi.CurateOnline -> PrunePlaybook
-D2 datarsi.ExportDatasetArm -> WriteFileDurable
 D2 funnel.recordEpisodeIfEnabled -> AppendEpisode
 D2 funnel.saveUQState -> atomicLockedWrite
 D2 funnel.screenRun.compileImpact -> WriteFile

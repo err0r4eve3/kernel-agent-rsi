@@ -119,7 +119,10 @@ func IngestCampaignLedger(ctx context.Context, db *store.DB, campaignDir string,
 	if err != nil {
 		return IngestReport{}, err
 	}
-	frics, _ := db.ListFrictions(ctx, opts.CampaignID)
+	frics, err := db.ListFrictions(ctx, opts.CampaignID)
+	if err != nil {
+		return IngestReport{}, err
+	}
 	if len(subs) == 0 && len(frics) == 0 {
 		return IngestReport{CampaignID: opts.CampaignID}, nil
 	}

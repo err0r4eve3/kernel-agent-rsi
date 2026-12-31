@@ -325,9 +325,11 @@ func CurateOnline(ctx context.Context, db *store.DB, cfg OnlineCurateConfig) (On
 		return rep, err
 	}
 	if cfg.Scope != "global" {
-		if gp, gerr := db.PrunePlaybook(ctx, "global", cfg.MaxActiveBullets, cfg.MinHarmfulPrune); gerr == nil {
-			pruned += gp
+		gp, err := db.PrunePlaybook(ctx, "global", cfg.MaxActiveBullets, cfg.MinHarmfulPrune)
+		if err != nil {
+			return rep, err
 		}
+		pruned += gp
 	}
 	rep.BulletsPruned = pruned
 	return rep, nil

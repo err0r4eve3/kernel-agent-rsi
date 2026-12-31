@@ -7,6 +7,7 @@
 //   - D5: a decision about an outcome that has several names lists all of them or normalizes the name first
 //   - D6: two functions do not list almost the same names, because then one rule has two copies
 //   - D7: text that is cut to a size limit is cut between two characters
+//   - D8: a loop that reads to the end asks whether an error ended it
 //
 // docs/defect-classes.json records the classes, their occurrences, and the known violations.
 package main
@@ -97,6 +98,7 @@ func runClassScan(rt *repoTypes) *classScan {
 	s.scanHalfVocabulary()
 	s.scanTwinLists()
 	s.scanTextCuts()
+	s.scanReadEnds()
 	sort.SliceStable(s.hits, func(i, j int) bool {
 		a, b := s.hits[i], s.hits[j]
 		if a.Check != b.Check {

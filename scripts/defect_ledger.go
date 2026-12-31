@@ -321,7 +321,7 @@ func runDefectClassGate(rt *repoTypes, prune bool) int {
 	}
 
 	scan := runClassScan(rt)
-	for _, d := range []string{"D1", "D2", "D3", "D4", "D5", "D6", "D7"} {
+	for _, d := range []string{"D1", "D2", "D3", "D4", "D5", "D6", "D7", "D8"} {
 		if scan.checked[d] == 0 {
 			failf("class-scan] %s checked nothing; the check no longer matches the code", d)
 		}
@@ -367,8 +367,8 @@ func runDefectClassGate(rt *repoTypes, prune bool) int {
 		}
 	}
 	if fails == 0 {
-		fmt.Printf("PASS [C20 defect-classes] (%d classes; checked D1=%d fields D2=%d calls D3=%d inputs D4=%d builders D5=%d decisions D6=%d lists D7=%d cuts; %d known violations)\n",
-			len(ledger.Classes), scan.checked["D1"], scan.checked["D2"], scan.checked["D3"], scan.checked["D4"], scan.checked["D5"], scan.checked["D6"], scan.checked["D7"], len(scan.hits)-fresh)
+		fmt.Printf("PASS [C20 defect-classes] (%d classes; checked D1=%d fields D2=%d calls D3=%d inputs D4=%d builders D5=%d decisions D6=%d lists D7=%d cuts D8=%d loops; %d known violations)\n",
+			len(ledger.Classes), scan.checked["D1"], scan.checked["D2"], scan.checked["D3"], scan.checked["D4"], scan.checked["D5"], scan.checked["D6"], scan.checked["D7"], scan.checked["D8"], len(scan.hits)-fresh)
 	}
 	return fails
 }
@@ -381,6 +381,7 @@ var classNames = map[string]string{
 	"D5": "D5 half-vocabulary",
 	"D6": "D6 twin-lists",
 	"D7": "D7 split-character",
+	"D8": "D8 unread-end",
 }
 
 var classAdvice = map[string]string{
@@ -391,6 +392,7 @@ var classAdvice = map[string]string{
 	"D5": "Normalize the name with the function that reads the synonym table, or list every name",
 	"D6": "Call one function for the rule; if the lists have different purposes, add the line to " + defectBaselinePath + " in a new block under a comment with the reason",
 	"D7": "Cut the text with verify.ClipHead or verify.ClipTail; if no reader can see half a character, put \"" + byteCutWaiver + "<reason>\" on the line above",
+	"D8": "After the loop, read x.Err() and report it; for lines in memory use bytes.Lines, which has no line limit and no error",
 }
 
 // runClassSelftest checks C20 on small copies of past defects and on their fixed forms.
@@ -451,6 +453,7 @@ func runClassSelftest() int {
 		"D7 lib.clip -> s #4",
 		"D7 lib.clip -> s #5",
 		"D7 lib.clip -> s #6",
+		"D8 lib.countLines -> sc",
 	}
 	expect("past defects are found", slices.Equal(got, want), got)
 	got = scanOf("good", classFixture(true))
@@ -531,7 +534,7 @@ func runClassSelftest() int {
 	expect("an unknown ledger key fails", decodeLedger([]byte(`{"compelte":true}`), &defectLedger{}) != nil, "passed")
 	_ = os.MkdirAll(filepath.Join(tmp, "empty", "internal", "lib"), fs.ModePerm)
 	_ = os.WriteFile(filepath.Join(tmp, "empty", "internal", "lib", "lib.go"), []byte("package lib\n\nfunc InsertReview() {}\n"), 0o644)
-	expect("a scan that checks nothing fails", gate("empty", list()) == 7, "passed")
+	expect("a scan that checks nothing fails", gate("empty", list()) == 8, "passed")
 	if bad == 0 {
 		fmt.Println("selftest OK (C20)")
 	}
@@ -551,6 +554,7 @@ func classFixture(fixed bool) map[string]string {
 		"internal/lib/lib.go": `package lib
 
 import (
+	"bufio"
 	"encoding/json"
 	"os"
 	"os/exec"
@@ -674,6 +678,17 @@ func canonical(v string) string {
 
 type box struct{ max int }
 
+func countLines(s string) (n int) {
+	sc := bufio.NewScanner(strings.NewReader(s))
+	for n < 100 && sc.Scan() {
+		n++
+	}
+` + pick("", `	if sc.Err() != nil {
+		return -1
+	}
+`) + `	return n
+}
+
 func clip(s string, n int, b box) string {
 	keep := n
 	if keep <= 0 {
@@ -734,7 +749,7 @@ func isWrong(v string) bool {
 	return n == "WRONG" || v == "FAIL_A" || v == "FAIL_B" || v == "WRONG" || v == "OTHER"
 `) + `}
 
-func Screen(c ScreenConfig) int { if isWrong(c.Path) || isLowered(c.Path) || clip(c.Path, 9, box{max: 9}) == "" || clipHead(c.Path, 1) == "" { return 1 }; saveState(); _, _ = readCounts(nil); if leaveGPU() != nil { return 0 }; return len(c.CaseSpecs) + len(c.EvolvedRules) + len(c.Path) }
+func Screen(c ScreenConfig) int { if isWrong(c.Path) || isLowered(c.Path) || clip(c.Path, 9, box{max: 9}) == "" || clipHead(c.Path, 1) == "" || countLines(c.Path) < 0 { return 1 }; saveState(); _, _ = readCounts(nil); if leaveGPU() != nil { return 0 }; return len(c.CaseSpecs) + len(c.EvolvedRules) + len(c.Path) }
 `,
 		"cmd/app/main.go": `package main
 

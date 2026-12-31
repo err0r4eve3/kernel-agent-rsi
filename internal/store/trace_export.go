@@ -1,12 +1,12 @@
 package store
 
 import (
-	"bufio"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -449,13 +449,13 @@ func (d *DB) BuildCampaignTrace(ctx context.Context, campaignID string, gatewayA
 		if strings.TrimSpace(gatewayAuditLogPath) == "" {
 			continue
 		}
-		if gwSpans, maxEnd := loadGatewayAuditSpans(gatewayAuditLogPath, campaignID, traceID, rootSpanID); len(gwSpans) > 0 {
-			spans = append(spans, gwSpans...)
-			summary.GatewaySpans += len(gwSpans)
-			if maxEnd > rootEndNs {
-				rootEndNs = maxEnd
-			}
+		gwSpans, maxEnd, err := loadGatewayAuditSpans(gatewayAuditLogPath, campaignID, traceID, rootSpanID)
+		if err != nil {
+			return CampaignTraceBundle{}, fmt.Errorf("trace gateway requests: %w", err)
 		}
+		spans = append(spans, gwSpans...)
+		summary.GatewaySpans += len(gwSpans)
+		rootEndNs = max(rootEndNs, maxEnd)
 	}
 
 	rootSpan := TraceSpanRecord{
@@ -511,24 +511,23 @@ FROM probe_events WHERE campaign_id = ? ORDER BY id DESC`, sExpr), campaignID)
 	return scanProbeEvents(rows)
 }
 
-func loadGatewayAuditSpans(path, campaignID, defaultTraceID, rootSpanID string) ([]TraceSpanRecord, int64) {
+func loadGatewayAuditSpans(path, campaignID, defaultTraceID, rootSpanID string) ([]TraceSpanRecord, int64, error) {
 	worker := gatewayWorkerID(filepath.Base(path))
 	spanScope := campaignID
 	if worker != "" {
 		spanScope += ":w" + worker
 	}
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, 0
+	raw, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, 0, nil // no model request went through the gateway
+	} else if err != nil {
+		return nil, 0, err
 	}
-	defer f.Close()
 	var out []TraceSpanRecord
 	var maxEnd int64
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 64*1024), 1024*1024)
 	idx := 0
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
+	for line := range strings.Lines(string(raw)) {
+		line = strings.TrimSpace(line)
 		if line == "" {
 			continue
 		}
@@ -605,7 +604,7 @@ func loadGatewayAuditSpans(path, campaignID, defaultTraceID, rootSpanID string) 
 			Attributes:   attrs,
 		})
 	}
-	return out, maxEnd
+	return out, maxEnd, nil
 }
 
 // MarshalOTLPJSON serializes the bundle as an OpenTelemetry ExportTraceServiceRequest JSON document.

@@ -203,7 +203,10 @@ func loadBoardsFromDB(ctx context.Context, dbPath string) ([]CampaignBoard, erro
 	if err != nil {
 		return nil, err
 	}
-	frictions, _ := db.ListFrictions(ctx, "")
+	frictions, err := db.ListFrictions(ctx, "")
+	if err != nil {
+		return nil, err
+	}
 	openFrictionByCamp := make(map[string][]store.Friction)
 	for _, f := range frictions {
 		if f.Status == "open" {

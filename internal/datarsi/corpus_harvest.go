@@ -3,6 +3,7 @@ package datarsi
 import (
 	"archive/tar"
 	"archive/zip"
+	"cmp"
 	"compress/gzip"
 	"context"
 	"database/sql"
@@ -1291,8 +1292,9 @@ func (c *corpusCollector) upsertRunBundle(incoming *runBundle) {
 	}
 	inlineMax := max(existing.dbInlineSrcs, incoming.dbInlineSrcs)
 
+	// A fresh reading replaces an equally complete copy: this version may find more in the same files.
 	primary, secondary := existing, incoming
-	if bundleRichness(incoming) > bundleRichness(existing) {
+	if bundleRichness(incoming) >= bundleRichness(existing) {
 		primary, secondary = incoming, existing
 	}
 	primary.run.ProvenanceSources = provs
@@ -1312,6 +1314,10 @@ func (c *corpusCollector) upsertRunBundle(incoming *runBundle) {
 	if primary.run.Conclusion == "" {
 		primary.run.Conclusion = secondary.run.Conclusion
 	}
+	// The gateway logs hold these, and the ledger of a campaign may come without them.
+	primary.run.ThinkingMode = cmp.Or(primary.run.ThinkingMode, secondary.run.ThinkingMode)
+	primary.run.TotalTokens = cmp.Or(primary.run.TotalTokens, secondary.run.TotalTokens)
+	primary.run.ReasoningTokens = cmp.Or(primary.run.ReasoningTokens, secondary.run.ReasoningTokens)
 	if primary.run.Verdict != "CONFIRMED" && secondary.run.Verdict == "CONFIRMED" {
 		primary.run.Verdict = "CONFIRMED"
 		if primary.run.ChampionID == "" {

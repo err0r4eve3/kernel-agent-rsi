@@ -3,7 +3,9 @@ package datarsi
 import (
 	"context"
 	"encoding/json"
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
@@ -124,5 +126,73 @@ func TestDatasetKeepsTheReasonOfAFailure(t *testing.T) {
 	}
 	if err := VerifyCorpusIntegrity(out); err != nil {
 		t.Error(err)
+	}
+}
+
+// The dataset holds a run as an earlier version read it. The same ledger, read again, must give the steps what this
+// version finds in them, and must not cost the run what only the gateway logs say.
+func TestASecondHarvestRefreshesTheStepsOfARun(t *testing.T) {
+	t.Parallel()
+	ctx, ws := context.Background(), t.TempDir()
+	scan, dataset := filepath.Join(ws, "scan"), filepath.Join(ws, "dataset")
+	db, err := store.Open(filepath.Join(scan, "campaigns.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CreateCampaign(ctx, store.Campaign{ID: "c1"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CreateCampaignContract(ctx, store.CampaignContract{CampaignID: "c1", ConfigJSON: "{}", BaselineSHA256: "b"}); err != nil {
+		t.Fatal(err)
+	}
+	sub, _, err := db.ReserveSubmission(ctx, store.Submission{CampaignID: "c1", Purpose: "quick", DedupKey: "k", Attempt: 1, SourceSHA256: "s", SourceExt: ".py"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := `{"passed":false,"error_stage":"lint","lint_result":{"ok":false,"errors":[{"rule_id":"KP21","message":"undefined name","line":3}]}}`
+	if ok, err := db.FinishSubmission(ctx, sub.ID, store.SubmissionOutcome{State: store.SubmissionDone, ResultJSON: result}); err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	harvest := func() (CorpusRun, CorpusStep) {
+		t.Helper()
+		if _, err := HarvestCorpus(ctx, HarvestOptions{WorkspaceRoot: ws, DatasetDir: dataset, ScanRoots: []string{scan}}); err != nil {
+			t.Fatal(err)
+		}
+		if err := VerifyCorpusIntegrity(dataset); err != nil {
+			t.Fatal(err)
+		}
+		runs, rerr := ReadCorpusRuns(dataset, VisibilityPublic)
+		steps, serr := ReadCorpusSteps(dataset, VisibilityPublic)
+		if rerr != nil || serr != nil || len(runs) != 1 || len(steps) != 1 {
+			t.Fatalf("%d runs, %d steps, %v, %v", len(runs), len(steps), rerr, serr)
+		}
+		return runs[0], steps[0]
+	}
+	run, step := harvest()
+	if step.Verdict != "REJECTED_T0" || !strings.Contains(step.Failure, "undefined name") {
+		t.Fatalf("the first harvest: %+v", step)
+	}
+
+	old := step
+	old.Verdict, old.Failure = "DONE", ""
+	run.TotalTokens, run.ReasoningTokens, run.ThinkingMode = 900, 70, "high"
+	for name, row := range map[string]any{CorpusStepsFile: old, CorpusRunsFile: run} {
+		raw, err := json.Marshal(row)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dataset, VisibilityPublic, name), append(raw, '\n'), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	gotRun, got := harvest()
+	if got.Verdict != step.Verdict || got.Failure != step.Failure {
+		t.Errorf("the old copy of the step survives: %q %q", got.Verdict, got.Failure)
+	}
+	if gotRun.TotalTokens != 900 || gotRun.ReasoningTokens != 70 || gotRun.ThinkingMode != "high" {
+		t.Errorf("the run lost what the gateway logs say: %+v", gotRun)
 	}
 }

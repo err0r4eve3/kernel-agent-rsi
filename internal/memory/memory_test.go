@@ -578,3 +578,81 @@ func TestRecallBlocksOrphanIndexEntriesAndPropagatesErrors(t *testing.T) {
 		t.Fatalf("expected orphan index entries blocked when missing from L2/notes, got %+v", hits)
 	}
 }
+
+const customToolNote = "---\nverified: 2026-12-22\nsources:\n  - ep-crawl\n---\n# Warp64 SplitKV\nFlashMLA warp64 splitkv guidance.\n"
+
+func storeWithCustomToolNote(t *testing.T) *Store {
+	t.Helper()
+	st := openTestMemoryStore(t)
+	if _, err := st.AppendEpisode(EpisodeInput{
+		ID: "ep-crawl", Kind: "tool_output", Summary: "crawl", Content: "tool: Crawler\nFlashMLA warp64 splitkv guidance",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.WriteNote("crawl-note", customToolNote, verify.MemoryLintConfig{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.SyncNotes(); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetPolicy(Policy{ExternalTools: []string{"Crawler"}}); err != nil {
+		t.Fatal(err)
+	}
+	return st
+}
+
+// Writing one note must not hide a new policy from the notes that were there before it.
+func TestNewPolicyReachesOldNotesAfterAWrite(t *testing.T) {
+	t.Parallel()
+	st := storeWithCustomToolNote(t)
+	other := "---\nverified: 2026-12-22\nsources:\n  - ep-crawl\n---\n# Other topic\nwarp64 guidance.\n"
+	if _, err := st.WriteNote("other-note", other, verify.MemoryLintConfig{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.SyncNotes(); err != nil {
+		t.Fatal(err)
+	}
+	if !st.tainted["crawl-note.md"] {
+		t.Fatal("the old note was not audited against the new policy")
+	}
+}
+
+// An audit that cannot read the policy or lint a note must fail, and the next one must do the work.
+func TestSyncNotesFailsWhenItCannotAudit(t *testing.T) {
+	t.Parallel()
+	st := storeWithCustomToolNote(t)
+	path := filepath.Join(st.Root, PolicyFile)
+	good, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, good[:len(good)/2], 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.SyncNotes(); err == nil {
+		t.Error("SyncNotes passed with a damaged policy")
+	}
+	if _, err := st.WriteNote("new-note", customToolNote, verify.MemoryLintConfig{}); err == nil {
+		t.Error("WriteNote passed with a damaged policy")
+	}
+	if err := os.WriteFile(path, good, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	working := st.Verifier
+	broken, err := verify.NewClient("/usr/bin/false")
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.Verifier = broken
+	if _, err := st.SyncNotes(); err == nil {
+		t.Error("SyncNotes passed when no note could be linted")
+	}
+	st.Verifier = working
+	if _, err := st.SyncNotes(); err != nil {
+		t.Fatal(err)
+	}
+	if !st.tainted["crawl-note.md"] {
+		t.Error("the note was not audited again after the failure")
+	}
+}

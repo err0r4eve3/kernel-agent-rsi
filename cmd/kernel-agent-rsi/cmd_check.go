@@ -188,13 +188,17 @@ func cmdLint(args []string) error {
 	case "memory":
 		cfg := verify.MemoryLintConfig{}
 		if hasCamp && cctx.scope.MemoryRoot != "" && !store.IsDisabledPath(cctx.scope.MemoryRoot) {
-			if st, merr := memory.Open(cctx.scope.MemoryRoot, c); merr == nil {
-				if ids, ierr := st.KnownEpisodeIDs(); ierr == nil {
-					cfg.KnownEpisodeIDs = ids
-					cfg.CheckKnownEpisodes = true
-				}
-				_ = st.Close()
+			st, merr := memory.Open(cctx.scope.MemoryRoot, c)
+			if merr != nil {
+				return fmt.Errorf("open the memory of the campaign to check the sources: %w", merr)
 			}
+			ids, ierr := st.KnownEpisodeIDs()
+			_ = st.Close()
+			if ierr != nil {
+				return fmt.Errorf("read the episodes to check the sources: %w", ierr)
+			}
+			cfg.KnownEpisodeIDs = ids
+			cfg.CheckKnownEpisodes = true
 		}
 		rep, err = c.LintMemory(string(b), cfg)
 	case "ledger":

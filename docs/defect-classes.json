@@ -202,6 +202,14 @@
       "findings": 1,
       "complete": true,
       "one_offs": []
+    },
+    {
+      "id": "2026-12-31-goal-r9-review",
+      "date": "2026-12-31",
+      "commit": "29fa05d",
+      "findings": 3,
+      "complete": true,
+      "one_offs": []
     }
   ],
   "classes": [
@@ -588,7 +596,9 @@
         "internal/datarsi/complete_reads_test.go#TestHarvestNamesEveryInputThatItLeavesOut",
         "internal/datarsi/complete_reads_test.go#TestIngestAndBoardFailWhenFrictionsCannotBeRead",
         "internal/datarsi/complete_reads_test.go#TestHarvestReadsRecordsWithNonFiniteNumbers",
-        "cmd/kernel-agent-rsi/cmd_dataset_test.go#TestCampaignFinishAutoArchivesToDatasetAndCLIHarvestSuite"
+        "cmd/kernel-agent-rsi/cmd_dataset_test.go#TestCampaignFinishAutoArchivesToDatasetAndCLIHarvestSuite",
+        "internal/memory/memory_test.go#TestSyncNotesFailsWhenItCannotAudit",
+        "internal/memory/memory_test.go#TestNewPolicyReachesOldNotesAfterAWrite"
       ],
       "occurrences": [
         {
@@ -778,6 +788,27 @@
           "finding": "1",
           "what": "the harvest said nothing about .json files whose layout no reader knows, so zero unparsed errors looked like a complete copy of the workspace",
           "missed_by": "the count of unparsed errors covers only files that a reader tried to read",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-goal-r9-review",
+          "finding": "1",
+          "what": "the audit of the memory notes went on without a policy that it could not read and skipped a note that it could not lint, so a note kept the trust of its last audit",
+          "missed_by": "the errors of reads are outside the scope of D2, and no test damaged the policy",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-goal-r9-review",
+          "finding": "2",
+          "what": "a write of one note recorded the current policy as audited, so the older notes were never audited against it",
+          "missed_by": "the tests set the policy before the first note",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-goal-r9-review",
+          "finding": "3",
+          "what": "lint memory on the command line left out the check of the sources when it could not open the memory, and the MCP tool did not",
+          "missed_by": "the errors of reads are outside the scope of D2",
           "status": "fixed"
         }
       ]

@@ -771,8 +771,14 @@ func (s *Store) WriteNote(slug, content string, cfg verify.MemoryLintConfig) (ve
 		return verify.LintReport{}, err
 	}
 	name := SafeID(strings.TrimSuffix(slug, ".md")) + ".md"
-	policy, _ := s.Policy()
-	_, peers, _ := s.ListNotes()
+	policy, err := s.Policy()
+	if err != nil {
+		return report, fmt.Errorf("read %s: %w", PolicyFile, err)
+	}
+	_, peers, err := s.ListNotes()
+	if err != nil {
+		return report, err
+	}
 	extra := checkNoteProvenance(name, content, epMap, peers, policy)
 	mergeDiagnostics(&report, extra)
 	if !report.Passed || report.ErrorCount > 0 {
@@ -822,8 +828,7 @@ func (s *Store) WriteNote(slug, content string, cfg verify.MemoryLintConfig) (ve
 			tainted:     tainted,
 		}
 	}
-	s.lastPolicyHash = s.policyHash()
-	s.lastEpCount = len(eps)
+	// SyncNotes alone records the policy and the episodes that it audited: the other notes may not have seen them.
 	s.mu.Unlock()
 	return report, nil
 }
@@ -896,14 +901,24 @@ func (s *Store) SyncNotes() ([]NoteAudit, error) {
 			epMap[ep.ID] = ep
 			ids = append(ids, ep.ID)
 		}
-		policy, _ := s.Policy()
-		_, peers, _ := s.ListNotes()
+		// Without the policy or a lint result, a note would keep the trust of its last audit, so stop instead.
+		policy, err := s.Policy()
+		if err != nil {
+			return nil, fmt.Errorf("read %s: %w", PolicyFile, err)
+		}
+		_, peers, err := s.ListNotes()
+		if err != nil {
+			return nil, err
+		}
 		for _, dn := range toCheck {
 			raw, ok := peers[dn.name]
 			if !ok {
 				b, rerr := os.ReadFile(filepath.Join(s.notesDir(), dn.name))
-				if rerr != nil {
+				if errors.Is(rerr, os.ErrNotExist) {
 					continue
+				}
+				if rerr != nil {
+					return nil, rerr
 				}
 				raw = string(b)
 			}
@@ -913,7 +928,7 @@ func (s *Store) SyncNotes() ([]NoteAudit, error) {
 				IsL0Index:          false,
 			})
 			if lerr != nil {
-				continue
+				return nil, fmt.Errorf("audit note %s: %w", dn.name, lerr)
 			}
 			extra := checkNoteProvenance(dn.name, raw, epMap, peers, policy)
 			mergeDiagnostics(&rep, extra)

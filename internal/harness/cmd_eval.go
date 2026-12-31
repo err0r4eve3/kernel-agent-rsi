@@ -49,13 +49,15 @@ var evalPlaceholders = map[string]string{
 	"{arm_dir}": "KARSI_EVAL_ARM_DIR", "{label}": "KARSI_EVAL_LABEL", "{task_id}": "KARSI_EVAL_TASK_ID", "{query}": "KARSI_EVAL_QUERY",
 }
 
-// innerScriptRe matches the text before a word that an inner shell runs as its script, as in sh -c '...'.
-var innerScriptRe = regexp.MustCompile(`(^|\s)(-[a-z]*c|eval)\s*$`)
+// innerScriptRe matches the text before a word that an inner shell runs as its script, as in sh -c '...'. The flag -c of
+// another command, such as grep, takes plain text.
+var innerScriptRe = regexp.MustCompile(`(^|[\s;&|(/])(sh|bash|dash|zsh|ksh|su)(\s+[^\s;&|]+)*\s+-[a-z]*c\s*$|(^|[;&|(])\s*eval\s*$`)
 
 // evalScript puts a variable reference in the place of each placeholder, in the form that its quotes need. A shell does
 // not expand a reference in single quotes, so the quotes are closed around it. In the script of an inner shell the
 // inner shell must expand it. The outer one would put the value into the script as code.
-// An inline script in another language has to read the KARSI_EVAL_* variables itself.
+// An inline script that another program runs, such as python3 -c or ssh, has to read the KARSI_EVAL_* variables itself:
+// a placeholder in it is plain text for the shell, and that program would run the value as code.
 func evalScript(tmpl string) string {
 	var sb strings.Builder
 	var quote byte                // the quote character that is open, or 0

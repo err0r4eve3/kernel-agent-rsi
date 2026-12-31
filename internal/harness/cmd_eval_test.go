@@ -22,6 +22,9 @@ func TestEvalCommandPassesTheQueryAsData(t *testing.T) {
 		`test "it's '{query}'" = "it's '$KARSI_EVAL_QUERY'" && echo '{"score":1}'`,
 		`sh -c "test '{query}' = \"\$KARSI_EVAL_QUERY\"" && echo '{"score":1}'`,
 		`sh -c "test \"{query}\" = \"\$KARSI_EVAL_QUERY\"" && echo '{"score":1}'`,
+		`printf %s t1 | grep -c '{task_id}' >/dev/null && echo '{"score":1}'`,
+		`/bin/bash -e -c 'test "{query}" = "$KARSI_EVAL_QUERY"' && echo '{"score":1}'`,
+		`eval 'test "{query}" = "$KARSI_EVAL_QUERY"' && echo '{"score":1}'`,
 		`sh -c 'test "$1" = "$KARSI_EVAL_QUERY"' _ '{query}' && echo '{"score":1}'`,
 	} {
 		got, err := NewCommandArmEvaluator(tmpl, 10*time.Second)(t.Context(), "arm", dir, nil, []HarnessEvalTask{task})

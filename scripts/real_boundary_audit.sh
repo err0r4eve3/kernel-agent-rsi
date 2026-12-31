@@ -78,52 +78,58 @@ run_audit() {
   c2_checked=0
   if [ -x "$verify_bin" ]; then
     triton_policy="$root/examples/flashinfer_trace_adapter/lint-policy.triton.json"
-    c2_files=()
+    set --
     for cu in "$root"/examples/*/*.cu "$root"/examples/*/*.c; do
       [ -f "$cu" ] || continue
       base=$(basename -- "$cu")
       case "$base" in
         *harness*|*ref*|*bench*|*check*|*broken*) continue ;;
       esac
-      c2_files+=("default|$cu")
+      set -- "$@" "default|$cu"
     done
     for py in "$root"/examples/flashinfer_trace_adapter/candidates/*.py; do
       [ -f "$py" ] || continue
-      c2_files+=("triton|$py")
+      set -- "$@" "triton|$py"
     done
-    c2_checked=${#c2_files[@]}
+    c2_checked=$#
     if [ "$c2_checked" -gt 0 ]; then
-      c2_failed=$(python3 - "$verify_bin" "$triton_policy" "${c2_files[@]}" <<'PY'
-import json, os, subprocess, sys
-vbin, tpol, items = sys.argv[1], sys.argv[2], sys.argv[3:]
-pol_obj = json.load(open(tpol)) if os.path.isfile(tpol) else None
-reqs, paths = [], []
-for idx, item in enumerate(items):
-    kind, path = item.split("|", 1)
-    payload = {"source": open(path, encoding="utf-8", errors="replace").read()}
-    if kind == "triton" and pol_obj is not None:
-        payload["policy"] = pol_obj
-    reqs.append(json.dumps({"id": idx, "op": "lint_kernel", "payload": payload}))
-    paths.append(path)
-proc = subprocess.run([vbin, "ipc"], input="\n".join(reqs) + "\n", text=True, capture_output=True, check=False)
-resps = {}
-for line in proc.stdout.splitlines():
-    if line.strip():
-        obj = json.loads(line)
-        resps[int(obj.get("id", -1))] = obj
-for idx, path in enumerate(paths):
-    r = resps.get(idx) or {}
-    if not (r.get("ok") and (r.get("result") or {}).get("passed") is True):
-        print(path)
-PY
-      )
-      if [ -n "$c2_failed" ]; then
-        while IFS= read -r bad_p; do
-          [ -n "$bad_p" ] || continue
-          echo "FAIL [C2 t0-lint] ${bad_p#$root/}: failed karsi-verify lint kernel"
+      c2_res=$(awk '
+        function esc(s) {
+          gsub(/\\/, "\\\\", s); gsub(/"/, "\\\"", s); gsub(/\r/, "\\r", s); gsub(/\t/, "\\t", s)
+          return s
+        }
+        BEGIN {
+          pol_path = ARGV[1]; pol_json = ""
+          while ((getline pl < pol_path) > 0) { pol_json = pol_json " " pl }
+          close(pol_path)
+          for (i = 2; i < ARGC; i++) {
+            item = ARGV[i]; sep = index(item, "|")
+            kind = substr(item, 1, sep - 1); p = substr(item, sep + 1)
+            buf = ""; n = 0
+            while ((getline line < p) > 0) {
+              buf = (n == 0 ? esc(line) : buf "\\n" esc(line)); n++
+            }
+            close(p)
+            if (n > 0) buf = buf "\\n"
+            if (kind == "triton" && pol_json != "") {
+              printf "{\"id\":%d,\"op\":\"lint_kernel\",\"payload\":{\"source\":\"%s\",\"policy\":%s}}\n", i - 1, buf, pol_json
+            } else {
+              printf "{\"id\":%d,\"op\":\"lint_kernel\",\"payload\":{\"source\":\"%s\"}}\n", i - 1, buf
+            }
+          }
+          ARGC = 1
+        }
+      ' "$triton_policy" "$@" | "$verify_bin" ipc 2>/dev/null || true)
+      c2_idx=0
+      for c2_item in "$@"; do
+        c2_idx=$((c2_idx + 1))
+        c2_path=${c2_item#*|}
+        c2_line=$(printf '%s\n' "$c2_res" | sed -n "${c2_idx}p")
+        if ! printf '%s\n' "$c2_line" | grep -qE '"passed"[[:space:]]*:[[:space:]]*true'; then
+          echo "FAIL [C2 t0-lint] ${c2_path#$root/}: failed karsi-verify lint kernel"
           c2_bad=$((c2_bad + 1))
-        done <<< "$c2_failed"
-      fi
+        fi
+      done
     fi
     if [ "$c2_bad" -eq 0 ]; then
       echo "PASS [C2 t0-lint] ($c2_checked kernel file(s))"
@@ -327,7 +333,7 @@ PY
   c18_cards=0
   if [ -d "$root/kb" ]; then
     if [ -x "$verify_bin" ]; then
-      c18_files=()
+      set --
       for kb_dir in "$root/kb" "$root/kb/curated"; do
         [ -d "$kb_dir" ] || continue
         for card in "$kb_dir"/*.json "$kb_dir"/*.md; do
@@ -336,37 +342,38 @@ PY
           case "$cbase" in
             NOTICE.md|index.json) continue ;;
           esac
-          c18_files+=("$card")
+          set -- "$@" "$card"
         done
       done
-      c18_cards=${#c18_files[@]}
+      c18_cards=$#
       if [ "$c18_cards" -gt 0 ]; then
-        c18_failed=$(python3 - "$verify_bin" "${c18_files[@]}" <<'PY'
-import json, subprocess, sys
-vbin, cards = sys.argv[1], sys.argv[2:]
-reqs = [
-    json.dumps({"id": i, "op": "lint_kb", "payload": {"content": open(p, encoding="utf-8", errors="replace").read(), "config": {}}})
-    for i, p in enumerate(cards)
-]
-proc = subprocess.run([vbin, "ipc"], input="\n".join(reqs) + "\n", text=True, capture_output=True, check=False)
-resps = {}
-for line in proc.stdout.splitlines():
-    if line.strip():
-        obj = json.loads(line)
-        resps[int(obj.get("id", -1))] = obj
-for i, p in enumerate(cards):
-    r = resps.get(i) or {}
-    if not (r.get("ok") and (r.get("result") or {}).get("passed") is True):
-        print(p)
-PY
-        )
-        if [ -n "$c18_failed" ]; then
-          while IFS= read -r bad_c; do
-            [ -n "$bad_c" ] || continue
-            echo "FAIL [C18 kb-card-lint] ${bad_c#$root/}: failed karsi-verify lint kb"
+        c18_res=$(awk '
+          function esc(s) {
+            gsub(/\\/, "\\\\", s); gsub(/"/, "\\\"", s); gsub(/\r/, "\\r", s); gsub(/\t/, "\\t", s)
+            return s
+          }
+          BEGIN {
+            for (i = 1; i < ARGC; i++) {
+              p = ARGV[i]; buf = ""; n = 0
+              while ((getline line < p) > 0) {
+                buf = (n == 0 ? esc(line) : buf "\\n" esc(line)); n++
+              }
+              close(p)
+              if (n > 0) buf = buf "\\n"
+              printf "{\"id\":%d,\"op\":\"lint_kb\",\"payload\":{\"content\":\"%s\",\"config\":{}}}\n", i, buf
+            }
+            ARGC = 1
+          }
+        ' "$@" | "$verify_bin" ipc 2>/dev/null || true)
+        c18_idx=0
+        for c18_card in "$@"; do
+          c18_idx=$((c18_idx + 1))
+          c18_line=$(printf '%s\n' "$c18_res" | sed -n "${c18_idx}p")
+          if ! printf '%s\n' "$c18_line" | grep -qE '"passed"[[:space:]]*:[[:space:]]*true'; then
+            echo "FAIL [C18 kb-card-lint] ${c18_card#$root/}: failed karsi-verify lint kb"
             c18_bad=$((c18_bad + 1))
-          done <<< "$c18_failed"
-        fi
+          fi
+        done
       fi
     else
       echo "WARN [C18 kb-card-lint] skipped ($verify_bin not built)"

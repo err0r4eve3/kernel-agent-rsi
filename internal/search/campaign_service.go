@@ -618,6 +618,7 @@ func (s *CampaignService) ActiveScope(ctx context.Context, campaignID string) (t
 		FlushBytes:              cfg.FlushBytes,
 		Monitor:                 cfg.Monitor,
 		SkipT0:                  cfg.SkipT0,
+		LockKernelSignatures:    cfg.LockKernelSignatures,
 		ResidentT2:              cfg.SearchResidentT2,
 		PairedProcs:             cfg.PairedProcs,
 		PairedSamples:           cfg.PairedSamples,
@@ -704,7 +705,7 @@ func holdoutTask(cfg OptimizeConfig) string {
 	return kb.TaskName(cfg.ControlPath)
 }
 
-func firstScreenKBIndex(kbs *kb.Store, arch, controlPath, sourceText, rsiDir string, holdout bool) []string {
+func firstScreenKBIndex(kbs *kb.Store, arch, controlPath, sourceText, rsiDir, holdoutTaskName string) []string {
 	if kbs == nil {
 		return nil
 	}
@@ -719,9 +720,7 @@ func firstScreenKBIndex(kbs *kb.Store, arch, controlPath, sourceText, rsiDir str
 		Stage:              "draft",
 		ExcludeCardIDs:     evicted,
 		RatchetMultipliers: mults,
-	}
-	if holdout {
-		sopts.HoldoutTask = kb.TaskName(controlPath)
+		HoldoutTask:        holdoutTaskName,
 	}
 	hits := kbs.SelectLayeredEcosystemCards(arch, controlPath, sourceText, sopts)
 	if len(hits) == 0 {

@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/harness"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/profiler"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/tools"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
@@ -28,18 +30,16 @@ func (s *Server) toolLint(argsRaw json.RawMessage) map[string]any {
 		return wrapToolResult(map[string]any{"error": err.Error()}, true)
 	}
 	content := args.Content
-	if args.Path != "" {
+	if content == "" && args.Path != "" {
 		resolved, err := s.resolveReadPath(args.Path)
 		if err != nil {
 			return wrapToolResult(map[string]any{"error": err.Error()}, true)
 		}
-		if content == "" {
-			b, err := os.ReadFile(resolved)
-			if err != nil {
-				return wrapToolResult(map[string]any{"error": err.Error()}, true)
-			}
-			content = string(b)
+		b, err := os.ReadFile(resolved)
+		if err != nil {
+			return wrapToolResult(map[string]any{"error": err.Error()}, true)
 		}
+		content = string(b)
 	}
 	if strings.TrimSpace(content) == "" {
 		return wrapToolResult(map[string]any{"error": "content or path is required"}, true)
@@ -179,7 +179,7 @@ func (s *Server) toolDiagIR(argsRaw json.RawMessage) map[string]any {
 	}
 	candIR := args.IRText
 	if candIR == "" && args.Path != "" {
-		text, err := s.readConfinedIRFile(args.Path)
+		text, err := s.readConfinedIRFile(args.Campaign, args.Path)
 		if err != nil {
 			return wrapToolResult(map[string]any{"error": err.Error()}, true)
 		}
@@ -190,7 +190,7 @@ func (s *Server) toolDiagIR(argsRaw json.RawMessage) map[string]any {
 	}
 	ctrlIR := args.ControlIR
 	if ctrlIR == "" && args.ControlPath != "" {
-		text, err := s.readConfinedIRFile(args.ControlPath)
+		text, err := s.readConfinedIRFile(args.Campaign, args.ControlPath)
 		if err != nil {
 			return wrapToolResult(map[string]any{"error": err.Error()}, true)
 		}
@@ -210,9 +210,22 @@ func (s *Server) toolDiagIR(argsRaw json.RawMessage) map[string]any {
 	return wrapToolResult(rep, false)
 }
 
-// readConfinedIRFile reads a lowered-code file, or the best one of a directory. A missing file is looked up by
-// name below its directory, because a compiler may put it in a subdirectory.
-func (s *Server) readConfinedIRFile(rawPath string) (string, error) {
+// readConfinedIRFile reads a lowered-code file, the best one of a directory, or a virtual candidate reference
+// ("root", "baseline", "best", or a submission ID). A missing file is looked up by name below its directory.
+func (s *Server) readConfinedIRFile(campaignID, rawPath string) (string, error) {
+	if !strings.ContainsAny(strings.TrimSpace(rawPath), `/\`) {
+		if resolvedLocal, lerr := s.resolvePath(rawPath); lerr != nil || func() bool { _, e := os.Stat(resolvedLocal); return e != nil }() {
+			if resolver, ok := s.Campaigns.(tools.CampaignIRResolver); ok && resolver != nil {
+				irPath, matched, rerr := resolver.ResolveCandidateIRPath(context.Background(), campaignID, rawPath)
+				if rerr != nil {
+					return "", rerr
+				}
+				if matched && irPath != "" {
+					rawPath = irPath
+				}
+			}
+		}
+	}
 	resolved, err := s.resolvePath(rawPath)
 	if err != nil {
 		return "", err

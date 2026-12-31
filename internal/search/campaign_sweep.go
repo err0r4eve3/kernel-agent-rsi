@@ -421,6 +421,7 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 				}
 			}
 		}
+		pairedRootBase := copyCaseLatencies(rootBase, cases)
 		// Pre-warm root/parent baselines BEFORE seed and knob01 trials in auto/knobs mode
 		// (never override cached paired-T2 baselines in synthesize mode!).
 		if mode != "synthesize" && !budgetReached() {
@@ -769,13 +770,29 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 				return pool[i].fromScore && !pool[j].fromScore
 			})
 			allSpecialistsFromScore := len(rootBase) == len(cases)
+			var synthT1Root map[int]float64
 			for _, item := range pool {
 				if seenCanon[equivKey(item.src)] {
 					continue
 				}
 				if item.fromScore && len(item.cachedLats) == len(cases) && len(rootBase) == len(cases) && r.rejectDraft(item.src) == nil {
-					geo := computeCachedGeomean(cases, rootBase, item.cachedLats)
-					recordVerified(item.id, item.src, item.path, specialistCompiledSig(r.sourceCacheDir(item.path), nil), item.cachedLats, geo)
+					latsForSynth := item.cachedLats
+					// In auto/knobs mode, rootBase and knob trials are measured on the T1 route while item.cachedLats
+					// come from paired-T2 scoring. Project paired-T2 specialist latencies onto rootBase using each
+					// case's paired-T2 speedup ratio so T1 vs T2 route offset never skews per-case argmin.
+					if mode != "synthesize" && len(pairedRootBase) == len(cases) {
+						projected := make(map[int]float64, len(cases))
+						for _, cid := range cases {
+							if pairedRootBase[cid] > 0 && rootBase[cid] > 0 && item.cachedLats[cid] > 0 {
+								projected[cid] = rootBase[cid] * (item.cachedLats[cid] / pairedRootBase[cid])
+							} else {
+								projected[cid] = item.cachedLats[cid]
+							}
+						}
+						latsForSynth = projected
+					}
+					geo := computeCachedGeomean(cases, rootBase, latsForSynth)
+					recordVerified(item.id, item.src, item.path, specialistCompiledSig(r.sourceCacheDir(item.path), nil), latsForSynth, geo)
 					continue
 				}
 				if budgetReached() {
@@ -786,7 +803,32 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 				reply.TrialsEvaluated++
 				reply.Trials = append(reply.Trials, tr)
 				if ok {
-					recordVerified(item.id, item.src, tr.SourcePath, nsig, lats, tr.GeomeanSpeedup)
+					latsForSynth := lats
+					// Symmetrically, in synthesize mode rootBase is paired-T2 while a non-scored quick specialist
+					// was just measured on T1; project its T1 speedup ratio onto rootBase so routes are never mixed.
+					if mode == "synthesize" && len(rootBase) == len(cases) {
+						if synthT1Root == nil {
+							if prefRoute, hasPref := r.preferredMeasureRoute(); hasPref {
+								synthT1Root = r.baselineFor(lctx, prefRoute, cases)
+							}
+						}
+						if len(synthT1Root) == len(cases) {
+							projected := make(map[int]float64, len(cases))
+							for _, cid := range cases {
+								if synthT1Root[cid] > 0 && rootBase[cid] > 0 && lats[cid] > 0 {
+									projected[cid] = rootBase[cid] * (lats[cid] / synthT1Root[cid])
+								} else {
+									projected[cid] = lats[cid]
+								}
+							}
+							latsForSynth = projected
+						}
+					}
+					geo := computeCachedGeomean(cases, rootBase, latsForSynth)
+					if geo <= 0 {
+						geo = tr.GeomeanSpeedup
+					}
+					recordVerified(item.id, item.src, tr.SourcePath, nsig, latsForSynth, geo)
 				}
 			}
 

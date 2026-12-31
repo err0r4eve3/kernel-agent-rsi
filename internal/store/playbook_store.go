@@ -451,15 +451,19 @@ func (d *DB) AssembleActiveContext(ctx context.Context, req ActiveContextRequest
 	if err != nil {
 		return out, err
 	}
-	pitfalls := append(fails, losses...)
-	if len(pitfalls) > req.MaxPitfalls {
-		pitfalls = pitfalls[:req.MaxPitfalls]
-	}
-	for _, e := range pitfalls {
+	rawPitfalls := append(fails, losses...)
+	var pitfalls []ExperienceEdge
+	for _, e := range rawPitfalls {
 		if heldOut[e.CampaignID] || (holdCanon != "" && e.CampaignID != "" && verify.CanonicalTaskName(e.CampaignID) == holdCanon) ||
 			(e.EvidenceNodeID != "" && (req.ExcludedExperienceIDs[e.EvidenceNodeID] || req.ExcludedExperienceIDs["ep:"+e.EvidenceNodeID])) {
 			continue
 		}
+		pitfalls = append(pitfalls, e)
+		if req.MaxPitfalls > 0 && len(pitfalls) >= req.MaxPitfalls {
+			break
+		}
+	}
+	for _, e := range pitfalls {
 		chunk := fmt.Sprintf("[AVOID %s] strategy=%s outcome=%s class=%s delta=%+.3f\n", e.BottleneckTag, e.Strategy, e.Outcome, e.FailClass, e.SOLDelta)
 		if tryAppend(chunk) {
 			out.EdgesIncluded++

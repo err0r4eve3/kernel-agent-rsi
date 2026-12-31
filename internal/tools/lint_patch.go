@@ -37,21 +37,23 @@ type LintPatchRequest struct {
 	BrokenSource string `json:"broken_source,omitempty"`
 	// ProtectBase is the source whose protected and locked regions must survive (default: ParentSource).
 	// Callers that move ParentSource along with a draft set it, so that no draft becomes its own judge.
-	ProtectBase       string                  `json:"-"`
-	FilePath          string                  `json:"file_path,omitempty"`
-	CandidateSource   string                  `json:"candidate_source,omitempty"`
-	Edits             []patch.EditOp          `json:"edits,omitempty"`
-	HashlineEdits     []patch.HashlineOp      `json:"hashline_edits,omitempty"`
-	ParamOverrides    map[string]string       `json:"param_overrides,omitempty"`
-	AutoFix           bool                    `json:"autofix,omitempty"`
-	Diagnostic        string                  `json:"diagnostic,omitempty"`
-	AllowWholeFile    bool                    `json:"allow_whole_file,omitempty"`
-	MaxEdits          int                     `json:"max_edits,omitempty"`
-	MaxReplaceBytes   int                     `json:"max_replace_bytes,omitempty"`
-	ProtectedPatterns []string                `json:"protected_patterns,omitempty"`
-	Policy            *verify.PreflightPolicy `json:"policy,omitempty"`
-	ArchSpec          *verify.ArchSpec        `json:"arch_spec,omitempty"`
-	EvolvedRules      []harness.VerifierRule  `json:"-"`
+	ProtectBase          string                  `json:"-"`
+	FilePath             string                  `json:"file_path,omitempty"`
+	CandidateSource      string                  `json:"candidate_source,omitempty"`
+	Edits                []patch.EditOp          `json:"edits,omitempty"`
+	HashlineEdits        []patch.HashlineOp      `json:"hashline_edits,omitempty"`
+	ParamOverrides       map[string]string       `json:"param_overrides,omitempty"`
+	AutoFix              bool                    `json:"autofix,omitempty"`
+	Diagnostic           string                  `json:"diagnostic,omitempty"`
+	AllowWholeFile       bool                    `json:"allow_whole_file,omitempty"`
+	SkipT0               bool                    `json:"skip_t0,omitempty"`
+	LockKernelSignatures bool                    `json:"lock_kernel_signatures,omitempty"`
+	MaxEdits             int                     `json:"max_edits,omitempty"`
+	MaxReplaceBytes      int                     `json:"max_replace_bytes,omitempty"`
+	ProtectedPatterns    []string                `json:"protected_patterns,omitempty"`
+	Policy               *verify.PreflightPolicy `json:"policy,omitempty"`
+	ArchSpec             *verify.ArchSpec        `json:"arch_spec,omitempty"`
+	EvolvedRules         []harness.VerifierRule  `json:"-"`
 }
 
 // LintPatchResult captures patch-match, protected-boundary, syntax-balance, and Rust KP lint results.
@@ -150,7 +152,7 @@ func LintAndCheckPatch(verifier *verify.Client, req LintPatchRequest) LintPatchR
 		WSOK:        true,
 		ProtectedOK: true,
 		DelimiterOK: true,
-		LintPassed:  verifier == nil,
+		LintPassed:  verifier == nil || req.SkipT0,
 	}
 
 	maxEdits := req.MaxEdits
@@ -161,7 +163,10 @@ func LintAndCheckPatch(verifier *verify.Client, req LintPatchRequest) LintPatchR
 	if maxReplace <= 0 {
 		maxReplace = DefaultMaxReplaceBytes
 	}
-	pats := compileProtectedPatterns(req.ProtectedPatterns)
+	var pats []*regexp.Regexp
+	if !req.SkipT0 {
+		pats = compileProtectedPatterns(req.ProtectedPatterns)
+	}
 	protectBase := req.ProtectBase
 	if protectBase == "" {
 		protectBase = req.ParentSource
@@ -270,7 +275,7 @@ func LintAndCheckPatch(verifier *verify.Client, req LintPatchRequest) LintPatchR
 			TargetWarpSize: targetWarp,
 		})
 		if af.Changed && checkProtectedWholeFile(protectBase, af.Source, pats) == "" {
-			if protectBase == "" || len(patch.ValidateLockedRegions(protectBase, af.Source, patch.LockPolicy{})) == 0 {
+			if protectBase == "" || len(patch.ValidateLockedRegions(protectBase, af.Source, patch.LockPolicy{LockSignatures: req.LockKernelSignatures})) == 0 {
 				res.PatchedSource = af.Source
 				res.Autofixed = true
 				res.AutofixActions = af.Actions
@@ -280,7 +285,7 @@ func LintAndCheckPatch(verifier *verify.Client, req LintPatchRequest) LintPatchR
 
 	// Enforce evolve-block, KARSI-LOCKED/PROTECTED, and block-comment balance for callers of LintAndCheckPatch.
 	if protectBase != "" {
-		if vs := patch.ValidateLockedRegions(protectBase, res.PatchedSource, patch.LockPolicy{}); len(vs) > 0 {
+		if vs := patch.ValidateLockedRegions(protectBase, res.PatchedSource, patch.LockPolicy{LockSignatures: req.LockKernelSignatures}); len(vs) > 0 {
 			res.ProtectedOK = false
 			res.MatchErrors = append(res.MatchErrors, fmt.Sprintf("%s: %s", vs[0].Rule, vs[0].Message))
 			return res
@@ -297,7 +302,7 @@ func LintAndCheckPatch(verifier *verify.Client, req LintPatchRequest) LintPatchR
 		}
 	}
 
-	if verifier != nil || len(req.EvolvedRules) > 0 {
+	if !req.SkipT0 && (verifier != nil || len(req.EvolvedRules) > 0) {
 		rep, err := harness.LintKernelWithRules(verifier, res.PatchedSource, req.Policy, req.ArchSpec, req.EvolvedRules)
 		if err != nil {
 			res.LintPassed = false

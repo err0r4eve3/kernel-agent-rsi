@@ -226,6 +226,13 @@ type CampaignKBScopeProvider interface {
 	ActiveKBScope(ctx context.Context, campaignID string) (kb.SearchOptions, error)
 }
 
+// CampaignIRResolver is an optional extension implemented by CampaignService so MCP diag_ir and
+// CLI diag ir/ir-diff accept virtual candidate refs ("root", "baseline", "best", or submission IDs)
+// in addition to filesystem paths.
+type CampaignIRResolver interface {
+	ResolveCandidateIRPath(ctx context.Context, campaignID, ref string) (string, bool, error)
+}
+
 // CampaignScope is what the judge of one campaign works with. Tools that check a draft or explain a device
 // use the same values, so that their answer agrees with the judge.
 type CampaignScope struct {
@@ -239,6 +246,7 @@ type CampaignScope struct {
 	FlushBytes              int64
 	Monitor                 string
 	SkipT0                  bool
+	LockKernelSignatures    bool
 	ResidentT2              bool
 	PairedProcs             int
 	PairedSamples           int
@@ -362,7 +370,7 @@ func RegisterCampaignTools(reg *Registry, ops CampaignOps, confine func(paths ..
 			"hypothesis":    str("One sentence: what gets faster and why."),
 			"evidence_refs": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "The IDs that this edit really applies, as printed: kb:<id>, note:<slug>, ep:<id>, or pb-<id>, pair:<n>, exp:<id> from prior_experience and hints. The result scores these and the items you opened by ID, never what you were only shown."},
 			"cases":         ints("Optional case ID subset (quick/ablate only)."),
-			"wait_seconds":  num("Seconds to wait (<=90; omit for server-directed wait)."),
+			"wait_seconds":  num("Seconds to wait (omit for server-configured max wait)."),
 			"friction":      str("Optional workflow obstacle encountered."),
 			"auto_promote":  flag("On purpose=\"quick\", auto-promote PASS_FASTER to free score in one call."),
 			"profile":       flag("Also return a profiler hotspot and lowered-IR diagnosis of the slowest or selected case."),
@@ -401,7 +409,7 @@ func RegisterCampaignTools(reg *Registry, ops CampaignOps, confine func(paths ..
 			"params":       map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "array", "items": map[string]any{"type": []string{"string", "number", "boolean"}}}, "description": "Optional knob grid, e.g. {\"BLOCK\":[128,256]}."},
 			"candidates":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional candidate IDs for synthesis."},
 			"max_trials":   num("Max knob trials (default 8, cap 24)."),
-			"wait_seconds": num("Wall-clock budget in seconds (<=90, default 90)."),
+			"wait_seconds": num("Wall-clock budget in seconds (omit for server-configured max wait)."),
 			"out_path":     str("Optional path to write winning source."),
 			"promote":      flag("Auto-submit verified winner for paired T2 scoring."),
 		}),
@@ -409,11 +417,11 @@ func RegisterCampaignTools(reg *Registry, ops CampaignOps, confine func(paths ..
 
 	reg.Register(ToolDef{
 		Name:        "campaign_result",
-		Description: "Read a submission, waiting up to 90s for completion (reports live phase while running).",
+		Description: "Read a submission, waiting up to the server-configured max wait for completion (reports live phase while running).",
 		Annotations: ReadOnlyToolAnnotations(),
 		Parameters: object(map[string]any{
 			"submission":   str("Submission ID (default: latest)."),
-			"wait_seconds": num("Wait budget in seconds (<=90, default 90)."),
+			"wait_seconds": num("Wait budget in seconds (omit for server-configured max wait)."),
 		}),
 	}, campaignTool(nil, ops.Result))
 
@@ -424,7 +432,7 @@ func RegisterCampaignTools(reg *Registry, ops CampaignOps, confine func(paths ..
 		Parameters: object(map[string]any{
 			"stop":         flag("Cancel queued/running submissions first."),
 			"abandon":      flag("Close without fresh re-test."),
-			"wait_seconds": num("Wait budget in seconds (<=90, default 90)."),
+			"wait_seconds": num("Wait budget in seconds (omit for server-configured max wait)."),
 		}),
 	}, campaignTool(nil, ops.Finish))
 

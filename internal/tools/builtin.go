@@ -31,18 +31,20 @@ func (s SourceSnapshot) Active() string {
 
 // BuiltinConfig wires L0 deterministic primitives into the shared L1 tool registry.
 type BuiltinConfig struct {
-	Verifier           *verify.Client
-	Memory             *memory.Store
-	PublicHardwareDirs []string
-	Policy             *verify.PreflightPolicy
-	ArchSpec           *verify.ArchSpec
-	EvolvedRules       []harness.VerifierRule
-	DefaultAutoFix     bool
-	AllowWholeFile     bool
-	MaxEdits           int
-	MaxReplaceBytes    int
-	ProtectedPatterns  []string
-	SourceProvider     func() SourceSnapshot
+	Verifier             *verify.Client
+	Memory               *memory.Store
+	PublicHardwareDirs   []string
+	Policy               *verify.PreflightPolicy
+	ArchSpec             *verify.ArchSpec
+	EvolvedRules         []harness.VerifierRule
+	DefaultAutoFix       bool
+	AllowWholeFile       bool
+	SkipT0               bool
+	LockKernelSignatures bool
+	MaxEdits             int
+	MaxReplaceBytes      int
+	ProtectedPatterns    []string
+	SourceProvider       func() SourceSnapshot
 }
 
 // NewBuiltinRegistry builds the unified L1 shared tool set delegated by MCP.
@@ -129,22 +131,24 @@ func NewBuiltinRegistry(cfg BuiltinConfig) *Registry {
 			autoFix = *args.AutoFix
 		}
 		res := LintAndCheckPatch(cfg.Verifier, LintPatchRequest{
-			ParentSource:      snap.ParentSource,
-			BrokenSource:      snap.BrokenSource,
-			FilePath:          snap.FilePath,
-			CandidateSource:   args.CandidateSource,
-			Edits:             args.Edits,
-			HashlineEdits:     args.HashlineEdits,
-			ParamOverrides:    args.ParamOverrides,
-			AutoFix:           autoFix,
-			Diagnostic:        args.Diagnostic,
-			AllowWholeFile:    cfg.AllowWholeFile,
-			MaxEdits:          cfg.MaxEdits,
-			MaxReplaceBytes:   cfg.MaxReplaceBytes,
-			ProtectedPatterns: cfg.ProtectedPatterns,
-			Policy:            cfg.Policy,
-			ArchSpec:          cfg.ArchSpec,
-			EvolvedRules:      cfg.EvolvedRules,
+			ParentSource:         snap.ParentSource,
+			BrokenSource:         snap.BrokenSource,
+			FilePath:             snap.FilePath,
+			CandidateSource:      args.CandidateSource,
+			Edits:                args.Edits,
+			HashlineEdits:        args.HashlineEdits,
+			ParamOverrides:       args.ParamOverrides,
+			AutoFix:              autoFix,
+			Diagnostic:           args.Diagnostic,
+			AllowWholeFile:       cfg.AllowWholeFile,
+			SkipT0:               cfg.SkipT0,
+			LockKernelSignatures: cfg.LockKernelSignatures,
+			MaxEdits:             cfg.MaxEdits,
+			MaxReplaceBytes:      cfg.MaxReplaceBytes,
+			ProtectedPatterns:    cfg.ProtectedPatterns,
+			Policy:               cfg.Policy,
+			ArchSpec:             cfg.ArchSpec,
+			EvolvedRules:         cfg.EvolvedRules,
 		})
 		return res.ToolSummary(), nil
 	})
@@ -383,7 +387,11 @@ func buildReadHashlinesResult(src, fileName string, reqStart, reqEnd, maxWindow 
 	// Oversized object auto-outline downgrade when caller omits both start_line and end_line.
 	if totalLines > maxWindow && reqStart <= 0 && reqEnd <= 0 {
 		if fileName == "" {
-			fileName = "kernel.cu"
+			if patch.IsPython(src) {
+				fileName = "kernel.py"
+			} else {
+				fileName = "kernel.cu"
+			}
 		}
 		const headPreview, tailPreview = 24, 16
 		tailStart := max(headPreview+1, totalLines-tailPreview+1)

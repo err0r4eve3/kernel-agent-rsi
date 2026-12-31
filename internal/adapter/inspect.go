@@ -111,12 +111,6 @@ func (r *Runner) ResolveProfileCmd() []string {
 	if err != nil {
 		dir = filepath.Dir(specPath)
 	}
-	if len(spec.ProfileCmd) > 0 {
-		return expandArgs(spec.ProfileCmd, map[string]string{"spec_dir": dir})
-	}
-	if len(spec.BenchCmd) == 0 || usesVar(spec.BenchCmd, "ref_out") || usesVar(spec.BenchCmd, "oracle_out") {
-		return nil
-	}
 	artifactTpl := ""
 	if len(spec.CompileCmd) > 0 {
 		ext := resolvedArtifactExt(spec)
@@ -125,7 +119,18 @@ func (r *Runner) ResolveProfileCmd() []string {
 		} else {
 			artifactTpl = filepath.Join("{cache_dir}", "kernel_shared"+ext)
 		}
-	} else if usesVar(spec.BenchCmd, "artifact") {
+	}
+	if len(spec.ProfileCmd) > 0 {
+		vars := map[string]string{"spec_dir": dir}
+		if artifactTpl != "" {
+			vars["artifact"] = artifactTpl
+		}
+		return expandArgs(spec.ProfileCmd, vars)
+	}
+	if len(spec.BenchCmd) == 0 || usesVar(spec.BenchCmd, "ref_out") || usesVar(spec.BenchCmd, "oracle_out") {
+		return nil
+	}
+	if artifactTpl == "" && usesVar(spec.BenchCmd, "artifact") {
 		return nil
 	}
 	out := make([]string, len(spec.BenchCmd))

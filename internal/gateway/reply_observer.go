@@ -16,13 +16,14 @@ const maxObservedDocBytes = 4 << 20
 // replyObserver reads a copy of one generation reply (SSE or JSON; Anthropic or OpenAI shape). It
 // collects the token usage and detects replies that spent max_tokens on thinking alone.
 type replyObserver struct {
-	wholeDoc   bool // the reply is one JSON document, which may span lines
-	buf        []byte
-	oversized  bool
-	usage      map[string]int
-	failed     bool // the stream carried an error event
-	sawToolUse bool
-	stopReason string
+	wholeDoc            bool // the reply is one JSON document, which may span lines
+	buf                 []byte
+	oversized           bool
+	usage               map[string]int
+	streamedOutputBytes int
+	failed              bool // the stream carried an error event
+	sawToolUse          bool
+	stopReason          string
 }
 
 func newReplyObserver(wholeDoc bool) *replyObserver { return &replyObserver{wholeDoc: wholeDoc} }
@@ -91,6 +92,49 @@ func (o *replyObserver) inspect(doc map[string]any) {
 			o.sawToolUse = true
 		}
 	}
+	// Track incremental generated payload bytes across Anthropic, OpenAI Chat, and Responses SSE events
+	// so interrupted streams leave observable lower-bound output telemetry instead of a zero blind spot.
+	if delta, ok := doc["delta"].(map[string]any); ok {
+		for _, k := range []string{"text", "thinking", "partial_json"} {
+			if s, ok := delta[k].(string); ok {
+				o.streamedOutputBytes += len(s)
+			}
+		}
+	} else if s, ok := doc["delta"].(string); ok {
+		o.streamedOutputBytes += len(s)
+	}
+	if choices, ok := doc["choices"].([]any); ok {
+		for _, ch := range choices {
+			cm, ok := ch.(map[string]any)
+			if !ok {
+				continue
+			}
+			if fr, _ := cm["finish_reason"].(string); fr != "" && o.stopReason == "" {
+				o.stopReason = fr
+			}
+			if delta, ok := cm["delta"].(map[string]any); ok {
+				for _, k := range []string{"content", "reasoning_content", "reasoning"} {
+					if s, ok := delta[k].(string); ok {
+						o.streamedOutputBytes += len(s)
+					}
+				}
+				if tcs, ok := delta["tool_calls"].([]any); ok {
+					if len(tcs) > 0 {
+						o.sawToolUse = true
+					}
+					for _, tc := range tcs {
+						if tcm, ok := tc.(map[string]any); ok {
+							if fn, ok := tcm["function"].(map[string]any); ok {
+								if args, ok := fn["arguments"].(string); ok {
+									o.streamedOutputBytes += len(args)
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
 }
 
 // addUsage keeps the latest positive value of each counter: a stream repeats its counters, and some
@@ -147,19 +191,33 @@ func (t *tailWindow) observe(d time.Duration) {
 	t.seen = append(t.seen, d)
 }
 
+func (t *tailWindow) setDeadline(d time.Time) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.start.IsZero() {
+		t.start = time.Now()
+	}
+	t.deadline = d
+}
+
 // reached reports whether less time is left than three of four such requests needed, within one
 // minute and a quarter of the whole run.
 func (t *tailWindow) reached(now time.Time) bool {
-	if t.deadline.IsZero() || t.off.Load() {
+	if t.off.Load() {
 		return false
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if t.deadline.IsZero() {
+		return false
+	}
 	window := minTailWindow
 	if len(t.seen) > 0 {
 		sorted := slices.Sorted(slices.Values(t.seen))
 		window = max(window, sorted[len(sorted)*3/4])
 	}
-	window = min(window, t.deadline.Sub(t.start)/4)
+	if total := t.deadline.Sub(t.start); total > 0 {
+		window = min(window, max(minTailWindow/2, total/4))
+	}
 	return t.deadline.Sub(now) < window
 }

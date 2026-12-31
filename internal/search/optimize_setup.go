@@ -308,14 +308,16 @@ func (r *optimizeRun) rejectDraftWithWarnings(src string, allowUnlaunchedTriton 
 	var t0Warnings []string
 	if !r.cfg.SkipT0 && r.cfg.Verifier != nil {
 		lres := tools.LintAndCheckPatch(r.cfg.Verifier, tools.LintPatchRequest{
-			ParentSource:      string(r.ctrlRaw),
-			FilePath:          "candidate" + r.ext,
-			CandidateSource:   src,
-			AllowWholeFile:    true,
-			ProtectedPatterns: r.cfg.ProtectedPatterns,
-			Policy:            r.cfg.LintPolicy,
-			ArchSpec:          r.cfg.ArchSpec,
-			EvolvedRules:      r.evolvedRules,
+			ParentSource:         string(r.ctrlRaw),
+			FilePath:             "candidate" + r.ext,
+			CandidateSource:      src,
+			AllowWholeFile:       true,
+			SkipT0:               r.cfg.SkipT0,
+			LockKernelSignatures: r.cfg.LockKernelSignatures,
+			ProtectedPatterns:    r.cfg.ProtectedPatterns,
+			Policy:               r.cfg.LintPolicy,
+			ArchSpec:             r.cfg.ArchSpec,
+			EvolvedRules:         r.evolvedRules,
 		})
 		if !lres.OK {
 			if allowUnlaunchedTriton && lres.WSOK && lres.ProtectedOK && lres.DelimiterOK && onlyUnlaunchedTritonErrors(lres.Errors) {

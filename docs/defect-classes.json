@@ -130,6 +130,18 @@
       "one_offs": [
         "5"
       ]
+    },
+    {
+      "id": "2026-12-31-toolchain-closure-r2",
+      "date": "2026-12-31",
+      "commit": "866649e",
+      "findings": 10,
+      "complete": true,
+      "one_offs": [
+        "8",
+        "9",
+        "10"
+      ]
     }
   ],
   "classes": [
@@ -137,11 +149,13 @@
       "id": "unwired-input",
       "property": "Every input that production code reads is set by every production entry, or the entry has a stated reason to leave it out.",
       "layer": "check",
-      "since": "2026-12-29",
+      "since": "2026-12-31",
       "enforcers": [
         "scripts/defect_class_check.go#scanUnwiredFields",
         "scripts/defect_class_check.go#scanEntryParity",
-        "scripts/defect_class_check.go#scanCanonicalBuilders"
+        "scripts/defect_class_check.go#scanCanonicalBuilders",
+        "internal/gateway/round1_gateway_breaks_test.go#TestSetDeadlineActivatesWallTailAndInjectsChatStreamOptions",
+        "internal/adapter/round1_profile_artifact_test.go#TestResolveProfileCmdExpandsArtifactInExplicitProfileCmd"
       ],
       "occurrences": [
         {
@@ -170,6 +184,13 @@
           "finding": "1",
           "what": "RunAutotune drops CaseSpecs and ignores TuneConfig.Scheduler",
           "missed_by": "autotune assembled ScreenConfig manually instead of calling BuildScreenConfig",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-toolchain-closure-r2",
+          "finding": "1",
+          "what": "campaign run left gateway.Config.Deadline zero and omitted stream_options on proxied /chat/completions, while explicit profile_cmd left {artifact} unexpanded",
+          "missed_by": "D1 saw gateway.Config.Deadline set in unit tests, and profile_cmd tests used synthesized bench_cmd templates",
           "status": "fixed"
         }
       ]
@@ -682,6 +703,20 @@
           "what": "Submit, RestoreParent and Sweep checked parent against the scored archive except for one no-edits quick fallback, rejecting correctness-passing quick parents on edits, score, restore and sweep",
           "missed_by": "parent tests covered broken sources and scored parents, not passing quick drafts",
           "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-toolchain-closure-r2",
+          "finding": "2",
+          "what": "MCP lint_and_check_patch ignored SkipT0 and LockKernelSignatures while campaign_submit honored them, ParseTextEditProposal rejected anchor blocks that validateNoopEdits accepted, and CLI diag ir failed on directories and virtual candidate IDs",
+          "missed_by": "parity tests compared CLI and MCP schemas, not active CampaignScope flags or multi-block anchor patches",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-toolchain-closure-r2",
+          "finding": "3",
+          "what": "campaign_sweep mixed warm T1 and paired-T2 latencies across specialists and multistart.go rejected mixed GAIN+NOISY score cases that its own top-level check allowed",
+          "missed_by": "sweep tests used synthetic single-route latencies without NOISY cases",
+          "status": "fixed"
         }
       ]
     },
@@ -695,7 +730,8 @@
         "internal/search/attribution_settlement_test.go#TestRepeatedDeliveryLeavesARestartedCardAlone",
         "internal/search/attribution_settlement_test.go#TestInterruptedEvictionIsFinishedByAnyDelivery",
         "cmd/kernel-agent-rsi/attribution_resume_test.go#TestSubmitAfterAnInterruptedSettlement",
-        "cmd/kernel-agent-rsi/live_gpu_breaks_test.go#TestAsyncAutoPromoteSurvivesWaitTimeout"
+        "cmd/kernel-agent-rsi/live_gpu_breaks_test.go#TestAsyncAutoPromoteSurvivesWaitTimeout",
+        "internal/search/round1_lifecycle_breaks_test.go#TestStopSearchPreservesActiveConfirmSubmission"
       ],
       "occurrences": [
         {
@@ -731,6 +767,13 @@
           "finding": "1",
           "what": "auto_promote=true lived only on Submit's stack, so any quick run that finished after Submit's synchronous wait and was read via campaign_result silently lost its score promotion",
           "missed_by": "synthetic CPU tests finished inside Submit's synchronous wait",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-toolchain-closure-r2",
+          "finding": "4",
+          "what": "campaign_finish with stop=true voided an already-running PurposeConfirm re-test and restarted confirmation from scratch when confirmation exceeded one wait window",
+          "missed_by": "finish tests ran fast synthetic re-tests that completed inside the first Finish call",
           "status": "fixed"
         }
       ]
@@ -827,7 +870,9 @@
       "layer": "property-test",
       "since": "2026-12-31",
       "enforcers": [
-        "cmd/kernel-agent-rsi/agent_breaks_test.go#TestHintsNameCallsThatWork"
+        "cmd/kernel-agent-rsi/agent_breaks_test.go#TestHintsNameCallsThatWork",
+        "cmd/kernel-agent-rsi/round1_forced_policy_test.go#TestForcedToolPolicyReconcilesPromptAndSystemPrompt",
+        "internal/mcp/round1_breaks_test.go#TestInlineSourceWinsOverUncreatedPathAndOutlinesPython"
       ],
       "occurrences": [
         {
@@ -849,6 +894,27 @@
           "finding": "9",
           "what": "a hint named a header by a repository path that an agent workspace does not have, and the stuck-loop message forbade the resubmission that another hint advised",
           "missed_by": "tests read each hint alone",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-toolchain-closure-r2",
+          "finding": "5",
+          "what": "managed campaign_next advised copying parent.source_path and reading workloads_path inside campRoot, which PreToolUse hooks deny",
+          "missed_by": "hint execution tests ran without managed LauncherFinishes and PreToolUse path hooks",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-toolchain-closure-r2",
+          "finding": "6",
+          "what": "forced tool-policy appended pre-rewrite tool requirements after a system prompt and template commanding Turn-1 direct submit and CLI profile under allowShell=false",
+          "missed_by": "policy tests checked only the appended guidance block, not the combined prompt and Claude system prompt",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-toolchain-closure-r2",
+          "finding": "7",
+          "what": "tool schemas and engine hints capped wait_seconds at 90 while managed sessions allowed 240, and MCP lint/read_hashlines rejected inline content when path was uncreated",
+          "missed_by": "schema tests checked that wait_seconds existed, not its upper bound or inline-over-path precedence",
           "status": "fixed"
         }
       ]

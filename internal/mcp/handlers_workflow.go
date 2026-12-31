@@ -29,18 +29,22 @@ func (s *Server) toolShared(name string, argsRaw json.RawMessage) map[string]any
 	parent := meta.Source
 	filePath := ""
 	if meta.Path != "" {
-		resolved, err := s.resolveReadPath(meta.Path)
-		if err != nil {
-			return wrapToolResult(map[string]any{"error": err.Error()}, true)
-		}
 		if parent == "" {
+			resolved, err := s.resolveReadPath(meta.Path)
+			if err != nil {
+				return wrapToolResult(map[string]any{"error": err.Error()}, true)
+			}
 			b, err := os.ReadFile(resolved)
 			if err != nil {
 				return wrapToolResult(map[string]any{"error": err.Error()}, true)
 			}
 			parent = string(b)
+			filePath = resolved
+		} else if resolved, err := s.resolveReadPath(meta.Path); err == nil {
+			filePath = resolved
+		} else {
+			filePath = filepath.Base(meta.Path)
 		}
-		filePath = resolved
 	}
 	var sc tools.CampaignScope
 	switch name {

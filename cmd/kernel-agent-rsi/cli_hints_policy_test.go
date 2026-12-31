@@ -58,10 +58,10 @@ func TestPrintCampaignJSONAttachesClampedHints(t *testing.T) {
 }
 
 func TestToolPolicyGuidanceModes(t *testing.T) {
-	if g := toolPolicyGuidance("on_demand"); g != "" {
+	if g := toolPolicyGuidance("on_demand", true); g != "" {
 		t.Fatalf("on_demand should append no forced block, got %q", g)
 	}
-	forced := toolPolicyGuidance("forced")
+	forced := toolPolicyGuidance("forced", true)
 	for _, want := range []string{"FORCED", "KP44", "KP59", "t0_warnings", "baseline_ir_path", "lint(domain=", "evidence_refs", "ablate", "campaign_sweep"} {
 		if !strings.Contains(forced, want) {
 			t.Fatalf("forced guidance missing %q:\n%s", want, forced)

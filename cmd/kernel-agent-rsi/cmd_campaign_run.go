@@ -74,9 +74,40 @@ type agentLauncher struct {
 	prefixLeadDone       chan struct{}
 	prefixLeadOnce       *sync.Once
 
-	gateway       *gateway.Gateway // set while the launcher runs its own model proxy
-	rolloverCheck *atomic.Pointer[func(context.Context) bool]
-	snapshot      string // optional compact turn-1 snapshot rendered right before launching a session
+	gateway          *gateway.Gateway // set while the launcher runs its own model proxy
+	activeGatewaysMu *sync.Mutex
+	activeGateways   *[]*gateway.Gateway
+	wallDeadlineNano *atomic.Int64
+	rolloverCheck    *atomic.Pointer[func(context.Context) bool]
+	snapshot         string // optional compact turn-1 snapshot rendered right before launching a session
+}
+
+func (l *agentLauncher) currentWallDeadline(ctx context.Context) (time.Time, bool) {
+	if l.wallDeadlineNano != nil {
+		if ns := l.wallDeadlineNano.Load(); ns > 0 {
+			return time.Unix(0, ns), true
+		}
+	}
+	if dl, ok := ctx.Deadline(); ok && !dl.IsZero() {
+		return dl, true
+	}
+	return time.Time{}, false
+}
+
+func (l *agentLauncher) updateWallDeadline(remMs int64) {
+	if l.wallDeadlineNano == nil || remMs <= 0 {
+		return
+	}
+	dl := time.Now().Add(time.Duration(remMs) * time.Millisecond)
+	l.wallDeadlineNano.Store(dl.UnixNano())
+	if l.activeGatewaysMu != nil && l.activeGateways != nil {
+		l.activeGatewaysMu.Lock()
+		gws := slices.Clone(*l.activeGateways)
+		l.activeGatewaysMu.Unlock()
+		for _, gw := range gws {
+			gw.SetDeadline(dl)
+		}
+	}
 }
 
 func (l *agentLauncher) liveSurface() harness.Tree {
@@ -98,7 +129,15 @@ func (l *agentLauncher) prompt() string {
 		root = l.service.Root
 	}
 	base := harness.RenderCampaignPrompt(l.liveSurface(), l.campaign, workerBin, root)
-	if pol := toolPolicyGuidance(l.toolPolicy); pol != "" {
+	if strings.EqualFold(strings.TrimSpace(l.toolPolicy), "forced") {
+		base = strings.Replace(base,
+			"submit Turn 1 directly without calling Read on the pre-staged kernel first, do NOT call campaign_next at startup",
+			"follow the Tool & Verifier Policy (FORCED) below before your first kernel rewrite (using the inline Campaign Snapshot instead of calling Read on the pre-staged kernel or campaign_next)", 1)
+		base = strings.Replace(base,
+			"4. On-demand toolchain (use only when signaled; never burn turns on speculative calls):",
+			"4. Toolchain (execute the mandatory steps in Tool & Verifier Policy (FORCED) below):", 1)
+	}
+	if pol := toolPolicyGuidance(l.toolPolicy, l.allowShell); pol != "" {
 		base = strings.TrimRight(base, "\n") + "\n\n" + pol
 	}
 	if strings.TrimSpace(l.snapshot) == "" {
@@ -107,14 +146,18 @@ func (l *agentLauncher) prompt() string {
 	return strings.TrimRight(base, "\n") + "\n\n" + strings.TrimSpace(l.snapshot) + "\n"
 }
 
-func toolPolicyGuidance(policy string) string {
+func toolPolicyGuidance(policy string, allowShell bool) string {
 	switch strings.ToLower(strings.TrimSpace(policy)) {
 	case "", "on_demand":
 		return ""
 	case "forced":
+		profHint := "`campaign_submit(..., profile=true)` / CLI `profile --backend auto`"
+		if !allowShell {
+			profHint = "`campaign_submit(..., profile=true)`"
+		}
 		return strings.Join([]string{
 			"## Tool & Verifier Policy (FORCED)",
-			"- Before your first kernel rewrite, inspect `baseline_profile` (or capture hardware PMU via `campaign_submit(..., profile=true)` / CLI `profile --backend auto`), run `diag_ir` on `baseline_ir_path` when available, and query `kb_search`/`kb_get` or `recall` for target-arch rules (citing every applied ID in `evidence_refs`).",
+			"- Before your first kernel rewrite, inspect `baseline_profile` (or capture hardware PMU via " + profHint + "), run `diag_ir` on `baseline_ir_path` when available, and query `kb_search`/`kb_get` or `recall` for target-arch rules (citing every applied ID in `evidence_refs`).",
 			"- Run `lint(domain=\"kernel\", path=...)` (or `lint_and_check_patch`) before risky rewrites, inspect every `t0_warnings` diagnostic (`KP44`–`KP59`) and `hints` item returned by `campaign_submit` / `campaign_next` (or the snapshot), and resolve real pointer-width, barrier, precision, or wave64-lane warnings before scoring.",
 			"- Before multi-stage structural rewrites, run one ablation (`campaign_submit(..., purpose=\"ablate\")`) to measure the stage ceiling; after finding a winning kernel family, run `campaign_sweep(mode=\"knobs\", promote=true)` to tune launch parameters and `campaign_sweep(mode=\"synthesize\", promote=true)` whenever complementary specialists or `regressed_cases` exist.",
 		}, "\n")
@@ -394,10 +437,16 @@ func (l *agentLauncher) command(mcpConfig string) ([]string, error) {
 		} else {
 			// Physically unload 20+ unused built-in tool schemas (Bash/Task/WebFetch/Cron/etc.) and global skills
 			// so Turn-1 prefix shrinks ~9x, MCP tools load eagerly without ToolSearch, and agents never stall on blocked ad-hoc python runs.
+			turn1Rule := "The pre-staged kernel file in the working directory is already synced to the current parent and shown verbatim in the prompt snapshot — call campaign_submit directly on Turn 1 without calling Read first."
+			toolRule := "Call MCP tools on demand when signaled:"
+			if strings.EqualFold(strings.TrimSpace(l.toolPolicy), "forced") {
+				turn1Rule = "The pre-staged kernel file in the working directory is already synced to the current parent and shown verbatim in the prompt snapshot — execute the mandatory pre-rewrite checks in Tool & Verifier Policy (FORCED) before your first kernel rewrite without calling Read on the pre-staged kernel."
+				toolRule = "Follow Tool & Verifier Policy (FORCED) with MCP tools:"
+			}
 			cmd = append(cmd,
 				"--disable-slash-commands",
 				"--tools=Read,Edit,Write",
-				"--system-prompt=You are an expert GPU kernel optimization engineer. The pre-staged kernel file in the working directory is already synced to the current parent and shown verbatim in the prompt snapshot — call campaign_submit directly on Turn 1 without calling Read first. PRIMARY 1-turn Action Fusion path: call campaign_submit(path=<kernel>, parent=<id>, edits=[{search, replace}], purpose=\"quick\", auto_promote=true, wait_seconds=240) (or compact SEARCH/REPLACE patch) directly — send only changed lines + <=2 context lines. Avoid separate Read+Edit turns and prefer surgical SEARCH/REPLACE hunks over echoing unchanged lines (mismatches return nearest_snippet). Use Edit only if inline edits cannot apply. Avoid drafting full verbatim kernel files inside thinking so output tokens stay available for tool calls — reason through bottlenecks and tile/index math as needed, then emit code directly in the tool call. Read inline case_us, t0_warnings (KP44-KP59), hints, and next_state (including team_delta). Call MCP tools on demand when signaled: lint/lint_and_check_patch, diag_compiler/diag_resource_diff/diag_ptxas/diag_ir, campaign_submit(profile=true), profile_analyze, ablate, campaign_sweep(knobs/synthesize), campaign_restore_parent, kb_search/kb_get, hw_get/hw_record, and recall (cite applied IDs in evidence_refs). Shell execution is disabled; campaign_submit compiles, checks correctness, and benchmarks on the GPU.",
+				"--system-prompt=You are an expert GPU kernel optimization engineer. "+turn1Rule+" PRIMARY 1-turn Action Fusion path: call campaign_submit(path=<kernel>, parent=<id>, edits=[{search, replace}], purpose=\"quick\", auto_promote=true, wait_seconds=240) (or compact SEARCH/REPLACE patch) directly — send only changed lines + <=2 context lines. Avoid separate Read+Edit turns and prefer surgical SEARCH/REPLACE hunks over echoing unchanged lines (mismatches return nearest_snippet). Use Edit only if inline edits cannot apply. Avoid drafting full verbatim kernel files inside thinking so output tokens stay available for tool calls — reason through bottlenecks and tile/index math as needed, then emit code directly in the tool call. Read inline case_us, t0_warnings (KP44-KP59), hints, and next_state (including team_delta). "+toolRule+" lint/lint_and_check_patch, diag_compiler/diag_resource_diff/diag_ptxas/diag_ir, campaign_submit(profile=true), profile_analyze, ablate, campaign_sweep(knobs/synthesize), campaign_restore_parent, kb_search/kb_get, hw_get/hw_record, and recall (cite applied IDs in evidence_refs). Shell execution is disabled; campaign_submit compiles, checks correctness, and benchmarks on the GPU.",
 				"--allowedTools=mcp__"+mcpServerName+",Read,Edit,Write",
 			)
 		}
@@ -469,7 +518,7 @@ func (l *agentLauncher) startModelSwitchProxy(ctx context.Context) (*gateway.Gat
 	}
 	rolloverCheck := new(atomic.Pointer[func(context.Context) bool])
 	l.rolloverCheck = rolloverCheck
-	deadline, _ := ctx.Deadline()
+	deadline, _ := l.currentWallDeadline(ctx)
 	gw, err := gateway.Start(gateway.Config{
 		Deadline: deadline,
 		ShouldHandoverOnGeneration: func(hctx context.Context) bool {
@@ -502,6 +551,11 @@ func (l *agentLauncher) startModelSwitchProxy(ctx context.Context) (*gateway.Gat
 	})
 	if err != nil {
 		return nil, nil, err
+	}
+	if l.activeGatewaysMu != nil && l.activeGateways != nil {
+		l.activeGatewaysMu.Lock()
+		*l.activeGateways = append(*l.activeGateways, gw)
+		l.activeGatewaysMu.Unlock()
 	}
 	var env []string
 	if l.agent == "claude" {
@@ -645,6 +699,11 @@ func (l *agentLauncher) run(ctx context.Context) error {
 		if remMs <= 0 {
 			return nil
 		}
+		l.wallDeadlineNano = new(atomic.Int64)
+		l.activeGatewaysMu = new(sync.Mutex)
+		gws := make([]*gateway.Gateway, 0, max(1, l.workers))
+		l.activeGateways = &gws
+		l.updateWallDeadline(remMs)
 		var cancel context.CancelCauseFunc
 		ctx, cancel = context.WithCancelCause(ctx)
 		doneWatch := make(chan struct{})
@@ -668,6 +727,9 @@ func (l *agentLauncher) run(ctx context.Context) error {
 					if qerr == nil && leftMs <= 0 {
 						cancel(errCampaignWallBudget)
 						return
+					}
+					if qerr == nil && leftMs > 0 {
+						l.updateWallDeadline(leftMs)
 					}
 					next := 500 * time.Millisecond
 					if qerr == nil && leftMs > 0 && time.Duration(leftMs)*time.Millisecond < next {
@@ -798,6 +860,9 @@ func (l *agentLauncher) runSingleWorker(ctx context.Context, totalWorkers int) e
 			}
 			if l.sessionLimitExplicit && l.cacheWriteReadRatio > 0 && limit > 0 && limit < rem {
 				fmt.Fprintf(os.Stderr, "warning: --session-timeout=%s is shorter than remaining wall budget (%s); fixed timer restarts add cold-start prefix tax (default 2h relies on economic soft rollover)\n", l.sessionLimit, rem)
+			}
+			if limit <= 0 || limit > rem {
+				limit = rem
 			}
 		}
 		sessNum := first + n

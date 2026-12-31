@@ -211,10 +211,12 @@ func (s *Server) memoryFor(sc tools.CampaignScope) (*memory.Store, func(), error
 func (s *Server) sharedToolRegistry(parentSource, filePath string, sc tools.CampaignScope, mem *memory.Store) *tools.Registry {
 	hwDir := memory.DiscoverPublicHardwareDir(cmp.Or(sc.HardwareDir, s.HardwareDir))
 	return tools.NewBuiltinRegistry(tools.BuiltinConfig{
-		Policy:            sc.LintPolicy,
-		ArchSpec:          sc.ArchSpec,
-		EvolvedRules:      sc.EvolvedRules,
-		ProtectedPatterns: sc.ProtectedPatterns,
+		Policy:               sc.LintPolicy,
+		ArchSpec:             sc.ArchSpec,
+		EvolvedRules:         sc.EvolvedRules,
+		ProtectedPatterns:    sc.ProtectedPatterns,
+		SkipT0:               sc.SkipT0,
+		LockKernelSignatures: sc.LockKernelSignatures,
 		// The judge takes whole files and any number of edits. A stricter check here would refuse legal drafts.
 		AllowWholeFile:     true,
 		MaxEdits:           math.MaxInt,

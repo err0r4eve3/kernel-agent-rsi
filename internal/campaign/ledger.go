@@ -604,6 +604,16 @@ func (l *Ledger) Wait(ctx context.Context, id string, wait time.Duration) (store
 // Stop voids queued and currently running submissions (so user-initiated stops never charge infra GPU ms)
 // and terminates active worker jobs.
 func (l *Ledger) Stop(ctx context.Context, reason string) error {
+	return l.stopSubmissions(ctx, reason, false)
+}
+
+// StopSearch voids queued and running non-confirmation search submissions while keeping any active
+// PurposeConfirm re-test running so repeated campaign_finish(stop=true) calls join the in-flight re-test.
+func (l *Ledger) StopSearch(ctx context.Context, reason string) error {
+	return l.stopSubmissions(ctx, reason, true)
+}
+
+func (l *Ledger) stopSubmissions(ctx context.Context, reason string, preserveConfirm bool) error {
 	if strings.TrimSpace(reason) == "" {
 		reason = "stopped"
 	}
@@ -612,12 +622,20 @@ func (l *Ledger) Stop(ctx context.Context, reason string) error {
 	if err != nil {
 		return err
 	}
+	keepWorker := false
 	for _, s := range open {
 		if s.State == store.SubmissionQueued || s.State == store.SubmissionRunning {
+			if preserveConfirm && s.Purpose == store.PurposeConfirm {
+				keepWorker = true
+				continue
+			}
 			if _, err := l.DB.FinishSubmission(settleCtx, s.ID, store.SubmissionOutcome{State: store.SubmissionVoid, Reason: reason}); err != nil {
 				return err
 			}
 		}
+	}
+	if keepWorker {
+		return l.Pump(settleCtx)
 	}
 	q, err := l.queue()
 	if err != nil {
@@ -634,7 +652,9 @@ func (l *Ledger) Stop(ctx context.Context, reason string) error {
 			}
 		}
 	}
-	_, _ = l.DB.CloseStaleSchedulerJobs(settleCtx, l.ID, reason)
+	if _, cerr := l.DB.CloseStaleSchedulerJobs(settleCtx, l.ID, reason); cerr != nil {
+		return cerr
+	}
 	return l.Pump(settleCtx)
 }
 

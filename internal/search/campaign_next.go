@@ -276,9 +276,10 @@ func (s *CampaignService) Next(ctx context.Context, a tools.CampaignNextArgs) (a
 	}
 	if firstScreen {
 		out.T0Redlines = buildT0Redlines(o.spec.Optimize)
-		out.RecommendedKBCards = firstScreenKBIndex(r.cfg.KBStore, out.Arch, o.spec.Optimize.ControlPath, snap.parentSource, store.RSIDir(s.Root), o.spec.Optimize.KBHoldoutSameTask)
+		out.RecommendedKBCards = firstScreenKBIndex(r.cfg.KBStore, out.Arch, o.spec.Optimize.ControlPath, snap.parentSource, store.RSIDir(s.Root), holdoutTask(o.spec.Optimize))
 		if !o.spec.Optimize.KBHoldoutSameTask {
-			out.SameTaskKBCards = r.cfg.KBStore.SameTaskCards(kb.TaskName(o.spec.Optimize.ControlPath))
+			sameTask := nonEmpty(o.spec.Optimize.taskName, kb.TaskName(nonEmpty(o.spec.Optimize.originControlPath, o.spec.Optimize.ControlPath)))
+			out.SameTaskKBCards = r.cfg.KBStore.SameTaskCards(sameTask)
 		}
 		var firstRefs []string
 		for _, line := range out.RecommendedKBCards {
@@ -388,7 +389,11 @@ func (s *CampaignService) Next(ctx context.Context, a tools.CampaignNextArgs) (a
 			out.Pending, out.Pending[len(out.Pending)-1], parent.ID,
 		)
 	default:
-		out.NextStep = "Copy parent.source_path to your workspace and edit the copy, then call campaign_submit with parent=" + parent.ID + "."
+		if o.launcherFinishes {
+			out.NextStep = fmt.Sprintf("Edit your workspace kernel via campaign_submit(path=%s, parent=%q, edits=[...]) (or call campaign_restore_parent to reset it).", o.fileArg(), parent.ID)
+		} else {
+			out.NextStep = "Copy parent.source_path to your workspace and edit the copy, then call campaign_submit with parent=" + parent.ID + "."
+		}
 	}
 	if c.State == "active" {
 		out.hints = throttleNextHints(o.Dir, out)
@@ -729,6 +734,9 @@ func (o *openCampaign) workloads() (lines []string, path string) {
 			continue
 		}
 		if len(lines) == maxCaseLines {
+			if o.launcherFinishes {
+				return append(lines, fmt.Sprintf("... (%d additional cases omitted)", len(rep.Cases)-maxCaseLines)), ""
+			}
 			return append(lines, "... the rest is in workloads_path"), path
 		}
 		parts := make([]string, 0, len(c.Tensors))
@@ -736,6 +744,9 @@ func (o *openCampaign) workloads() (lines []string, path string) {
 			parts = append(parts, describeTensor(t))
 		}
 		lines = append(lines, fmt.Sprintf("case %d: %s", c.Case, strings.Join(parts, "; ")))
+	}
+	if o.launcherFinishes {
+		return lines, ""
 	}
 	return lines, path
 }

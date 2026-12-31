@@ -132,9 +132,10 @@ type NoteAudit struct {
 //   - L1: notes/<slug>.md (derived OKF notes gated by Rust memlint)
 //   - L0: index.md (compact injection index gated by budget & dead links)
 type Store struct {
-	Root     string
-	Verifier *verify.Client
-	index    searchIndex
+	Root         string
+	Verifier     *verify.Client
+	ownsVerifier bool
+	index        searchIndex
 
 	mu             sync.RWMutex
 	noteCache      map[string]noteState
@@ -181,11 +182,18 @@ func Open(root string, verifier *verify.Client) (*Store, error) {
 	if store.IsDisabledPath(root) {
 		return nil, fmt.Errorf("memory store is disabled (%q)", root)
 	}
+	ownsVerifier := false
 	if verifier == nil {
 		var err error
 		verifier, err = verify.NewClient("")
 		if err != nil {
 			return nil, err
+		}
+		ownsVerifier = true
+	}
+	closeOwned := func() {
+		if ownsVerifier && verifier != nil {
+			_ = verifier.Close()
 		}
 	}
 	for _, sub := range []string{
@@ -197,6 +205,7 @@ func Open(root string, verifier *verify.Client) (*Store, error) {
 		"regrades",
 	} {
 		if err := os.MkdirAll(filepath.Join(root, sub), 0o755); err != nil {
+			closeOwned()
 			return nil, err
 		}
 	}
@@ -205,18 +214,21 @@ func Open(root string, verifier *verify.Client) (*Store, error) {
 		store.ResolveMemoryIndexCacheDir(root),
 	} {
 		if err := os.MkdirAll(extDir, 0o755); err != nil {
+			closeOwned()
 			return nil, err
 		}
 	}
 	s := &Store{
-		Root:        root,
-		Verifier:    verifier,
-		noteCache:   make(map[string]noteState),
-		quarantined: make(map[string][]verify.LintDiagnostic),
-		tainted:     make(map[string]bool),
+		Root:         root,
+		Verifier:     verifier,
+		ownsVerifier: ownsVerifier,
+		noteCache:    make(map[string]noteState),
+		quarantined:  make(map[string][]verify.LintDiagnostic),
+		tainted:      make(map[string]bool),
 	}
 	idx, err := openSearchIndex(s.indexCacheDir())
 	if err != nil {
+		closeOwned()
 		return nil, err
 	}
 	s.index = idx
@@ -225,12 +237,17 @@ func Open(root string, verifier *verify.Client) (*Store, error) {
 	return s, nil
 }
 
-// Close closes the underlying search index handle (does not close shared Verifier).
+// Close closes the underlying search index handle and any verifier client owned by this Store.
 func (s *Store) Close() error {
+	var errs []error
 	if s.index != nil {
-		return s.index.Close()
+		errs = append(errs, s.index.Close())
 	}
-	return nil
+	if s.ownsVerifier && s.Verifier != nil {
+		errs = append(errs, s.Verifier.Close())
+		s.ownsVerifier = false
+	}
+	return errors.Join(errs...)
 }
 
 func (s *Store) episodesPath() string {

@@ -74,8 +74,12 @@ func (s *CampaignService) Finish(ctx context.Context, a tools.CampaignFinishArgs
 		}
 		return rep, nil
 	}
-	if a.Stop || a.Abandon {
+	if a.Abandon {
 		if err := o.Stop(ctx, "stopped by campaign_finish"); err != nil {
+			return nil, err
+		}
+	} else if a.Stop {
+		if err := o.StopSearch(ctx, "stopped by campaign_finish"); err != nil {
 			return nil, err
 		}
 	}

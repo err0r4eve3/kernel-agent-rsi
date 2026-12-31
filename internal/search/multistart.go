@@ -162,7 +162,7 @@ func isSynthesizableSubmissionVerdict(sub store.Submission, numCases int) bool {
 		}
 		for _, c := range doc.Cases {
 			switch verify.CanonicalVerdict(c.Verdict, "") {
-			case "INCORRECT", "CHECK_MEASUREMENT", "SUSPICIOUS_TOO_FAST", "UNCHANGED_BINARY", "SANITIZER_ERROR", "NOISY":
+			case "INCORRECT", "CHECK_MEASUREMENT", "SUSPICIOUS_TOO_FAST", "UNCHANGED_BINARY", "SANITIZER_ERROR":
 				return false
 			}
 		}

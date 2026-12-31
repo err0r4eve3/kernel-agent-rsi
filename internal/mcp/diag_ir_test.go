@@ -91,7 +91,7 @@ func TestDiagIRFocusedAndRootConfined(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(macaDir, "a.ttgir"), []byte("module {}\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if text, err := s.readConfinedIRFile(macaDir); err != nil || !strings.Contains(text, "xcore1020") {
+	if text, err := s.readConfinedIRFile("", macaDir); err != nil || !strings.Contains(text, "xcore1020") {
 		t.Fatalf("directory lookup must prefer the assembly: %q, %v", text, err)
 	}
 	// Focused+NoFinish mode must offer static verifier and compiler diag tools.

@@ -297,7 +297,15 @@ func cmdDiag(args []string) error {
 	if *file == "" {
 		return fmt.Errorf("--file is required")
 	}
-	raw, err := os.ReadFile(*file)
+	readTarget := *file
+	if sub == "ir" || sub == "ir-diff" {
+		var rerr error
+		if readTarget, rerr = resolveCLIDiagIRTarget(cctx, *file); rerr != nil {
+			observeCLIError(cctx, hasCamp, "diag_ir", rerr)
+			return rerr
+		}
+	}
+	raw, err := os.ReadFile(readTarget)
 	if err != nil {
 		return err
 	}
@@ -354,7 +362,12 @@ func cmdDiag(args []string) error {
 		if *ctrlFile == "" {
 			return fmt.Errorf("--control-file is required for diag ir-diff")
 		}
-		cb, err := os.ReadFile(*ctrlFile)
+		ctrlTarget, rerr := resolveCLIDiagIRTarget(cctx, *ctrlFile)
+		if rerr != nil {
+			observeCLIError(cctx, hasCamp, "diag_ir", rerr)
+			return rerr
+		}
+		cb, err := os.ReadFile(ctrlTarget)
 		if err != nil {
 			return err
 		}

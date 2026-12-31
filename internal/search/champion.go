@@ -345,7 +345,7 @@ func runProfileCases(ctx context.Context, tmpl []string, source string, cases []
 	return joined
 }
 
-// expandProfileCmd fills the {source}, {case}, {cache_dir} and {device_index} placeholders.
+// expandProfileCmd fills the {source}, {case}, {cache_dir}, {artifact} and {device_index} placeholders.
 func expandProfileCmd(tmpl []string, source string, caseID int, cacheDir string, device ...int) []string {
 	devStr := "0"
 	if len(device) > 0 {
@@ -357,11 +357,27 @@ func expandProfileCmd(tmpl []string, source string, caseID int, cacheDir string,
 		a = strings.ReplaceAll(a, "{case}", strconv.Itoa(caseID))
 		a = strings.ReplaceAll(a, "{device_index}", devStr)
 		if cacheDir != "" {
+			if strings.Contains(a, "{artifact}") {
+				a = strings.ReplaceAll(a, "{artifact}", resolveProfileArtifactPath(cacheDir, caseID))
+			}
 			a = strings.ReplaceAll(a, "{cache_dir}", cacheDir)
 		}
 		args[i] = a
 	}
 	return args
+}
+
+func resolveProfileArtifactPath(cacheDir string, caseID int) string {
+	for _, cand := range []string{
+		fmt.Sprintf("kernel_case_%d", caseID),
+		"kernel_shared",
+	} {
+		matches, _ := filepath.Glob(filepath.Join(cacheDir, cand+"*"))
+		if len(matches) > 0 {
+			return matches[0]
+		}
+	}
+	return filepath.Join(cacheDir, "kernel_shared")
 }
 
 // runProfileCmd runs the optional per-candidate profiler and returns a bounded summary. It holds the

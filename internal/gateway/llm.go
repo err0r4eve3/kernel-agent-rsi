@@ -494,19 +494,8 @@ func payloadConstrainedMode(payload map[string]any) string {
 
 func detectRejectedParam(errBody string, payload map[string]any) string {
 	low := strings.ToLower(errBody)
-	if rf, ok := payload["response_format"].(map[string]any); ok {
-		if t, _ := rf["type"].(string); t == "json_schema" {
-			if strings.Contains(low, "json_schema") || strings.Contains(low, "response_format") || strings.Contains(low, "schema") ||
-				strings.Contains(low, "unsupported") || strings.Contains(low, "invalid") || strings.Contains(low, "unknown") {
-				return "response_format_schema"
-			}
-		}
-	}
-	if _, ok := payload["guided_json"]; ok {
-		if strings.Contains(low, "guided_json") || strings.Contains(low, "extra") || strings.Contains(low, "unsupported") || strings.Contains(low, "unknown") {
-			return "guided_json"
-		}
-	}
+	// Match explicitly named optional parameters first so a 400 naming e.g. "stream_options" or
+	// "reasoning_effort" on a request that also carries json_schema never falsely disables json_schema.
 	if _, ok := payload["structured_outputs"]; ok && (strings.Contains(low, "structured_outputs") || strings.Contains(low, "structural_tag")) {
 		return "structured_outputs"
 	}
@@ -514,8 +503,37 @@ func detectRejectedParam(errBody string, payload map[string]any) string {
 		return "cache_salt"
 	}
 	for _, p := range optionalStripOrder {
+		if p == "response_format" || p == "guided_json" {
+			continue
+		}
 		if _, present := payload[p]; present && strings.Contains(low, p) {
 			return p
+		}
+	}
+	if rf, ok := payload["response_format"].(map[string]any); ok {
+		if t, _ := rf["type"].(string); t == "json_schema" {
+			if strings.Contains(low, "json_schema") || strings.Contains(low, "response_format") || strings.Contains(low, "schema") {
+				return "response_format_schema"
+			}
+		}
+	}
+	if _, present := payload["response_format"]; present && strings.Contains(low, "response_format") {
+		return "response_format"
+	}
+	if _, ok := payload["guided_json"]; ok && strings.Contains(low, "guided_json") {
+		return "guided_json"
+	}
+	// Generic fallback when upstream 400 did not explicitly name another present optional field.
+	if rf, ok := payload["response_format"].(map[string]any); ok {
+		if t, _ := rf["type"].(string); t == "json_schema" {
+			if strings.Contains(low, "unsupported") || strings.Contains(low, "invalid") || strings.Contains(low, "unknown") {
+				return "response_format_schema"
+			}
+		}
+	}
+	if _, ok := payload["guided_json"]; ok {
+		if strings.Contains(low, "extra") || strings.Contains(low, "unsupported") || strings.Contains(low, "unknown") {
+			return "guided_json"
 		}
 	}
 	// If error is generic unknown/unsupported param, strip highest-priority optional present field,

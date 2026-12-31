@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -123,10 +124,11 @@ func (g *Gateway) lowerEffortReason(doc map[string]any) string {
 	return ""
 }
 
-// loweredEffort says that a request was changed to run with medium effort.
+// loweredEffort says that a request was changed to run with medium effort or carry stream_options.
 type loweredEffort struct {
-	reason   string // empty when the request was not changed for this
-	original []byte // the request with its own effort, for an upstream that rejects the change
+	reason                string // empty when the request was not changed for effort
+	original              []byte // the request with its own effort, for an upstream that rejects the change
+	streamOptionsFallback []byte // pre-stream_options payload for transparent 400 retry on strict OpenAI servers
 }
 
 func (g *Gateway) applyModelSwitch(r *http.Request) (bodyBytes []byte, body io.Reader, contentLen int64, routedModel string, isMessagesPath bool, lowered loweredEffort, err error) {
@@ -135,7 +137,10 @@ func (g *Gateway) applyModelSwitch(r *http.Request) (bodyBytes []byte, body io.R
 	}
 	ms := g.cfg.ModelSwitch
 	hasSwitch := strings.TrimSpace(ms.StrongModel) != "" || strings.TrimSpace(ms.FastModel) != ""
-	isMessagesPath = strings.HasSuffix(strings.ToLower(strings.TrimRight(r.URL.Path, "/")), "/messages")
+	cleanPath := strings.ToLower(strings.TrimRight(r.URL.Path, "/"))
+	isMessagesPath = strings.HasSuffix(cleanPath, "/messages")
+	isChatCompletionsPath := strings.HasSuffix(cleanPath, "/chat/completions")
+	isResponsesPath := strings.HasSuffix(cleanPath, "/responses")
 	raw, rerr := io.ReadAll(io.LimitReader(r.Body, maxModelSwitchBodyLen+1))
 	_ = r.Body.Close()
 	if rerr != nil {
@@ -155,6 +160,8 @@ func (g *Gateway) applyModelSwitch(r *http.Request) (bodyBytes []byte, body io.R
 	lower := ""
 	if isMessagesPath {
 		lower = g.lowerEffortReason(doc)
+	} else if g.tail.reached(time.Now()) {
+		lower = "effort_medium=wall_tail"
 	}
 	changed := false
 	targetModel := origModel
@@ -208,18 +215,63 @@ func (g *Gateway) applyModelSwitch(r *http.Request) (bodyBytes []byte, body io.R
 	// After a turn that spent max_tokens without a tool call, and close to the
 	// campaign deadline, only the effort of this one request goes down to medium.
 	if lower != "" {
-		fillEmptyContent(doc) // Claude Code can resume a truncated turn with an empty assistant message
-		lowered.reason, lowered.original = lower, raw
-		if kept, merr := json.Marshal(doc); merr == nil {
-			lowered.original = kept
+		if isMessagesPath {
+			fillEmptyContent(doc) // Claude Code can resume a truncated turn with an empty assistant message
+			lowered.reason, lowered.original = lower, raw
+			if kept, merr := json.Marshal(doc); merr == nil {
+				lowered.original = kept
+			}
+			oc, _ := doc["output_config"].(map[string]any)
+			if oc == nil {
+				oc = map[string]any{}
+			}
+			oc["effort"] = "medium"
+			doc["output_config"] = oc
+			changed = true
+		} else if isChatCompletionsPath {
+			if cur, _ := doc["reasoning_effort"].(string); strings.EqualFold(cur, "high") || strings.EqualFold(cur, "xhigh") {
+				pre := raw
+				if changed {
+					if kept, merr := json.Marshal(doc); merr == nil {
+						pre = kept
+					}
+				}
+				lowered.reason, lowered.original = lower, pre
+				doc["reasoning_effort"] = "medium"
+				changed = true
+			}
+		} else if isResponsesPath {
+			if rm, ok := doc["reasoning"].(map[string]any); ok {
+				if cur, _ := rm["effort"].(string); strings.EqualFold(cur, "high") || strings.EqualFold(cur, "xhigh") {
+					pre := raw
+					if changed {
+						if kept, merr := json.Marshal(doc); merr == nil {
+							pre = kept
+						}
+					}
+					lowered.reason, lowered.original = lower, pre
+					rmCopy := maps.Clone(rm)
+					rmCopy["effort"] = "medium"
+					doc["reasoning"] = rmCopy
+					changed = true
+				}
+			}
 		}
-		oc, _ := doc["output_config"].(map[string]any)
-		if oc == nil {
-			oc = map[string]any{}
+	}
+	// Ensure proxied streaming /chat/completions requests ask OpenAI-compatible upstreams for a final
+	// usage chunk so MeterGatewayEvents and campaign audit receive exact token counts.
+	if isChatCompletionsPath && !g.noStreamOptions.Load() {
+		if stream, _ := doc["stream"].(bool); stream && doc["stream_options"] == nil {
+			pre := raw
+			if changed {
+				if kept, merr := json.Marshal(doc); merr == nil {
+					pre = kept
+				}
+			}
+			lowered.streamOptionsFallback = pre
+			doc["stream_options"] = map[string]any{"include_usage": true}
+			changed = true
 		}
-		oc["effort"] = "medium"
-		doc["output_config"] = oc
-		changed = true
 	}
 	if !changed {
 		return raw, bytes.NewReader(raw), int64(len(raw)), origModel, isMessagesPath, lowered, nil

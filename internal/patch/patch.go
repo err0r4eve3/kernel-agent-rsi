@@ -117,9 +117,6 @@ func ParseTextEditProposal(text string) (TextEditProposal, error) {
 			if s == "" {
 				return TextEditProposal{}, fmt.Errorf("empty SEARCH block encountered")
 			}
-			if s == r {
-				return TextEditProposal{}, fmt.Errorf("no-op SEARCH/REPLACE block (search equals replace)")
-			}
 			prop.Edits = append(prop.Edits, EditOp{Search: s, Replace: r, ExpectCount: 1})
 			continue
 		}
@@ -133,6 +130,16 @@ func ParseTextEditProposal(text string) (TextEditProposal, error) {
 	}
 	if len(prop.Edits) == 0 {
 		return TextEditProposal{}, fmt.Errorf("no SEARCH/REPLACE blocks found")
+	}
+	hasChange := false
+	for _, op := range prop.Edits {
+		if op.Search != op.Replace {
+			hasChange = true
+			break
+		}
+	}
+	if !hasChange {
+		return TextEditProposal{}, fmt.Errorf("no-op SEARCH/REPLACE block (search equals replace)")
 	}
 	return prop, nil
 }
@@ -205,7 +212,7 @@ func ApplyEdits(source string, edits []EditOp) (string, error) {
 		}
 		// Fallback: unique whitespace-trimmed or collapsed-whitespace line-block match (only when want == 1).
 		if want == 1 {
-			next, matched := replaceNormalizedBlock(cur, op.Search, op.Replace, strings.TrimSpace)
+			next, matched := replaceNormalizedBlock(cur, op.Search, op.Replace, strings.TrimSpace, true)
 			if matched == 1 {
 				cur = next
 				continue
@@ -213,7 +220,7 @@ func ApplyEdits(source string, edits []EditOp) (string, error) {
 			if matched > 1 {
 				return "", fmt.Errorf("edit[%d]: ambiguous trimmed-block match (%d hits)", i, matched)
 			}
-			next, matched = replaceNormalizedBlock(cur, op.Search, op.Replace, collapseLineWS)
+			next, matched = replaceNormalizedBlock(cur, op.Search, op.Replace, collapseLineWS, false)
 			if matched == 1 {
 				cur = next
 				continue
@@ -231,7 +238,58 @@ func collapseLineWS(s string) string {
 	return strings.Join(strings.Fields(s), " ")
 }
 
-func replaceNormalizedBlock(source, search, replace string, norm func(string) string) (string, int) {
+func leadingIndent(line string) string {
+	idx := 0
+	for idx < len(line) && (line[idx] == ' ' || line[idx] == '\t') {
+		idx++
+	}
+	return line[:idx]
+}
+
+func reindentReplacementLines(srcSpan, patLines, repLines []string) []string {
+	anchorIdx := -1
+	for i := 0; i < len(srcSpan) && i < len(patLines); i++ {
+		if strings.TrimSpace(srcSpan[i]) != "" && strings.TrimSpace(patLines[i]) != "" {
+			anchorIdx = i
+			break
+		}
+	}
+	if anchorIdx < 0 {
+		return repLines
+	}
+	srcInd := leadingIndent(srcSpan[anchorIdx])
+	patInd := leadingIndent(patLines[anchorIdx])
+	if srcInd == patInd {
+		return repLines
+	}
+	if strings.HasPrefix(srcInd, patInd) {
+		add := srcInd[len(patInd):]
+		out := make([]string, len(repLines))
+		for i, l := range repLines {
+			if strings.TrimSpace(l) == "" {
+				out[i] = l
+			} else {
+				out[i] = add + l
+			}
+		}
+		return out
+	}
+	if strings.HasPrefix(patInd, srcInd) {
+		trim := patInd[len(srcInd):]
+		out := make([]string, len(repLines))
+		for i, l := range repLines {
+			if strings.TrimSpace(l) == "" {
+				out[i] = l
+			} else {
+				out[i] = strings.TrimPrefix(l, trim)
+			}
+		}
+		return out
+	}
+	return repLines
+}
+
+func replaceNormalizedBlock(source, search, replace string, norm func(string) string, preserveIndent bool) (string, int) {
 	srcLines := strings.Split(source, "\n")
 	patLines := strings.Split(search, "\n")
 	hitIdx, hits := findUniqueNormalizedSpan(srcLines, patLines, norm)
@@ -239,6 +297,9 @@ func replaceNormalizedBlock(source, search, replace string, norm func(string) st
 		return source, hits
 	}
 	repLines := strings.Split(replace, "\n")
+	if preserveIndent {
+		repLines = reindentReplacementLines(srcLines[hitIdx:hitIdx+len(patLines)], patLines, repLines)
+	}
 	out := make([]string, 0, len(srcLines)-len(patLines)+len(repLines))
 	out = append(out, srcLines[:hitIdx]...)
 	out = append(out, repLines...)
@@ -485,12 +546,22 @@ func CheckDelimiterBalance(source string) error {
 		}
 		// Handle # directives vs Python # comments.
 		if c == '#' {
+			if isPy {
+				for i < n && source[i] != '\n' {
+					i++
+				}
+				if i < n {
+					line++
+					atLineStart = true
+				}
+				continue
+			}
 			if atLineStart && !isPythonLineComment(source, i) {
 				inPreproc = true
 				atLineStart = false
 				continue
 			}
-			if !inPreproc && isPythonLineComment(source, i) {
+			if atLineStart && isPythonLineComment(source, i) {
 				for i < n && source[i] != '\n' {
 					i++
 				}
@@ -504,6 +575,11 @@ func CheckDelimiterBalance(source string) error {
 			continue
 		}
 		atLineStart = false
+		// Skip C++14 numeric digit separators (e.g. 1'024, 0x1000'0000, 0b1010'0101), while keeping
+		// C++ char literal prefixes (L'x', u'x', U'x', u8'x') parsed as char literals.
+		if !isPy && c == '\'' && isCppDigitSeparator(source, i) {
+			continue
+		}
 		// Skip C++ raw string literals R"delim(...)delim".
 		if c == 'R' && i+1 < n && source[i+1] == '"' {
 			if endIdx, linesAdded, ok := skipCppRawString(source, i); ok {
@@ -576,6 +652,24 @@ func CheckDelimiterBalance(source string) error {
 		return fmt.Errorf("unclosed '%c' opened at line %d", top.ch, top.line)
 	}
 	return nil
+}
+
+func isASCIIHexOrAlnum(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+func isCppDigitSeparator(source string, quoteIdx int) bool {
+	if quoteIdx <= 0 || quoteIdx+1 >= len(source) {
+		return false
+	}
+	if !isASCIIHexOrAlnum(source[quoteIdx-1]) || !isASCIIHexOrAlnum(source[quoteIdx+1]) {
+		return false
+	}
+	j := quoteIdx - 1
+	for j > 0 && (isASCIIHexOrAlnum(source[j-1]) || source[j-1] == '_' || source[j-1] == '\'') {
+		j--
+	}
+	return source[j] >= '0' && source[j] <= '9'
 }
 
 func skipCppRawString(source string, rIdx int) (endIdx int, linesAdded int, ok bool) {

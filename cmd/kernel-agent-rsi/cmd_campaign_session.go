@@ -291,7 +291,7 @@ func (l *agentLauncher) sessionWithExtraEnv(ctx context.Context, command []strin
 		}
 	}
 	grace := 10 * time.Second
-	if deadline, ok := ctx.Deadline(); ok {
+	if deadline, ok := l.currentWallDeadline(ctx); ok {
 		// A process ignoring SIGTERM must not keep running past the campaign deadline.
 		if limit <= 0 || limit+grace >= time.Until(deadline) {
 			grace = 0

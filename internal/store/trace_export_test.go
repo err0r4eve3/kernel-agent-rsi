@@ -158,3 +158,38 @@ func TestTraceparentAndBuildCampaignTraceOTLPChrome(t *testing.T) {
 		t.Fatalf("Chrome trace JSON missing expected events:\n%s", chrome)
 	}
 }
+
+// A trace with missing spans looks like a short campaign, so the export must hold every row or fail.
+func TestCampaignTraceIsCompleteOrFails(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	db, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.CreateCampaign(ctx, Campaign{ID: "long"}); err != nil {
+		t.Fatal(err)
+	}
+	const rows = 520
+	if _, err := db.Raw().Exec(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?)
+		INSERT INTO scheduler_jobs (job_id, campaign_id, kind, slot, state, preflight_status, error_text, duration_ms, created_at, updated_at)
+		SELECT 'j' || i, 'long', 'gpu', '', 'SUCCEEDED', 'pass', '', 1, '2026-12-31T00:00:00Z', '2026-12-31T00:00:00Z' FROM n`, rows); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Raw().Exec(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?)
+		INSERT INTO probe_events (campaign_id, probe_id, kind, status, coverage, metrics_json, reasons_json, artifact_ref, duration_ms, created_at)
+		SELECT 'long', 'p', 'gpu', 'pass', 'complete', '{}', '[]', '', 1, '2026-12-31T00:00:00Z' FROM n`, rows); err != nil {
+		t.Fatal(err)
+	}
+	b, err := db.BuildCampaignTrace(ctx, "long")
+	if err != nil || b.Summary.SchedulerSpans != rows || b.Summary.ProbeSpans != rows {
+		t.Fatalf("want %d job and probe spans, got %+v (err %v)", rows, b.Summary, err)
+	}
+	if _, err := db.Raw().Exec(`ALTER TABLE scheduler_jobs RENAME COLUMN slot TO damaged`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.BuildCampaignTrace(ctx, "long"); err == nil {
+		t.Fatal("an unreadable job table gave a trace without an error")
+	}
+}

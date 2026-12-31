@@ -32,10 +32,10 @@ func formatCmdFailure(prefix string, err error, stdout, stderr []byte) error {
 	errStr := strings.TrimSpace(string(stderr))
 	outStr := strings.TrimSpace(string(stdout))
 	if len(errStr) > 600 {
-		errStr = errStr[:600] + "..."
+		errStr = verify.ClipHead(errStr, 600) + "..."
 	}
 	if len(outStr) > 600 {
-		outStr = outStr[:600] + "..."
+		outStr = verify.ClipHead(outStr, 600) + "..."
 	}
 	return fmt.Errorf("%s: %w (stderr=%s, stdout=%s)", prefix, err, errStr, outStr)
 }

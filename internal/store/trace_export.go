@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -241,7 +242,10 @@ func (d *DB) BuildCampaignTrace(ctx context.Context, campaignID string, gatewayA
 		TraceID:    traceID,
 	}
 
-	subs, _ := d.ListSubmissions(ctx, campaignID, "")
+	subs, err := d.ListSubmissions(ctx, campaignID, "")
+	if err != nil {
+		return CampaignTraceBundle{}, fmt.Errorf("trace submissions: %w", err)
+	}
 	subSpanByID := make(map[string]string, len(subs))
 	for _, s := range subs {
 		sid := deterministicSpanID(campaignID + ":" + s.ID)
@@ -308,7 +312,12 @@ func (d *DB) BuildCampaignTrace(ctx context.Context, campaignID string, gatewayA
 		knownSpanIDs[sid] = true
 	}
 
-	jobs, _ := d.ListSchedulerJobs(ctx, campaignID, 500)
+	var jobs []SchedulerJob
+	if hasSchedulerJobsTable(ctx, d.sql) { // an old ledger that is open read-only has no jobs
+		if jobs, err = d.ListSchedulerJobs(ctx, campaignID, math.MaxInt); err != nil {
+			return CampaignTraceBundle{}, fmt.Errorf("trace scheduler jobs: %w", err)
+		}
+	}
 	for _, j := range jobs {
 		parentID := rootSpanID
 		for subID, sid := range subSpanByID {
@@ -366,7 +375,10 @@ func (d *DB) BuildCampaignTrace(ctx context.Context, campaignID string, gatewayA
 		summary.SchedulerSpans++
 	}
 
-	probes, _ := d.listCampaignProbeEvents(ctx, campaignID, 500)
+	probes, err := d.listCampaignProbeEvents(ctx, campaignID)
+	if err != nil {
+		return CampaignTraceBundle{}, fmt.Errorf("trace probe events: %w", err)
+	}
 	for _, pe := range probes {
 		parentID := rootSpanID
 		if pe.SubmissionID != "" {
@@ -478,21 +490,21 @@ func (d *DB) BuildCampaignTrace(ctx context.Context, campaignID string, gatewayA
 	}, nil
 }
 
-func (d *DB) listCampaignProbeEvents(ctx context.Context, campaignID string, limit int) ([]ProbeEvent, error) {
-	if limit <= 0 {
-		limit = 500
+func (d *DB) listCampaignProbeEvents(ctx context.Context, campaignID string) ([]ProbeEvent, error) {
+	cols, err := tableColumns(ctx, d.sql, "probe_events")
+	if err != nil {
+		return nil, err
 	}
-	cols, _ := tableColumns(ctx, d.sql, "probe_events")
-	if len(cols) > 0 && !cols["campaign_id"] {
+	if !cols["campaign_id"] { // an old ledger has no table, or no column that names the campaign
 		return nil, nil
 	}
 	sExpr := "''"
-	if len(cols) == 0 || cols["submission_id"] {
+	if cols["submission_id"] {
 		sExpr = "submission_id"
 	}
 	rows, err := d.sql.QueryContext(ctx, fmt.Sprintf(`
 SELECT id, campaign_id, %s, probe_id, kind, status, coverage, metrics_json, reasons_json, artifact_ref, duration_ms, created_at
-FROM probe_events WHERE campaign_id = ? ORDER BY id DESC LIMIT ?`, sExpr), campaignID, limit)
+FROM probe_events WHERE campaign_id = ? ORDER BY id DESC`, sExpr), campaignID)
 	if err != nil {
 		return nil, err
 	}

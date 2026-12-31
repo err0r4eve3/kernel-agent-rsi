@@ -9,6 +9,8 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
 const (
@@ -358,7 +360,7 @@ func resolveCLikeInclude(fromFile, target string, fileSet map[string]bool) strin
 func compactSig(s string) string {
 	flat := strings.Join(strings.Fields(s), " ")
 	if len(flat) > 180 {
-		return flat[:177] + "..."
+		return verify.ClipHead(flat, 177) + "..."
 	}
 	return flat
 }

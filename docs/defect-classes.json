@@ -142,6 +142,26 @@
         "9",
         "10"
       ]
+    },
+    {
+      "id": "2026-12-31-goal-r3-review",
+      "date": "2026-12-31",
+      "commit": "6627395",
+      "findings": 7,
+      "complete": true,
+      "one_offs": [
+        "5"
+      ]
+    },
+    {
+      "id": "2026-12-31-goal-r3-diff-review",
+      "date": "2026-12-31",
+      "commit": "e15138a",
+      "findings": 6,
+      "complete": true,
+      "one_offs": [
+        "5"
+      ]
     }
   ],
   "classes": [
@@ -199,10 +219,12 @@
       "id": "lost-error",
       "property": "When a call that changes stored state fails, the failure reaches the caller, a log, or the friction ledger.",
       "layer": "check",
-      "since": "2026-12-30",
+      "since": "2026-12-31",
       "enforcers": [
         "scripts/defect_class_check.go#scanLostErrors",
-        "internal/search/campaign_autonomy_test.go#TestCloseReceiptAcceptsOnlyACompleteClose"
+        "internal/search/campaign_autonomy_test.go#TestCloseReceiptAcceptsOnlyACompleteClose",
+        "internal/search/window_reads_test.go#TestPrunedSourceRecordsReportEachFailure",
+        "internal/search/window_reads_test.go#TestUnsealedWorkloadsAreReported"
       ],
       "occurrences": [
         {
@@ -267,6 +289,20 @@
           "what": "a failed write of the usage counters was confirmed as delivered when the error was ErrNotExist",
           "missed_by": "the error was read, and one kind of it was dropped",
           "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-goal-r3-review",
+          "finding": "1",
+          "what": "evalConfirm dropped three write errors of a pruned winner, so the close epoch read an empty source hash and taught nothing from a confirmed kernel",
+          "missed_by": "D2 reported the lines, and they were accepted in the baseline without a decision on each one",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-goal-r3-review",
+          "finding": "2",
+          "what": "inspectOnce dropped the error of sealing workloads.json, so the file had no tamper protection and nothing said so",
+          "missed_by": "D2 reported the line, and it was accepted in the baseline without a decision",
+          "status": "fixed"
         }
       ]
     },
@@ -274,14 +310,15 @@
       "id": "incomplete-identity",
       "property": "A cache key, dedup key, or lookup uses every input that decides the result, taken from the same snapshot that is evaluated.",
       "layer": "property-test",
-      "since": "2026-12-29",
+      "since": "2026-12-31",
       "enforcers": [
         "internal/funnel/reuse_key_fields_test.go#TestReuseKeyCoversEveryScreenConfigField",
         "internal/search/identity_parity_test.go#TestSingleReadSnapshotAndStoreIsolation",
         "internal/adapter/python_imports_test.go#TestSharedJudgeEditChangesEveryIdentity",
         "internal/datarsi/corpus_harvest_test.go#TestHarvestScansTheGivenRuntimeRoot",
         "internal/search/campaign_autonomy_test.go#TestReceiptNeedsAContractVerifiedOnItsOwnControl",
-        "internal/adapter/interpreter_test.go#TestJudgePythonDoesNotDependOnTheDirectory"
+        "internal/adapter/interpreter_test.go#TestJudgePythonDoesNotDependOnTheDirectory",
+        "internal/store/promotion_test.go#TestAPairWithASplitCharacterIsFoundAgain"
       ],
       "occurrences": [
         {
@@ -381,6 +418,13 @@
           "what": "a relative interpreter path of the judge was run from the probe directory",
           "missed_by": "all shipped specs use absolute paths",
           "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-goal-r3-diff-review",
+          "finding": "4",
+          "what": "the cut at a character gave slices that differ from the stored ones by a part of a character, so an overturned pair from before provenance stayed active",
+          "missed_by": "no test had a row that an older version wrote",
+          "status": "fixed"
         }
       ]
     },
@@ -454,7 +498,11 @@
         "internal/harness/op_contract_test.go#TestShippedContractsRunEveryProbeWithItsStrides",
         "internal/search/verdict_vocabulary_test.go#TestInvalidOperatorContractIsReported",
         "cmd/kernel-agent-rsi/agent_breaks_test.go#TestAToolNamesItsMissingArguments",
-        "internal/search/live_phase_and_t0_lock_test.go#TestLiveSubmissionPhaseReportsWaitingGPU"
+        "internal/search/live_phase_and_t0_lock_test.go#TestLiveSubmissionPhaseReportsWaitingGPU",
+        "internal/search/window_reads_test.go#TestDecisionsSeeRowsBehindManyNewerOnes",
+        "internal/store/trace_export_test.go#TestCampaignTraceIsCompleteOrFails",
+        "internal/memory/bundle_test.go#TestBundleHoldsEveryRow",
+        "internal/datarsi/complete_reads_test.go#TestRewrittenArmFailsWhenItsHintsCannotBeRead"
       ],
       "occurrences": [
         {
@@ -567,6 +615,41 @@
           "finding": "3",
           "what": "liveSubmissionPhase inferred compiling from the absence of a cache artifact without checking QUEUED scheduler_jobs, reporting phase=compiling while waiting on the GPU slot lock",
           "missed_by": "phase tests had no queued scheduler job in SQLite",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-goal-r3-review",
+          "finding": "3",
+          "what": "the vendor profiler was looked up in the 64 newest probe events of all campaigns, so readiness probes pushed its result out and the profiling hint disappeared",
+          "missed_by": "tests recorded only a few events",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-goal-r3-review",
+          "finding": "4",
+          "what": "a queued submission was looked up in the 16 newest scheduler jobs, so other jobs could hide that it waited for the GPU",
+          "missed_by": "the test of the waiting phase had one job",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-goal-r3-review",
+          "finding": "6",
+          "what": "the trace export kept the 500 newest jobs and probes and ignored read errors, so an incomplete trace looked complete",
+          "missed_by": "tests had one row per table",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-goal-r3-diff-review",
+          "finding": "1",
+          "what": "a profiler run that captured no kernel counted as a working vendor profiler when it ended with a warning, so the hint asked for a profile that gives no data",
+          "missed_by": "the test of the lookup set a status and no summary",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-goal-r3-diff-review",
+          "finding": "6",
+          "what": "the experience bundle kept 200 rows of each table and the rewritten dataset arm read 50 rows and ignored read errors, so incomplete exports looked complete",
+          "missed_by": "the trace export was fixed without a search for the other exports",
           "status": "fixed"
         }
       ]
@@ -915,6 +998,40 @@
           "finding": "7",
           "what": "tool schemas and engine hints capped wait_seconds at 90 while managed sessions allowed 240, and MCP lint/read_hashlines rejected inline content when path was uncreated",
           "missed_by": "schema tests checked that wait_seconds existed, not its upper bound or inline-over-path precedence",
+          "status": "fixed"
+        }
+      ]
+    },
+    {
+      "id": "split-character",
+      "property": "Text that is cut to a size limit is cut between two characters.",
+      "layer": "check",
+      "since": "2026-12-31",
+      "enforcers": [
+        "scripts/defect_text_cut_check.go#scanTextCuts",
+        "internal/verify/clip_test.go#TestClipKeepsCharactersWhole",
+        "internal/verify/clip_test.go#TestClipKeepsTextThatIsNotUTF8"
+      ],
+      "occurrences": [
+        {
+          "review": "2026-12-31-goal-r3-review",
+          "finding": "7",
+          "what": "25 functions cut hypotheses, diagnostics, source lines and prompts at a byte index, which leaves half a character when the text is Chinese",
+          "missed_by": "test texts were ASCII, and three functions had a private correct version that the others did not call",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-goal-r3-diff-review",
+          "finding": "2",
+          "what": "the shared cut functions walked back without a bound, so a diagnostic that is not UTF-8 became empty",
+          "missed_by": "the test had valid UTF-8 only",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-goal-r3-diff-review",
+          "finding": "3",
+          "what": "D7 did not see s[0:n], a limit declared with var, or a limit that a closure receives",
+          "missed_by": "the self-test held only the forms of the known defects",
           "status": "fixed"
         }
       ]

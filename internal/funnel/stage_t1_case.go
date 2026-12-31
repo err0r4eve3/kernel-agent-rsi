@@ -201,7 +201,7 @@ func (s *screenRun) t1CheckCandidate(caseID int, candRes adapter.MeasureResult, 
 		rep.SanitizerReport = sr
 		if summary != "" {
 			reason += ": " + summary
-			if len(rep.DiagnosticTrace) > 400 && !strings.Contains(rep.DiagnosticTrace[:400], summary) {
+			if len(rep.DiagnosticTrace) > 400 && !strings.Contains(verify.ClipHead(rep.DiagnosticTrace, 400), summary) {
 				rep.DiagnosticTrace = summary + "\n" + rep.DiagnosticTrace
 			}
 		}

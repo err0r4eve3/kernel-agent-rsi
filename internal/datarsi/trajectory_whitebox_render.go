@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
 func renderWhiteBoxMarkdown(sb *strings.Builder, suite TrajectoryAuditSuite) {
@@ -71,7 +73,7 @@ func renderWhiteBoxMarkdown(sb *strings.Builder, suite TrajectoryAuditSuite) {
 				for _, r := range st.InjectedRefs {
 					r = strings.TrimPrefix(r, "karsi::")
 					if len(r) > 34 {
-						r = r[:34] + "..."
+						r = verify.ClipHead(r, 34) + "..."
 					}
 					short = append(short, r)
 				}

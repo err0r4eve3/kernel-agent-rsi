@@ -74,11 +74,26 @@ func boolToInt(b bool) int {
 }
 
 func clipText(s string, maxBytes int) string {
+	return verify.ClipHead(strings.TrimSpace(s), maxBytes)
+}
+
+// clipUnredacted cuts text that an export redacts later. No pattern matches a part of a secret, so a secret that
+// the limit would split is left out.
+func clipUnredacted(s string, maxBytes int) string {
 	s = strings.TrimSpace(s)
 	if len(s) <= maxBytes {
 		return s
 	}
-	return s[:maxBytes]
+	cut := maxBytes
+	near := verify.ClipHead(s, maxBytes+512)
+	for _, re := range []*regexp.Regexp{secretBearerRe, secretKeyRe, homePathRe} {
+		for _, at := range re.FindAllStringIndex(near, -1) {
+			if at[0] < maxBytes && at[1] > maxBytes {
+				cut = min(cut, at[0])
+			}
+		}
+	}
+	return verify.ClipHead(s, cut)
 }
 
 // learningVerdict names an outcome for reward, failure class, and lineage. A slower quick result gets the name of
@@ -481,10 +496,10 @@ func IngestTrajectories(ctx context.Context, db *store.DB, trajs []Trajectory, o
 		if t.DifficultyBucket == "" {
 			t.DifficultyBucket = difficultyBucket(t.Verdict, t.SOLScore, t.SpeedupPct)
 		}
-		t.BeforeSlice = clipText(t.BeforeSlice, maxSliceBytes)
-		t.AfterSlice = clipText(t.AfterSlice, maxSliceBytes)
-		t.DiffHunk = clipText(t.DiffHunk, maxSliceBytes)
-		t.TraceExcerpt = clipText(t.TraceExcerpt, maxTraceBytes)
+		t.BeforeSlice = clipUnredacted(t.BeforeSlice, maxSliceBytes)
+		t.AfterSlice = clipUnredacted(t.AfterSlice, maxSliceBytes)
+		t.DiffHunk = clipUnredacted(t.DiffHunk, maxSliceBytes)
+		t.TraceExcerpt = clipUnredacted(t.TraceExcerpt, maxTraceBytes)
 		if t.CreatedAt == "" {
 			t.CreatedAt = now
 		}

@@ -412,3 +412,28 @@ func TestMigrateUnknownArchPreservesProvenanceForRevokeGains(t *testing.T) {
 		t.Fatalf("expected merged bullet deactivated after revoking c-legacy provenance, still active: %+v", after)
 	}
 }
+
+// An older version cut slices at a byte, which could leave a part of a character. Such a pair is still the same pair.
+func TestAPairWithASplitCharacterIsFoundAgain(t *testing.T) {
+	t.Parallel()
+	ctx, db := contractCampaign(t)
+	if err := db.CreateCampaign(ctx, Campaign{ID: "free"}); err != nil {
+		t.Fatal(err)
+	}
+	err := db.WithTx(ctx, func(conn *sql.Conn) error {
+		_, err := insertSlowFastPair(ctx, conn, SlowFastPair{CampaignID: "free", BottleneckTag: "tiling", ArchTag: "gfx1100", SpeedupPct: 40, BeforeSlice: "a", AfterSlice: "b // 寄存器"[:len("b // 寄存器")-1], DiffHunk: "d", Verified: true, MonotoneAllShapes: true})
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p, _, _ := positives(t, ctx, db); p != 1 {
+		t.Fatalf("want one old pair, got %d", p)
+	}
+	if err := db.RevokeGains(ctx, "free", []StaleGain{{EvidenceID: "s1", SubmissionID: "s1", BeforeSlice: "a", AfterSlice: "b // 寄存", DiffHunk: "d"}}); err != nil {
+		t.Fatal(err)
+	}
+	if p, _, _ := positives(t, ctx, db); p != 0 {
+		t.Fatalf("the overturned pair is still active: %d", p)
+	}
+}

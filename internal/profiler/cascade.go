@@ -550,7 +550,7 @@ func diagnoseLoweredIRDir(verifier *verify.Client, cacheDir string) string {
 func compactStr(raw string) string {
 	s := strings.Join(strings.Fields(raw), " ")
 	if len(s) > 180 {
-		return s[:180] + "..."
+		return verify.ClipHead(s, 180) + "..."
 	}
 	return s
 }

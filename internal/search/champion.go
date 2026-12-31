@@ -11,6 +11,7 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/funnel"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
 // confirmSeedOffset shifts the adapter seed so the confirmation run uses fresh inputs
@@ -338,7 +339,7 @@ func runProfileCases(ctx context.Context, tmpl []string, source string, cases []
 	}
 	joined := strings.Join(parts, "\n")
 	if len(joined) > 4000 {
-		joined = joined[:4000] + " ...[truncated]"
+		joined = verify.ClipHead(joined, 4000) + " ...[truncated]"
 	}
 	return joined
 }

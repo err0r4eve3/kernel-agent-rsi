@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/funnel"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
 // dropoutSuffix marks the pruned variant of a candidate.
@@ -237,7 +238,7 @@ func (r *optimizeRun) runOptimizationDropout(ctx context.Context, best *Candidat
 		for k := h.cStart; k < h.cEnd && k < len(cLines); k++ {
 			if s := strings.TrimSpace(cLines[k]); s != "" {
 				if len(s) > 60 {
-					s = s[:57] + "..."
+					s = verify.ClipHead(s, 57) + "..."
 				}
 				excerpt = s
 				break

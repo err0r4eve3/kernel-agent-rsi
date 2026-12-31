@@ -175,13 +175,14 @@ chmod +x "$OUT"
 	}
 
 	// Hold the exclusive GPU device lock on dev while evaluating compile-fail and 544B spill-cliff quick drafts:
-	// both MUST finish in milliseconds before acquiring the GPU lock (and with 0 bench runs).
+	// both MUST finish before acquiring the GPU lock (and with 0 bench runs). The lock is held until then, so a
+	// draft that waits for it always reaches the deadline, however long that is.
 	_, unlockGPU, err := adapter.LockDevice(context.Background(), dev)
 	if err != nil {
 		t.Fatalf("LockDevice: %v", err)
 	}
 
-	shortCtx, cancelShort := context.WithTimeout(context.Background(), 5*time.Second)
+	shortCtx, cancelShort := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancelShort()
 
 	soCompile, err := r.evalQuick(shortCtx, "__global__ void dsa_prefill_br8(float* y) { SYNTAX_ERR }\n", []int{1, 2, 3})

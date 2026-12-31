@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -373,6 +374,7 @@ func ExportDatasetArm(ctx context.Context, db *store.DB, opts ExportArmOptions) 
 		opts.SOLFloorFactor = defaultSOLFloorFactor
 	}
 	if opts.DatasetID == "" {
+		// byte-cut: an RFC 3339 time is ASCII
 		opts.DatasetID = fmt.Sprintf("ds-%s-%s", opts.Arm, strings.ReplaceAll(nowUTC()[:19], ":", ""))
 	}
 
@@ -555,18 +557,23 @@ func ExportDatasetArm(ctx context.Context, db *store.DB, opts ExportArmOptions) 
 		chainCounts[t.ChainID]++
 	}
 	if opts.Arm == ArmRewritten {
-		if pairs, perr := db.QuerySlowFastPairs(ctx, opts.CampaignID, "", "", 50); perr == nil {
-			for _, p := range pairs {
-				if _, ok := contrastiveByBN[p.BottleneckTag]; !ok {
-					contrastiveByBN[p.BottleneckTag] = fmt.Sprintf("slow->fast (%s): %+.1f%% / SOL %+.3f", p.BottleneckTag, p.SpeedupPct, p.SOLDelta)
-				}
+		// A row that is missing here is a hint that the dataset silently lacks.
+		pairs, err := db.QuerySlowFastPairs(ctx, opts.CampaignID, "", "", math.MaxInt)
+		if err != nil {
+			return DatasetManifest{}, fmt.Errorf("read contrastive pairs: %w", err)
+		}
+		for _, p := range pairs {
+			if _, ok := contrastiveByBN[p.BottleneckTag]; !ok {
+				contrastiveByBN[p.BottleneckTag] = fmt.Sprintf("slow->fast (%s): %+.1f%% / SOL %+.3f", p.BottleneckTag, p.SpeedupPct, p.SOLDelta)
 			}
 		}
-		if edges, eerr := db.QueryExperienceEdges(ctx, opts.CampaignID, "", "fail", 50); eerr == nil {
-			for _, e := range edges {
-				if _, ok := pitfallByBN[e.BottleneckTag]; !ok && e.FailClass != "" {
-					pitfallByBN[e.BottleneckTag] = fmt.Sprintf("avoid %s via %s", e.FailClass, e.Strategy)
-				}
+		edges, err := db.QueryExperienceEdges(ctx, opts.CampaignID, "", "fail", math.MaxInt)
+		if err != nil {
+			return DatasetManifest{}, fmt.Errorf("read pitfalls: %w", err)
+		}
+		for _, e := range edges {
+			if _, ok := pitfallByBN[e.BottleneckTag]; !ok && e.FailClass != "" {
+				pitfallByBN[e.BottleneckTag] = fmt.Sprintf("avoid %s via %s", e.FailClass, e.Strategy)
 			}
 		}
 	}
@@ -842,6 +849,7 @@ func ExportArms(ctx context.Context, db *store.DB, cfg RegradeRebuildConfig, ora
 		return nil, err
 	}
 	var manifests []DatasetManifest
+	// byte-cut: an RFC 3339 time is ASCII
 	stamp := strings.ReplaceAll(nowUTC()[:19], ":", "")
 	arms := []struct {
 		arm  string

@@ -9,6 +9,8 @@ import (
 	"os"
 	"strconv"
 	"strings"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
 const maxDiagBytes = 8192
@@ -33,7 +35,7 @@ func boundDiag(b []byte) string {
 		const headKeep = 3584
 		const sep = "\n...[truncated]...\n"
 		tailKeep := maxDiagBytes - headKeep - len(sep)
-		return s[:headKeep] + sep + s[len(s)-tailKeep:]
+		return verify.ClipHead(s, headKeep) + sep + verify.ClipTail(s, tailKeep)
 	}
 	return s
 }

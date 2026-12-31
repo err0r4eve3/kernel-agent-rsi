@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -115,6 +116,29 @@ FROM probe_events %sORDER BY id DESC LIMIT ?`, cExpr, sExpr, where), args...)
 		return nil, err
 	}
 	return scanProbeEvents(rows)
+}
+
+// HasProbeSummary reports whether a probe whose ID starts with idPrefix gave a summary for the campaign, or for
+// no campaign in particular. A profiler that ended with warnings can have given one. One that captured no kernel
+// gave none, whatever its status.
+func (d *DB) HasProbeSummary(ctx context.Context, campaignID, idPrefix string) (bool, error) {
+	if d == nil || d.sql == nil {
+		return false, fmt.Errorf("store.HasProbeSummary: db is nil")
+	}
+	cols, err := tableColumns(ctx, d.sql, "probe_events")
+	if err != nil || len(cols) == 0 {
+		return false, err
+	}
+	scope := "campaign_id IN ('', ?2)"
+	if !cols["campaign_id"] { // a ledger older than schema 12 that is open read-only
+		scope = "?2 = ?2"
+	}
+	var ok bool
+	err = d.sql.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM probe_events
+		WHERE substr(probe_id, 1, length(?1)) = ?1 AND lower(status) IN ('pass', 'warn') AND `+scope+`
+		AND CASE WHEN json_valid(metrics_json) THEN trim(json_extract(metrics_json, '$.summary')) <> '' ELSE 0 END)`,
+		idPrefix, campaignID).Scan(&ok)
+	return ok, err
 }
 
 func scanProbeEvents(rows *sql.Rows) ([]ProbeEvent, error) {
@@ -280,6 +304,22 @@ FROM scheduler_jobs `+where+`ORDER BY updated_at DESC, job_id DESC LIMIT ?`, arg
 		out = append(out, j)
 	}
 	return out, rows.Err()
+}
+
+// SubmissionJobState returns the state of the scheduler job of a submission that changed last, or "" when the
+// submission has no job. A job ID has the submission ID as its start or its end.
+func (d *DB) SubmissionJobState(ctx context.Context, campaignID, submissionID string) (string, error) {
+	if d == nil || d.sql == nil {
+		return "", fmt.Errorf("store.SubmissionJobState: db is nil")
+	}
+	var state string
+	err := d.sql.QueryRowContext(ctx, `SELECT state FROM scheduler_jobs WHERE campaign_id = ?1
+		AND (job_id = ?2 OR substr(job_id, 1, length(?2) + 1) = ?2 || '-' OR substr(job_id, -length(?2) - 1) = '-' || ?2)
+		ORDER BY updated_at DESC, job_id DESC LIMIT 1`, campaignID, submissionID).Scan(&state)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return state, err
 }
 
 // CampaignReceipts counts the scheduler and probe receipts of one campaign.

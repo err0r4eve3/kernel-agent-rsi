@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/campaign"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
 // BucketPerf summarizes performance and SOL score on one physical shape bucket.
@@ -642,7 +643,7 @@ func (rep ExplainReport) Markdown() string {
 				note = "[" + s.GateBlockedBy + "] " + note
 			}
 			if len(note) > 64 {
-				note = note[:61] + "..."
+				note = verify.ClipHead(note, 61) + "..."
 			}
 			fmt.Fprintf(&sb, "| %s | `%s` | `%s` -> `%s` | `%s` | %+.2f%% | %.3fx | %.3f | %s | %s |\n",
 				s.Kind, s.StepID, s.ParentID, s.MechanismTag, s.Verdict,

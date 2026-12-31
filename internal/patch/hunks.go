@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
 // HunkSet is a line diff that can be applied hunk by hunk.
@@ -54,11 +56,11 @@ func (h HunkSet) Render(keep []int, maxBytes int) string {
 	}
 	out := strings.TrimSuffix(sb.String(), "\n")
 	if len(out) > maxBytes {
-		cut := strings.LastIndexByte(out[:maxBytes], '\n')
-		if cut < 0 {
-			cut = maxBytes
+		out = verify.ClipHead(out, maxBytes)
+		if cut := strings.LastIndexByte(out, '\n'); cut >= 0 {
+			out = out[:cut]
 		}
-		out = strings.ToValidUTF8(out[:cut], "") + "\n... [truncated]"
+		out += "\n... [truncated]"
 	}
 	return out
 }

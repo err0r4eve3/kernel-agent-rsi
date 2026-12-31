@@ -14,6 +14,7 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
 const maxRecentFieldRunes = 240
@@ -182,7 +183,7 @@ func runProfileCmd(ctx context.Context, tmpl []string, source string, caseID int
 	}
 	s := strings.TrimSpace(string(res.Stdout))
 	if len(s) > 2000 {
-		s = s[:2000] + " ...[truncated]"
+		s = verify.ClipHead(s, 2000) + " ...[truncated]"
 	}
 	return s
 }

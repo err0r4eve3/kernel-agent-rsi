@@ -23,16 +23,8 @@ func submissionWaitingForGPUSlot(ctx context.Context, db *store.DB, campaignID, 
 	if db == nil || strings.TrimSpace(campaignID) == "" || strings.TrimSpace(subID) == "" {
 		return false
 	}
-	jobs, err := db.ListSchedulerJobs(ctx, campaignID, 16)
-	if err != nil {
-		return false
-	}
-	for _, j := range jobs {
-		if j.JobID == subID || strings.HasPrefix(j.JobID, subID+"-") || strings.HasSuffix(j.JobID, "-"+subID) {
-			return strings.EqualFold(strings.TrimSpace(j.State), "QUEUED")
-		}
-	}
-	return false
+	state, err := db.SubmissionJobState(ctx, campaignID, subID)
+	return err == nil && strings.EqualFold(strings.TrimSpace(state), "QUEUED")
 }
 
 func formatLiveSubmissionNextStep(s store.Submission, phase string, elapsedSec float64) string {

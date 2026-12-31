@@ -597,7 +597,7 @@ func formatEpisodeHandles(ep memory.Episode) string {
 	}
 	if held := oneLineField(ep.Metadata[memory.MetaHeldFixed]); held != "" {
 		if len(held) > 80 {
-			held = held[:77] + "..."
+			held = verify.ClipHead(held, 77) + "..."
 		}
 		parts = append(parts, "held_fixed="+held)
 	}

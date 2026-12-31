@@ -740,7 +740,7 @@ func clipMiddle(s string, maxBytes int) string {
 		return s
 	}
 	half := maxBytes / 2
-	return strings.ToValidUTF8(s[:half], "") + "\n...[truncated]...\n" + strings.ToValidUTF8(s[len(s)-half:], "")
+	return verify.ClipHead(s, half) + "\n...[truncated]...\n" + verify.ClipTail(s, half)
 }
 
 // compileHint names the next step for a compile failure; errs is the lower-cased error text.

@@ -479,12 +479,12 @@ func FormatBoundedIndexLine(h SearchHit, maxBytes int) string {
 	}
 	if veto != "" && maxBytes > len(veto)+16 {
 		headBudget := maxBytes - len(veto) - 3
-		return line[:headBudget] + "..." + veto
+		return verify.ClipHead(line, headBudget) + "..." + veto
 	}
 	if maxBytes > 3 {
-		return line[:maxBytes-3] + "..."
+		return verify.ClipHead(line, maxBytes-3) + "..."
 	}
-	return line[:maxBytes]
+	return verify.ClipHead(line, maxBytes)
 }
 
 func FormatIndexCatalog(hits []SearchHit, maxBytes int) string {

@@ -12,6 +12,7 @@ import (
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
 // KernelStructureFingerprint captures deterministic source-level features of one candidate kernel.
@@ -353,7 +354,7 @@ func clipDiffExcerpt(s string) string {
 	if len(s) <= maxLen {
 		return s
 	}
-	return s[:maxLen] + "\n..."
+	return verify.ClipHead(s, maxLen) + "\n..."
 }
 
 func classifyPhysicalRegime(st KernelStructureFingerprint, nSpills *int, verdict string) string {

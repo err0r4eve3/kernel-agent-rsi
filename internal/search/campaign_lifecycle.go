@@ -23,6 +23,29 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
+// sealCampaignFile pins the digest of one file, so that the audit sees a later change to it.
+func sealCampaignFile(ctx context.Context, db *store.DB, campaignID, path string) error {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return err
+	}
+	_, err = db.RecordSealedManifest(ctx, campaignID, "/", []string{strings.TrimPrefix(abs, "/")})
+	return err
+}
+
+// recordPrunedSource stores a pruned kernel that a re-test wrote, binds it to the submission it came from, and
+// seals its file. Each step is tried even when an earlier one fails.
+func recordPrunedSource(ctx context.Context, db *store.DB, campaignID, prunedFrom, kept, sha, content string) error {
+	ctx = context.WithoutCancel(ctx)
+	return errors.Join(
+		db.PutCampaignSource(ctx, store.CampaignSource{
+			CampaignID: campaignID, SHA256: sha, Ext: filepath.Ext(kept), Role: "confirm_pruned", Content: content,
+		}),
+		db.SetSubmissionPrunedSource(ctx, prunedFrom, sha),
+		sealCampaignFile(ctx, db, campaignID, kept),
+	)
+}
+
 // inspectOnce keeps the input statistics of the cases. It routes GPU acquisition through
 // internal/scheduler so inspection jobs are admitted and persisted in scheduler_jobs.
 // When the GPU stays busy it keeps nothing, and the first worker tries again.
@@ -70,8 +93,8 @@ func inspectOnce(ctx context.Context, db *store.DB, campaignID string, cfg Optim
 			return werr
 		}
 		if rep.Available && db != nil && campaignID != "" {
-			if absPath, aerr := filepath.Abs(path); aerr == nil {
-				_, _ = db.RecordSealedManifest(context.WithoutCancel(sctx), campaignID, "/", []string{strings.TrimPrefix(filepath.Clean(absPath), "/")})
+			if serr := sealCampaignFile(context.WithoutCancel(sctx), db, campaignID, path); serr != nil {
+				recordEngineRSIFailure(sctx, db, campaignID, "inspect:seal_workloads_failed", serr)
 			}
 		}
 		return inspectWarn

@@ -191,11 +191,7 @@ func matchRuleLines(re *regexp.Regexp, src string) (lineNo int, excerpt string, 
 	}
 	for i, line := range strings.Split(src, "\n") {
 		if re.MatchString(line) {
-			ex := strings.TrimSpace(line)
-			if len(ex) > 160 {
-				ex = ex[:160]
-			}
-			return i + 1, ex, true
+			return i + 1, verify.ClipHead(strings.TrimSpace(line), 160), true
 		}
 	}
 	return 0, "", false

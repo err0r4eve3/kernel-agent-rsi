@@ -9,6 +9,8 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
 // Who saw a friction.
@@ -53,7 +55,7 @@ func NormalizeFrictionKind(raw string) (kind, rawKind string) {
 	if mapped, ok := frictionKindAliases[lower]; ok {
 		return mapped, ""
 	}
-	return "other", clipBytes(trimmed, 80)
+	return "other", verify.ClipHead(trimmed, 80)
 }
 
 // DefaultFrictionAltitude maps a friction kind/signature to TeamRetro's recommended fix altitude.
@@ -118,6 +120,7 @@ func slugToken(s, fallback string, maxLen int) string {
 		s = strings.ReplaceAll(s, "--", "-")
 	}
 	if len(s) > maxLen {
+		// byte-cut: frictionNonSlugRe keeps ASCII only
 		s = strings.Trim(s[:maxLen], "-")
 	}
 	if s == "" {
@@ -184,14 +187,7 @@ func FrictionSignature(scope, text string) string {
 	s = frictionPath.ReplaceAllString(s, "P")
 	s = frictionNumber.ReplaceAllString(s, "N")
 	s = strings.ToLower(strings.TrimSpace(frictionSpace.ReplaceAllString(s, " ")))
-	return scope + ":" + clipBytes(s, 160)
-}
-
-func clipBytes(s string, n int) string {
-	if len(s) <= n {
-		return s
-	}
-	return strings.ToValidUTF8(s[:n], "")
+	return scope + ":" + verify.ClipHead(s, 160)
 }
 
 const frictionCols = `id, campaign_id, source, kind, raw_kind, pattern_key, signature, tool, text, evidence,
@@ -242,10 +238,10 @@ func (d *DB) RecordFriction(ctx context.Context, f Friction) (out Friction, coun
 	if f.Text == "" || f.Signature == "" {
 		return out, false, errors.New("friction needs a text and a signature")
 	}
-	f.Text, f.Evidence = clipBytes(f.Text, maxFrictionText), clipBytes(f.Evidence, maxFrictionText)
-	f.WhatITried = clipBytes(strings.TrimSpace(f.WhatITried), maxFrictionText)
-	f.Workaround = clipBytes(strings.TrimSpace(f.Workaround), maxFrictionText)
-	f.RawKind = clipBytes(strings.TrimSpace(f.RawKind), 80)
+	f.Text, f.Evidence = verify.ClipHead(f.Text, maxFrictionText), verify.ClipHead(f.Evidence, maxFrictionText)
+	f.WhatITried = verify.ClipHead(strings.TrimSpace(f.WhatITried), maxFrictionText)
+	f.Workaround = verify.ClipHead(strings.TrimSpace(f.Workaround), maxFrictionText)
+	f.RawKind = verify.ClipHead(strings.TrimSpace(f.RawKind), 80)
 	f.PatternKey = DerivePatternKey(f.Kind, f.Tool, f.Signature, f.Text, f.PatternKey)
 	err = d.WithTx(ctx, func(conn *sql.Conn) error {
 		now := nowUTC()
@@ -452,7 +448,7 @@ func (d *DB) ResolveFriction(ctx context.Context, id int64, resolution string) (
 	}
 	f, err := scanFriction(d.sql.QueryRowContext(ctx, `
 		UPDATE campaign_frictions SET status = 'resolved', resolution = ?, resolved_at = ? WHERE id = ? RETURNING `+frictionCols,
-		clipBytes(resolution, maxFrictionText), nowUTC(), id))
+		verify.ClipHead(resolution, maxFrictionText), nowUTC(), id))
 	if errors.Is(err, sql.ErrNoRows) {
 		return f, fmt.Errorf("friction %d does not exist", id)
 	}

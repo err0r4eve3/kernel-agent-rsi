@@ -328,7 +328,7 @@ func registerSubmissionIntent(campaignDir, workerID, candPath string, sub store.
 
 func (st *teamInboxState) appendEvent(ws, wid, subID, kind, text, createdAt string) {
 	if len(text) > 240 {
-		text = text[:237] + "..."
+		text = verify.ClipHead(text, 237) + "..."
 	}
 	st.Events = append(st.Events, teamInboxEvent{
 		Seq:        st.NextSeq,

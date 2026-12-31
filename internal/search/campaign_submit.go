@@ -961,19 +961,8 @@ func (o *openCampaign) hasPassingVendorProfiler(ctx context.Context) bool {
 	if o == nil || o.DB == nil {
 		return false
 	}
-	evs, err := o.DB.ListProbeEvents(ctx, "", 64)
-	if err != nil {
-		return false
-	}
-	for _, ev := range evs {
-		if ev.CampaignID != "" && ev.CampaignID != o.ID {
-			continue
-		}
-		if strings.HasPrefix(ev.ProbeID, "prof-") && strings.EqualFold(ev.Status, "pass") {
-			return true
-		}
-	}
-	return false
+	ok, err := o.DB.HasProbeSummary(ctx, o.ID, "prof-")
+	return err == nil && ok
 }
 
 // dedupSubmissionWireProfile removes duplicate HotspotProfile copies from wire-only SubmissionReply
@@ -998,7 +987,7 @@ func dedupSubmissionWireProfile(out *SubmissionReply, keepExplicitHotspot bool) 
 			}
 			// Only drop NextState.HotspotProfile when it mirrors the same submission's result.profile.
 			resClip := clipMiddle(doc.Profile, 1200)
-			if out.NextState.HotspotProfile == resClip || strings.HasPrefix(doc.Profile, out.NextState.HotspotProfile) || strings.HasPrefix(out.NextState.HotspotProfile, resClip[:min(len(resClip), 120)]) {
+			if out.NextState.HotspotProfile == resClip || strings.HasPrefix(doc.Profile, out.NextState.HotspotProfile) || strings.HasPrefix(out.NextState.HotspotProfile, verify.ClipHead(resClip, 120)) {
 				out.NextState.HotspotProfile = ""
 			}
 		}

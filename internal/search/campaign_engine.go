@@ -698,14 +698,9 @@ func (r *optimizeRun) evalConfirm(ctx context.Context) (store.SubmissionOutcome,
 				return store.SubmissionOutcome{}, err
 			}
 			if r.cfg.Store != nil && r.campaignID != "" {
-				settleCtx := context.WithoutCancel(ctx)
-				_ = r.cfg.Store.PutCampaignSource(settleCtx, store.CampaignSource{
-					CampaignID: r.campaignID, SHA256: c.SourceHash, Ext: filepath.Ext(c.SourcePath),
-					Role: "confirm_pruned", Content: string(b),
-				})
-				_ = r.cfg.Store.SetSubmissionPrunedSource(settleCtx, t.PrunedFrom, c.SourceHash)
-				if absKept, aerr := filepath.Abs(kept); aerr == nil {
-					_, _ = r.cfg.Store.RecordSealedManifest(settleCtx, r.campaignID, "/", []string{strings.TrimPrefix(filepath.Clean(absKept), "/")})
+				// The re-test stays valid without these rows, but the audit and the close epoch need them.
+				if perr := recordPrunedSource(ctx, r.cfg.Store, r.campaignID, t.PrunedFrom, kept, c.SourceHash, string(b)); perr != nil {
+					recordEngineRSIFailure(ctx, r.cfg.Store, r.campaignID, "confirm:record_pruned_source_failed", perr)
 				}
 			}
 			t.SourceSHA, c.SourcePath = c.SourceHash, kept

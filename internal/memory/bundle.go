@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -276,7 +277,7 @@ func ExportExperienceBundle(ctx context.Context, mem *Store, db *store.DB, opts 
 		}
 		seenBullet := make(map[string]bool)
 		for _, sc := range scopes {
-			bullets, err := db.ListActivePlaybookBullets(ctx, sc, 200)
+			bullets, err := db.ListActivePlaybookBullets(ctx, sc, math.MaxInt)
 			if err != nil {
 				return out, err
 			}
@@ -311,7 +312,7 @@ func ExportExperienceBundle(ctx context.Context, mem *Store, db *store.DB, opts 
 			}
 		}
 
-		pairs, err := db.QuerySlowFastPairs(ctx, "", "", opts.ArchFilter, 200)
+		pairs, err := db.QuerySlowFastPairs(ctx, "", "", opts.ArchFilter, math.MaxInt)
 		if err != nil {
 			return out, err
 		}
@@ -360,7 +361,7 @@ func ExportExperienceBundle(ctx context.Context, mem *Store, db *store.DB, opts 
 			})
 		}
 
-		entries, err := db.ListExperienceEntries(ctx, 200)
+		entries, err := db.ListExperienceEntries(ctx, math.MaxInt)
 		if err != nil {
 			return out, err
 		}

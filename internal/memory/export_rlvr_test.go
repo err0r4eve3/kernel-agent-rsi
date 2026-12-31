@@ -322,3 +322,34 @@ func TestExportRLVRSplitLeakageSafeUsesPreFilterLineage(t *testing.T) {
 		}
 	}
 }
+
+// No pattern matches a part of a secret, so the export must redact the profiler text before it cuts it.
+func TestExportRLVRRedactsBeforeItCuts(t *testing.T) {
+	t.Parallel()
+	st := openTestMemoryStore(t)
+	key := "sk-" + "abcdefghijklmnopqrstuvwxyz012345"
+	if _, err := st.AppendEpisode(EpisodeInput{
+		ID: "ep", Kind: "experiment", Parent: "p", Cases: []string{"1"}, Family: "tile", Verdict: "REJECTED_T0", Summary: "s", ProfileRaw: []byte("placeholder"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// A blob that did not pass the redaction of AppendEpisode, such as one that was copied in.
+	var blob string
+	_ = filepath.WalkDir(st.Root, func(p string, d os.DirEntry, err error) error {
+		if err == nil && d.Name() == BlobProfileRaw {
+			blob = p
+		}
+		return nil
+	})
+	if err := os.WriteFile(blob, []byte(strings.Repeat("x", 2035)+" "+key+" tail"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(t.TempDir(), "out.jsonl")
+	if _, err := st.ExportRLVR(RLVRExportOptions{OutPath: out, KeepAntiHackNegatives: true}); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(out)
+	if err != nil || !strings.Contains(string(b), "xxx [REDACTED") || strings.Contains(string(b), key[:8]) {
+		t.Fatalf("want the key redacted, got %s (err %v)", b, err)
+	}
+}

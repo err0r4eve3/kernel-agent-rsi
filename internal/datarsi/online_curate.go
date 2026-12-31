@@ -3,6 +3,7 @@ package datarsi
 import (
 	"context"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 
@@ -36,11 +37,6 @@ type OnlineCurateReport struct {
 	EdgesSkipped  int    `json:"edges_skipped"`
 	BulletsDelta  int    `json:"bullets_delta"`
 	BulletsPruned int    `json:"bullets_pruned"`
-}
-
-// pairKey identifies a contrast by its code alone, since the bottleneck tag is only a guess about it.
-func pairKey(before, after, diff string) string {
-	return strings.TrimSpace(before) + "\x00" + strings.TrimSpace(after) + "\x00" + strings.TrimSpace(diff)
 }
 
 // teachesGain reports whether t is a verified gain that may become shared experience: decided, unmasked, without a semantic
@@ -118,16 +114,16 @@ func CurateOnline(ctx context.Context, db *store.DB, cfg OnlineCurateConfig) (On
 	}
 
 	// Load existing pairs and edges for idempotent deduplication.
-	existingPairs, err := db.QuerySlowFastPairs(ctx, cfg.CampaignID, "", "", 500)
+	existingPairs, err := db.QuerySlowFastPairs(ctx, cfg.CampaignID, "", "", math.MaxInt)
 	if err != nil {
 		return rep, err
 	}
 	seenPair := make(map[string]bool, len(existingPairs))
 	for _, p := range existingPairs {
-		seenPair[pairKey(p.BeforeSlice, p.AfterSlice, p.DiffHunk)] = true
+		seenPair[store.PairKey(p.BeforeSlice, p.AfterSlice, p.DiffHunk)] = true
 	}
 
-	existingEdges, err := db.QueryExperienceEdges(ctx, cfg.CampaignID, "", "", 1000)
+	existingEdges, err := db.QueryExperienceEdges(ctx, cfg.CampaignID, "", "", math.MaxInt)
 	if err != nil {
 		return rep, err
 	}
@@ -168,7 +164,7 @@ func CurateOnline(ctx context.Context, db *store.DB, cfg OnlineCurateConfig) (On
 				rep.PairsSkipped++
 				continue
 			}
-			pk := pairKey(t.BeforeSlice, t.AfterSlice, t.DiffHunk)
+			pk := store.PairKey(t.BeforeSlice, t.AfterSlice, t.DiffHunk)
 			if seenPair[pk] && seenEdge[t.EpisodeID] {
 				rep.PairsSkipped++
 				rep.EdgesSkipped++
@@ -369,7 +365,7 @@ func AssembleWeakModelContext(ctx context.Context, db *store.DB, req store.Activ
 		return res, err
 	}
 	if len(res.Rendered) > req.MaxBytes {
-		res.Rendered = res.Rendered[:req.MaxBytes]
+		res.Rendered = verify.ClipHead(res.Rendered, req.MaxBytes)
 		res.BytesUsed = len(res.Rendered)
 		res.Truncated = true
 	}

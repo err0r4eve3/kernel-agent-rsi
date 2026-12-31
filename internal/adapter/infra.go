@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"strings"
 	"syscall"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
 // ErrInfra marks a broken evaluation environment (missing checker, failing control, dead worker).
@@ -56,7 +58,7 @@ const maxErrTail = 4096
 func tailDiag(b []byte) string {
 	s := stripProfilerChatter(string(b))
 	if len(s) > maxErrTail {
-		return "...[truncated]\n" + s[len(s)-maxErrTail:]
+		return "...[truncated]\n" + verify.ClipTail(s, maxErrTail)
 	}
 	return s
 }

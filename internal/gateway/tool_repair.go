@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/patch"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
 var (
@@ -82,7 +83,7 @@ func extractHotspotWindow(src string, maxBytes int) string {
 		sb.WriteString(lines[i])
 	}
 	if sb.Len() == 0 {
-		return src[:min(len(src), maxBytes)]
+		return verify.ClipHead(src, maxBytes)
 	}
 	return sb.String()
 }

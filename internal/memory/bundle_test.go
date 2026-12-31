@@ -2,6 +2,7 @@ package memory
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -379,5 +380,29 @@ func TestBundlePreservesPairedJSONForPerCaseCoverageAndMixedEffects(t *testing.T
 	}
 	if closed.Matrix["tile-reuse"]["8"] != "CLOSED_REFUTED" {
 		t.Fatalf("expected case 8 CLOSED_REFUTED in imported store, got %+v", closed.Matrix)
+	}
+}
+
+// An export with missing rows looks like a small ledger, so it must hold every row.
+func TestBundleHoldsEveryRow(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	db := openBundleDB(t)
+	const rows = 230
+	for i := range rows {
+		if err := db.PutExperience(ctx, store.ExperienceEntry{ID: fmt.Sprintf("exp-%03d", i), Title: "t", Summary: "s"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	deltas := make([]store.PlaybookDelta, rows)
+	for i := range deltas {
+		deltas[i] = store.PlaybookDelta{Action: "add", Scope: "global", Section: "pitfall", Content: fmt.Sprintf("pitfall number %d", i)}
+	}
+	if err := db.ApplyPlaybookDeltas(ctx, deltas); err != nil {
+		t.Fatal(err)
+	}
+	b, err := ExportExperienceBundle(ctx, nil, db, BundleOptions{})
+	if err != nil || len(b.Experiences) != rows || len(b.PlaybookBullets) != rows {
+		t.Fatalf("want %d rows of each table, got %d experiences and %d bullets (err %v)", rows, len(b.Experiences), len(b.PlaybookBullets), err)
 	}
 }

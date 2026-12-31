@@ -18,6 +18,7 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/patch"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/tools"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
 var _ tools.ContextReadObserver = (*CampaignService)(nil)
@@ -563,7 +564,7 @@ func (s *CampaignService) injectBottleneckMicroCard(ctx context.Context, o *open
 			tok := strings.TrimSpace(strings.ReplaceAll(p.DiffHunk, "\n", " "))
 			line := fmt.Sprintf("[Micro-Pair pair:%d %s %+.1f%%] %s", p.ID, p.BottleneckTag, p.SpeedupPct, tok)
 			if len(line) > maxBytes {
-				line = line[:maxBytes-3] + "..."
+				line = verify.ClipHead(line, maxBytes-3) + "..."
 			}
 			s.recordSessionRefs(ctx, o.Dir, fmt.Sprintf("pair:%d", p.ID))
 			out.hints = withLastHint(out.hints, line)

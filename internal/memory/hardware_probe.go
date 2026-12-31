@@ -8,9 +8,9 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
 // ExportHardwareProfile writes a public-ready JSON snapshot of profile id to outPath,
@@ -255,13 +255,5 @@ func (p HardwareProfile) CompactSummary(maxBytes int) string {
 			sb.WriteString(line)
 		}
 	}
-	out := strings.TrimSpace(sb.String())
-	if len(out) <= maxBytes {
-		return out
-	}
-	n := maxBytes
-	for n > 0 && !utf8.RuneStart(out[n]) {
-		n--
-	}
-	return out[:n]
+	return verify.ClipHead(strings.TrimSpace(sb.String()), maxBytes)
 }

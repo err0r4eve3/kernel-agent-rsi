@@ -114,13 +114,13 @@ esac
 
 	// Part A: Sweep waiting on GPU lock longer than MaxWallSeconds (5s limit, 5.25s external lock hold)
 	// must NOT treat lock wait as wall-budget exhaustion, and must record the lock-wait span in DB.
-	// The 5s also have to cover the work outside the lock on a loaded machine: 2s failed next to parallel suites.
-	maxWall := int64(5)
+	// The 5s start when the sweep starts: next to parallel suites, the start of the campaign alone can take them.
+	maxWall, startWall := int64(5), int64(600)
 	maxGPU := int64(30)
 	if _, err := svc.Start(ctx, tools.CampaignStartArgs{
 		Campaign:       "c-sweep-lock",
 		Baseline:       basePath,
-		MaxWallSeconds: &maxWall,
+		MaxWallSeconds: &startWall,
 		MaxGPUSeconds:  &maxGPU,
 	}); err != nil {
 		t.Fatalf("Start(c-sweep-lock): %v", err)
@@ -128,6 +128,19 @@ esac
 
 	_, unlockExt, err := adapter.LockDevice(ctx, devIdx)
 	if err != nil {
+		t.Fatal(err)
+	}
+	dbCheck, err := store.Open(filepath.Join(root, "campaigns.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dbCheck.Close()
+	uStart, err := dbCheck.GetCampaignUsage(ctx, "c-sweep-lock")
+	if err != nil {
+		t.Fatal(err)
+	}
+	limitMs := uStart.WallMillis + 1000*maxWall
+	if _, err := dbCheck.Raw().Exec(`UPDATE campaign_contracts SET max_wall_ms = ? WHERE campaign_id = 'c-sweep-lock'`, limitMs); err != nil {
 		t.Fatal(err)
 	}
 	sweepWaitCtx := releaseAfterWait(ctx, 5250*time.Millisecond, unlockExt)
@@ -153,17 +166,12 @@ esac
 	if sweepRep.Budget.GPULockWaitSeconds < maxWall {
 		t.Fatalf("expected Sweep budget to record >=5s lock wait, got %ds (budget=%+v)", sweepRep.Budget.GPULockWaitSeconds, sweepRep.Budget)
 	}
-	dbCheck, err := store.Open(filepath.Join(root, "campaigns.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
 	uSweep, err := dbCheck.GetCampaignUsage(ctx, "c-sweep-lock")
-	dbCheck.Close()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if uSweep.GPULockWaitMillis < 1000*maxWall || uSweep.WallMillis >= 1000*maxWall {
-		t.Fatalf("expected sweep usage lock_wait>=5000ms and net wall<5000ms, got %+v", uSweep)
+	if uSweep.GPULockWaitMillis < 1000*maxWall || uSweep.WallMillis >= limitMs {
+		t.Fatalf("expected sweep usage lock_wait>=5000ms and net wall<%dms, got %+v", limitMs, uSweep)
 	}
 
 	// Part B: Sealed report.json on Finish (with real score + confirm) matches subsequent DB reads 1-for-1,

@@ -6,6 +6,7 @@
 //   - D4: an input struct with an exported New<Type> constructor is built only through that constructor
 //   - D5: a decision about an outcome that has several names lists all of them or normalizes the name first
 //   - D6: two functions do not list almost the same names, because then one rule has two copies
+//   - D7: text that is cut to a size limit is cut between two characters
 //
 // docs/defect-classes.json records the classes, their occurrences, and the known violations.
 package main
@@ -33,7 +34,7 @@ type classScan struct {
 	rt      *repoTypes
 	hits    []classHit
 	checked map[string]int
-	waived  map[string]bool // "file:line" of the statements that a waiver comment covers
+	waived  map[string]bool // "check file:line" of the statements that a waiver comment covers
 }
 
 // waiverPrefix starts a comment, on the line of the statement or the line above, that accepts one lost error.
@@ -51,13 +52,19 @@ func (s *classScan) collectWaivers() {
 		})
 		for _, g := range f.Comments {
 			for _, c := range g.List {
-				if reason, ok := strings.CutPrefix(c.Text, waiverPrefix); ok && strings.TrimSpace(reason) != "" {
+				check := "D2"
+				reason, ok := strings.CutPrefix(c.Text, waiverPrefix)
+				if !ok {
+					check = "D7"
+					reason, ok = strings.CutPrefix(c.Text, byteCutWaiver)
+				}
+				if ok && strings.TrimSpace(reason) != "" {
 					at := s.rt.fset.Position(c.Pos())
 					line := at.Line
 					if !code[line] {
 						line++ // the comment is on its own line
 					}
-					s.waived[fmt.Sprintf("%s:%d", at.Filename, line)] = true
+					s.waived[fmt.Sprintf("%s %s:%d", check, at.Filename, line)] = true
 				}
 			}
 		}
@@ -74,7 +81,7 @@ func (s *classScan) pos(p token.Pos) string {
 }
 
 func (s *classScan) add(check, key string, p token.Pos, text string) {
-	if at := s.rt.fset.Position(p); check == "D2" && s.waived[fmt.Sprintf("%s:%d", at.Filename, at.Line)] {
+	if at := s.rt.fset.Position(p); s.waived[fmt.Sprintf("%s %s:%d", check, at.Filename, at.Line)] {
 		return
 	}
 	s.hits = append(s.hits, classHit{Check: check, Key: key, Pos: s.pos(p), Text: text})
@@ -89,6 +96,7 @@ func runClassScan(rt *repoTypes) *classScan {
 	s.scanCanonicalBuilders()
 	s.scanHalfVocabulary()
 	s.scanTwinLists()
+	s.scanTextCuts()
 	sort.SliceStable(s.hits, func(i, j int) bool {
 		a, b := s.hits[i], s.hits[j]
 		if a.Check != b.Check {

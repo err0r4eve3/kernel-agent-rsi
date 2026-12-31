@@ -209,6 +209,7 @@ func normalizeSlug(s string) string {
 	s = slugCleanRe.ReplaceAllString(s, "-")
 	s = strings.Trim(s, "-")
 	if len(s) > 36 {
+		// byte-cut: slugCleanRe keeps ASCII only
 		s = strings.Trim(s[:36], "-")
 	}
 	return s

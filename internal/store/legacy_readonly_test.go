@@ -113,3 +113,35 @@ func TestReadOnlyLegacyV5AndV6Ledgers(t *testing.T) {
 		})
 	}
 }
+
+// A ledger from before the scheduler and probe tables still gives a trace of its submissions.
+func TestTraceOfALedgerWithoutSchedulerTables(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "old.db")
+	db, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CreateCampaign(ctx, Campaign{ID: "c1"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Raw().Exec(`DROP TABLE scheduler_jobs; DROP TABLE probe_events; PRAGMA user_version = 5;`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	ro, err := OpenReadOnly(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ro.Close()
+	b, err := ro.BuildCampaignTrace(ctx, "c1")
+	if err != nil || b.Summary.TotalSpans != 1 {
+		t.Fatalf("want the campaign span alone, got %+v (err %v)", b.Summary, err)
+	}
+	if ok, err := ro.HasProbeSummary(ctx, "c1", "prof-"); ok || err != nil {
+		t.Fatalf("usable probe = %v, err %v", ok, err)
+	}
+}

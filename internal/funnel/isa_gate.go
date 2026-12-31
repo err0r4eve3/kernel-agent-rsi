@@ -462,10 +462,7 @@ func extractTextualISAHash(path string) (string, string, bool) {
 }
 
 func detectTextualISAMethod(text string) string {
-	sample := text
-	if len(sample) > 4096 {
-		sample = sample[:4096]
-	}
+	sample := verify.ClipHead(text, 4096)
 	switch {
 	case (strings.Contains(sample, ".version ") && strings.Contains(sample, ".target ")) ||
 		strings.Contains(sample, ".visible .entry ") ||

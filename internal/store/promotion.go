@@ -183,16 +183,12 @@ func promoteGain(ctx context.Context, conn *sql.Conn, g GainPromotion, importing
 			}
 		}
 		if g.SkipPair {
-			var id int64
-			err := conn.QueryRowContext(ctx, `
-				SELECT id FROM slow_fast_pairs
-				WHERE campaign_id = ? AND active = 1 AND TRIM(before_slice) = TRIM(?) AND TRIM(after_slice) = TRIM(?) AND TRIM(diff_hunk) = TRIM(?)
-				ORDER BY id LIMIT 1`, g.CampaignID, g.Pair.BeforeSlice, g.Pair.AfterSlice, g.Pair.DiffHunk).Scan(&id)
-			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			pairs, err := pairIDsByKey(ctx, conn, g.CampaignID)
+			if err != nil {
 				return err
 			}
-			if err == nil && pairRefusal(p) == "" {
-				if err := record(provenancePair, strconv.FormatInt(id, 10)); err != nil {
+			if ids := pairs[PairKey(p.BeforeSlice, p.AfterSlice, p.DiffHunk)]; len(ids) > 0 && pairRefusal(p) == "" {
+				if err := record(provenancePair, strconv.FormatInt(ids[0], 10)); err != nil {
 					return err
 				}
 			}
@@ -253,6 +249,34 @@ func promoteGain(ctx context.Context, conn *sql.Conn, g GainPromotion, importing
 	return res, err
 }
 
+// PairKey identifies a contrast by its code alone, since the bottleneck tag is only a guess about it. Bytes that
+// are not UTF-8 do not count: slices were once cut at a byte limit, which could leave a part of a character.
+func PairKey(before, after, diff string) string {
+	key := strings.TrimSpace(before) + "\x00" + strings.TrimSpace(after) + "\x00" + strings.TrimSpace(diff)
+	return strings.ToValidUTF8(key, "")
+}
+
+// pairIDsByKey returns the IDs of the active pairs of a campaign by PairKey, oldest first.
+func pairIDsByKey(ctx context.Context, conn *sql.Conn, campaignID string) (map[string][]int64, error) {
+	rows, err := conn.QueryContext(ctx, `
+		SELECT id, before_slice, after_slice, diff_hunk FROM slow_fast_pairs WHERE campaign_id = ? AND active = 1 ORDER BY id`, campaignID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	ids := make(map[string][]int64)
+	for rows.Next() {
+		var id int64
+		var before, after, diff string
+		if err := rows.Scan(&id, &before, &after, &diff); err != nil {
+			return nil, err
+		}
+		key := PairKey(before, after, diff)
+		ids[key] = append(ids[key], id)
+	}
+	return ids, rows.Err()
+}
+
 // ownLegacyBullet selects the bullets from before provenance was recorded that campaign ?1 wrote. A win was
 // written to the scope of its campaign and copied to the global scope. The last_* columns do not tell the
 // writer, since every campaign that cites a bullet overwrites them.
@@ -285,18 +309,23 @@ func (d *DB) RevokeGains(ctx context.Context, campaignID string, stale []StaleGa
 		if err := revokeGains(ctx, conn, campaignID, ids); err != nil {
 			return err
 		}
+		pairs, err := pairIDsByKey(ctx, conn, campaignID)
+		if err != nil {
+			return err
+		}
 		for _, g := range stale {
 			if _, err := conn.ExecContext(ctx, `DELETE FROM experience_edges WHERE campaign_id = ? AND evidence_node_id = ? AND outcome = 'gain'`,
 				campaignID, g.EvidenceID); err != nil {
 				return err
 			}
 			if g.AfterSlice != "" || g.DiffHunk != "" {
-				if _, err := conn.ExecContext(ctx, `
-					UPDATE slow_fast_pairs SET active = 0
-					WHERE campaign_id = ? AND TRIM(before_slice) = TRIM(?) AND TRIM(after_slice) = TRIM(?) AND TRIM(diff_hunk) = TRIM(?)
-					  AND NOT EXISTS (SELECT 1 FROM experience_provenance WHERE kind = 'pair' AND item_id = CAST(slow_fast_pairs.id AS TEXT) AND revoked_at = '')`,
-					campaignID, g.BeforeSlice, g.AfterSlice, g.DiffHunk); err != nil {
-					return err
+				for _, id := range pairs[PairKey(g.BeforeSlice, g.AfterSlice, g.DiffHunk)] {
+					if _, err := conn.ExecContext(ctx, `
+						UPDATE slow_fast_pairs SET active = 0
+						WHERE id = ? AND NOT EXISTS (SELECT 1 FROM experience_provenance WHERE kind = 'pair' AND item_id = CAST(slow_fast_pairs.id AS TEXT) AND revoked_at = '')`,
+						id); err != nil {
+						return err
+					}
 				}
 			}
 			if _, err := conn.ExecContext(ctx, `

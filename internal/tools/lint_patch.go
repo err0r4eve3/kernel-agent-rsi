@@ -472,5 +472,5 @@ func clipStr(s string, n int) string {
 	if len(s) <= n {
 		return s
 	}
-	return s[:n] + "..."
+	return verify.ClipHead(s, n) + "..."
 }

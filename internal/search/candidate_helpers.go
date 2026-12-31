@@ -169,7 +169,7 @@ func trimMax(s string, maxChars int) string {
 	if maxChars <= 0 || len(s) <= maxChars {
 		return s
 	}
-	return s[:maxChars] + "..."
+	return verify.ClipHead(s, maxChars) + "..."
 }
 
 func repairBases(parent, broken string) []string {

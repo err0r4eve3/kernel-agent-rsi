@@ -55,6 +55,7 @@ func (s *Store) AppendAdHocNote(in AdHocNoteInput) (AdHocNote, error) {
 		slug = "note"
 	}
 	if len(slug) > 64 {
+		// byte-cut: SafeID keeps ASCII only
 		slug = strings.Trim(slug[:64], "-._")
 	}
 

@@ -312,16 +312,13 @@ func (s *Store) ExportRLVR(opts RLVRExportOptions) (RLVRExportSummary, error) {
 				diagRaw = strings.TrimSpace(string(pb))
 			}
 		}
-		if len(diagRaw) > 2048 {
-			diagRaw = diagRaw[:2048]
-		}
 		diagClean := ""
 		if diagRaw != "" {
 			dc, _, err := s.Verifier.RedactSecrets(diagRaw)
 			if err != nil {
 				return RLVRExportSummary{}, err
 			}
-			diagClean = dc
+			diagClean = verify.ClipHead(dc, 2048) // after the redaction: no pattern matches a part of a secret
 		}
 		isAntiHack := IsAntiHackVerdict(verdict)
 		role := "intermediate"

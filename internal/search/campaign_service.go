@@ -575,6 +575,7 @@ func campaignSlug(s string) string {
 	if s = strings.Trim(s, "-_"); s == "" {
 		s = "campaign"
 	}
+	// byte-cut: the map above keeps ASCII only
 	return s[:min(len(s), 40)]
 }
 

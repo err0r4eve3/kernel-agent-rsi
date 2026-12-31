@@ -13,6 +13,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
 // SetDeadline updates the campaign wall-clock deadline used by tailWindow to downgrade trailing
@@ -160,6 +162,7 @@ func hasJSONError(raw json.RawMessage) bool {
 // the trailing 512 bytes of s (catching runaway reasoning loops).
 func detectRepetition(s string, minWindow int) bool {
 	if len(s) > 512 {
+		// byte-cut: the parts are only compared with each other
 		s = s[len(s)-512:]
 	}
 	if minWindow < 32 {
@@ -168,6 +171,7 @@ func detectRepetition(s string, minWindow int) bool {
 	if len(s) < minWindow*4 {
 		return false
 	}
+	// byte-cut: the parts are only compared with each other
 	tail := s[len(s)-minWindow:]
 	if strings.Count(s, tail) >= 4 {
 		return true
@@ -180,7 +184,7 @@ func clipErr(s string, n int) string {
 	if len(s) <= n {
 		return s
 	}
-	return s[:n] + "..."
+	return verify.ClipHead(s, n) + "..."
 }
 
 func (g *Gateway) applyEffortAndStreamOptions(doc map[string]any, raw []byte, lower string, isMessagesPath, isChatCompletionsPath, isResponsesPath, changed bool) (loweredEffort, bool) {

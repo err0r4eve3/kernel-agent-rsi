@@ -185,6 +185,7 @@ func formatDurationSec(sec float64) string {
 
 func shortTimestamp(ts string) string {
 	if len(ts) >= 19 {
+		// byte-cut: an RFC 3339 time is ASCII
 		return strings.ReplaceAll(ts[:19], "T", " ") + "Z"
 	}
 	return ts

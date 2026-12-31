@@ -18,6 +18,7 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
 const (
@@ -563,7 +564,7 @@ func runMicroCounterexamplesDetailed(ctx context.Context, c *OperatorContract, c
 			}
 			failedCase, preID := c.attributeMicroFailure(mc, string(res.Stderr))
 			if len(diag) > 600 {
-				diag = diag[:600] + "..."
+				diag = verify.ClipHead(diag, 600) + "..."
 			}
 			if mc.Summary != "" && diag != "" {
 				diag = mc.Summary + " -> " + diag

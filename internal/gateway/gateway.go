@@ -606,7 +606,6 @@ func (g *Gateway) handle(w http.ResponseWriter, r *http.Request) {
 donePreHeaderRetry:
 	if err == nil && resp.StatusCode == http.StatusBadRequest && len(lowered.streamOptionsFallback) > 0 {
 		_ = resp.Body.Close()
-		bodyBytes = lowered.streamOptionsFallback
 		if resp, err = resend(lowered.streamOptionsFallback); err == nil && resp.StatusCode != http.StatusBadRequest {
 			g.noStreamOptions.Store(true)
 		}

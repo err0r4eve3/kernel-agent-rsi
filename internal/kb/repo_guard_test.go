@@ -74,12 +74,23 @@ func listedOperators(t *testing.T, path string) []string {
 	var doc struct {
 		AppliesTo struct {
 			Operators []string `json:"operators"`
+			Dtypes    []string `json:"dtypes"`
 		} `json:"applies_to"`
 	}
 	if err := json.Unmarshal(raw, &doc); err != nil {
 		t.Fatal(err)
 	}
-	return doc.AppliesTo.Operators
+	// A kernel is often named after its data type too, and that can change its operator class.
+	names := doc.AppliesTo.Operators
+	for _, op := range doc.AppliesTo.Operators {
+		for _, dt := range doc.AppliesTo.Dtypes {
+			names = append(names, dt+"_"+op)
+			if strings.Contains(dt, "fp8") {
+				names = append(names, "dequant_"+op)
+			}
+		}
+	}
+	return names
 }
 
 // A spill card is for a kernel that spills. It stays visible while nobody has measured a spill yet.

@@ -244,6 +244,9 @@ func TestOperatorNameDecidesItsClass(t *testing.T) {
 		{"deltanet_bwd_maca.py", "def linear_attention_step(): pass", "scan_recurrence"},
 		{"b1-new.py", "def run(q_nope, ckv_cache): pass", "attention"},
 		{"b1-new.py", "", "other"},
+		{"/data/europe/run1/control.py", "def run(q_nope, ckv_cache): pass", "attention"},
+		{"/data/mla_paged_decode/control.py", "tl.dot(a, b)", "attention"},
+		{"/data/mla_paged_decode/run1/control.py", "", "attention"},
 		{"", "tl.dot(a, b)", "gemm_moe"},
 		{"", " ", ""},
 	} {

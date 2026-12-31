@@ -2,6 +2,8 @@ package verify
 
 import (
 	"fmt"
+	"path"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -150,18 +152,20 @@ func validateGuardSymVal(varName, val string) (string, error) {
 }
 
 // ClassifyOperatorClass maps an operator name/path and optional kernel source into the closed op_class domain.
-// The name decides when it can. Source text only fills in for a name that says nothing, because a comment or a
-// helper in it often names another operator.
+// The file name and its directory decide when they can. Source text only fills in for a name that says nothing,
+// because a comment or a helper in it often names another operator. The rest of the path comes last: it belongs to
+// the machine, not to the operator.
 func ClassifyOperatorClass(taskOrPath, source string) string {
-	if strings.TrimSpace(taskOrPath) != "" {
-		if cls := classifyOperatorText(taskOrPath); cls != "other" || strings.TrimSpace(source) == "" {
+	if strings.TrimSpace(taskOrPath+source) == "" {
+		return ""
+	}
+	name := filepath.ToSlash(strings.TrimSpace(taskOrPath))
+	for _, text := range []string{path.Base(name), path.Base(path.Dir(name)), source, name} {
+		if cls := classifyOperatorText(text); cls != "other" {
 			return cls
 		}
 	}
-	if strings.TrimSpace(source) == "" {
-		return ""
-	}
-	return classifyOperatorText(source)
+	return "other"
 }
 
 func classifyOperatorText(text string) string {

@@ -303,7 +303,9 @@ func runIsolatedPythonCEGISShrinker(ctx context.Context, opts CEGISPromoteOption
 		if err != nil {
 			return out, "", err
 		}
-		path := filepath.Join(workDir, "cegis_host_witnesses.json")
+		// Workers of one campaign share workDir, so the name follows the content.
+		sum := sha256.Sum256(b)
+		path := filepath.Join(workDir, "cegis_host_witnesses_"+hex.EncodeToString(sum[:8])+".json")
 		if err := proc.WriteFileAtomic(path, b, 0o644); err != nil {
 			return out, "", err
 		}
@@ -333,7 +335,7 @@ func runIsolatedPythonCEGISShrinker(ctx context.Context, opts CEGISPromoteOption
 
 // maxKillSetTime bounds the replay of known escaped kernels. A kernel without a result counts as not refuted, which
 // favours the probes that are already in the contract.
-const maxKillSetTime = 60 * time.Second
+const maxKillSetTime = 30 * time.Second
 
 // knownKills returns the escaped kernels that the generated probes refute, in a stable order.
 func knownKills(cases []MicroCounterexampleSpec) []string {
@@ -361,6 +363,7 @@ func measureKills(ctx context.Context, probe *OperatorContract, controlPath, cac
 		if _, err := os.Stat(path); err != nil {
 			continue
 		}
+		// best-effort: a replay that fails counts as not refuted, which keeps the probes already in the contract.
 		rep, err := RunMicroCounterexamples(ctx, probe, controlPath, path, workDir)
 		if ctx.Err() != nil {
 			break

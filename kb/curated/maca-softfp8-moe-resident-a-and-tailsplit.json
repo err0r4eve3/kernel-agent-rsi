@@ -30,7 +30,7 @@
     ]
   },
   "when_conditions": {
-    "when_guard": "backend == 'maca' && op_class in ['gemm_moe', 'other']",
+    "when_guard": "backend == 'maca' && op_class in ['gemm_moe', 'quant', 'other']",
     "when_narrow": "Soft-FP8 prefill routed MoE with separate align/G1/G2/reduce stages on MACA XCORE Wave64 where G1 is weight-bandwidth heavy and G2 suffers padding waste or repeated activation gathers",
     "when_broad": "Grouped GEMM or routed MoE prefill layers on Wave64 GPUs trading off tile padding waste against weight reread bandwidth and WSM residency",
     "boundary": "Treat tile padding-fill % and raw CTA occupancy as diagnostics rather than objectives: clamping MTregisters to <=128 for 2 CTAs/AP without preserving VALU||MMA dual-issue can regress end-to-end latency. Avoid scalar atomic_add_bf16 G2 reduction (substantially slower than temp buffer + vectorized reduce_out)."

@@ -3,6 +3,7 @@ package harness
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -68,11 +69,12 @@ func HostBranchWitnesses(ctx context.Context, python, sourcePath, workDir string
 	res, err := proc.RunIsolated(ctx, proc.RunOptions{
 		Command: []string{python, script, abs},
 		Dir:     workDir,
+		Env:     []string{"KARSI_MICRO_PROBE=1"},
 		Timeout: time.Duration(cegisShrinkTimeoutMs) * time.Millisecond,
 	})
 	if err != nil || res.ExitCode != 0 {
-		return nil, fmt.Errorf("host path analysis of %s exited %d: %s: %w", filepath.Base(sourcePath), res.ExitCode,
-			verify.ClipHead(strings.TrimSpace(string(res.Stderr)), 180), err)
+		return nil, errors.Join(fmt.Errorf("host path analysis of %s exited %d: %s", filepath.Base(sourcePath), res.ExitCode,
+			verify.ClipTail(strings.TrimSpace(string(res.Stderr)), 180)), err)
 	}
 	var out []HostBranchWitness
 	if err := json.Unmarshal(res.Stdout, &out); err != nil {

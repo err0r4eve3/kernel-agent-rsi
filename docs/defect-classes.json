@@ -337,11 +337,12 @@
       "id": "2026-12-31-formal-lint",
       "date": "2026-12-31",
       "commit": "2d199c6",
-      "findings": 4,
+      "findings": 7,
       "complete": true,
       "one_offs": [
         "1",
-        "3"
+        "3",
+        "6"
       ]
     }
   ],
@@ -738,6 +739,13 @@
           "finding": "2",
           "what": "a generated shape router counted only the first positional tensor when run() also got keyword tensors, so the bucket did not match the shapes that were measured",
           "missed_by": "router tests called run() with positional arguments only",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-formal-lint",
+          "finding": "5",
+          "what": "the shapes for a counterexample search were written to one fixed file name in a directory that all workers of a campaign share",
+          "missed_by": "each test ran one kernel in its own work directory",
           "status": "fixed"
         }
       ]
@@ -1567,7 +1575,8 @@
         "internal/datarsi/learning_verdict_test.go#TestQuickOutcomesTeachLikeScores",
         "internal/bench/dataset_bench_test.go#TestBuildAndVerifyBenchmarkSuiteIsolatesRegimesAndRestrictedArchs",
         "internal/search/arch_audit_remediation_test.go#TestBrokenLockDirIsNeverChargedToCandidate",
-        "internal/search/arch_audit_remediation_test.go#TestInspectOnceDefersOnPreflightFailure"
+        "internal/search/arch_audit_remediation_test.go#TestInspectOnceDefersOnPreflightFailure",
+        "internal/kb/repo_guard_test.go#TestRepositoryCardGuards"
       ],
       "occurrences": [
         {
@@ -1617,6 +1626,13 @@
           "finding": "6",
           "what": "inspectOnce deferred on a lock timeout but not on a failed preflight, so a busy host made campaign_start fail",
           "missed_by": "the only test covered the lock timeout",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-formal-lint",
+          "finding": "7",
+          "what": "the guards of three soft-FP8 cards allowed the class gemm_moe, and a kernel named after its data type, such as fp8_linear, has the class quant",
+          "missed_by": "the library test tried the bare operator names of a card only",
           "status": "fixed"
         }
       ]

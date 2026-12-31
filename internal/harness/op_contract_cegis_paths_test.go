@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -163,6 +164,33 @@ func TestSlotGoesToTheProbeSetThatRefutesTheMostKernels(t *testing.T) {
 	} {
 		if drop, full := cegisSlotToFree(tc.cases, tc.fresh, 2); drop != tc.drop || full != tc.full {
 			t.Errorf("%s: drop %d full %t, want %d %t", tc.name, drop, full, tc.drop, tc.full)
+		}
+	}
+}
+
+// Workers of one campaign share the work directory, so two kernels at once must not read each other's shapes.
+func TestCEGISSearchesInOneDirectoryKeepTheirOwnShapes(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	ctrl := writeFile(t, filepath.Join(dir, "ref.py"), rowScaleControl)
+	reports := make([]CEGISPromoteReport, 6)
+	var wg sync.WaitGroup
+	for i := range reports {
+		rows := 40 + 10*i // the separate path starts at 2*rows
+		bad := writeFile(t, filepath.Join(dir, fmt.Sprintf("bad%d.py", i)), strings.Replace(rowScaleKernel("1.5"), "rows // 50", fmt.Sprintf("rows // %d", rows), 1))
+		wg.Go(func() {
+			var err error
+			if reports[i], err = SynthesizeAndPromoteCEGIS(t.Context(), CEGISPromoteOptions{
+				Task: "row_scale", ControlPath: ctrl, EscapedCandidatePath: bad, WorkDir: filepath.Join(dir, "work"),
+			}); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	wg.Wait()
+	for i, rep := range reports {
+		if want := fmt.Sprintf("->[[%d, 1], [1]]", 80+20*i); !rep.Promoted || !strings.Contains(rep.ShrunkDimension, want) {
+			t.Errorf("kernel %d: promoted=%t %q (%s), want %q", i, rep.Promoted, rep.ShrunkDimension, rep.SkipReason, want)
 		}
 	}
 }

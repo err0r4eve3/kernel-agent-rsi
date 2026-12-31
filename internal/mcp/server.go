@@ -226,6 +226,7 @@ func (s *Server) kbScope(campaign string) (kb.SearchOptions, error) {
 }
 
 func (s *Server) sharedToolRegistry() *tools.Registry {
+	attempts, _ := s.Campaigns.(tools.AttemptReader)
 	return tools.NewBuiltinRegistry(tools.BuiltinConfig{
 		Verifier:           s.Verifier,
 		Memory:             s.Memory,
@@ -241,6 +242,7 @@ func (s *Server) sharedToolRegistry() *tools.Registry {
 			return tools.SourceSnapshot{}
 		},
 		Campaigns:       s.Campaigns,
+		Attempts:        attempts,
 		ResolvePath:     s.resolvePath,
 		ResolveReadPath: s.resolveReadPath,
 		Confine:         s.confine,
@@ -476,6 +478,7 @@ func (s *Server) Serve(r io.Reader, w io.Writer) error {
 				"protocolVersion": "2024-11-05",
 				"capabilities":    map[string]any{"tools": map[string]any{}},
 				"serverInfo":      map[string]any{"name": "kernel-agent-rsi", "version": "0.6.0"},
+				"instructions":    s.instructions(),
 			}
 		case "ping":
 			resp.Result = map[string]any{}

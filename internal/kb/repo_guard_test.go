@@ -139,6 +139,7 @@ var unguardedCards = map[string]string{
 	"lds-residency-and-output-reuse":                          technique,
 	"memory-coalescing-vec4":                                  technique,
 	"register-pressure-occupancy":                             technique,
+	"karsi::generic.triton.shape-router-binary-dedup":         technique,
 	"shared-memory-swizzling":                                 technique,
 	"software-pipelining-double-buffer":                       technique,
 	"karsi::generic.native-cpp.triton-ceiling-escalation":     technique,

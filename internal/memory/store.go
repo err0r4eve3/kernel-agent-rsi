@@ -101,7 +101,7 @@ type SourceExcerpt struct {
 
 // RecallHit is returned by Store.Recall with L2 provenance excerpts attached.
 type RecallHit struct {
-	Layer          string          `json:"layer"` // note | episode
+	Layer          string          `json:"layer"` // note | episode | hardware | attempt
 	ID             string          `json:"id"`
 	Ref            string          `json:"ref,omitempty"` // what a submission cites in evidence_refs
 	Title          string          `json:"title"`

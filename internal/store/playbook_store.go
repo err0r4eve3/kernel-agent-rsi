@@ -27,6 +27,9 @@ type PlaybookBullet struct {
 	UpdatedAt        string `json:"UpdatedAt"`
 }
 
+// avoidHypothesisBytes limits the hypothesis that an [AVOID] line repeats.
+const avoidHypothesisBytes = 200
+
 // PlaybookDelta describes one incremental update against playbook_bullets (never wholesale rewrite).
 type PlaybookDelta struct {
 	Action       string // add | bump_helpful | bump_harmful | deactivate
@@ -57,7 +60,8 @@ type ActiveContextRequest struct {
 	ExcludedExperienceIDs map[string]bool // optional ratchet-evicted IDs (bare, "exp:", "pair:", or "pb-" prefixed)
 }
 
-func (d *DB) heldOutCampaigns(ctx context.Context, holdoutTask string) (map[string]bool, error) {
+// HeldOutCampaigns returns the campaigns on the operator task holdoutTask.
+func (d *DB) HeldOutCampaigns(ctx context.Context, holdoutTask string) (map[string]bool, error) {
 	hold := verify.CanonicalTaskName(holdoutTask)
 	if d == nil || d.sql == nil || hold == "" {
 		return nil, nil
@@ -412,7 +416,7 @@ func (d *DB) AssembleActiveContext(ctx context.Context, req ActiveContextRequest
 		return true
 	}
 
-	heldOut, err := d.heldOutCampaigns(ctx, req.HoldoutTask)
+	heldOut, err := d.HeldOutCampaigns(ctx, req.HoldoutTask)
 	if err != nil {
 		return out, err
 	}
@@ -456,7 +460,11 @@ func (d *DB) AssembleActiveContext(ctx context.Context, req ActiveContextRequest
 	}
 	pitfalls := selectHeldOutPitfalls(append(fails, losses...), heldOut, holdCanon, req.ExcludedExperienceIDs, req.MaxPitfalls)
 	for _, e := range pitfalls {
-		chunk := fmt.Sprintf("[AVOID %s] strategy=%s outcome=%s class=%s delta=%+.3f\n", e.BottleneckTag, e.Strategy, e.Outcome, e.FailClass, e.SOLDelta)
+		chunk := fmt.Sprintf("[AVOID %s] strategy=%s outcome=%s class=%s delta=%+.3f", e.BottleneckTag, e.Strategy, e.Outcome, e.FailClass, e.SOLDelta)
+		if hyp := strings.Join(strings.Fields(e.Hypothesis), " "); hyp != "" {
+			chunk += " tried=" + strconv.Quote(verify.ClipHead(hyp, avoidHypothesisBytes))
+		}
+		chunk += "\n"
 		if tryAppend(chunk) {
 			out.EdgesIncluded++
 		}
@@ -622,7 +630,7 @@ func (d *DB) AssembleActiveContext(ctx context.Context, req ActiveContextRequest
 
 var knownArchMarkers = []string{
 	"gfx1100", "gfx942", "gfx90a", "c600", "maca", "metax",
-	"xcore1500", "xcore1000", "xcore1600", "xcore",
+	"xcore1500", "xcore1000", "xcore1020", "xcore1600", "xcore", "n260",
 	"sm_90", "sm_89", "sm_80", "hopper", "ampere", "rdna3", "cdna3",
 	"warp64", "warp128", "wave32", "wave64",
 }

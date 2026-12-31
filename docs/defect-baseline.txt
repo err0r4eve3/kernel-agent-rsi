@@ -267,3 +267,6 @@ D3 main.cliToolOptions.memory @ main.cmdKB #2
 D3 main.cliToolOptions.memory @ main.cmdLint
 D3 main.cliToolOptions.verifier @ main.cmdKB
 D3 main.cliToolOptions.verifier @ main.cmdKB #2
+
+# 2027-01-01: the first list says whose measurements count as real hardware; the second finds chip names in the text of a playbook bullet, so it also holds wave widths and vendor names.
+D6 datarsi.isLegacyPromotableHardwareRun ~ store.knownArchMarkers

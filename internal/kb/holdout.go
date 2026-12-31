@@ -102,9 +102,10 @@ func TaskName(controlPath string) string { return verify.CanonicalTaskName(contr
 
 var taskWord = regexp.MustCompile(`[a-z0-9]+`)
 
-// UsableTaskName reports whether task is long enough to recognize the cards about it.
+// UsableTaskName reports whether task can tell the cards about it from the others: it is long enough, and it
+// is no generic file name such as "baseline", which occurs in cards about any operator.
 func UsableTaskName(task string) bool {
-	return len(strings.Join(taskWord.FindAllString(strings.ToLower(task), -1), "")) >= 3
+	return len(strings.Join(taskWord.FindAllString(strings.ToLower(task), -1), "")) >= 3 && !verify.IsGenericTaskName(task)
 }
 
 // AboutTask returns a check for cards that hold hints for the operator task: they name it, or campaigns
@@ -193,9 +194,54 @@ func (s *Store) SameTaskCards(task string) []string {
 	return out
 }
 
+// writtenForOtherChips reports whether card names chips and the chip of arch is not one of them. Its register,
+// memory and bandwidth numbers are then wrong for arch, although a family tag such as "maca" also covers it.
+func writtenForOtherChips(card Card, arch string) bool {
+	if verify.ClassifyArch(arch).Chip == "" {
+		return false
+	}
+	named := false
+	for _, a := range card.Arch {
+		if verify.SameArch(a, arch) {
+			return false
+		}
+		named = named || verify.ClassifyArch(a).Chip != ""
+	}
+	return named
+}
+
+// cardsForChip returns the hits for cards that name the chip of arch: first the ones that match query, best
+// first, then the others in ID order.
+func (s *Store) cardsForChip(query, arch string, opts SearchOptions) []string {
+	forChip := func(c Card) bool {
+		return slices.ContainsFunc(c.Arch, func(a string) bool { return verify.SameArch(a, arch) })
+	}
+	opts.Limit = len(s.Cards)
+	var ids, rest []string
+	for _, h := range s.SearchWithOptions(query, opts) {
+		if c, ok := s.Get(h.ID); ok && forChip(c) {
+			ids = append(ids, h.ID)
+		}
+	}
+	qset := make(map[string]bool)
+	for _, t := range tokenize(query) {
+		qset[t] = true
+	}
+	for _, c := range s.Cards {
+		if forChip(c) && !slices.Contains(ids, c.ID) {
+			if _, ok := cardPassesSearchPrefilters(c, opts.RequireWaveMode, strings.ToLower(query), qset, opts); ok {
+				rest = append(rest, c.ID)
+			}
+		}
+	}
+	slices.Sort(rest)
+	return append(ids, rest...)
+}
+
 // SelectLayeredEcosystemCards selects up to four orthogonal cards across hardware ceilings,
 // language/compiler lowering, operator-library/PR levers, and bottleneck methodology while
-// enforcing strict arch/wave isolation and ratchet exclusions.
+// enforcing strict arch/wave isolation and ratchet exclusions. When a fixed card was written for another chip
+// of the same vendor, the cards for this chip come first.
 func (s *Store) SelectLayeredEcosystemCards(arch, controlPath, sourceText string, opts SearchOptions) []SearchHit {
 	if s == nil || len(s.Cards) == 0 {
 		return nil
@@ -213,6 +259,7 @@ func (s *Store) SelectLayeredEcosystemCards(arch, controlPath, sourceText string
 	var out []SearchHit
 	seen := make(map[string]bool)
 	heldOut := s.HeldOut(opts.HoldoutTask)
+	otherChip := false // a fixed card was refused because it is about another chip
 	pickID := func(id string) bool {
 		if id == "" || seen[id] || opts.excludes(id) {
 			return false
@@ -223,6 +270,10 @@ func (s *Store) SelectLayeredEcosystemCards(arch, controlPath, sourceText string
 		}
 		// Skip stale/unreverified cards or persistently harmful cards in fixed ecosystem slots.
 		if card.Status == "stale_pending_probe_reverify" || (card.Harmful >= 3 && card.Helpful == 0) {
+			return false
+		}
+		if writtenForOtherChips(card, arch) {
+			otherChip = true
 			return false
 		}
 		seen[card.ID] = true
@@ -289,10 +340,27 @@ func (s *Store) SelectLayeredEcosystemCards(arch, controlPath, sourceText string
 	if strings.TrimSpace(query) == "" {
 		query = arch + " optimization"
 	}
+	if otherChip {
+		fixed := out
+		out = nil
+		for _, id := range s.cardsForChip(query, arch, opts) {
+			if len(out)+len(fixed) >= 4 {
+				break
+			}
+			pickID(id)
+		}
+		out = append(out, fixed...)
+		if len(out) >= 4 {
+			return out
+		}
+	}
 	sopts := opts
 	sopts.Limit = 4
+	if otherChip {
+		sopts.Limit = len(s.Cards)
+	}
 	for _, h := range s.SearchWithOptions(query, sopts) {
-		if seen[h.ID] {
+		if c, ok := s.Get(h.ID); seen[h.ID] || otherChip && ok && writtenForOtherChips(c, arch) {
 			continue
 		}
 		seen[h.ID] = true

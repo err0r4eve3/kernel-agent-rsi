@@ -345,6 +345,20 @@
         "6",
         "9"
       ]
+    },
+    {
+      "id": "2027-01-01-agent-memory-reach",
+      "date": "2027-01-01",
+      "commit": "faf9488",
+      "findings": 9,
+      "complete": true,
+      "one_offs": [
+        "1",
+        "2",
+        "5",
+        "6",
+        "8"
+      ]
     }
   ],
   "classes": [
@@ -578,7 +592,7 @@
       "id": "incomplete-identity",
       "property": "A cache key, dedup key, or lookup uses every input that decides the result, taken from the same snapshot that is evaluated.",
       "layer": "property-test",
-      "since": "2026-12-31",
+      "since": "2027-01-01",
       "enforcers": [
         "internal/funnel/reuse_key_fields_test.go#TestReuseKeyCoversEveryScreenConfigField",
         "internal/search/identity_parity_test.go#TestSingleReadSnapshotAndStoreIsolation",
@@ -592,7 +606,10 @@
         "internal/datarsi/public_id_test.go#TestSecondHarvestDoesNotDuplicateAnAliasedRun",
         "internal/funnel/t1_fallback_route_test.go#TestT1FallbackKeepsTimingRoutesSeparate",
         "internal/search/arch_audit_remediation_test.go#TestAutotuneTwiceKeepsBothRuns",
-        "internal/synth/route_proof_test.go#TestPythonRouterCountsEveryTensorAndEmptyAxes"
+        "internal/synth/route_proof_test.go#TestPythonRouterCountsEveryTensorAndEmptyAxes",
+        "internal/kb/layered_ecosystem_test.go#TestSelectLayeredEcosystemCardsPrefersTheChip",
+        "internal/tools/hardware_reply_test.go#TestHWGetKeepsItsLimitAndNamesTheRest",
+        "cmd/kernel-agent-rsi/agent_memory_reach_test.go#TestHardwareFactsComeFromTheCampaignChip"
       ],
       "occurrences": [
         {
@@ -747,6 +764,34 @@
           "finding": "5",
           "what": "the shapes for a counterexample search were written to one fixed file name in a directory that all workers of a campaign share",
           "missed_by": "each test ran one kernel in its own work directory",
+          "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-agent-memory-reach",
+          "finding": "3",
+          "what": "the fixed recommended cards were chosen by vendor, so an xcore1020 campaign got four cards with xcore1500 limits and none of its own",
+          "missed_by": "the test for the MACA slots used xcore1500 only",
+          "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-agent-memory-reach",
+          "finding": "4",
+          "what": "hw_get without arguments ignored the campaign's chip and returned every profile, and max_bytes limited the summary but not the reply",
+          "missed_by": "tests passed a profile ID or an arch and did not measure the reply",
+          "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-agent-memory-reach",
+          "finding": "7",
+          "what": "a baseline file named baseline or reference counted as an operator name, so cards that contain the word were reported as cards about the task",
+          "missed_by": "tests gave generic files a directory that names the operator",
+          "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-agent-memory-reach",
+          "finding": "9",
+          "what": "the hardware facts of the first reply looked up the profile by device name only, although the campaign knows the chip",
+          "missed_by": "tests started campaigns with a complete arch_spec",
           "status": "fixed"
         }
       ]

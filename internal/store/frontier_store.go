@@ -64,6 +64,7 @@ type ExperienceEdge struct {
 	SOLDelta       float64 `json:"SOLDelta"`
 	EvidenceNodeID string  `json:"EvidenceNodeID"`
 	CreatedAt      string  `json:"CreatedAt"`
+	Hypothesis     string  `json:"Hypothesis,omitempty"` // of the submission behind EvidenceNodeID; read only
 }
 
 func normalizeContentHash(content string) string {
@@ -181,7 +182,7 @@ func (d *DB) QuerySlowFastPairsRanked(ctx context.Context, qReq SlowFastQuery) (
 	             q1_feasibility, q2_latency_gain, consecutive_fails, active, created_at
 	      FROM slow_fast_pairs WHERE ` + strings.Join(conds, " AND ") + ` ORDER BY ` + orderBy
 
-	heldOut, err := d.heldOutCampaigns(ctx, qReq.HoldoutTask)
+	heldOut, err := d.HeldOutCampaigns(ctx, qReq.HoldoutTask)
 	if err != nil {
 		return nil, err
 	}
@@ -330,7 +331,8 @@ func (d *DB) QueryExperienceEdges(ctx context.Context, campaignID, bottleneckTag
 		conds = append(conds, "outcome = ?")
 		args = append(args, outcome)
 	}
-	q := `SELECT id, campaign_id, bottleneck_tag, strategy, outcome, fail_class, sol_delta, evidence_node_id, created_at
+	q := `SELECT id, campaign_id, bottleneck_tag, strategy, outcome, fail_class, sol_delta, evidence_node_id, created_at,
+	      COALESCE((SELECT s.hypothesis FROM campaign_submissions s WHERE s.id = evidence_node_id), '')
 	      FROM experience_edges`
 	if len(conds) > 0 {
 		q += " WHERE " + strings.Join(conds, " AND ")
@@ -348,7 +350,7 @@ func (d *DB) QueryExperienceEdges(ctx context.Context, campaignID, bottleneckTag
 		var e ExperienceEdge
 		if err := rows.Scan(
 			&e.ID, &e.CampaignID, &e.BottleneckTag, &e.Strategy, &e.Outcome,
-			&e.FailClass, &e.SOLDelta, &e.EvidenceNodeID, &e.CreatedAt,
+			&e.FailClass, &e.SOLDelta, &e.EvidenceNodeID, &e.CreatedAt, &e.Hypothesis,
 		); err != nil {
 			return nil, err
 		}

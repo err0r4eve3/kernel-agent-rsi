@@ -171,8 +171,11 @@ type cliToolOptions struct {
 
 func newCLIToolRegistry(cctx cliCampaignCtx, hasCamp bool, opts cliToolOptions) *tools.Registry {
 	var campOps tools.CampaignOps
+	// Without an active campaign, the attempts of the closed ones can still be recalled.
+	var attempts tools.AttemptReader = &search.CampaignService{Root: store.DefaultRoot()}
 	if hasCamp && cctx.svc != nil {
 		campOps = cctx.svc
+		attempts = cctx.svc
 	}
 	var pubHWDirs []string
 	if strings.TrimSpace(opts.publicHWDir) != "" {
@@ -185,6 +188,7 @@ func newCLIToolRegistry(cctx cliCampaignCtx, hasCamp bool, opts cliToolOptions) 
 		KBDir:              opts.kbDir,
 		PublicHardwareDirs: pubHWDirs,
 		Campaigns:          campOps,
+		Attempts:           attempts,
 		ScreenDefaults:     opts.screenDefaults,
 		ScopeResolver: func(string) (tools.CampaignScope, error) {
 			if hasCamp {

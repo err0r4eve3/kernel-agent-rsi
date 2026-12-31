@@ -103,6 +103,29 @@ func (b *bm25Index) persistLocked() error {
 	return nil
 }
 
+// Document is a text that RankDocuments searches. It stays outside the memory store.
+type Document struct {
+	Layer, ID, Title, Text string
+}
+
+func newBM25Doc(layer, id, title, text string, sources []string) bm25Doc {
+	toks := tokenize(title + " " + text)
+	tf := make(map[string]int, len(toks))
+	for _, t := range toks {
+		tf[t]++
+	}
+	return bm25Doc{Layer: layer, ID: id, Title: title, Text: text, Sources: sources, Terms: tf, Length: len(toks)}
+}
+
+// RankDocuments searches docs with the rules of memory recall, best first.
+func RankDocuments(query string, docs []Document, limit int) []RecallHit {
+	idx := &bm25Index{docs: make(map[string]bm25Doc, len(docs))}
+	for _, d := range docs {
+		idx.docs[d.Layer+":"+d.ID] = newBM25Doc(d.Layer, d.ID, d.Title, d.Text, nil)
+	}
+	return idx.searchLocked(query, limit)
+}
+
 func (b *bm25Index) Upsert(layer, id, title, text string, sources []string) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -113,21 +136,7 @@ func (b *bm25Index) Upsert(layer, id, title, text string, sources []string) erro
 	}
 	defer unlock()
 
-	toks := tokenize(title + " " + text)
-	tf := make(map[string]int, len(toks))
-	for _, t := range toks {
-		tf[t]++
-	}
-	key := layer + ":" + id
-	b.docs[key] = bm25Doc{
-		Layer:   layer,
-		ID:      id,
-		Title:   title,
-		Text:    text,
-		Sources: sources,
-		Terms:   tf,
-		Length:  len(toks),
-	}
+	b.docs[layer+":"+id] = newBM25Doc(layer, id, title, text, sources)
 	return b.persistLocked()
 }
 
@@ -392,12 +401,16 @@ func (b *bm25Index) Search(query string, limit int) ([]RecallHit, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.reloadLocked()
+	return b.searchLocked(query, limit), nil
+}
+
+func (b *bm25Index) searchLocked(query string, limit int) []RecallHit {
 	if len(b.docs) == 0 || limit <= 0 {
-		return nil, nil
+		return nil
 	}
 	exact := exactQueryUnits(query)
 	if len(exact) == 0 {
-		return nil, nil
+		return nil
 	}
 	exactToks := uniqueStrings(tokenize(query))
 	loose := looseQueryUnits(exact)
@@ -423,7 +436,7 @@ func (b *bm25Index) Search(query string, limit int) ([]RecallHit, error) {
 	// Tier 1: exact query units ANDed.
 	hits := b.scoreTier(exact, true, exactToks, unitTexts(exact), avgLen, df, limit)
 	if len(hits) > 0 {
-		return hits, nil
+		return hits
 	}
 
 	// Tier 2: loose units ANDed (when a CJK sentence was relaxed), topped up with OR.
@@ -433,14 +446,14 @@ func (b *bm25Index) Search(query string, limit int) ([]RecallHit, error) {
 			more := b.scoreTier(loose, false, looseToks, unitTexts(loose), avgLen, df, limit)
 			hits = topUpHits(hits, more, limit)
 		}
-		return hits, nil
+		return hits
 	}
 
 	// Tier 3: loose units ORed when exact terms yield nothing and multiple units exist.
 	if len(loose) > 1 {
-		return b.scoreTier(loose, false, looseToks, unitTexts(loose), avgLen, df, limit), nil
+		return b.scoreTier(loose, false, looseToks, unitTexts(loose), avgLen, df, limit)
 	}
-	return nil, nil
+	return nil
 }
 
 func tokenize(s string) []string {

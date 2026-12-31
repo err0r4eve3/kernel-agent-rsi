@@ -142,10 +142,13 @@ func cmdHW(args []string) error {
 			verifier:    vc,
 			memory:      st,
 			publicHWDir: pubDir,
-		}, "hw_get", map[string]any{})
+		}, "hw_get", map[string]any{"arch": "all"})
 
 	case "show":
 		targs := map[string]any{"max_bytes": *maxBytes}
+		if !strings.EqualFold(strings.TrimSpace(*format), "summary") {
+			targs["max_bytes"] = 1 << 30 // these formats print the whole profile
+		}
 		if strings.TrimSpace(*profileID) != "" {
 			targs["profile_id"] = strings.TrimSpace(*profileID)
 		} else {

@@ -34,7 +34,7 @@ func TestSameTaskCardsAreFoundAndHeldOut(t *testing.T) {
 			t.Errorf("task %q: cards %v lack the DSA card", task, ids)
 		}
 	}
-	for _, task := range []string{"", "k1", "_-_"} {
+	for _, task := range []string{"", "k1", "_-_", "baseline", "reference"} {
 		if ids := st.SameTaskCards(task); UsableTaskName(task) || len(ids) != 0 {
 			t.Errorf("task %q names no operator, but got %v", task, ids)
 		}

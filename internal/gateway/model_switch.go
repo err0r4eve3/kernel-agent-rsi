@@ -143,7 +143,7 @@ func (g *Gateway) applyModelSwitch(r *http.Request) (bodyBytes []byte, body io.R
 	raw, rerr := io.ReadAll(io.LimitReader(r.Body, maxModelSwitchBodyLen+1))
 	_ = r.Body.Close()
 	if rerr != nil {
-		return raw, bytes.NewReader(raw), int64(len(raw)), "", isMessagesPath, lowered, nil
+		return nil, nil, -1, "", isMessagesPath, lowered, &truncatedBodyError{rerr}
 	}
 	if len(raw) > maxModelSwitchBodyLen {
 		return nil, nil, -1, "", isMessagesPath, lowered, fmt.Errorf("request body exceeds %d byte model-switch limit", maxModelSwitchBodyLen)

@@ -287,9 +287,8 @@ func (l *agentLauncher) sessionWithExtraEnv(ctx context.Context, command []strin
 	prevAuditEvents := 0
 	if l.service != nil && l.campaign != "" {
 		gwAuditPath = l.gatewayAuditPath()
-		if evs, gerr := gateway.ReadAuditLog(gwAuditPath); gerr == nil {
-			prevAuditEvents = len(evs)
-		}
+		evs, _ := gateway.ReadAuditLog(gwAuditPath) // best-effort: the read after the session reports damage
+		prevAuditEvents = len(evs)
 	}
 	grace := 10 * time.Second
 	if deadline, ok := l.currentWallDeadline(ctx); ok {
@@ -310,7 +309,11 @@ func (l *agentLauncher) sessionWithExtraEnv(ctx context.Context, command []strin
 		if l.gateway != nil && !l.gateway.WaitIdle(5*time.Second) {
 			fmt.Fprintf(os.Stderr, "session %d: a model request is still open; its tokens are not counted\n", rec.Session)
 		}
-		if evs, gerr := gateway.ReadAuditLog(gwAuditPath); gerr == nil && len(evs) > prevAuditEvents {
+		evs, gerr := gateway.ReadAuditLog(gwAuditPath)
+		if gerr != nil && !errors.Is(gerr, os.ErrNotExist) {
+			fmt.Fprintf(os.Stderr, "session %d: gateway log %s: %v\n", rec.Session, gwAuditPath, gerr)
+		}
+		if len(evs) > prevAuditEvents {
 			rec.useGatewayUsage(search.MeterGatewayEvents(evs[prevAuditEvents:]))
 			malformed = malformed || slices.ContainsFunc(evs[prevAuditEvents:], func(e gateway.AuditEvent) bool {
 				return e.ErrorKind == "malformed_tool_json"

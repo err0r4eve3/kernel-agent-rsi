@@ -372,21 +372,32 @@ func appendAudit(path string, ev AuditEvent) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_RDWR, 0o600)
 	if err != nil {
 		return err
 	}
-	_, err = f.Write(append(b, '\n'))
+	b = append(b, '\n')
+	// A cut-off last line must not swallow this record too.
+	if st, serr := f.Stat(); serr == nil && st.Size() > 0 {
+		var last [1]byte
+		if _, rerr := f.ReadAt(last[:], st.Size()-1); rerr == nil && last[0] != '\n' {
+			b = append([]byte{'\n'}, b...)
+		}
+	}
+	_, err = f.Write(b)
 	return errors.Join(err, f.Close())
 }
 
-// ReadAuditLog loads persisted redacted AuditEvents from an audit JSONL file.
+// ReadAuditLog loads persisted redacted AuditEvents from an audit JSONL file. When lines are
+// damaged it returns every readable event together with an error that counts the damaged lines.
 func ReadAuditLog(path string) ([]AuditEvent, error) {
 	b, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}
 	var out []AuditEvent
+	var firstErr error
+	damaged := 0
 	for _, line := range bytes.Split(b, []byte("\n")) {
 		line = bytes.TrimSpace(line)
 		if len(line) == 0 {
@@ -394,9 +405,16 @@ func ReadAuditLog(path string) ([]AuditEvent, error) {
 		}
 		var ev AuditEvent
 		if err := json.Unmarshal(line, &ev); err != nil {
-			return out, err
+			damaged++
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
 		}
 		out = append(out, ev)
+	}
+	if damaged > 0 {
+		return out, fmt.Errorf("%d damaged line(s), so token counts are too low: %w", damaged, firstErr)
 	}
 	return out, nil
 }
@@ -460,22 +478,29 @@ func (g *Gateway) handle(w http.ResponseWriter, r *http.Request) {
 	target.RawQuery = r.URL.RawQuery
 
 	bodyBytes, bodyReader, contentLen, routedModel, isMessagesPath, lowered, switchErr := g.applyModelSwitch(r)
-	if switchErr != nil {
-		g.record(AuditEvent{CampaignID: campID, TraceID: span.TraceID, SpanID: span.SpanID, ParentSpanID: span.ParentSpanID, Host: ruleHost, Method: r.Method, Path: r.URL.Path, Allowed: false, Status: http.StatusRequestEntityTooLarge, DurationMs: time.Since(reqStart).Milliseconds(), Reason: switchErr.Error()})
-		http.Error(w, switchErr.Error(), http.StatusRequestEntityTooLarge)
-		return
-	}
-	if bodyBytes == nil && bodyReader != nil && (r.Method == http.MethodPost || r.Method == http.MethodPut) && r.ContentLength <= maxModelSwitchBodyLen {
-		if raw, rerr := io.ReadAll(io.LimitReader(bodyReader, maxModelSwitchBodyLen+1)); rerr == nil {
-			if len(raw) <= maxModelSwitchBodyLen {
-				_ = r.Body.Close()
-				bodyBytes = raw
-				bodyReader = bytes.NewReader(raw)
-				contentLen = int64(len(raw))
-			} else {
-				bodyReader = io.MultiReader(bytes.NewReader(raw), bodyReader)
-			}
+	if switchErr == nil && bodyBytes == nil && bodyReader != nil && (r.Method == http.MethodPost || r.Method == http.MethodPut) && r.ContentLength <= maxModelSwitchBodyLen {
+		raw, rerr := io.ReadAll(io.LimitReader(bodyReader, maxModelSwitchBodyLen+1))
+		switch {
+		case rerr != nil:
+			switchErr = &truncatedBodyError{rerr}
+		case len(raw) <= maxModelSwitchBodyLen:
+			_ = r.Body.Close()
+			bodyBytes = raw
+			bodyReader = bytes.NewReader(raw)
+			contentLen = int64(len(raw))
+		default:
+			bodyReader = io.MultiReader(bytes.NewReader(raw), bodyReader)
 		}
+	}
+	if switchErr != nil {
+		status := http.StatusRequestEntityTooLarge
+		var truncated *truncatedBodyError
+		if errors.As(switchErr, &truncated) {
+			status = http.StatusBadRequest
+		}
+		g.record(AuditEvent{CampaignID: campID, TraceID: span.TraceID, SpanID: span.SpanID, ParentSpanID: span.ParentSpanID, Host: ruleHost, Method: r.Method, Path: r.URL.Path, Allowed: false, Status: status, DurationMs: time.Since(reqStart).Milliseconds(), Reason: switchErr.Error()})
+		http.Error(w, switchErr.Error(), status)
+		return
 	}
 
 	isGeneration := r.Method == http.MethodPost && isLLMGenerationPath(r.URL.Path)
@@ -623,13 +648,13 @@ func (g *Gateway) handle(w http.ResponseWriter, r *http.Request) {
 donePreHeaderRetry:
 	if err == nil && resp.StatusCode == http.StatusBadRequest && len(lowered.streamOptionsFallback) > 0 {
 		_ = resp.Body.Close()
-		if resp, err = resend(lowered.streamOptionsFallback); err == nil && resp.StatusCode != http.StatusBadRequest {
+		if resp, err = resend(lowered.streamOptionsFallback); err == nil && resp.StatusCode == http.StatusOK {
 			g.noStreamOptions.Store(true)
 		}
 	}
 	if err == nil && resp.StatusCode == http.StatusBadRequest && lowered.reason != "" {
 		_ = resp.Body.Close()
-		if resp, err = resend(lowered.original); err == nil && resp.StatusCode != http.StatusBadRequest {
+		if resp, err = resend(lowered.original); err == nil && resp.StatusCode == http.StatusOK {
 			g.tail.off.Store(true) // this upstream rejects the effort field; do not try again
 		}
 		lowered.reason += " rejected with HTTP 400, sent again unchanged"
@@ -724,6 +749,14 @@ donePreHeaderRetry:
 	}
 	g.record(ev)
 }
+
+// truncatedBodyError reports a client request whose body could not be read to its end.
+type truncatedBodyError struct{ err error }
+
+func (e *truncatedBodyError) Error() string {
+	return "request body ended before it was complete: " + e.err.Error()
+}
+func (e *truncatedBodyError) Unwrap() error { return e.err }
 
 type cappedWriter struct {
 	dst *bytes.Buffer

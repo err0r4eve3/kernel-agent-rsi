@@ -807,6 +807,10 @@ func (c *LLMClient) doHTTP(ctx context.Context, profile RoleProfile, base, apiKe
 				Usage llmUsageWire `json:"usage"`
 			}
 			if jerr := json.Unmarshal([]byte(data), &chunk); jerr != nil {
+				if data[0] == '{' && !json.Valid([]byte(data)) { // a cut-off event: its text is lost
+					streamErr = "damaged event: " + jerr.Error()
+					return true
+				}
 				return false
 			}
 			if hasJSONError(chunk.Error) {

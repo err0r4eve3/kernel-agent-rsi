@@ -257,6 +257,14 @@
       "findings": 2,
       "complete": true,
       "one_offs": []
+    },
+    {
+      "id": "2026-12-31-goal-r15-review",
+      "date": "2026-12-31",
+      "commit": "992f2b2",
+      "findings": 4,
+      "complete": true,
+      "one_offs": []
     }
   ],
   "classes": [
@@ -678,7 +686,12 @@
         "internal/rsi/lesson_test.go#TestDreamFailsOnDamagedUsageStats",
         "internal/datarsi/redact_failure_test.go#TestExportFailsWhenItCannotRedact",
         "internal/search/hardware_setup_test.go#TestDamagedOperatorContractIsKeptAndReported",
-        "internal/rsi/lesson_test.go#TestDreamFailsOnDamagedRatchetPool"
+        "internal/rsi/lesson_test.go#TestDreamFailsOnDamagedRatchetPool",
+        "internal/gateway/partial_data_test.go#TestAuditLogKeepsRecordsAroundADamagedLine",
+        "cmd/kernel-agent-rsi/session_gateway_usage_test.go#TestSessionCountsGatewayTokensDespiteADamagedLogLine",
+        "internal/gateway/partial_data_test.go#TestGatewayDoesNotForwardATruncatedRequest",
+        "internal/gateway/partial_data_test.go#TestGatewayKeepsStreamOptionsAfterAnInconclusiveResend",
+        "internal/gateway/partial_data_test.go#TestStreamWithADamagedEventIsRetried"
       ],
       "occurrences": [
         {
@@ -994,6 +1007,34 @@
           "finding": "6",
           "what": "gc reported success when it could not list the campaigns, and a multi-start plan took an unknown elapsed time for zero",
           "missed_by": "D9 does not see an error that is read and then ignored",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-goal-r15-review",
+          "finding": "1",
+          "what": "one damaged line in the gateway log hid every later record, and the session then read as using no tokens",
+          "missed_by": "no test read a log with a damaged line, and the caller skipped the error without a message",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-goal-r15-review",
+          "finding": "2",
+          "what": "the gateway sent the first part of a request to the model when the rest could not be read",
+          "missed_by": "D2 does not see an error that is read and then ignored",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-goal-r15-review",
+          "finding": "3",
+          "what": "a 503 on the resend was taken as proof that the upstream rejects the token count option, so later replies had no token count",
+          "missed_by": "the tests used an upstream that accepts the resend",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-goal-r15-review",
+          "finding": "4",
+          "what": "the LLM client skipped a damaged stream event and returned the reply without its text",
+          "missed_by": "the tests cut the stream between events only",
           "status": "fixed"
         }
       ]

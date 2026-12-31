@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -242,9 +243,11 @@ func cmdGateway(args []string) error {
 		signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 		<-sigCh
 		if strings.TrimSpace(*auditLog) != "" {
-			if evs, rerr := gateway.ReadAuditLog(*auditLog); rerr == nil {
-				fmt.Fprintf(os.Stderr, "gateway audit events persisted: %d\n", len(evs))
+			evs, rerr := gateway.ReadAuditLog(*auditLog)
+			if rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+				return fmt.Errorf("gateway log %s: %w", *auditLog, rerr)
 			}
+			fmt.Fprintf(os.Stderr, "gateway audit events persisted: %d\n", len(evs))
 		}
 		return nil
 	default:

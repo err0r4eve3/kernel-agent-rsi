@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/datarsi"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/scheduler"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
@@ -28,11 +29,12 @@ func compactRecentField(s string, maxRunes int, suffix string) string {
 	return strings.TrimSpace(string(runes[:maxRunes])) + suffix
 }
 
-// summarizeSubmission keeps the verdict and the numbers of a finished submission.
+// summarizeSubmission keeps the verdict, the numbers and the reason of a failure of a finished submission.
 func summarizeSubmission(s store.Submission) SubmissionView {
 	v := newSubmissionView(s)
 	v.Hypothesis = compactRecentField(v.Hypothesis, maxRecentFieldRunes, "...")
 	v.Reason = compactRecentField(v.Reason, maxRecentFieldRunes, "... (truncated; call campaign_result with submission="+s.ID+" for full reason)")
+	v.Failure = compactRecentField(datarsi.FailureReason(s.ResultJSON), maxRecentFieldRunes, "...")
 	var full map[string]any
 	if json.Unmarshal([]byte(s.ResultJSON), &full) == nil {
 		short := make(map[string]any)

@@ -70,6 +70,7 @@ type SubmissionView struct {
 	Hypothesis        string          `json:"hypothesis,omitempty"`
 	Cases             json.RawMessage `json:"cases,omitempty"`
 	Result            json.RawMessage `json:"result,omitempty"`
+	Failure           string          `json:"failure,omitempty"` // why the kernel failed; only where Result is shortened
 	Reason            string          `json:"reason,omitempty"`
 	GPUMillis         int64           `json:"gpu_ms"`
 	GPULockWaitMillis int64           `json:"gpu_lock_wait_ms,omitempty"`

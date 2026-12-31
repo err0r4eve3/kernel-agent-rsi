@@ -101,7 +101,7 @@ func datasetAttempt(dir string, st datarsi.CorpusStep, retest string) attempt {
 	return attempt{
 		Submission: store.Submission{ID: st.StepID, CampaignID: st.RunID, ParentID: st.ParentStepID, Purpose: st.Purpose, Family: st.Family,
 			Hypothesis: st.Hypothesis, SourceSHA256: st.SourceSHA256, SourceExt: st.SourceExt, CreatedAt: st.CreatedAt},
-		arch: st.ArchTag, task: st.OperatorID, view: SubmissionView{Result: result},
+		arch: st.ArchTag, task: st.OperatorID, view: SubmissionView{Result: result, Failure: st.Failure},
 		verdict: st.Verdict, diagnostic: strings.ReplaceAll(st.FailClass, "_", " "), retest: retest,
 		datasetDir: dir, blob: st.BlobRelPath, diff: st.DiffHunk,
 	}

@@ -204,3 +204,59 @@ func TestFirstScreenNamesThePastAttemptsOnThisChip(t *testing.T) {
 		}
 	}
 }
+
+// The text of a compile failure starts with the frames of the harness. A hit has room for 420 bytes, so it must
+// lead with the exception.
+func TestAnAttemptSaysWhyItFailed(t *testing.T) {
+	const why = "NameError('q is not defined')"
+	shared := t.TempDir()
+	t.Setenv(store.SharedDatasetEnv, shared)
+	writeDatasetSteps(t, shared, datasetStep("far-1", "FAIL_COMPILE", func(s *datarsi.CorpusStep) { s.Failure = why }))
+
+	ctx := context.Background()
+	svc := &CampaignService{Root: t.TempDir()}
+	db, err := store.Open(store.CampaignsDBPath(svc.Root))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.CreateCampaign(ctx, store.Campaign{ID: "near"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CreateCampaignContract(ctx, store.CampaignContract{CampaignID: "near", ConfigJSON: "{}", BaselineSHA256: "b"}); err != nil {
+		t.Fatal(err)
+	}
+	sub, _, err := db.ReserveSubmission(ctx, store.Submission{CampaignID: "near", Purpose: "quick", DedupKey: "1", Attempt: 1, SourceSHA256: "s", SourceExt: ".py", Hypothesis: "tile the ring"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	frames := strings.Repeat("  File \"fi_harness.py\", line 1819, in measure_case\n    return fn(*args)\n", 30)
+	result, err := json.Marshal(map[string]any{"verdict": "FAIL_COMPILE", "error_stage": "compile",
+		"errors": []string{"cases [1]: Traceback (most recent call last):\n" + frames + "    o = tl.dot(q, hs)\n               ^\n" + why}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := db.FinishSubmission(ctx, sub.ID, store.SubmissionOutcome{State: store.SubmissionDone, ResultJSON: string(result)}); err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+
+	hits, err := svc.SearchAttempts(ctx, tools.AttemptQuery{Query: "tile the ring"})
+	if err != nil || len(hits) != 2 {
+		t.Fatalf("hits = %v, err = %v", hits, err)
+	}
+	for _, h := range hits {
+		if !strings.Contains(h.Snippet, "failure: "+why) {
+			t.Errorf("%s does not say why the kernel failed: %s", h.ID, h.Snippet)
+		}
+	}
+	item, err := svc.ReadAttempt(ctx, sub.ID, 1, 80, tools.AttemptQuery{})
+	if err != nil || item == nil || strings.Count(item.Content, why) < 2 {
+		t.Errorf("the attempt lacks its reason, or the end of the error text: %+v, %v", item, err)
+	}
+	if sub, err = db.GetSubmission(ctx, sub.ID); err != nil {
+		t.Fatal(err)
+	}
+	if got := summarizeSubmission(sub).Failure; got != why {
+		t.Errorf("the list of recent submissions gives %q as the reason", got)
+	}
+}

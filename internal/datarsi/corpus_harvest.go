@@ -1145,6 +1145,7 @@ func (c *corpusCollector) extractCampaignFromOpenDB(ctx context.Context, db *sto
 			ZeroGPUT0:          s.ZeroGPUT0,
 			QuotaExempt:        s.QuotaExempt,
 			FailClass:          failClass,
+			Failure:            firstNonEmpty(FailureReason(s.ResultJSON), clipUnredacted(s.Reason, failureReasonBytes)),
 			IsAntiHackNegative: antiHack,
 			CreatedAt:          s.CreatedAt,
 			FinishedAt:         s.FinishedAt,
@@ -1441,6 +1442,7 @@ func (c *corpusCollector) finalizeAndWrite(scannedRoots []string) (CorpusCatalog
 				st.OperatorID = sanitizePublicText(st.OperatorID)
 				st.Hypothesis = sanitizePublicText(st.Hypothesis)
 				st.DiffHunk = sanitizePublicText(st.DiffHunk)
+				st.Failure = sanitizePublicText(st.Failure)
 				pubSteps = append(pubSteps, *st)
 			} else {
 				privSteps = append(privSteps, *st)

@@ -134,7 +134,7 @@ func (s *CampaignService) ledgerAttempts(ctx context.Context, db *store.DB, only
 			continue
 		}
 		out = append(out, attempt{Submission: sub, arch: st.arch, task: st.task, view: summarizeSubmission(sub),
-			verdict: verdict, diagnostic: verify.ClipHead(cmp.Or(res.Diagnostic, strings.Join(res.Errors, "; ")), attemptErrorBytes), retest: retests[sub.CampaignID+"\x00"+sub.SourceSHA256]})
+			verdict: verdict, diagnostic: clipMiddle(cmp.Or(res.Diagnostic, strings.Join(res.Errors, "; ")), attemptErrorBytes), retest: retests[sub.CampaignID+"\x00"+sub.SourceSHA256]})
 	}
 	return out, nil
 }
@@ -191,6 +191,7 @@ func (a attempt) text() string {
 		add("dataset: ", a.task+" on "+a.arch)
 	}
 	add("hypothesis: ", a.Hypothesis)
+	add("failure: ", a.view.Failure)
 	add("reason: ", a.view.Reason)
 	add("diagnostic: ", a.diagnostic)
 	add("result: ", string(a.view.Result))
@@ -307,7 +308,7 @@ func (s *CampaignService) ReadAttempt(ctx context.Context, id string, lineOffset
 	var b strings.Builder
 	for _, f := range [][2]string{{"campaign", a.CampaignID}, {"operator", a.task}, {"arch", a.arch}, {"machine", machine}, {"purpose", a.Purpose},
 		{"family", a.Family}, {"parent", a.ParentID}, {"verdict", a.outcome()}, {"hypothesis", a.Hypothesis},
-		{"reason", a.Reason}, {"diagnostic", a.diagnostic}, {"result", string(a.view.Result)}} {
+		{"failure", a.view.Failure}, {"reason", a.Reason}, {"diagnostic", a.diagnostic}, {"result", string(a.view.Result)}} {
 		if v := strings.Join(strings.Fields(f[1]), " "); v != "" {
 			fmt.Fprintf(&b, "%s: %s\n", f[0], v)
 		}

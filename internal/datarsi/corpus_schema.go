@@ -128,6 +128,7 @@ type CorpusStep struct {
 	ZeroGPUT0          bool               `json:"zero_gpu_t0,omitempty"`
 	QuotaExempt        bool               `json:"quota_exempt,omitempty"`
 	FailClass          string             `json:"fail_class,omitempty"`
+	Failure            string             `json:"failure,omitempty"` // one line: why the step has no usable result
 	IsAntiHackNegative bool               `json:"is_anti_hack_negative,omitempty"`
 	CreatedAt          string             `json:"created_at,omitempty"`
 	FinishedAt         string             `json:"finished_at,omitempty"`

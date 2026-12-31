@@ -96,7 +96,7 @@ Public experiment dataset and three-track benchmark suite from [kernel-agent-rsi
 |---|---|---|
 | `dataset-catalog.json` | `karsi-bench-suite/v1` | Global summary counts, architecture breakdown, and SHA-256 track checksums |
 | `public/runs.jsonl` | `karsi-corpus/v1` | Deduplicated campaigns and standalone evaluation batches (`origin_regime`, `completeness_tier`, hardware, speedup, budget) |
-| `public/steps.jsonl` | `karsi-corpus/v1` | Per-submission candidate evaluations, verdicts, register/spill counters, and `blob_rel_path` links |
+| `public/steps.jsonl` | `karsi-corpus/v1` | Per-submission candidate evaluations, verdicts, the line that says why a kernel failed (`failure`), register/spill counters, and `blob_rel_path` links |
 | `public/measurements.jsonl` | `karsi-corpus/v1` | Low-level paired ABBA timings, cold/warm cache flush protocols, and DVFS rank-reversal measurements |
 | `public/blobs/sha256/` | Content-addressed | Exact SHA-256-verified kernel sources (`.py`, `.cu`, `.hip`, `.c`) referenced by `steps.jsonl` |
 | `benchmarks/BENCH_MANIFEST.json` | `karsi-bench-suite/v1` | Integrity manifest for the three benchmark tracks |

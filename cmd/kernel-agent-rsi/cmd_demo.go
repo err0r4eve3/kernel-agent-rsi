@@ -92,8 +92,8 @@ func demoMemory(store *memory.Store) error {
 	for _, h := range hits {
 		attached += len(h.SourceExcerpts)
 	}
-	fmt.Printf("  L0 index passed=%v, recall hits=%d (backend=%s, attached_excerpts=%d)\n",
-		l0Rep.Passed, len(hits), store.SearchBackend(), attached)
+	fmt.Printf("  L0 index passed=%v, recall hits=%d (attached_excerpts=%d)\n",
+		l0Rep.Passed, len(hits), attached)
 	return nil
 }
 

@@ -26,7 +26,7 @@ const (
 func (r *optimizeRun) evalAblation(ctx context.Context, src, parentPath string, cases []int) (store.SubmissionOutcome, error) {
 	start := time.Now()
 	if rejected := r.rejectAblationDraft(src); rejected != nil {
-		so, err := outcomeJSON(store.SubmissionDone, false, start, rejected)
+		so, err := doneOutcome(false, start, rejected)
 		so.ZeroGPUT0 = true
 		so.GPUMillis = 0
 		return so, err
@@ -88,7 +88,7 @@ func (r *optimizeRun) evalAblation(ctx context.Context, src, parentPath string, 
 	if err != nil {
 		out = AblationOutcome{Verdict: "ABLATION_FAILED", Pairs: out.Pairs, Diagnostic: clipMiddle(err.Error(), 2000)}
 	}
-	return outcomeJSON(store.SubmissionDone, true, start, out)
+	return doneOutcome(true, start, out)
 }
 
 func timedCases(m caseMeasurements, cases []int) []int {

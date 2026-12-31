@@ -118,3 +118,45 @@ func isLocalVar(info *types.Info, id *ast.Ident) bool {
 	v, ok := obj.(*types.Var)
 	return ok && !v.IsField() && (v.Pkg() == nil || v.Parent() != v.Pkg().Scope())
 }
+
+// scanPassThrough is the second half of D13. A function that only calls another function of this module, with its own
+// parameters in the same order, is a second name for it. A function of the standard library is no such target: one
+// package can own the use of it.
+func (s *classScan) scanPassThrough() {
+	s.eachFile(func(pi *pkgInfo, f *ast.File) {
+		for _, d := range f.Decls {
+			fd, ok := d.(*ast.FuncDecl)
+			if !ok || fd.Recv != nil || fd.Body == nil || len(fd.Body.List) != 1 {
+				continue
+			}
+			var call *ast.CallExpr
+			switch st := fd.Body.List[0].(type) {
+			case *ast.ReturnStmt:
+				if len(st.Results) == 1 {
+					call, _ = st.Results[0].(*ast.CallExpr)
+				}
+			case *ast.ExprStmt:
+				call, _ = st.X.(*ast.CallExpr)
+			}
+			if call == nil {
+				continue
+			}
+			fn := calleeOf(pi.info, call)
+			if fn == nil || !s.inModule(fn) || fn.Signature().Recv() != nil {
+				continue
+			}
+			var params, args []string
+			for _, fl := range fd.Type.Params.List {
+				for _, n := range fl.Names {
+					params = append(params, n.Name)
+				}
+			}
+			for _, a := range call.Args {
+				args = append(args, types.ExprString(a))
+			}
+			if len(params) > 0 && slices.Equal(params, args) {
+				s.add("D13", pi.pkg.Name()+"."+fd.Name.Name+" -> "+fn.Name(), fd.Pos(), "the function only passes its parameters on to "+fn.Name())
+			}
+		}
+	})
+}

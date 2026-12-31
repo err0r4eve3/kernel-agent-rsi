@@ -154,7 +154,7 @@ func buildQuickCliffMap(cases []int, totalCases int, dr adapter.MeasureResult, r
 }
 
 func (r *optimizeRun) quickResourceCliffReport(ctx context.Context, src string, cases []int, dRes map[int]adapter.MeasureResult) (map[string]any, bool) {
-	sc := r.cfg.BuildScreenConfig(nil, "")
+	sc := r.cfg.BuildScreenConfig(ctx, "")
 	if r.cfg.Verifier == nil || strings.TrimSpace(r.cfg.ControlPath) == "" {
 		return nil, false
 	}
@@ -274,7 +274,7 @@ func (r *optimizeRun) evalQuick(ctx context.Context, src string, cases []int) (s
 	start := time.Now()
 	rejected, t0Warnings := r.rejectDraftWithWarnings(src, false)
 	if rejected != nil {
-		so, err := outcomeJSON(store.SubmissionDone, false, start, rejected)
+		so, err := doneOutcome(false, start, rejected)
 		so.ZeroGPUT0 = true
 		so.GPUMillis = 0
 		return so, err
@@ -287,7 +287,7 @@ func (r *optimizeRun) evalQuick(ctx context.Context, src string, cases []int) (s
 		if len(t0Warnings) > 0 {
 			microRep["t0_warnings"] = t0Warnings
 		}
-		so, oerr := outcomeJSON(store.SubmissionDone, false, start, microRep)
+		so, oerr := doneOutcome(false, start, microRep)
 		so.GPUMillis = 0
 		return so, oerr
 	}
@@ -299,7 +299,7 @@ func (r *optimizeRun) evalQuick(ctx context.Context, src string, cases []int) (s
 		if len(t0Warnings) > 0 {
 			preRep["t0_warnings"] = t0Warnings
 		}
-		so, oerr := outcomeJSON(store.SubmissionDone, false, start, preRep)
+		so, oerr := doneOutcome(false, start, preRep)
 		so.GPUMillis = 0
 		return so, oerr
 	}
@@ -320,14 +320,14 @@ func (r *optimizeRun) evalQuick(ctx context.Context, src string, cases []int) (s
 		if len(t0Warnings) > 0 {
 			errRep["t0_warnings"] = t0Warnings
 		}
-		return outcomeJSON(store.SubmissionDone, true, start, errRep)
+		return doneOutcome(true, start, errRep)
 	case rep["verdict"] == "PASS_UNTIMED":
 		return store.SubmissionOutcome{}, fmt.Errorf("%w: the baseline has no timing on cases %v", adapter.ErrInfra, cases)
 	}
 	if len(t0Warnings) > 0 {
 		rep["t0_warnings"] = t0Warnings
 	}
-	return outcomeJSON(store.SubmissionDone, rep["passed"] == true, start, rep)
+	return doneOutcome(rep["passed"] == true, start, rep)
 }
 
 func sweepTrialCap(id string, seedDur time.Duration) time.Duration {

@@ -53,7 +53,7 @@ func TestSubmitInlineAblateHintAndIRPathResolution(t *testing.T) {
 	_ = os.WriteFile(candIR, []byte("module {}\n"), 0o644)
 	_ = os.WriteFile(parentIR, []byte("module {}\n"), 0o644)
 
-	gotHints := buildSubmissionHintsWithContext(o, allSubs[1], CampaignBudget{SubmissionsUsed: 2}, nil, allSubs, false)
+	gotHints := buildSubmissionHintsWithContext(o, allSubs[1], nil, allSubs, false)
 	gotJoined := strings.Join(gotHints, "\n")
 	if !strings.Contains(gotJoined, "diag_ir(path=") || !strings.Contains(gotJoined, candIR) || !strings.Contains(gotJoined, parentIR) {
 		t.Fatalf("expected resolved diag_ir paths on stagnation, got %q", gotJoined)
@@ -70,11 +70,11 @@ func TestSubmitInlineAblateHintAndIRPathResolution(t *testing.T) {
 		State:        store.SubmissionDone,
 		ResultJSON:   `{"verdict":"PASS_SLOWER_THAN_PARENT","profile":"[resident+static_ir] tier=compiler_static n_regs=64"}`,
 	}
-	noVendor := strings.Join(buildSubmissionHintsWithContext(o, profSub, CampaignBudget{}, nil, allSubs, false), "\n")
+	noVendor := strings.Join(buildSubmissionHintsWithContext(o, profSub, nil, allSubs, false), "\n")
 	if strings.Contains(noVendor, "profile=true") {
 		t.Fatalf("expected profile=true suppressed when only static_ir ran and no vendor profiler passed, got %q", noVendor)
 	}
-	withVendor := strings.Join(buildSubmissionHintsWithContext(o, profSub, CampaignBudget{}, nil, allSubs, true), "\n")
+	withVendor := strings.Join(buildSubmissionHintsWithContext(o, profSub, nil, allSubs, true), "\n")
 	if !strings.Contains(withVendor, "profile=true") {
 		t.Fatalf("expected profile=true emitted when vendor profiler is available, got %q", withVendor)
 	}

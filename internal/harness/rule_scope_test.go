@@ -80,12 +80,12 @@ func TestCorpusGateCountsScopedRules(t *testing.T) {
 		"its target":     {&verify.PreflightPolicy{TargetBackend: "cuda"}, true},
 		"other target":   {&verify.PreflightPolicy{TargetBackend: "rocm"}, false},
 	} {
-		if got, err := kernelRejectedByGate(src, nil, tc.policy, []VerifierRule{rule}, nil, false); err != nil || got != tc.want {
-			t.Errorf("%s: rejected=%t err=%v, want %t", name, got, err, tc.want)
+		if got := rejectedByRules(src, tc.policy, []VerifierRule{rule}, nil); got != tc.want {
+			t.Errorf("%s: rejected=%t, want %t", name, got, tc.want)
 		}
 	}
 	rule.Severity = "warning"
-	if got, _ := kernelRejectedByGate(src, nil, nil, []VerifierRule{rule}, nil, false); got {
+	if rejectedByRules(src, nil, []VerifierRule{rule}, nil) {
 		t.Error("a rule that only warns must not count as a rejection")
 	}
 }
@@ -119,8 +119,8 @@ func TestLiveScopedRuleSparesLegalKernelsOfUnknownHardware(t *testing.T) {
 		policy *verify.PreflightPolicy
 		want   bool
 	}{"live": {live, nil, false}, "new": {nil, nil, true}, "new with a target": {nil, cuda, false}} {
-		if got, err := kernelRejectedByGate(cuda32, nil, tc.policy, []VerifierRule{warp64}, tc.live, false); err != nil || got != tc.want {
-			t.Errorf("%s rule: rejected=%t err=%v, want %t", name, got, err, tc.want)
+		if got := rejectedByRules(cuda32, tc.policy, []VerifierRule{warp64}, tc.live); got != tc.want {
+			t.Errorf("%s rule: rejected=%t, want %t", name, got, tc.want)
 		}
 	}
 	other := VerifierRule{ID: "ER-HOST_IO_IN_KERNEL", Pattern: `\bfopen\s*\(`, Severity: "error"}

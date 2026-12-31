@@ -171,8 +171,8 @@ func (r *optimizeRun) resultCacheFile() string {
 }
 
 // screenConfig is the shared funnel setup for one candidate file.
-func (r *optimizeRun) screenConfig(id, path, family string) funnel.ScreenConfig {
-	sc := r.cfg.BuildScreenConfig(nil, path)
+func (r *optimizeRun) screenConfig(ctx context.Context, id, path, family string) funnel.ScreenConfig {
+	sc := r.cfg.BuildScreenConfig(ctx, path)
 	sc.EvolvedRules = r.evolvedRules
 	if r.opContract != nil {
 		sc.OperatorContract = r.opContract

@@ -122,7 +122,7 @@ func BuildFromSources(root string, sources map[string]string) (*Graph, error) {
 		var syms []Symbol
 		var incs []IncludeEdge
 		if ext == ".py" {
-			syms, incs = parsePython(f, src, lines, fileSet)
+			syms, incs = parsePython(f, lines, fileSet)
 		} else {
 			syms, incs = parseCLike(f, src, lines, fileSet)
 		}
@@ -709,7 +709,7 @@ func resolvePythonImport(fromFile, mod string, fileSet map[string]bool) string {
 	return ""
 }
 
-func parsePython(file, src string, lines []string, fileSet map[string]bool) ([]Symbol, []IncludeEdge) {
+func parsePython(file string, lines []string, fileSet map[string]bool) ([]Symbol, []IncludeEdge) {
 	var syms []Symbol
 	var incs []IncludeEdge
 

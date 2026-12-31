@@ -65,7 +65,7 @@ func TestAgentResultStripsSealedFullReportPathAndEmitsToolchainHints(t *testing.
 		Family:       "pipeline_prefetch",
 		ResultJSON:   `{"verdict":"PASS_SLOWER","stage":"T1"}`,
 	}
-	hints := buildSubmissionHintsWithContext(o, slowerSub, CampaignBudget{}, nil, []store.Submission{slowerSub}, false)
+	hints := buildSubmissionHintsWithContext(o, slowerSub, nil, []store.Submission{slowerSub}, false)
 	joinedHints := strings.Join(hints, "\n")
 	if !strings.Contains(joinedHints, "diag_ir(path=") || strings.Contains(joinedHints, "control_path=") {
 		t.Fatalf("expected single-target diag_ir hint without control_path when baseline has no IR, got:\n%s", joinedHints)
@@ -83,7 +83,7 @@ func TestAgentResultStripsSealedFullReportPathAndEmitsToolchainHints(t *testing.
 		Family:       "tile_widen",
 		ResultJSON:   `{"verdict":"PASS_SLOWER","stage":"T1","n_regs":96,"n_spills":0,"occupancy_cliff":"96 regs drops active waves from 8 to 4"}`,
 	}
-	occHints := strings.Join(buildSubmissionHintsWithContext(o, occSub, CampaignBudget{}, nil, []store.Submission{occSub}, false), "\n")
+	occHints := strings.Join(buildSubmissionHintsWithContext(o, occSub, nil, []store.Submission{occSub}, false), "\n")
 	if !strings.Contains(occHints, `diag_resource_diff(candidate_path="s0002", control_path="root")`) {
 		t.Fatalf("expected candidate-ref diag_resource_diff hint on occupancy_cliff, got:\n%s", occHints)
 	}
@@ -107,7 +107,7 @@ func TestAgentResultStripsSealedFullReportPathAndEmitsToolchainHints(t *testing.
 		ZeroGPUT0:  true,
 		ResultJSON: `{"verdict":"REJECTED_T0","stage":"T0"}`,
 	}
-	t0Hints := strings.Join(buildSubmissionHintsWithContext(o, t0Second, CampaignBudget{}, nil, []store.Submission{t0First, t0Second}, false), "\n")
+	t0Hints := strings.Join(buildSubmissionHintsWithContext(o, t0Second, nil, []store.Submission{t0First, t0Second}, false), "\n")
 	if !strings.Contains(t0Hints, "lint_and_check_patch(") || !strings.Contains(t0Hints, "autofix=true") {
 		t.Fatalf("expected lint_and_check_patch autofix hint after consecutive T0 rejects, got:\n%s", t0Hints)
 	}

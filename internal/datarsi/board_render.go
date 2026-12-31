@@ -222,7 +222,7 @@ func renderTableRow(c CampaignBoard, nameW, noteW int, pal ansiPalette) string {
 	}
 	conf := formatConfirmCell(c, 7, pal)
 	quota := padLeftVis(formatQuotaShort(c.Budget, len(c.Steps)), 6)
-	util := clampFloat(c.GPUUtilPct, 0, 100)
+	util := clampFloat(c.GPUUtilPct, 100)
 	gpuUtil := padLeftVis(fmt.Sprintf("%s (%2.0f%%)", formatDurationSec(c.Budget.UsedGPUSeconds), util), 11)
 	spark := padRightVis(renderRatchetSparkline(c.Steps, 8, pal), 8)
 	tape := padRightVis(renderStepTape(c.Steps, 10, pal), 10)
@@ -317,7 +317,7 @@ func renderBudgetLine(c CampaignBoard, pal ansiPalette) string {
 	} else if c.SpanSeconds > 0 {
 		parts = append(parts, fmt.Sprintf("Span %s", formatDurationSec(c.SpanSeconds)))
 	}
-	parts = append(parts, fmt.Sprintf("Util %.0f%%", clampFloat(c.GPUUtilPct, 0, 100)))
+	parts = append(parts, fmt.Sprintf("Util %.0f%%", clampFloat(c.GPUUtilPct, 100)))
 	return strings.Join(parts, "  │  ")
 }
 
@@ -434,7 +434,7 @@ func renderSpeedupBar(spd, maxSpd float64, width int, kind string, moving bool, 
 		lo := math.Log(0.75)
 		hi := math.Log(max(maxSpd, 1.25))
 		cur := math.Log(max(spd, 0.75))
-		ratio := clampFloat((cur-lo)/(hi-lo), 0, 1)
+		ratio := clampFloat((cur-lo)/(hi-lo), 1)
 		filled, tip = pal.fx.barCells(ratio, width, moving)
 		if filled == 0 && tip == "" {
 			filled = 1

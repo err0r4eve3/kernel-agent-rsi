@@ -96,10 +96,6 @@ func RatchetOnlyOptions(rsiDir string) (SearchOptions, error) {
 	return SearchOptions{ExcludeCardIDs: evicted, RatchetMultipliers: mults, GuardState: nil}, nil
 }
 
-// TaskName returns the operator that a baseline file implements: its file name, or its directory when
-// the file has a generic name.
-func TaskName(controlPath string) string { return verify.CanonicalTaskName(controlPath) }
-
 var taskWord = regexp.MustCompile(`[a-z0-9]+`)
 
 // UsableTaskName reports whether task is long enough to recognize the cards about it.
@@ -275,7 +271,7 @@ func (s *Store) SelectLayeredEcosystemCards(arch, controlPath, sourceText string
 		}
 	}
 	// Slot 4: Method / operator-specific BM25 hit filling remaining slot up to 4.
-	stem := TaskName(controlPath)
+	stem := verify.CanonicalTaskName(controlPath)
 	query := strings.ReplaceAll(strings.ReplaceAll(stem, "_", " "), "-", " ")
 	if strings.Contains(srcLow, "sparse_indices") || strings.Contains(query, "dsa") || strings.Contains(query, "sparse") {
 		query += " dsa sparse attention topk split kv"

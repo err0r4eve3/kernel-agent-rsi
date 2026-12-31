@@ -64,7 +64,7 @@ func loadV17TableCols() map[string]map[string]bool {
 	return v17TableCols
 }
 
-func cachedTableColumns(ctx context.Context, q interface {
+func tableColumns(ctx context.Context, q interface {
 	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
 }, table string) (map[string]bool, error) {
 	if isCurrentDB(q) {

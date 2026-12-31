@@ -384,7 +384,7 @@ func stageAdviceDue(s store.Submission, allSubs []store.Submission) bool {
 }
 
 // buildSubmissionHintsWithContext produces up to 3 four-part Just-in-Time <hint> items for a terminal submission.
-func buildSubmissionHintsWithContext(o *openCampaign, s store.Submission, budget CampaignBudget, related []RelatedEpisode, allSubs []store.Submission, hasVendorProfiler bool) []string {
+func buildSubmissionHintsWithContext(o *openCampaign, s store.Submission, related []RelatedEpisode, allSubs []store.Submission, hasVendorProfiler bool) []string {
 	if !s.Terminal() {
 		return nil
 	}

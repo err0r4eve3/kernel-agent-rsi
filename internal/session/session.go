@@ -127,31 +127,31 @@ func (l *Launcher) sessionWithRollover(ctx context.Context, command []string, li
 		snapBytes := len(l.Snapshot)
 		var evalMu sync.Mutex
 		lastTurns := 0
-		evaluateRollover := func(rctx context.Context, requireTurnBoundary bool) (bool, string) {
+		evaluateRollover := func(rctx context.Context, requireTurnBoundary bool) bool {
 			evalMu.Lock()
 			defer evalMu.Unlock()
 			if rolledOver.Load() {
-				return true, ""
+				return true
 			}
 			if requireTurnBoundary {
 				curTurns := countCompletedAgentTurns(l.Agent, rec.Log)
 				if curTurns <= lastTurns {
-					return false, ""
+					return false
 				}
 				lastTurns = curTurns
 			}
 			stNow, serr := l.status(rctx)
 			if serr != nil || stNow.Budget.Progress() <= beforeSubs || len(stNow.Pending) > 0 {
-				return false, ""
+				return false
 			}
 			if !RemainingWallAllowsRollover(rctx, stNow.Budget) {
-				return false, ""
+				return false
 			}
 			ok, why := shouldEconomicallyRolloverWorkerSessionWithFallback(
 				campDir, l.WorkerID, true, l.CacheWriteReadRatio, snapBytes, gatewayPromptTokens(l.Gateway),
 			)
 			if !ok {
-				return false, ""
+				return false
 			}
 			fmt.Fprintf(os.Stderr, "session %d: economic soft rollover (%s)\n", rec.Session, why)
 			rolledOver.Store(true)
@@ -159,12 +159,11 @@ func (l *Launcher) sessionWithRollover(ctx context.Context, command []string, li
 			if l.Gateway != nil {
 				l.Gateway.ArmRolloverDrain()
 			}
-			return true, why
+			return true
 		}
 		if l.Gateway != nil {
 			fn := func(hctx context.Context) bool {
-				ok, _ := evaluateRollover(hctx, false)
-				return ok
+				return evaluateRollover(hctx, false)
 			}
 			if l.rolloverCheck != nil {
 				l.rolloverCheck.Store(&fn)
@@ -185,7 +184,7 @@ func (l *Launcher) sessionWithRollover(ctx context.Context, command []string, li
 					return
 				case <-ticker.C:
 					if !rolledOver.Load() {
-						ok, _ := evaluateRollover(sessCtx, l.Gateway == nil)
+						ok := evaluateRollover(sessCtx, l.Gateway == nil)
 						if ok && l.Gateway == nil {
 							cancelSess()
 							return

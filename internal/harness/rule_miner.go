@@ -48,6 +48,7 @@ type RuleEvolutionReceipt struct {
 	FalsePositives []string       `json:"false_positives,omitempty"`
 	PrunedRuleIDs  []string       `json:"pruned_rule_ids,omitempty"`
 	Errors         []string       `json:"errors,omitempty"`
+	SkippedGates   []string       `json:"skipped_gates,omitempty"` // gates that could not run
 	RulesPath      string         `json:"rules_path,omitempty"`
 	EscalatedIDs   []string       `json:"escalated_cluster_ids,omitempty"`
 	ActiveRules    []VerifierRule `json:"active_rules,omitempty"`

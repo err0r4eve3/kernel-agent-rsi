@@ -366,6 +366,14 @@
         "6"
       ],
       "complete": true
+    },
+    {
+      "id": "2027-01-01-idle-parameters-r5",
+      "date": "2027-01-01",
+      "commit": "0f7813a",
+      "findings": 6,
+      "one_offs": [],
+      "complete": true
     }
   ],
   "classes": [
@@ -373,7 +381,7 @@
       "id": "unwired-input",
       "property": "Every input that production code reads is set by every production entry, or the entry has a stated reason to leave it out.",
       "layer": "check",
-      "since": "2026-12-31",
+      "since": "2027-01-01",
       "enforcers": [
         "scripts/defect_class_check.go#scanUnwiredFields",
         "scripts/defect_class_check.go#scanEntryParity",
@@ -383,7 +391,8 @@
         "internal/rsi/arch_audit_dream_test.go#TestAdHocScreenInCampaignStaysProvisional",
         "internal/tools/arch_audit_tools_test.go#TestScopeTiesAdHocScreenToItsCampaign",
         "scripts/defect_seam_check.go#testSeams",
-        "cmd/kernel-agent-rsi/subcommand_flags_test.go#TestQueueJobCarriesItsFiles"
+        "cmd/kernel-agent-rsi/subcommand_flags_test.go#TestQueueJobCarriesItsFiles",
+        "scripts/defect_idle_param_check.go#scanIdleParams"
       ],
       "occurrences": [
         {
@@ -448,6 +457,20 @@
           "what": "the profile command built its request without family and cases, so a profile outside the first case was not possible",
           "missed_by": "D3 listed the inputs as known",
           "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-idle-parameters-r5",
+          "finding": "3",
+          "what": "fifteen private functions had a parameter that they did not read or an option that every caller left at the same value",
+          "missed_by": "D1 and D3 read struct fields, not parameters",
+          "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-idle-parameters-r5",
+          "finding": "4",
+          "what": "the memory index had an interface, a backend name and nil guards for a second implementation that does not exist",
+          "missed_by": "no check read an option that nothing selects",
+          "status": "fixed"
         }
       ]
     },
@@ -469,7 +492,8 @@
         "internal/profiler/capture_loss_test.go#TestProfileArchiveFailureIsReported",
         "internal/store/friction_store_test.go#TestNoteFrictionOutlivesItsWorkAndReportsARefusal",
         "internal/campaign/ledger_test.go#TestPumpStopsWithoutItsLock",
-        "internal/proc/json_test.go#TestWriteJSONKeepsTheOldDocumentWhenItCannotEncode"
+        "internal/proc/json_test.go#TestWriteJSONKeepsTheOldDocumentWhenItCannotEncode",
+        "internal/memory/index_sync_test.go#TestSyncNotesRetriesANoteThatDidNotReachTheIndex"
       ],
       "occurrences": [
         {
@@ -645,6 +669,20 @@
           "finding": "5",
           "what": "eight writers threw away the error of the JSON encoder; a value that has no JSON form then left an empty paired.json or report without an error",
           "missed_by": "D2 follows errors of writes, not of encoders",
+          "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-idle-parameters-r5",
+          "finding": "2",
+          "what": "a note whose index write failed was still marked as synced, so recall missed it for the life of the process; a profile and the gc rebuild lost the same error",
+          "missed_by": "D2 follows a call into a concrete method, and an interface with one implementation hid the index",
+          "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-idle-parameters-r5",
+          "finding": "6",
+          "what": "the index rebuild left out all hardware profiles without an error when it could not list them",
+          "missed_by": "D2 follows errors of writes, not of reads that feed a write",
           "status": "fixed"
         }
       ]
@@ -902,7 +940,7 @@
       "id": "absence-as-pass",
       "property": "Missing, partial, or sampled evidence gives an unknown or failed result, never a pass.",
       "layer": "property-test",
-      "since": "2026-12-31",
+      "since": "2027-01-01",
       "enforcers": [
         "crates/karsi-core/src/lint/selftest.rs#selftest_lint",
         "internal/rsi/absence_gate_test.go#TestGatesRejectEmptyAndPartialEvidence",
@@ -950,7 +988,8 @@
         "cmd/kernel-agent-rsi/cli_mcp_parity_test.go#TestRecallFailsWhenScopeUnavailableCLI",
         "internal/search/arch_audit_remediation_test.go#TestCorruptEvictionListGivesNoHints",
         "internal/search/arch_audit_remediation_test.go#TestAuditFlagsCampaignWithoutRealPreflight",
-        "internal/search/verdict_vocabulary_test.go#TestEarlyStopIsNoCorrectParent"
+        "internal/search/verdict_vocabulary_test.go#TestEarlyStopIsNoCorrectParent",
+        "internal/harness/pr_corpus_gate_test.go#TestCorpusGateNamesTheGateThatCouldNotRun"
       ],
       "occurrences": [
         {
@@ -1372,6 +1411,13 @@
           "what": "the export of a dataset without a verifier removed only what a regular expression knows, and did not say that the leak scan did not run",
           "missed_by": "D9 reads results, not a missing collaborator",
           "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-idle-parameters-r5",
+          "finding": "1",
+          "what": "the PR corpus gate for rules of three vendors passed in silence when the corpus was missing or unreadable; the receipt now names the gate that could not run, and a damaged corpus fails",
+          "missed_by": "D9 reads error results that a caller drops, not a gate that returns early with a pass",
+          "status": "fixed"
         }
       ]
     },
@@ -1404,7 +1450,8 @@
         "internal/proc/atomicfile_test.go#TestAppendLineKeepsEveryLineWhole",
         "scripts/defect_twin_code_check.go#scanTwinCode",
         "internal/search/optimize_config_test.go#TestConfigPathsStartAtTheConfig",
-        "internal/adapter/bench_rounds_test.go#TestBenchRoundsKeepTheHotPathAllocations"
+        "internal/adapter/bench_rounds_test.go#TestBenchRoundsKeepTheHotPathAllocations",
+        "scripts/defect_twin_code_check.go#scanPassThrough"
       ],
       "occurrences": [
         {
@@ -1664,6 +1711,13 @@
           "finding": "3",
           "what": "about forty functions encoded a JSON document and wrote it with their own steps, and more than twenty other pairs repeated the same steps",
           "missed_by": "D12 knew only logs, and D13 compared only runs of at least 60 nodes",
+          "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-idle-parameters-r5",
+          "finding": "5",
+          "what": "three functions only passed their parameters on under another name",
+          "missed_by": "D13 compared long sequences only",
           "status": "fixed"
         }
       ]

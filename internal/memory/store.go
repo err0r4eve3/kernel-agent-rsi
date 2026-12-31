@@ -135,7 +135,7 @@ type Store struct {
 	Root         string
 	Verifier     *verify.Client
 	ownsVerifier bool
-	index        searchIndex
+	index        *bm25Index
 
 	mu             sync.RWMutex
 	noteCache      map[string]noteState
@@ -226,28 +226,20 @@ func Open(root string, verifier *verify.Client) (*Store, error) {
 		quarantined:  make(map[string][]verify.LintDiagnostic),
 		tainted:      make(map[string]bool),
 	}
-	idx, err := openSearchIndex(s.indexCacheDir())
-	if err != nil {
-		closeOwned()
-		return nil, err
-	}
-	s.index = idx
+	s.index = openBM25Index(s.indexCacheDir())
 	// Audit existing notes on open without blocking on bad files written out-of-band.
+	// best-effort: each recall runs the sync again and returns its error
 	_, _ = s.SyncNotes()
 	return s, nil
 }
 
-// Close closes the underlying search index handle and any verifier client owned by this Store.
+// Close closes the verifier client if this Store owns it.
 func (s *Store) Close() error {
-	var errs []error
-	if s.index != nil {
-		errs = append(errs, s.index.Close())
+	if !s.ownsVerifier || s.Verifier == nil {
+		return nil
 	}
-	if s.ownsVerifier && s.Verifier != nil {
-		errs = append(errs, s.Verifier.Close())
-		s.ownsVerifier = false
-	}
-	return errors.Join(errs...)
+	s.ownsVerifier = false
+	return s.Verifier.Close()
 }
 
 func (s *Store) episodesPath() string {
@@ -522,11 +514,9 @@ func (s *Store) appendEpisodeLocked(in EpisodeInput) (Episode, error) {
 	}
 	s.epMu.Unlock()
 
-	if s.index != nil {
-		docText := episodeIndexText(ep)
-		if err := s.index.Upsert("episode", ep.ID, ep.Summary, docText, nil); err != nil {
-			return ep, err
-		}
+	docText := episodeIndexText(ep)
+	if err := s.index.Upsert("episode", ep.ID, ep.Summary, docText, nil); err != nil {
+		return ep, err
 	}
 	return ep, nil
 }
@@ -784,12 +774,10 @@ func (s *Store) WriteNote(slug, content string, strictSources bool) (verify.Lint
 	if err := proc.WriteFileAtomic(target, []byte(content), 0o644); err != nil {
 		return report, err
 	}
-	if s.index != nil {
-		srcs := parseFrontmatterList(content, "sources")
-		title := extractNoteTitle(name, content)
-		if err := s.index.Upsert("note", name, title, content, srcs); err != nil {
-			return report, err
-		}
+	srcs := parseFrontmatterList(content, "sources")
+	title := extractNoteTitle(name, content)
+	if err := s.index.Upsert("note", name, title, content, srcs); err != nil {
+		return report, err
 	}
 	tainted := hasRule(extra, RuleSourceTaint)
 	fi, statErr := os.Stat(target)
@@ -919,8 +907,8 @@ func (s *Store) SyncNotes() ([]NoteAudit, error) {
 			if q {
 				s.quarantined[dn.name] = append([]verify.LintDiagnostic(nil), rep.Diagnostics...)
 				delete(s.tainted, dn.name)
-				if s.index != nil {
-					_ = s.index.Delete("note", dn.name)
+				if err := s.index.Delete("note", dn.name); err != nil {
+					return nil, err
 				}
 			} else {
 				delete(s.quarantined, dn.name)
@@ -929,10 +917,10 @@ func (s *Store) SyncNotes() ([]NoteAudit, error) {
 				} else {
 					delete(s.tainted, dn.name)
 				}
-				if s.index != nil {
-					srcs := parseFrontmatterList(raw, "sources")
-					title := extractNoteTitle(dn.name, raw)
-					_ = s.index.Upsert("note", dn.name, title, raw, srcs)
+				srcs := parseFrontmatterList(raw, "sources")
+				title := extractNoteTitle(dn.name, raw)
+				if err := s.index.Upsert("note", dn.name, title, raw, srcs); err != nil {
+					return nil, err
 				}
 			}
 			s.noteCache[dn.name] = noteState{
@@ -953,18 +941,18 @@ func (s *Store) SyncNotes() ([]NoteAudit, error) {
 	// Remove deleted notes from cache and search index.
 	for name := range s.noteCache {
 		if !present[name] {
+			if err := s.index.Delete("note", name); err != nil {
+				return nil, err
+			}
 			delete(s.noteCache, name)
 			delete(s.quarantined, name)
 			delete(s.tainted, name)
-			if s.index != nil {
-				_ = s.index.Delete("note", name)
-			}
 		}
 	}
-	if s.index != nil {
-		for _, name := range s.index.Keys("note") {
-			if !present[name] {
-				_ = s.index.Delete("note", name)
+	for _, name := range s.index.Keys("note") {
+		if !present[name] {
+			if err := s.index.Delete("note", name); err != nil {
+				return nil, err
 			}
 		}
 	}
@@ -1062,21 +1050,13 @@ func (s *Store) RebuildL0Index(maxLines int) (string, verify.LintReport, error) 
 func (s *Store) Reindex() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.index != nil {
-		_ = s.index.Close()
-		s.index = nil
-	}
 	cacheDir := s.indexCacheDir()
 	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
 		return err
 	}
 	// Replace only the index payload without unlinking the directory or flock file.
 	_ = os.Remove(filepath.Join(cacheDir, "bm25-index.json"))
-	idx, err := openSearchIndex(cacheDir)
-	if err != nil {
-		return err
-	}
-	s.index = idx
+	s.index = openBM25Index(cacheDir)
 
 	eps, err := s.ListEpisodes()
 	if err != nil {
@@ -1088,11 +1068,13 @@ func (s *Store) Reindex() error {
 			return err
 		}
 	}
-	if hps, herr := s.ListHardwareProfiles(DiscoverPublicHardwareDir("")); herr == nil {
-		for _, hp := range hps {
-			if err := s.index.Upsert("hardware", hp.ID, hardwareIndexTitle(hp), hardwareIndexText(hp), hardwareEpisodeSources(hp)); err != nil {
-				return err
-			}
+	hps, err := s.ListHardwareProfiles(DiscoverPublicHardwareDir(""))
+	if err != nil {
+		return err
+	}
+	for _, hp := range hps {
+		if err := s.index.Upsert("hardware", hp.ID, hardwareIndexTitle(hp), hardwareIndexText(hp), hardwareEpisodeSources(hp)); err != nil {
+			return err
 		}
 	}
 
@@ -1152,12 +1134,4 @@ func formatEpisodeRecallSnippet(ep Episode, maxRunes int) string {
 		return string([]rune(res)[:maxRunes]) + "…"
 	}
 	return res
-}
-
-// SearchBackend reports the active cache backend name (e.g., "bm25-pure-go").
-func (s *Store) SearchBackend() string {
-	if s.index == nil {
-		return "none"
-	}
-	return s.index.Backend()
 }

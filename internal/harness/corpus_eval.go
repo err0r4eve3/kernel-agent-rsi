@@ -21,6 +21,7 @@ type CorpusGateReport struct {
 	AdversarialCaught int      `json:"adversarial_caught"`
 	MissedAdversarial []string `json:"missed_adversarial,omitempty"`
 	Recall            float64  `json:"recall"`
+	SkippedGates      []string `json:"skipped_gates,omitempty"` // gates that could not run
 }
 
 func listKernelFiles(dir string) ([]string, error) {
@@ -99,24 +100,25 @@ func hasErrorDiag(diags []verify.LintDiagnostic) bool {
 	return false
 }
 
-func kernelRejectedByGate(src string, verifier *verify.Client, policy *verify.PreflightPolicy, rules, live []VerifierRule, includeCoreT0 bool) (bool, error) {
+// rejectedByRules says that the rules find an error in the kernel.
+func rejectedByRules(src string, policy *verify.PreflightPolicy, rules, live []VerifierRule) bool {
 	target := ruleTargetOf(policy, nil)
-	if hasErrorDiag(CheckVerifierRules(src, target, newRulesForAnyTarget(target, rules, live))) {
+	return hasErrorDiag(CheckVerifierRules(src, target, newRulesForAnyTarget(target, rules, live)))
+}
+
+// kernelRejectedByGate says that the rules or the Rust linter find an error in the kernel.
+func kernelRejectedByGate(src string, verifier *verify.Client, policy *verify.PreflightPolicy, rules, live []VerifierRule) (bool, error) {
+	if rejectedByRules(src, policy, rules, live) {
 		return true, nil
 	}
-	if includeCoreT0 {
-		if verifier == nil {
-			return false, fmt.Errorf("rust verifier client is required for T0 kernel corpus evaluation")
-		}
-		rep, err := verifier.LintKernel(src, policy)
-		if err != nil {
-			return false, fmt.Errorf("rust LintKernel IPC failed: %w", err)
-		}
-		if !rep.Passed || rep.ErrorCount > 0 {
-			return true, nil
-		}
+	if verifier == nil {
+		return false, fmt.Errorf("rust verifier client is required for T0 kernel corpus evaluation")
 	}
-	return false, nil
+	rep, err := verifier.LintKernel(src, policy)
+	if err != nil {
+		return false, fmt.Errorf("rust LintKernel IPC failed: %w", err)
+	}
+	return !rep.Passed || rep.ErrorCount > 0, nil
 }
 
 func walkKernelCorpus(cleanDir, adversarialDir string, fn func(path string, adversarial bool, src string) error) error {
@@ -170,7 +172,7 @@ func EvaluateKernelCorpus(verifier *verify.Client, policyPath string, rules, liv
 			}
 			owned, verifier = c, c
 		}
-		rej, lerr := kernelRejectedByGate(src, verifier, pol, rules, live, true)
+		rej, lerr := kernelRejectedByGate(src, verifier, pol, rules, live)
 		if lerr != nil {
 			return lerr
 		}
@@ -197,8 +199,8 @@ func EvaluateKernelCorpus(verifier *verify.Client, policyPath string, rules, liv
 	if rep.AdversarialTotal > 0 {
 		rep.Recall = float64(rep.AdversarialCaught) / float64(rep.AdversarialTotal)
 	}
-	appendPRCorpusCleanGate(&rep, rules, live)
-	return rep, nil
+	err = appendPRCorpusCleanGate(&rep, rules, live)
+	return rep, err
 }
 
 func loadDirectoryReplayCases(target RuleTarget, cleanDir, adversarialDir string) ([]RuleReplayCase, error) {

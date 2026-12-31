@@ -164,7 +164,7 @@ func (m *BoardMotion) tweenRollup(now time.Time) BoardRollup {
 	if !within(m.rollupAt, now, motionTween) {
 		return r
 	}
-	p := easeOut(now.Sub(m.rollupAt), motionTween)
+	p := easeOut(now.Sub(m.rollupAt))
 	r.InLoopGeomean = lerpSpeedup(m.fromRollup.InLoopGeomean, r.InLoopGeomean, p)
 	r.ConfirmedGeomean = lerpSpeedup(m.fromRollup.ConfirmedGeomean, r.ConfirmedGeomean, p)
 	r.TotalGPUSeconds = lerp(m.fromRollup.TotalGPUSeconds, r.TotalGPUSeconds, p)
@@ -185,7 +185,7 @@ func (t *motionTrack) tween(now time.Time) CampaignBoard {
 		return t.to
 	}
 	c, el := t.to, now.Sub(t.changedAt)
-	p := easeOut(el, motionTween)
+	p := easeOut(el)
 	c.InLoopSpeedup = lerpSpeedup(t.from.InLoopSpeedup, c.InLoopSpeedup, p)
 	c.ConfirmedSpeedup = lerpSpeedup(t.from.ConfirmedSpeedup, c.ConfirmedSpeedup, p)
 	c.Budget.UsedGPUSeconds = lerp(t.from.Budget.UsedGPUSeconds, c.Budget.UsedGPUSeconds, p)
@@ -208,7 +208,7 @@ func (t *motionTrack) tween(now time.Time) CampaignBoard {
 		}
 		sp := p
 		if t.intro {
-			sp = easeOut(el-time.Duration(max(0, i-first))*motionStagger, motionTween)
+			sp = easeOut(el - time.Duration(max(0, i-first))*motionStagger)
 		}
 		// 0.75x is the left edge of the log-scaled bar.
 		s.barSpeedup = lerp(max(prev[s.Seq], 0.75), max(s.Speedup, 0.75), sp)
@@ -242,8 +242,8 @@ func within(start, now time.Time, span time.Duration) bool {
 	return !start.IsZero() && now.Sub(start) < span
 }
 
-func easeOut(elapsed, span time.Duration) float64 {
-	p := clampFloat(float64(elapsed)/float64(span), 0, 1)
+func easeOut(elapsed time.Duration) float64 {
+	p := clampFloat(float64(elapsed)/float64(motionTween), 1)
 	return 1 - math.Pow(1-p, 3)
 }
 

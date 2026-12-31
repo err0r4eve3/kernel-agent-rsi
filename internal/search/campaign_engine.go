@@ -142,9 +142,8 @@ func campaignRunConfig(cfg OptimizeConfig, l *campaign.Ledger, baselineSHA strin
 	return cfg
 }
 
-// openCampaignRun loads the state of a campaign. It measures nothing, except that measure allows it to
-// profile a baseline that has no profile yet.
-func openCampaignRun(ctx context.Context, cfg OptimizeConfig, measure bool) (*optimizeRun, error) {
+// openCampaignRun loads the state of a campaign. It measures nothing.
+func openCampaignRun(ctx context.Context, cfg OptimizeConfig) (*optimizeRun, error) {
 	if err := commitPendingState(ctx, cfg.Store, cfg.StateFile); err != nil {
 		return nil, err
 	}
@@ -163,7 +162,7 @@ func openCampaignRun(ctx context.Context, cfg OptimizeConfig, measure bool) (*op
 		return nil, err
 	}
 	r.computeHeadroom()
-	r.loadBaselineProfile(ctx, measure)
+	r.loadBaselineProfile(ctx, false)
 	r.initLongHorizon(ctx)
 	r.addIRDiagnosis()
 	return r, nil
@@ -277,7 +276,7 @@ func (r *optimizeRun) learn(ctx context.Context, f func(context.Context)) {
 // evalSubmission judges one submission. An error means that the environment failed. Nothing it learns
 // reaches the shared memory before the ledger has accepted the result.
 func evalSubmission(ctx context.Context, cfg OptimizeConfig, s store.Submission, path string) (campaign.Evaluation, error) {
-	r, err := openCampaignRun(ctx, cfg, false)
+	r, err := openCampaignRun(ctx, cfg)
 	if err != nil {
 		return campaign.Evaluation{}, err
 	}
@@ -366,14 +365,14 @@ func findParent(arch *Archive, baselinePath, id string) (string, string, error) 
 	return "", "", fmt.Errorf("parent %q is not a scored candidate; use one of %q", id, append([]string{"root"}, known...))
 }
 
-func outcomeJSON(state string, retryable bool, start time.Time, v any) (store.SubmissionOutcome, error) {
+func doneOutcome(retryable bool, start time.Time, v any) (store.SubmissionOutcome, error) {
 	b, err := json.Marshal(v)
-	return store.SubmissionOutcome{State: state, Retryable: retryable, GPUMillis: time.Since(start).Milliseconds(), ResultJSON: string(b)}, err
+	return store.SubmissionOutcome{State: store.SubmissionDone, Retryable: retryable, GPUMillis: time.Since(start).Milliseconds(), ResultJSON: string(b)}, err
 }
 
 func (r *optimizeRun) evalScore(ctx context.Context, s store.Submission, path, src, parentID, parentSrc string) (store.SubmissionOutcome, error) {
 	start := time.Now()
-	same, err := r.scoredTwin(ctx, s, path, src)
+	same, err := r.scoredTwin(ctx, path, src)
 	if err != nil {
 		return store.SubmissionOutcome{}, err
 	}
@@ -522,7 +521,7 @@ func (r *optimizeRun) evalScore(ctx context.Context, s store.Submission, path, s
 	if cand := r.arch.byID[s.ID]; cand != nil {
 		out.AnomalyAudit, out.LibEffPct, out.RooflineRho = cand.AnomalyAudit, cand.LibEffPct, cand.RooflineRho
 	}
-	so, err := outcomeJSON(store.SubmissionDone, retryable, start, out)
+	so, err := doneOutcome(retryable, start, out)
 	finalizeScoreGPUMillis(&so, isZeroGPUT0, c.rep.PreLockCPUMillis)
 	return so, err
 }
@@ -582,7 +581,7 @@ func summarizeMeasurementReasons(verdicts []verify.VerdictResult) string {
 
 // scoredTwin names the baseline or the scored submission that already holds this code. A result that may be
 // repeated, for example NOISY, does not count, and neither does one that the ledger refused.
-func (r *optimizeRun) scoredTwin(ctx context.Context, s store.Submission, path, src string) (string, error) {
+func (r *optimizeRun) scoredTwin(ctx context.Context, path, src string) (string, error) {
 	hash := patch.CanonicalCodeHash
 	if r.cfg.SkipT0 {
 		hash = hashContent // a synthetic adapter may read its settings from comments
@@ -677,7 +676,7 @@ func (r *optimizeRun) evalConfirm(ctx context.Context) (store.SubmissionOutcome,
 		out.PrunedFrom = prunedFrom(best.ID)
 		out.Evidence = best.ConfirmEvidence
 	}
-	return outcomeJSON(store.SubmissionDone, false, start, out)
+	return doneOutcome(false, start, out)
 }
 
 // latestCompletedConfirm reads submissions in ledger sequence order. Never

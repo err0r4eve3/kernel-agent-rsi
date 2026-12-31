@@ -116,6 +116,8 @@ func runClassScan(rt *repoTypes) *classScan {
 	s.scanOwnLogWriters()
 	s.scanOwnDocumentWriters()
 	s.scanTwinCode()
+	s.scanPassThrough()
+	s.scanIdleParams()
 	sort.SliceStable(s.hits, func(i, j int) bool {
 		a, b := s.hits[i], s.hits[j]
 		if a.Check != b.Check {

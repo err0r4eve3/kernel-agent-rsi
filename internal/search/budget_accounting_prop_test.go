@@ -221,7 +221,7 @@ else:
 		PairedProcs:   2,
 		PairedSamples: 2,
 		FlushBytes:    1024,
-	}, false)
+	})
 	if err != nil {
 		t.Fatal(err)
 	}

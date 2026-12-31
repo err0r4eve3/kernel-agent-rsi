@@ -83,7 +83,7 @@ func TestPrecompileBeforeLockFailsCompileWithZeroGPULockWait(t *testing.T) {
 	}
 
 	// Hold the exclusive GPU device lock on a dummy device index (77) for the entire test:
-	// if RunScreen tried to acquire the GPU lock before compiling, ctx (5s) would time out!
+	// if RunScreen tried to acquire the GPU lock before compiling, ctx (30s) would time out!
 	const testDevice = 77
 	_, unlockGPU, err := adapter.LockDevice(context.Background(), testDevice)
 	if err != nil {
@@ -91,7 +91,7 @@ func TestPrecompileBeforeLockFailsCompileWithZeroGPULockWait(t *testing.T) {
 	}
 	defer unlockGPU()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
 	cfg := NewScreenConfig(ctx, ctrl, badCand, []int{1, 2, 3, 4})

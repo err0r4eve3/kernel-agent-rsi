@@ -40,7 +40,7 @@ func TestSpillEliminationHintOnGainAndQuickReport(t *testing.T) {
 		State:        store.SubmissionDone,
 		ResultJSON:   `{"verdict":"GAIN","accepted":true,"gain_vs_baseline_pct":82.685,"n_spills":528,"n_regs":256}`,
 	}
-	hints := buildSubmissionHintsWithContext(o, gainSpill, CampaignBudget{SubmissionsUsed: 1}, nil, []store.Submission{gainSpill}, false)
+	hints := buildSubmissionHintsWithContext(o, gainSpill, nil, []store.Submission{gainSpill}, false)
 	if len(hints) == 0 || !strings.Contains(hints[0], "n_spills=528") || !strings.Contains(hints[0], "tl.static_range") || !strings.Contains(hints[0], "range(0, K, BLOCK_K)") {
 		t.Fatalf("expected top-priority Triton spill elimination hint on GAIN with 528 spills, got: %v", hints)
 	}
@@ -54,7 +54,7 @@ func TestSpillEliminationHintOnGainAndQuickReport(t *testing.T) {
 		State:        store.SubmissionDone,
 		ResultJSON:   `{"verdict":"GAIN","accepted":true,"n_spills":0,"profile":"n_spills=0 n_regs=192"}`,
 	}
-	zeroJoined := strings.Join(buildSubmissionHintsWithContext(o, zeroSpill, CampaignBudget{SubmissionsUsed: 2}, nil, []store.Submission{zeroSpill}, false), "\n")
+	zeroJoined := strings.Join(buildSubmissionHintsWithContext(o, zeroSpill, nil, []store.Submission{zeroSpill}, false), "\n")
 	if strings.Contains(zeroJoined, "PRIORITY SPILL FIX") || strings.Contains(zeroJoined, "tl.static_range") {
 		t.Fatalf("zero-spill submission must not emit spill hint, got: %s", zeroJoined)
 	}

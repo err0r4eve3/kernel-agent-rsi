@@ -113,7 +113,7 @@ func unquoteYAMLScalar(s string) string {
 
 // parseSWEMetadataYAML parses top-level scalar fields and output_layouts from SWE-kernel-bench's
 // metadata.yaml without requiring external YAML libraries in go.mod.
-func parseSWEMetadataYAML(raw string) (SWEKernelTask, error) {
+func parseSWEMetadataYAML(raw string) SWEKernelTask {
 	var t SWEKernelTask
 	lines := strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n")
 	for i := 0; i < len(lines); i++ {
@@ -234,7 +234,7 @@ func parseSWEMetadataYAML(raw string) (SWEKernelTask, error) {
 			t.VariantKey = scalar
 		}
 	}
-	return t, nil
+	return t
 }
 
 func extractInfraWorkloads(infraSrc string) []string {
@@ -353,10 +353,7 @@ func ImportSWEKernelBench(cfg SWEKernelImportConfig) (SWEKernelImportSummary, er
 		if merr != nil {
 			continue
 		}
-		task, perr := parseSWEMetadataYAML(string(metaBytes))
-		if perr != nil {
-			continue
-		}
+		task := parseSWEMetadataYAML(string(metaBytes))
 		task.EntryID = ent.id
 		task.EntryDir = ent.dir
 		if infraBytes, ierr := os.ReadFile(filepath.Join(ent.dir, "infra.py")); ierr == nil {

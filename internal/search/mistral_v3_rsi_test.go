@@ -170,7 +170,7 @@ chmod +x "$OUT"
 		Verifier:      vc,
 		SkipT0:        true,
 	}
-	r, err := openCampaignRun(context.Background(), cfg, false)
+	r, err := openCampaignRun(context.Background(), cfg)
 	if err != nil {
 		t.Fatalf("openCampaignRun: %v", err)
 	}
@@ -287,7 +287,7 @@ chmod +x "$OUT"
 		OracleConfig:  map[string]any{"max_atol": 0.01, "max_rtol": 0.01, "max_error_ratio": 2.0},
 		SkipT0:        true,
 	}
-	r, err := openCampaignRun(context.Background(), cfg, false)
+	r, err := openCampaignRun(context.Background(), cfg)
 	if err != nil {
 		t.Fatalf("openCampaignRun: %v", err)
 	}

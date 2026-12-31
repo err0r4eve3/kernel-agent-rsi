@@ -10,13 +10,6 @@ import (
 	"strings"
 )
 
-// tableColumns inspects PRAGMA table_info(table) and returns the existing column set.
-func tableColumns(ctx context.Context, q interface {
-	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
-}, table string) (map[string]bool, error) {
-	return cachedTableColumns(ctx, q, table)
-}
-
 // migrateToV12 idempotently adds Schema 12 auditability columns to pre-existing databases.
 func migrateToV12(sqlDB *sql.DB) error {
 	ctx := context.Background()

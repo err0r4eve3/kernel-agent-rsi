@@ -11,7 +11,7 @@ func renderGauge(used, limit float64, width int, pal ansiPalette) string {
 	if limit <= 0 || width <= 0 {
 		return ""
 	}
-	ratio := clampFloat(used/limit, 0, 1)
+	ratio := clampFloat(used/limit, 1)
 	filled := int(math.Round(ratio * float64(width)))
 	col := pal.green
 	if ratio >= 0.90 {
@@ -93,7 +93,7 @@ func sparkRune(val, lo, hi float64) rune {
 	if hi <= lo+1e-9 {
 		return sparkBlocks[0]
 	}
-	ratio := clampFloat((val-lo)/(hi-lo), 0, 1)
+	ratio := clampFloat((val-lo)/(hi-lo), 1)
 	idx := int(math.Round(ratio * float64(len(sparkBlocks)-1)))
 	return sparkBlocks[clampInt(idx, 0, len(sparkBlocks)-1)]
 }
@@ -344,12 +344,4 @@ func clampInt(v, lo, hi int) int {
 	return v
 }
 
-func clampFloat(v, lo, hi float64) float64 {
-	if v < lo {
-		return lo
-	}
-	if v > hi {
-		return hi
-	}
-	return v
-}
+func clampFloat(v, hi float64) float64 { return min(max(v, 0), hi) }

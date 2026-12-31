@@ -321,7 +321,7 @@ func runDefectClassGate(rt *repoTypes, prune bool) int {
 	}
 
 	scan := runClassScan(rt)
-	for _, d := range []string{"D1", "D2", "D3", "D4", "D5", "D6", "D7", "D8", "D9", "D10", "D11", "D12", "D13"} {
+	for _, d := range []string{"D1", "D2", "D3", "D4", "D5", "D6", "D7", "D8", "D9", "D10", "D11", "D12", "D13", "D14"} {
 		if scan.checked[d] == 0 {
 			failf("class-scan] %s checked nothing; the check no longer matches the code", d)
 		}
@@ -367,8 +367,8 @@ func runDefectClassGate(rt *repoTypes, prune bool) int {
 		}
 	}
 	if fails == 0 {
-		fmt.Printf("PASS [C20 defect-classes] (%d classes; checked D1=%d fields D2=%d calls D3=%d inputs D4=%d builders D5=%d decisions D6=%d lists D7=%d cuts D8=%d loops D9=%d results D10=%d outcomes D11=%d names D12=%d logs D13=%d functions; %d known violations)\n",
-			len(ledger.Classes), scan.checked["D1"], scan.checked["D2"], scan.checked["D3"], scan.checked["D4"], scan.checked["D5"], scan.checked["D6"], scan.checked["D7"], scan.checked["D8"], scan.checked["D9"], scan.checked["D10"], scan.checked["D11"], scan.checked["D12"], scan.checked["D13"], len(scan.hits)-fresh)
+		fmt.Printf("PASS [C20 defect-classes] (%d classes; checked D1=%d fields D2=%d calls D3=%d inputs D4=%d builders D5=%d decisions D6=%d lists D7=%d cuts D8=%d loops D9=%d results D10=%d outcomes D11=%d names D12=%d logs D13=%d functions D14=%d parameters; %d known violations)\n",
+			len(ledger.Classes), scan.checked["D1"], scan.checked["D2"], scan.checked["D3"], scan.checked["D4"], scan.checked["D5"], scan.checked["D6"], scan.checked["D7"], scan.checked["D8"], scan.checked["D9"], scan.checked["D10"], scan.checked["D11"], scan.checked["D12"], scan.checked["D13"], scan.checked["D14"], len(scan.hits)-fresh)
 	}
 	return fails
 }
@@ -387,6 +387,7 @@ var classNames = map[string]string{
 	"D11": "D11 unknown-name",
 	"D12": "D12 own-file-writer",
 	"D13": "D13 twin-code",
+	"D14": "D14 idle-parameter",
 }
 
 var classAdvice = map[string]string{
@@ -401,6 +402,7 @@ var classAdvice = map[string]string{
 	"D9":  "Return or report the error; if the empty result is correct, put \"" + waiverPrefix + "<reason>\" on the line above",
 	"D10": "Ask verify.OutcomeOf or a function that uses it, or name every verdict of the outcome",
 	"D12": "Call proc.AppendLine for a log, and proc.WriteJSON for a document",
+	"D14": "Delete the parameter; if the function should use it, that is the defect to fix",
 	"D13": "Move the steps to one function that both call; if the copies must be free to differ, add the line to " + defectBaselinePath + " in a new block under a comment with the reason",
 	"D11": "Use a name of the set, or add the name to its table (verdicts: internal/verify/verdict_names.go); if it is no verdict of a candidate, add the line to " + defectBaselinePath + " in a new block under a comment with the reason",
 }
@@ -447,7 +449,10 @@ func runClassSelftest() int {
 		"D11 verdict LOST_BADLY",
 		"D12 lib.logLine",
 		"D12 lib.saveDoc",
+		"D13 lib.ratio -> sumWeighted",
 		"D13 lib.scoreOf ~ lib.sumWeighted",
+		"D14 lib.grid(dense)",
+		"D14 lib.share(strict)",
 		"D2 lib.PersistReview -> InsertReview",
 		"D2 lib.leaveGPU -> Run",
 		"D2 lib.leaveGPU -> RunHook",
@@ -557,7 +562,7 @@ func runClassSelftest() int {
 	expect("an unknown ledger key fails", decodeLedger([]byte(`{"compelte":true}`), &defectLedger{}) != nil, "passed")
 	_ = os.MkdirAll(filepath.Join(tmp, "empty", "internal", "lib"), fs.ModePerm)
 	_ = os.WriteFile(filepath.Join(tmp, "empty", "internal", "lib", "lib.go"), []byte("package lib\n\nfunc InsertReview() {}\n"), 0o644)
-	expect("a scan that checks nothing fails", gate("empty", list()) == 12, "passed")
+	expect("a scan that checks nothing fails", gate("empty", list()) == 13, "passed")
 	if bad == 0 {
 		fmt.Println("selftest OK (C20)")
 	}
@@ -634,12 +639,12 @@ func readCounts(b []byte) (map[string]int, error) {
 }
 
 func countReviews() int {
-` + pick(`	m, _ := readCounts(nil)
-	var n, _ = readCounts(nil)
+` + pick(`	m, _ := readCounts([]byte{1})
+	var n, _ = readCounts([]byte{1})
 	return len(m) + len(n)
 `, `	// best-effort: the count is only shown
-	m, _ := readCounts(nil)
-	n, err := readCounts(nil)
+	m, _ := readCounts([]byte{1})
+	n, err := readCounts([]byte{1})
 	if err != nil {
 		return -1
 	}
@@ -834,7 +839,7 @@ func clip(s string, n int, b box) string {
 	var limit = 80
 ` + pick(`	head += s[0:n] + s[:limit] + func(m int) string { return s[:m] }(9)
 	return head + s[:keep] + s[len(s)-n:] + s[:min(len(s), b.max)]
-`, `	return head + clipHead(s, keep) + clipHead(s, limit)
+`, `	return head + clipHead(s, keep) + clipHead(s, limit+b.max)
 `) + `}
 
 func clipHead(s string, n int) string {
@@ -862,7 +867,7 @@ func isLowered(ext string) bool {
 `, `	return isAsm(ext) || ext == ".f"
 `) + `}
 
-func viaWrapper(v string) string { return canonical(v) }
+func viaWrapper(v string) string { return canonical("" + v) }
 
 func sumWeighted(xs, ws []int) int {
 	total, weight := 0, 0
@@ -896,8 +901,19 @@ func scoreOf(costs, shares []int) int {
 		return 0
 	}
 	return acc / div
-`, `	return sumWeighted(costs, shares)
+`, `	return sumWeighted(costs, shares) / 2
 `) + `}
+
+func share(costs []int, ` + pick("strict bool", "_ bool") + `) int { return len(costs) }
+
+func grid(costs []int, dense bool) int {
+	if dense {
+		return len(costs) * 2
+	}
+	return len(costs)
+}
+
+func ratio(costs, weights []int) int { return ` + pick("", "1 + ") + `sumWeighted(costs, weights) }
 
 func isWrong(v string) bool {
 ` + pick(`	switch v {
@@ -913,7 +929,7 @@ func isWrong(v string) bool {
 	return n == "WRONG" || v == "FAIL_A" || v == "FAIL_B" || v == "WRONG" || v == "OTHER"
 `) + `}
 
-func Screen(c ScreenConfig) int { if judge(c.Path).Verdict == judge("").ErrorStage || isWrong(c.Path) || isLowered(c.Path) || clip(c.Path, 9, box{max: 9}) == "" || clipHead(c.Path, 1) == "" || countLines(c.Path) < 0 || countReviews() < 0 { return 1 }; saveState(); if Wait(Clock{}) != 0 || openChildLog() != nil || logLine(nil) != nil || saveDoc(nil) != nil { return 2 }; _, _ = readCounts(nil); if leaveGPU() != nil { return 0 }; return scoreOf(nil, nil) + len(c.CaseSpecs) + len(c.EvolvedRules) + len(c.Path) }
+func Screen(c ScreenConfig) int { if judge(c.Path).Verdict == judge("").ErrorStage || isWrong(c.Path) || isLowered(c.Path) || clip(c.Path, 9, box{max: 9}) == "" || clipHead(c.Path, 1) == "" || countLines(c.Path) < 0 || countReviews() < 0 { return 1 }; saveState(); if Wait(Clock{}) != 0 || openChildLog() != nil || logLine(nil) != nil || saveDoc(nil) != nil { return 2 }; _, _ = readCounts([]byte{1}); if leaveGPU() != nil { return 0 }; return share([]int{1}, true) + share([]int{1}, false) + grid([]int{1}, false) + grid([]int{1}, ` + pick("false", "c.Path != \"\"") + `) + scoreOf(nil, nil) + ratio(nil, nil) + len(c.CaseSpecs) + len(c.EvolvedRules) + len(c.Path) }
 `,
 		"internal/lib/lib_test.go": `package lib
 

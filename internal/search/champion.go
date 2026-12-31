@@ -97,7 +97,7 @@ func (r *optimizeRun) confirmChampion(ctx context.Context) error {
 			_ = r.cfg.T1Resident.Close()
 		}
 		r.sum.Telemetry.ChampionConfirmRuns++
-		cfg := r.screenConfig(best.ID, best.SourcePath, best.Family)
+		cfg := r.screenConfig(ctx, best.ID, best.SourcePath, best.Family)
 		cfg.EpisodeID = "confirm-" + best.ID
 		cfg.CacheFile = filepath.Join(r.outDir, "confirm-t1-cache.json")
 		cfg.OutputDir = filepath.Join(r.outDir, "confirm-"+best.ID)

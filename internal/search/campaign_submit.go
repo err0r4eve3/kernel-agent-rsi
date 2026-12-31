@@ -277,7 +277,7 @@ func (o *openCampaign) reply(ctx context.Context, s store.Submission) (Submissio
 			}
 		}
 		hasVendorProf := o.hasPassingVendorProfiler(ctx)
-		out.hints = buildSubmissionHintsWithContext(o, s, budget, out.RelatedEpisodes, allSubs, hasVendorProf)
+		out.hints = buildSubmissionHintsWithContext(o, s, out.RelatedEpisodes, allSubs, hasVendorProf)
 		if wb := extractWhiteboxMicroFeedback(s); wb != "" && !budget.Exhausted {
 			out.NextStep = wb + " Fix the violated invariant in one minimal edit and resubmit via campaign_submit."
 			out.hints = append([]string{wb}, out.hints...)

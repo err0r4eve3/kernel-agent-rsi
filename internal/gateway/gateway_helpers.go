@@ -180,11 +180,12 @@ func detectRepetition(s string, minWindow int) bool {
 	return strings.Count(s, chunk) >= 4
 }
 
-func clipErr(s string, n int) string {
-	if len(s) <= n {
+func clipErr(s string) string {
+	const limit = 240
+	if len(s) <= limit {
 		return s
 	}
-	return verify.ClipHead(s, n) + "..."
+	return verify.ClipHead(s, limit) + "..."
 }
 
 func (g *Gateway) applyEffortAndStreamOptions(doc map[string]any, raw []byte, lower string, isMessagesPath, isChatCompletionsPath, isResponsesPath, changed bool) (loweredEffort, bool) {

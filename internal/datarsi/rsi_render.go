@@ -170,7 +170,7 @@ func (t *rsiTrack) tween(now time.Time) RSILayer {
 	if !within(t.changedAt, now, motionTween) {
 		return l
 	}
-	p := easeOut(now.Sub(t.changedAt), motionTween)
+	p := easeOut(now.Sub(t.changedAt))
 	l.Counts = slices.Clone(l.Counts)
 	for i := range l.Counts {
 		if i < len(t.from.Counts) {

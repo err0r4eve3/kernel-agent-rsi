@@ -80,9 +80,9 @@ func newCorpusCollector(wsRoot, datasetAbs string) *corpusCollector {
 	}
 }
 
-func (c *corpusCollector) addSourceBytes(originPath, ext string, raw []byte) string {
+func (c *corpusCollector) addSourceBytes(originPath, ext string, raw []byte) {
 	if len(raw) == 0 || len(raw) > 8*1024*1024 {
-		return ""
+		return
 	}
 	if ext == "" {
 		ext = strings.ToLower(filepath.Ext(originPath))
@@ -111,7 +111,6 @@ func (c *corpusCollector) addSourceBytes(originPath, ext string, raw []byte) str
 	if _, ok := c.fileToSHA["base:"+base]; !ok {
 		c.fileToSHA["base:"+base] = sha
 	}
-	return sha
 }
 
 func (c *corpusCollector) lookupBlob(sha string) (casBlob, bool) {
@@ -434,7 +433,7 @@ func ArchiveCampaignToDataset(ctx context.Context, db *store.DB, campaignID, cam
 					col.miss(p, "read", rerr)
 					return nil
 				}
-				col.ingestTelemetryJSONL(p, raw)
+				col.ingestTelemetryJSONL(raw)
 			}
 			return nil
 		})
@@ -655,7 +654,7 @@ func (c *corpusCollector) handleFile(ctx context.Context, path string, pass int)
 				c.miss(path, "read", err)
 				return nil
 			}
-			c.ingestTelemetryJSONL(path, raw)
+			c.ingestTelemetryJSONL(raw)
 		}
 		return nil
 	}
@@ -761,7 +760,7 @@ func (c *corpusCollector) scanTarArchive(ctx context.Context, archivePath string
 		case pass == 1 && isSource:
 			c.addSourceBytes(vpath, ext, raw)
 		case pass == 1:
-			c.ingestTelemetryJSONL(vpath, raw)
+			c.ingestTelemetryJSONL(raw)
 		case isDB:
 			c.harvestArchivedSQLite(ctx, vpath, ext, raw)
 		case ext == ".jsonl":

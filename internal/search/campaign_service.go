@@ -202,7 +202,7 @@ func (s *CampaignService) run(ctx context.Context, o *openCampaign) (*optimizeRu
 	if err != nil {
 		return nil, nil, err
 	}
-	r, err := openCampaignRun(ctx, campaignRunConfig(cfg, o.Ledger, o.contract.BaselineSHA256), false)
+	r, err := openCampaignRun(ctx, campaignRunConfig(cfg, o.Ledger, o.contract.BaselineSHA256))
 	if err != nil {
 		closeAll()
 		return nil, nil, err
@@ -403,7 +403,7 @@ func (s *CampaignService) Start(ctx context.Context, a tools.CampaignStartArgs) 
 	if len(spec.Optimize.Cases) == 0 {
 		return nil, errors.New("the campaign has no cases; pass cases or a config that lists them")
 	}
-	if task := kb.TaskName(spec.Optimize.ControlPath); spec.Optimize.KBHoldoutSameTask && !kb.UsableTaskName(task) {
+	if task := verify.CanonicalTaskName(spec.Optimize.ControlPath); spec.Optimize.KBHoldoutSameTask && !kb.UsableTaskName(task) {
 		return nil, fmt.Errorf("kb_holdout_same_task cannot tell which cards are about %q; name the baseline file after its operator", task)
 	}
 	cfg, closeAll, err := s.Connect(spec)
@@ -731,9 +731,9 @@ func holdoutTask(cfg OptimizeConfig) string {
 		return cfg.taskName
 	}
 	if strings.TrimSpace(cfg.originControlPath) != "" {
-		return kb.TaskName(cfg.originControlPath)
+		return verify.CanonicalTaskName(cfg.originControlPath)
 	}
-	return kb.TaskName(cfg.ControlPath)
+	return verify.CanonicalTaskName(cfg.ControlPath)
 }
 
 func firstScreenKBIndex(kbs *kb.Store, arch, controlPath, sourceText, rsiDir, holdoutTaskName string) ([]string, error) {

@@ -275,7 +275,7 @@ func (s *CampaignService) Next(ctx context.Context, a tools.CampaignNextArgs) (a
 			recordEngineRSIFailure(ctx, o.DB, o.ID, "ratchet:read_failed", kerr)
 		}
 		if !o.spec.Optimize.KBHoldoutSameTask {
-			sameTask := nonEmpty(o.spec.Optimize.taskName, kb.TaskName(nonEmpty(o.spec.Optimize.originControlPath, o.spec.Optimize.ControlPath)))
+			sameTask := nonEmpty(o.spec.Optimize.taskName, verify.CanonicalTaskName(nonEmpty(o.spec.Optimize.originControlPath, o.spec.Optimize.ControlPath)))
 			out.SameTaskKBCards = r.cfg.KBStore.SameTaskCards(sameTask)
 		}
 		var firstRefs []string

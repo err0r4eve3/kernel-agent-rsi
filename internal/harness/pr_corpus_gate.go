@@ -3,6 +3,7 @@ package harness
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -17,10 +18,17 @@ type prCorpusCleanEntry struct {
 	Target      RuleTarget
 }
 
-var (
-	prCorpusOnce    sync.Once
-	prCorpusEntries []prCorpusCleanEntry
-)
+// errNoPRCorpus says that this host has no corpus, for example because the program runs outside of the repository.
+var errNoPRCorpus = errors.New("no 3-vendor PR corpus (testdata/verifier_pr_corpus) on this host")
+
+// loadPRCorpusCleanEntries reads the corpus once for the process.
+var loadPRCorpusCleanEntries = sync.OnceValues(func() ([]prCorpusCleanEntry, error) {
+	dir := locateDefaultPRCorpusDir()
+	if dir == "" {
+		return nil, errNoPRCorpus
+	}
+	return readPRCorpusShards(dir)
+})
 
 func locateDefaultPRCorpusDir() string {
 	var roots []string
@@ -41,23 +49,6 @@ func locateDefaultPRCorpusDir() string {
 		}
 	}
 	return ""
-}
-
-func loadPRCorpusCleanEntries(explicitDir string) ([]prCorpusCleanEntry, error) {
-	if strings.TrimSpace(explicitDir) != "" {
-		return readPRCorpusShards(explicitDir)
-	}
-	prCorpusOnce.Do(func() {
-		dir := locateDefaultPRCorpusDir()
-		if dir == "" {
-			return
-		}
-		entries, err := readPRCorpusShards(dir)
-		if err == nil {
-			prCorpusEntries = entries
-		}
-	})
-	return prCorpusEntries, nil
 }
 
 func readPRCorpusShards(dir string) ([]prCorpusCleanEntry, error) {
@@ -123,7 +114,9 @@ func isSandboxBoundaryTemplateRule(id string) bool {
 	}
 }
 
-func checkNewRulesAgainstPRCorpus(rules, live []VerifierRule, explicitDir string) []string {
+// checkNewRulesAgainstPRCorpus returns the fixed kernels that a new rule would reject. An error means that the corpus
+// did not check the rules.
+func checkNewRulesAgainstPRCorpus(rules, live []VerifierRule) ([]string, error) {
 	liveIDs := make(map[string]bool, len(live))
 	for _, r := range live {
 		liveIDs[r.ID] = true
@@ -136,11 +129,11 @@ func checkNewRulesAgainstPRCorpus(rules, live []VerifierRule, explicitDir string
 		cand = append(cand, r)
 	}
 	if len(cand) == 0 {
-		return nil
+		return nil, nil
 	}
-	entries, err := loadPRCorpusCleanEntries(explicitDir)
-	if err != nil || len(entries) == 0 {
-		return nil
+	entries, err := loadPRCorpusCleanEntries()
+	if err != nil {
+		return nil, err
 	}
 	var fps []string
 	for _, ent := range entries {
@@ -151,14 +144,17 @@ func checkNewRulesAgainstPRCorpus(rules, live []VerifierRule, explicitDir string
 			}
 		}
 	}
-	return fps
+	return fps, nil
 }
 
-func appendPRCorpusCleanGate(rep *CorpusGateReport, rules, live []VerifierRule) {
-	fps := checkNewRulesAgainstPRCorpus(rules, live, "")
-	if len(fps) > 0 {
-		rep.FalsePositives = append(rep.FalsePositives, fps...)
+func appendPRCorpusCleanGate(rep *CorpusGateReport, rules, live []VerifierRule) error {
+	fps, err := checkNewRulesAgainstPRCorpus(rules, live)
+	if errors.Is(err, errNoPRCorpus) {
+		rep.SkippedGates = append(rep.SkippedGates, err.Error())
+		return nil
 	}
+	rep.FalsePositives = append(rep.FalsePositives, fps...)
+	return err
 }
 
 func runEvolutionCorpusGates(cfg RuleEvolutionConfig, existing, merged []VerifierRule, rec *RuleEvolutionReceipt) (bool, error) {
@@ -186,7 +182,13 @@ func runEvolutionCorpusGates(cfg RuleEvolutionConfig, existing, merged []Verifie
 			return false, nil
 		}
 	}
-	if fps := checkNewRulesAgainstPRCorpus(merged, existing, ""); len(fps) > 0 {
+	fps, err := checkNewRulesAgainstPRCorpus(merged, existing)
+	if errors.Is(err, errNoPRCorpus) {
+		rec.SkippedGates = append(rec.SkippedGates, err.Error())
+	} else if err != nil {
+		return false, err
+	}
+	if len(fps) > 0 {
 		rec.Approved = false
 		rec.FalsePositives = append(rec.FalsePositives, fps...)
 		rec.Errors = append(rec.Errors, fmt.Sprintf("3-vendor PR corpus clean gate rejected overbroad rule(s): %v", fps))

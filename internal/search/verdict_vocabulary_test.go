@@ -46,7 +46,7 @@ func TestQuickAndScoreFailuresAreTreatedAlike(t *testing.T) {
 			if _, eff, _ := decideSettlement(&sessionAttributionState{}, "c", s, verdict, stage); eff.Gained {
 				t.Errorf("%s %s: settled as a gain", tc.name, s.Purpose)
 			}
-			if got := strings.Join(buildSubmissionHintsWithContext(o, s, CampaignBudget{}, nil, []store.Submission{s}, false), "\n"); !strings.Contains(got, tc.hint) {
+			if got := strings.Join(buildSubmissionHintsWithContext(o, s, nil, []store.Submission{s}, false), "\n"); !strings.Contains(got, tc.hint) {
 				t.Errorf("%s %s: hints %q lack %q", tc.name, s.Purpose, got, tc.hint)
 			}
 		}
@@ -80,13 +80,13 @@ func TestHintsNameOnlyFilesThatExist(t *testing.T) {
 	o := &openCampaign{Ledger: &campaign.Ledger{ID: "c", Dir: dir}, baseline: filepath.Join(dir, "base.cu")}
 	slow := store.Submission{ID: "s1", ParentID: "root", SourceSHA256: "x", Family: "loop_unroll", Purpose: "quick",
 		State: store.SubmissionDone, ResultJSON: `{"verdict":"PASS_SLOWER_THAN_PARENT"}`}
-	if got := strings.Join(buildSubmissionHintsWithContext(o, slow, CampaignBudget{}, nil, []store.Submission{slow}, true), "\n"); strings.Contains(got, "<candidate_ir>") || strings.Contains(got, "diag_ir(") {
+	if got := strings.Join(buildSubmissionHintsWithContext(o, slow, nil, []store.Submission{slow}, true), "\n"); strings.Contains(got, "<candidate_ir>") || strings.Contains(got, "diag_ir(") {
 		t.Errorf("no IR file exists, but the hint asks for diag_ir: %s", got)
 	}
 	ablated := slow
 	ablated.ID, ablated.Purpose, ablated.ResultJSON = "s4", campaign.PurposeAblate, `{"verdict":"ABLATION_TIMED","max_gain_pct":12}`
 	all := []store.Submission{slow, slow, slow, ablated}
-	if got := strings.Join(buildSubmissionHintsWithContext(o, ablated, CampaignBudget{}, nil, all, true), "\n"); strings.Contains(got, `purpose="ablate"`) {
+	if got := strings.Join(buildSubmissionHintsWithContext(o, ablated, nil, all, true), "\n"); strings.Contains(got, `purpose="ablate"`) {
 		t.Errorf("an ablation just ran, but the hint asks for one: %s", got)
 	}
 }

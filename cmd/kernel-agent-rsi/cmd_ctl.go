@@ -23,7 +23,6 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/search"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
-	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
 func cmdReview(args []string) error {
@@ -484,21 +483,27 @@ func cmdGC(args []string) error {
 	}
 	out.StoreGC = sgc
 	out.TotalReclaimed += sgc.ReclaimedBytes
+	var indexErr error
 	if resolvedRoot != "" && !*dryRun {
 		memDir := store.MemoryDir(resolvedRoot)
 		if _, serr := os.Stat(filepath.Join(memDir, "episodes", "episodes.jsonl")); serr == nil {
-			if vc, verr := verify.NewClient(""); verr == nil {
-				if mst, merr := memory.Open(memDir, vc); merr == nil {
-					if mst.Reindex() == nil {
-						out.IndexRebuilt = true
-					}
-					_ = mst.Close()
-				}
-				_ = vc.Close()
-			}
+			indexErr = rebuildMemoryIndex(memDir)
+			out.IndexRebuilt = indexErr == nil
 		}
 	}
-	return printJSON(out)
+	return errors.Join(printJSON(out), indexErr)
+}
+
+func rebuildMemoryIndex(memDir string) error {
+	mst, err := memory.Open(memDir, nil)
+	if err != nil {
+		return fmt.Errorf("rebuild the memory index: %w", err)
+	}
+	defer mst.Close()
+	if err := mst.Reindex(); err != nil {
+		return fmt.Errorf("rebuild the memory index: %w", err)
+	}
+	return nil
 }
 
 type TopOptions struct {

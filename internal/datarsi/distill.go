@@ -564,7 +564,7 @@ func campaignDerivedTasks(ctx context.Context, db *store.DB, campaignID string) 
 		if raw == "" {
 			return
 		}
-		if t := kb.TaskName(raw); kb.UsableTaskName(t) && !slices.Contains(out, t) {
+		if t := verify.CanonicalTaskName(raw); kb.UsableTaskName(t) && !slices.Contains(out, t) {
 			out = append(out, t)
 		}
 	}

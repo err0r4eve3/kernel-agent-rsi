@@ -285,9 +285,7 @@ func sanitizePublicPath(wsRoot, p string) string {
 	slashed := filepath.ToSlash(p)
 	if wsRoot != "" {
 		wsSlash := strings.TrimRight(filepath.ToSlash(wsRoot), "/") + "/"
-		if strings.HasPrefix(slashed, wsSlash) {
-			slashed = strings.TrimPrefix(slashed, wsSlash)
-		}
+		slashed = strings.TrimPrefix(slashed, wsSlash)
 	}
 	for _, marker := range []string{"scratch/", "docs/", "examples/", "testdata/", "hardware/", ".karsi/", "roots/", "runs/", "official-runs/"} {
 		if pos := strings.Index(slashed, marker); pos >= 0 && strings.HasPrefix(slashed, "/") {

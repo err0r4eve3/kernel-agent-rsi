@@ -437,7 +437,7 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 		if mode == "synthesize" && strings.TrimSpace(a.Path) == "" {
 			if pCand := r.arch.byID[parentID]; pCand != nil && parentID != "root" && hasCompleteLatencies(pCand.CaseLatenciesUs, cases) && len(rootBase) > 0 && r.rejectDraft(baseSrc) == nil {
 				parentBase = copyCaseLatencies(pCand.CaseLatenciesUs, cases)
-				geo := computeCachedGeomean(cases, rootBase, pCand.CaseLatenciesUs)
+				geo := synth.CachedGeomean(cases, rootBase, pCand.CaseLatenciesUs)
 				recordVerified(parentID, baseSrc, parentPath, specialistCompiledSig(r.sourceCacheDir(parentPath), nil), copyCaseLatencies(pCand.CaseLatenciesUs, cases), geo)
 			}
 		}
@@ -773,7 +773,7 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 					if mode != "synthesize" {
 						latsForSynth = projectSpecialistRouteLatencies(cases, rootBase, pairedRootBase, item.cachedLats)
 					}
-					geo := computeCachedGeomean(cases, rootBase, latsForSynth)
+					geo := synth.CachedGeomean(cases, rootBase, latsForSynth)
 					recordVerified(item.id, item.src, item.path, specialistCompiledSig(r.sourceCacheDir(item.path), nil), latsForSynth, geo)
 					continue
 				}
@@ -794,7 +794,7 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 						}
 						latsForSynth = projectSpecialistRouteLatencies(cases, rootBase, synthT1Root, lats)
 					}
-					geo := max(computeCachedGeomean(cases, rootBase, latsForSynth), tr.GeomeanSpeedup)
+					geo := max(synth.CachedGeomean(cases, rootBase, latsForSynth), tr.GeomeanSpeedup)
 					recordVerified(item.id, item.src, tr.SourcePath, nsig, latsForSynth, geo)
 				}
 			}

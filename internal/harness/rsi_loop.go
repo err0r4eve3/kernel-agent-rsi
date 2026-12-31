@@ -291,7 +291,7 @@ func evaluateCorpusTasks(tree Tree, live []VerifierRule, policy *verify.Prefligh
 			scores[i] = 0.0
 			continue
 		}
-		rejected, lerr := kernelRejectedByGate(tk.KernelSource, vc, policy, rules, live, true)
+		rejected, lerr := kernelRejectedByGate(tk.KernelSource, vc, policy, rules, live)
 		if lerr != nil {
 			return nil, lerr
 		}

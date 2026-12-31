@@ -732,9 +732,9 @@ func (c *LLMClient) doHTTP(ctx context.Context, profile RoleProfile, base, apiKe
 		errText := strings.TrimSpace(string(rawErr))
 		hardQuota := isHardQuotaExhausted(hresp.StatusCode, errText)
 		retryable := retryableStatus(hresp.StatusCode) && !hardQuota
-		msg := fmt.Sprintf("LLM gateway HTTP %d: %s", hresp.StatusCode, clipErr(errText, 240))
+		msg := fmt.Sprintf("LLM gateway HTTP %d: %s", hresp.StatusCode, clipErr(errText))
 		if hardQuota {
-			msg = fmt.Sprintf("LLM gateway HTTP %d (hard_quota_exhausted): %s", hresp.StatusCode, clipErr(errText, 240))
+			msg = fmt.Sprintf("LLM gateway HTTP %d (hard_quota_exhausted): %s", hresp.StatusCode, clipErr(errText))
 		}
 		ce := &callError{
 			err:               errors.New(msg),
@@ -804,7 +804,7 @@ func (c *LLMClient) doHTTP(ctx context.Context, profile RoleProfile, base, apiKe
 				return false
 			}
 			if hasJSONError(chunk.Error) {
-				streamErr = clipErr(string(chunk.Error), 240)
+				streamErr = clipErr(string(chunk.Error))
 				return true
 			}
 			if chunk.Usage.PromptTokens > 0 {
@@ -956,7 +956,7 @@ func (c *LLMClient) doHTTP(ctx context.Context, profile RoleProfile, base, apiKe
 		}
 		if len(parsed.Choices) == 0 && hasJSONError(parsed.Error) {
 			return ChatResponse{}, hresp.StatusCode, "", &callError{
-				err:       fmt.Errorf("LLM gateway error: %s", clipErr(string(parsed.Error), 240)),
+				err:       fmt.Errorf("LLM gateway error: %s", clipErr(string(parsed.Error))),
 				retryable: true,
 			}
 		}

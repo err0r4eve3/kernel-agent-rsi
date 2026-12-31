@@ -253,19 +253,13 @@ func (s *Server) sharedToolRegistry() *tools.Registry {
 func (s *Server) toolShared(name string, argsRaw json.RawMessage) map[string]any {
 	tr := s.sharedToolRegistry().Dispatch(context.Background(), name, argsRaw)
 	if !tr.OK {
-		return wrapToolResult(map[string]any{"error": tr.Error}, true)
+		return errorResult(tr.Error)
 	}
 	return wrapToolResultWithHints(json.RawMessage(tr.RawJSON), tr.Failed, tr.Hints)
 }
 
-func wrapToolResult(data any, isError bool) map[string]any {
-	var hints []string
-	if !isError {
-		if hc, ok := data.(tools.HintCarrier); ok {
-			hints = hc.ToolHints()
-		}
-	}
-	return wrapToolResultWithHints(data, isError, hints)
+func errorResult(msg string) map[string]any {
+	return wrapToolResultWithHints(map[string]any{"error": msg}, true, nil)
 }
 
 // wrapToolResultWithHints keeps content[0] pure JSON (safe for JSON.parse / jq) and emits
@@ -387,21 +381,21 @@ func (s *Server) serveTool(name string, argsRaw json.RawMessage) map[string]any 
 
 func (s *Server) callTool(name string, argsRaw json.RawMessage) map[string]any {
 	if s.NoFinish && name == "campaign_finish" {
-		return wrapToolResult(map[string]any{"error": "the launcher finishes this campaign when the budget is used up; go on with campaign_next, or end your session"}, true)
+		return errorResult("the launcher finishes this campaign when the budget is used up; go on with campaign_next, or end your session")
 	}
 	if s.NoFinish && name == "campaign_start" {
-		return wrapToolResult(map[string]any{"error": "the launcher already started this campaign; go on with campaign_next or campaign_submit"}, true)
+		return errorResult("the launcher already started this campaign; go on with campaign_next or campaign_submit")
 	}
 	if !s.offers(name) {
-		return wrapToolResult(map[string]any{"error": fmt.Sprintf("tool %s is off in this server; submit kernels with campaign_submit (start the server with --tools all to enable it)", name)}, true)
+		return errorResult(fmt.Sprintf("tool %s is off in this server; submit kernels with campaign_submit (start the server with --tools all to enable it)", name))
 	}
 	if err := s.validateToolArgs(name, argsRaw); err != nil {
-		return wrapToolResult(map[string]any{"error": err.Error()}, true)
+		return errorResult(err.Error())
 	}
 	if reg := s.campaignRegistry(); reg.Has(name) {
 		res := reg.Dispatch(context.Background(), name, argsRaw)
 		if !res.OK {
-			return wrapToolResult(map[string]any{"error": res.Error}, true)
+			return errorResult(res.Error)
 		}
 		return wrapToolResultWithHints(json.RawMessage(res.RawJSON), false, res.Hints)
 	}
@@ -415,7 +409,7 @@ func (s *Server) callTool(name string, argsRaw json.RawMessage) map[string]any {
 	case "diag_ptxas", "diag_compiler", "diag_resource_diff", "diag_ir":
 		return s.toolShared(name, argsRaw)
 	default:
-		return wrapToolResult(map[string]any{"error": fmt.Sprintf("unknown tool: %s", name)}, true)
+		return errorResult(fmt.Sprintf("unknown tool: %s", name))
 	}
 }
 

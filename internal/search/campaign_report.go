@@ -603,7 +603,7 @@ func (o *openCampaign) rawReport(ctx context.Context, c store.Campaign) (Campaig
 	out.Efficiency = ComputeCampaignEfficiency(o.Dir, subs)
 	if out.KBHoldoutSameTask = o.spec.Optimize.KBHoldoutSameTask; !out.KBHoldoutSameTask {
 		if kbs, kerr := kb.Load(kb.DiscoverDir(o.spec.KBDir)); kerr == nil {
-			out.SameTaskKBCards = kbs.SameTaskCards(kb.TaskName(o.spec.Optimize.ControlPath))
+			out.SameTaskKBCards = kbs.SameTaskCards(verify.CanonicalTaskName(o.spec.Optimize.ControlPath))
 		}
 	}
 	for _, sub := range subs {

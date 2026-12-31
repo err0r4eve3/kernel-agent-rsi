@@ -83,10 +83,8 @@ func (b *bundleEpisodeBatch) rollback(s *Store) error {
 		return fmt.Errorf("rollback bundle episodes: %w", err)
 	}
 	var errs []error
-	if s.index != nil {
-		for _, id := range b.ids {
-			errs = append(errs, s.index.Delete("episode", id))
-		}
+	for _, id := range b.ids {
+		errs = append(errs, s.index.Delete("episode", id))
 	}
 	for _, dir := range b.dirs {
 		for _, file := range []string{BlobChangeDiff, BlobTraceLog, BlobPairedJSON} {

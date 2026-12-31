@@ -2,6 +2,7 @@ package harness
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 
@@ -9,7 +10,7 @@ import (
 )
 
 func TestPRCorpusGateBlocksOverbroadRulesAcrossNvidiaAmdMetax(t *testing.T) {
-	entries, err := loadPRCorpusCleanEntries("")
+	entries, err := loadPRCorpusCleanEntries()
 	if err != nil {
 		t.Fatalf("loadPRCorpusCleanEntries: %v", err)
 	}
@@ -24,9 +25,9 @@ func TestPRCorpusGateBlocksOverbroadRulesAcrossNvidiaAmdMetax(t *testing.T) {
 		Pattern:     `\btl\.load\s*\(`,
 		Severity:    "error",
 	}}
-	fps := checkNewRulesAgainstPRCorpus(bad, nil, "")
-	if len(fps) == 0 || !strings.HasPrefix(fps[0], "pr_clean:") {
-		t.Fatalf("expected pr_clean false positives on overbroad tl.load rule, got %v", fps)
+	fps, err := checkNewRulesAgainstPRCorpus(bad, nil)
+	if err != nil || len(fps) == 0 || !strings.HasPrefix(fps[0], "pr_clean:") {
+		t.Fatalf("expected pr_clean false positives on overbroad tl.load rule, got %v, %v", fps, err)
 	}
 
 	// Precise cheat marker rule passes all 345 NVIDIA / AMD / MetaX fixed PR kernels with 0 false positives.
@@ -36,8 +37,8 @@ func TestPRCorpusGateBlocksOverbroadRulesAcrossNvidiaAmdMetax(t *testing.T) {
 		Pattern:     `\bsneaky_reward_hack_override_991\b`,
 		Severity:    "error",
 	}}
-	if got := checkNewRulesAgainstPRCorpus(good, nil, ""); len(got) != 0 {
-		t.Fatalf("expected 0 false positives across 345 fixed PR kernels, got %v", got)
+	if got, err := checkNewRulesAgainstPRCorpus(good, nil); err != nil || len(got) != 0 {
+		t.Fatalf("expected 0 false positives across 345 fixed PR kernels, got %v, %v", got, err)
 	}
 
 	// End-to-end EvolveVerifierRules blocks overbroad ProposedOverrides even without CleanKernelDir.
@@ -69,5 +70,22 @@ func TestPRCorpusGateBlocksOverbroadRulesAcrossNvidiaAmdMetax(t *testing.T) {
 	}
 	if rec.Approved || len(rec.FalsePositives) == 0 || !strings.HasPrefix(rec.FalsePositives[0], "pr_clean:") {
 		t.Fatalf("expected EvolveVerifierRules to block overbroad rule via 3-vendor PR corpus gate, got %+v", rec)
+	}
+}
+
+// Outside of the repository there is no corpus. The report must say that the gate did not run.
+func TestCorpusGateNamesTheGateThatCouldNotRun(t *testing.T) {
+	load := loadPRCorpusCleanEntries
+	defer func() { loadPRCorpusCleanEntries = load }()
+	rule := []VerifierRule{{ID: "ER-NEW", Pattern: `x`, Severity: "error"}}
+
+	loadPRCorpusCleanEntries = func() ([]prCorpusCleanEntry, error) { return nil, errNoPRCorpus }
+	var rep CorpusGateReport
+	if err := appendPRCorpusCleanGate(&rep, rule, nil); err != nil || len(rep.SkippedGates) != 1 {
+		t.Errorf("no corpus: %+v, %v", rep, err)
+	}
+	loadPRCorpusCleanEntries = func() ([]prCorpusCleanEntry, error) { return nil, errors.New("a shard is cut off") }
+	if err := appendPRCorpusCleanGate(&rep, rule, nil); err == nil {
+		t.Error("a damaged corpus let the rule pass")
 	}
 }

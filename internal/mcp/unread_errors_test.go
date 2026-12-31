@@ -15,7 +15,7 @@ import (
 // A result that JSON cannot hold reached the agent as an empty success.
 func TestToolResultThatCannotBeEncodedIsAnError(t *testing.T) {
 	t.Parallel()
-	res := wrapToolResult(map[string]any{"speedup": math.NaN()}, false)
+	res := wrapToolResultWithHints(map[string]any{"speedup": math.NaN()}, false, nil)
 	text := res["content"].([]map[string]any)[0]["text"].(string)
 	if res["isError"] != true || !strings.Contains(text, "NaN") {
 		t.Fatalf("isError=%v text=%q, want an error that names NaN", res["isError"], text)

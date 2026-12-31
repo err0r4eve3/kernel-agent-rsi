@@ -3,6 +3,7 @@ package memory
 import (
 	"context"
 	"encoding/json"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
@@ -14,15 +15,6 @@ import (
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 )
-
-type searchIndex interface {
-	Backend() string
-	Upsert(layer, id, title, text string, sources []string) error
-	Delete(layer, id string) error
-	Keys(layer string) []string
-	Search(query string, limit int) ([]RecallHit, error)
-	Close() error
-}
 
 // bm25Index is a zero-CGO, zero-dependency rebuildable inverted index stored as JSON.
 // It supports both ASCII identifiers and CJK bigrams cleanly.
@@ -43,17 +35,17 @@ type bm25Doc struct {
 	Length  int            `json:"length"`
 }
 
-func openSearchIndex(cacheDir string) (searchIndex, error) {
-	return openBM25Index(filepath.Join(cacheDir, "bm25-index.json"))
+func (d bm25Doc) same(o bm25Doc) bool {
+	return d.Title == o.Title && d.Text == o.Text && slices.Equal(d.Sources, o.Sources) && maps.Equal(d.Terms, o.Terms)
 }
 
-func openBM25Index(path string) (*bm25Index, error) {
+func openBM25Index(cacheDir string) *bm25Index {
 	idx := &bm25Index{
-		path: path,
+		path: filepath.Join(cacheDir, "bm25-index.json"),
 		docs: make(map[string]bm25Doc),
 	}
 	idx.reloadLocked()
-	return idx, nil
+	return idx
 }
 
 // reloadLocked reads the index file again when another process replaced it. Campaign workers write episodes
@@ -87,10 +79,6 @@ func (b *bm25Index) lockAndReload() (func(), error) {
 	return unlock, nil
 }
 
-func (b *bm25Index) Backend() string { return "bm25-pure-go" }
-
-func (b *bm25Index) Close() error { return nil }
-
 func (b *bm25Index) persistLocked() error {
 	if err := proc.WriteCompactJSON(b.path, b.docs, 0o644); err != nil {
 		return err
@@ -100,22 +88,12 @@ func (b *bm25Index) persistLocked() error {
 }
 
 func (b *bm25Index) Upsert(layer, id, title, text string, sources []string) error {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-
-	unlock, err := b.lockAndReload()
-	if err != nil {
-		return err
-	}
-	defer unlock()
-
 	toks := tokenize(title + " " + text)
 	tf := make(map[string]int, len(toks))
 	for _, t := range toks {
 		tf[t]++
 	}
-	key := layer + ":" + id
-	b.docs[key] = bm25Doc{
+	doc := bm25Doc{
 		Layer:   layer,
 		ID:      id,
 		Title:   title,
@@ -124,25 +102,48 @@ func (b *bm25Index) Upsert(layer, id, title, text string, sources []string) erro
 		Terms:   tf,
 		Length:  len(toks),
 	}
-	return b.persistLocked()
+
+	return b.put(layer+":"+id, &doc)
 }
 
 func (b *bm25Index) Delete(layer, id string) error {
+	return b.put(layer+":"+id, nil)
+}
+
+// put stores doc, or removes the entry when doc is nil. After a failed write the memory holds the old entry again,
+// so that the next call writes.
+func (b *bm25Index) put(key string, doc *bm25Doc) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-
+	b.reloadLocked()
+	if old, ok := b.docs[key]; !ok && doc == nil {
+		return nil
+	} else if ok && doc != nil && old.same(*doc) {
+		// Each new store syncs every note, so an unchanged one needs no write.
+		if _, err := os.Stat(b.path); err == nil {
+			return nil
+		}
+	}
 	unlock, err := b.lockAndReload()
 	if err != nil {
 		return err
 	}
 	defer unlock()
-
-	key := layer + ":" + id
-	if _, ok := b.docs[key]; !ok {
-		return nil
+	old, had := b.docs[key]
+	if doc != nil {
+		b.docs[key] = *doc
+	} else {
+		delete(b.docs, key)
 	}
-	delete(b.docs, key)
-	return b.persistLocked()
+	if err := b.persistLocked(); err != nil {
+		if had {
+			b.docs[key] = old
+		} else {
+			delete(b.docs, key)
+		}
+		return err
+	}
+	return nil
 }
 
 func (b *bm25Index) Keys(layer string) []string {

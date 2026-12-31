@@ -55,7 +55,7 @@ func TestLoadOptimizeConfigFileParsesAndPropagatesCaseSpecs(t *testing.T) {
 	}
 
 	r := &optimizeRun{cfg: cfg, outDir: dir, cacheFile: filepath.Join(dir, "cache.json")}
-	sc := r.screenConfig("s0001", filepath.Join(dir, "cand.cu"), "test")
+	sc := r.screenConfig(t.Context(), "s0001", filepath.Join(dir, "cand.cu"), "test")
 	if len(sc.CaseSpecs) != 2 || sc.CaseSpecs[1].ReadBytes != 4096 || sc.CaseSpecs[2].BandwidthGbps != 1255.5 {
 		t.Fatalf("screenConfig did not propagate CaseSpecs: %+v", sc.CaseSpecs)
 	}

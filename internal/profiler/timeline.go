@@ -221,8 +221,9 @@ type traceRangeRec struct {
 	callStack  []string
 }
 
-func appendUniqueStrings(dst []string, src []string, limit int) []string {
-	if len(src) == 0 || (limit > 0 && len(dst) >= limit) {
+func appendFrames(dst, src []string) []string {
+	const limit = 24
+	if len(src) == 0 || len(dst) >= limit {
 		return dst
 	}
 	seen := make(map[string]bool, len(dst))
@@ -236,7 +237,7 @@ func appendUniqueStrings(dst []string, src []string, limit int) []string {
 		}
 		seen[s] = true
 		dst = append(dst, s)
-		if limit > 0 && len(dst) >= limit {
+		if len(dst) >= limit {
 			break
 		}
 	}
@@ -535,7 +536,7 @@ func parseChromeTraceTimeline(raw []byte, backend string) (RawProfile, error) {
 				if rec.kernelFile == "" && op.kernelFile != "" {
 					rec.kernelFile = op.kernelFile
 				}
-				rec.callStack = appendUniqueStrings(rec.callStack, op.callStack, 24)
+				rec.callStack = appendFrames(rec.callStack, op.callStack)
 			}
 		}
 		var enclosingPy []traceRangeRec
@@ -546,7 +547,7 @@ func parseChromeTraceTimeline(raw []byte, backend string) (RawProfile, error) {
 		}
 		sort.SliceStable(enclosingPy, func(i, j int) bool { return enclosingPy[i].dur < enclosingPy[j].dur })
 		for _, pf := range enclosingPy {
-			rec.callStack = appendUniqueStrings(rec.callStack, []string{pf.name}, 24)
+			rec.callStack = appendFrames(rec.callStack, []string{pf.name})
 		}
 		launchByCorr[lr.corr] = rec
 	}
@@ -569,7 +570,7 @@ func parseChromeTraceTimeline(raw []byte, backend string) (RawProfile, error) {
 				if sp.kernelFile == "" && lr.kernelFile != "" {
 					sp.kernelFile = lr.kernelFile
 				}
-				sp.callStack = appendUniqueStrings(sp.callStack, lr.callStack, 24)
+				sp.callStack = appendFrames(sp.callStack, lr.callStack)
 				if gap := sp.start - lr.end; gap >= 0 {
 					corrGaps = append(corrGaps, gap)
 				}
@@ -707,7 +708,7 @@ func parseChromeTraceTimeline(raw []byte, backend string) (RawProfile, error) {
 		if agg.smemBytes == nil && sp.smemBytes != nil {
 			agg.smemBytes = sp.smemBytes
 		}
-		agg.callStack = appendUniqueStrings(agg.callStack, sp.callStack, 24)
+		agg.callStack = appendFrames(agg.callStack, sp.callStack)
 	}
 	aggs := make([]*kernelAgg, 0, len(byName))
 	for _, a := range byName {

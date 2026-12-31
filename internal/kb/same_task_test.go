@@ -3,6 +3,8 @@ package kb
 import (
 	"slices"
 	"testing"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
 func TestSameTaskCardsAreFoundAndHeldOut(t *testing.T) {
@@ -13,7 +15,7 @@ func TestSameTaskCardsAreFoundAndHeldOut(t *testing.T) {
 		"/data/chunk_delta_rule_output/reference.py": "karsi::generic.triton.deltanet-chunked-vsliced-recurrence",
 		"/kernels/dsa_sparse_attention.py":           "karsi::maca.c600.dsa.64lane-sparse-attention",
 	} {
-		task := TaskName(control)
+		task := verify.CanonicalTaskName(control)
 		ids := st.SameTaskCards(task)
 		if !slices.Contains(ids, want) {
 			t.Fatalf("task %q: cards %v lack %s", task, ids, want)

@@ -298,14 +298,8 @@ func (s *Store) RecallWithOptions(query string, opts RecallOptions) ([]RecallHit
 	if limit <= 0 {
 		limit = DefaultRecallK
 	}
-	if s.index == nil {
-		if err := s.Reindex(); err != nil {
-			return nil, err
-		}
-	} else {
-		if _, err := s.SyncNotes(); err != nil {
-			return nil, err
-		}
+	if _, err := s.SyncNotes(); err != nil {
+		return nil, err
 	}
 	eps, err := s.ListEpisodes()
 	if err != nil {

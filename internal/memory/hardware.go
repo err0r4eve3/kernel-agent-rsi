@@ -676,8 +676,8 @@ func (s *Store) saveHardwareProfileLocked(p HardwareProfile) (HardwareProfile, e
 	if err := proc.WriteJSON(target, p, 0o644); err != nil {
 		return HardwareProfile{}, err
 	}
-	if s.index != nil {
-		_ = s.index.Upsert("hardware", p.ID, hardwareIndexTitle(p), hardwareIndexText(p), hardwareEpisodeSources(p))
+	if err := s.index.Upsert("hardware", p.ID, hardwareIndexTitle(p), hardwareIndexText(p), hardwareEpisodeSources(p)); err != nil {
+		return p, err
 	}
 	return p, nil
 }

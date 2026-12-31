@@ -137,7 +137,7 @@ func TestLogReadersPassAVeryLongLine(t *testing.T) {
 	}
 	c := newCorpusCollector(t.TempDir(), "")
 	row := `{"campaign_id":"c","total_tokens":7}` + "\n"
-	c.ingestTelemetryJSONL("gateway_audit.jsonl", []byte(row+long+row))
+	c.ingestTelemetryJSONL([]byte(row + long + row))
 	if got := c.telemetry["cid:c"].totalTokens; got != 14 {
 		t.Errorf("telemetry tokens = %d, want 14", got)
 	}

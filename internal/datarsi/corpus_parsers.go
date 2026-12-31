@@ -328,7 +328,7 @@ func isAntiHackVerdict(verdict, resReason, subReason string) bool {
 	return false
 }
 
-func (c *corpusCollector) ingestTelemetryJSONL(originPath string, raw []byte) {
+func (c *corpusCollector) ingestTelemetryJSONL(raw []byte) {
 	for line := range bytes.Lines(verify.PlainJSON(raw)) {
 		line = bytes.TrimSpace(line)
 		if len(line) == 0 {

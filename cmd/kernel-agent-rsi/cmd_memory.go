@@ -218,7 +218,7 @@ func memoryEpisodeCmd(vc *verify.Client, st *memory.Store, sub string, o *memory
 		if err != nil {
 			return err
 		}
-		out := map[string]any{"verify": rep, "backend": st.SearchBackend()}
+		out := map[string]any{"verify": rep}
 		if o.rebuild {
 			if err := st.Reindex(); err != nil {
 				return err

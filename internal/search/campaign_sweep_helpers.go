@@ -18,7 +18,6 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/campaign"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/patch"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
-	"github.com/err0r4eve3/kernel-agent-rsi/internal/synth"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
@@ -88,10 +87,6 @@ func copyCaseLatencies(lats map[int]float64, cases []int) map[int]float64 {
 		out[cid] = lats[cid]
 	}
 	return out
-}
-
-func computeCachedGeomean(cases []int, rootBase, lats map[int]float64) float64 {
-	return synth.CachedGeomean(cases, rootBase, lats)
 }
 
 func extractSubmissionCaseLatencies(resultJSON string, cases []int) map[int]float64 {

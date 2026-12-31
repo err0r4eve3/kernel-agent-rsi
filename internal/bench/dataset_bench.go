@@ -21,7 +21,7 @@ import (
 
 const (
 	// BenchSuiteSchemaV1 identifies the three-track KARSI benchmark suite manifest format.
-	BenchSuiteSchemaV1 = "karsi-bench-suite/v1"
+	BenchSuiteSchemaV1 = datarsi.BenchSuiteSchemaV1
 
 	BenchManifestFile = "BENCH_MANIFEST.json"
 	CalibCasesRelPath = "calib-bench/calib_cases.jsonl"

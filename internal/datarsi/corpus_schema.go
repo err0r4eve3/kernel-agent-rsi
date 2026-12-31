@@ -13,6 +13,8 @@ import (
 const (
 	// CorpusSchemaV1 identifies the four-layer unified experiment dataset & benchmark catalog format.
 	CorpusSchemaV1 = "karsi-corpus/v1"
+	// BenchSuiteSchemaV1 identifies the benchmark tables that are derived from the corpus.
+	BenchSuiteSchemaV1 = "karsi-bench-suite/v1"
 
 	CorpusCatalogFile      = "CATALOG.json"
 	CorpusRunsFile         = "runs.jsonl"
@@ -200,6 +202,10 @@ type CorpusCatalog struct {
 	// UnknownJSON counts, by folder, the .json files that the dataset does not hold. It stays out of the published
 	// catalog because most of them are configuration and third-party files.
 	UnknownJSON map[string]int `json:"-"`
+	// DatasetCopies names the tables of other datasets that the harvest met and did not read as experiments.
+	DatasetCopies []string `json:"-"`
+	// RunsOnlyInCopies names the runs that such a table lists and this dataset does not hold.
+	RunsOnlyInCopies []string `json:"-"`
 }
 
 var (

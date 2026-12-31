@@ -15,6 +15,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"sort"
 	"strings"
@@ -49,7 +50,9 @@ type corpusCollector struct {
 	meas        map[string]CorpusMeasurement
 	extRefs     map[string]*ExternalRefIndex
 	unparsed    []string
-	unknownJSON map[string]int // folder -> .json files with no known record layout
+	unknownJSON map[string]int  // folder -> .json files with no known record layout
+	copies      []string        // tables of other datasets
+	copiedRuns  map[string]bool // public IDs of the runs in those tables
 	filesSeen   int
 	tarsSeen    int
 	sqlitesSeen int
@@ -74,6 +77,7 @@ func newCorpusCollector(wsRoot, datasetAbs string) *corpusCollector {
 		extRefs:    make(map[string]*ExternalRefIndex),
 
 		unknownJSON: make(map[string]int),
+		copiedRuns:  make(map[string]bool),
 	}
 }
 
@@ -521,6 +525,39 @@ func (c *corpusCollector) skipUnknown(path string) {
 		folder = strings.Join(parts[:min(2, len(parts))], "/")
 	}
 	c.unknownJSON[folder]++
+}
+
+// skipDatasetCopy tells whether rows are a table of a harvested dataset, wherever that table lies. Such a table
+// repeats experiments that have their own originals, so reading it as an experiment counts them twice.
+func (c *corpusCollector) skipDatasetCopy(path string, rows []map[string]any) bool {
+	if s := rows[0]["schema"]; s != CorpusSchemaV1 && s != BenchSuiteSchemaV1 {
+		return false
+	}
+	c.copies = append(c.copies, sanitizePublicPath(c.wsRoot, path))
+	for _, row := range rows {
+		if id := asString(row["run_id"]); id != "" {
+			c.copiedRuns[publicID(id)] = true
+		}
+	}
+	return true
+}
+
+var reDeclaredAA = regexp.MustCompile(`(?i)^\s*A/A\b`)
+
+// declaresAAControl tells whether every submission of a run says that it is an A/A control, that is, the same code
+// against itself. A confirmation has no hypothesis of its own.
+func declaresAAControl(steps []CorpusStep) bool {
+	declared := false
+	for _, st := range steps {
+		if st.Purpose == store.PurposeConfirm {
+			continue
+		}
+		if !reDeclaredAA.MatchString(st.Hypothesis) {
+			return false
+		}
+		declared = true
+	}
+	return declared
 }
 
 func tooLarge(size, limit int64) error {
@@ -1336,6 +1373,7 @@ func (c *corpusCollector) finalizeAndWrite(scannedRoots []string) (CorpusCatalog
 		TableChecksums:       make(map[string]string),
 		UnparsedErrors:       []string{},
 		UnknownJSON:          c.unknownJSON,
+		DatasetCopies:        c.copies,
 	}
 	if len(c.unparsed) > 0 {
 		cat.UnparsedErrors = append(cat.UnparsedErrors, c.unparsed...)
@@ -1349,6 +1387,11 @@ func (c *corpusCollector) finalizeAndWrite(scannedRoots []string) (CorpusCatalog
 	})
 
 	c.usePublicIDs()
+	for _, id := range slices.Sorted(maps.Keys(c.copiedRuns)) {
+		if c.runs[id] == nil {
+			cat.RunsOnlyInCopies = append(cat.RunsOnlyInCopies, id)
+		}
+	}
 
 	// Count measurements per run & propagate private visibility between runs and measurements.
 	runMeasCount := make(map[string]int)
@@ -1374,6 +1417,9 @@ func (c *corpusCollector) finalizeAndWrite(scannedRoots []string) (CorpusCatalog
 		b := c.runs[id]
 		r := b.run
 		r.Schema = CorpusSchemaV1
+		if r.OriginRegime == OriginAutonomousAgent && declaresAAControl(b.steps) {
+			r.OriginRegime = OriginCalibrationControl
+		}
 		if mc := runMeasCount[id]; mc > 0 {
 			r.MeasurementCount = mc
 		}

@@ -913,6 +913,13 @@ func cmdRSIHarvest(ctx context.Context, o *rsiOptions) error {
 			fmt.Fprintf(os.Stderr, "%7d  %s\n", cat.UnknownJSON[d], d)
 		}
 	}
+	if n := len(cat.DatasetCopies); n > 0 {
+		fmt.Fprintf(os.Stderr, "note: skipped %d tables that are copies of a dataset, such as %s\n", n, cat.DatasetCopies[0])
+	}
+	if n := len(cat.RunsOnlyInCopies); n > 0 {
+		fmt.Fprintf(os.Stderr, "note: %d runs are only in those copies and not in this dataset. Harvest their originals, or keep the copies: %s\n",
+			n, strings.Join(cat.RunsOnlyInCopies, ", "))
+	}
 	unlock, err := datarsi.LockDataset(ctx, outDir)
 	if err != nil {
 		return err

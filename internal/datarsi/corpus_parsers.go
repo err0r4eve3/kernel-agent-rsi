@@ -587,6 +587,9 @@ func (c *corpusCollector) harvestJSONLBytes(originPath string, raw []byte) {
 	if len(objs) == 0 {
 		return
 	}
+	if c.skipDatasetCopy(originPath, objs) {
+		return
+	}
 	first := objs[0]
 
 	// Dispatch by schema/keys.
@@ -1278,6 +1281,9 @@ func (c *corpusCollector) harvestJSONArray(originPath, base string, arr []any) {
 	}
 	if len(objs) == 0 {
 		c.skipUnknown(originPath)
+		return
+	}
+	if c.skipDatasetCopy(originPath, objs) {
 		return
 	}
 	switch {

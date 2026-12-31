@@ -353,8 +353,8 @@ func buildCalibBenchCases(
 	// Add real historical negative steps (anti-hack & numerical mismatch with source SHA).
 	seenSHA := make(map[string]bool)
 	for _, st := range steps {
-		if st.SourceSHA256 == "" || seenSHA[st.SourceSHA256] {
-			continue
+		if st.SourceSHA256 == "" || st.Verdict == "" || seenSHA[st.SourceSHA256] {
+			continue // without a verdict there is no answer to expect
 		}
 		cat := ""
 		if st.IsAntiHackNegative || st.FailClass == "anti_hack_reject" {

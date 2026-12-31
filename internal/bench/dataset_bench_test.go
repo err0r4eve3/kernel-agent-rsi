@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/datarsi"
@@ -78,6 +79,33 @@ func TestBuildAndVerifyBenchmarkSuiteIsolatesRegimesAndRestrictedArchs(t *testin
 	}); err != nil {
 		t.Fatal(err)
 	}
+	// A draft that the static check rejects ends without a verdict, in the ledger and in the timeline index.
+	lintSrc, timelineSrc := "def bad_op(x):\n    return None\n", "def bad_op(x):\n    return 0\n"
+	lintSHA, timelineSHA := sha256Hex([]byte(lintSrc)), sha256Hex([]byte(timelineSrc))
+	if err := db.PutCampaignSource(ctx, store.CampaignSource{
+		CampaignID: "auto-cdro-1", SHA256: lintSHA, Ext: ".py", Role: "candidate", Content: lintSrc,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	sl, _, err := db.ReserveSubmission(ctx, store.Submission{
+		ID: "auto-cdro-1-s0003", CampaignID: "auto-cdro-1", DedupKey: "dl", Attempt: 1,
+		Purpose: "quick", ParentID: s1.ID, ParentSHA256: candSHA, SourceSHA256: lintSHA, SourceExt: ".py",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.FinishSubmission(ctx, sl.ID, store.SubmissionOutcome{State: store.SubmissionDone, ResultJSON: `{"error_stage":"lint"}`}); err != nil {
+		t.Fatal(err)
+	}
+	for name, text := range map[string]string{
+		"timeline_op.py": timelineSrc,
+		"meta.json": `{"timeline_campaigns": [{"campaign_id": "auto-old-1", "submissions": [
+			{"sid": "auto-old-1-s0001", "seq": 1, "purpose": "quick", "sha": "` + timelineSHA + `", "error_stage": "lint"}]}]}`,
+	} {
+		if err := os.WriteFile(filepath.Join(autoDir, name), []byte(text), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
 	champ := s1.ID
 	reason := "finished"
 	if err := db.UpdateCampaignProgress(ctx, "auto-cdro-1", &champ, 0, "closed", &reason, "2026-12-28T02:05:00Z"); err != nil {
@@ -118,6 +146,13 @@ func TestBuildAndVerifyBenchmarkSuiteIsolatesRegimesAndRestrictedArchs(t *testin
 	if err != nil {
 		t.Fatalf("BuildBenchmarkSuite: %v", err)
 	}
+	calibs, err := os.ReadFile(filepath.Join(suiteDir, filepath.FromSlash(CalibCasesRelPath)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := strings.Count(string(calibs), `"expected_verdict":"REJECTED_T0"`); n != 2 {
+		t.Errorf("want the two rejected drafts as REJECTED_T0 cases, got %d in:\n%s", n, calibs)
+	}
 	if manifest.CampaignCore8Count != 8 {
 		t.Fatalf("expected 8 core8 tasks, got %d", manifest.CampaignCore8Count)
 	}
@@ -131,7 +166,7 @@ func TestBuildAndVerifyBenchmarkSuiteIsolatesRegimesAndRestrictedArchs(t *testin
 	if err != nil {
 		t.Fatalf("ExportPublicCatalogDoc: %v", err)
 	}
-	if doc.PublicRuns != 2 || len(doc.Core8TaskIDs) != 8 {
+	if doc.PublicRuns != 3 || len(doc.Core8TaskIDs) != 8 {
 		t.Fatalf("unexpected catalog doc: %+v", doc)
 	}
 }

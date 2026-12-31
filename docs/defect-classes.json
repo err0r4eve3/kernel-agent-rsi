@@ -178,6 +178,14 @@
       "findings": 3,
       "complete": true,
       "one_offs": []
+    },
+    {
+      "id": "2026-12-31-goal-r6-review",
+      "date": "2026-12-31",
+      "commit": "5c6a8cd",
+      "findings": 2,
+      "complete": true,
+      "one_offs": []
     }
   ],
   "classes": [
@@ -539,7 +547,8 @@
         "internal/store/trace_export_test.go#TestCampaignTraceReadsTheWholeGatewayLog",
         "internal/datarsi/complete_reads_test.go#TestHarvestNamesEveryInputThatItLeavesOut",
         "internal/datarsi/complete_reads_test.go#TestIngestAndBoardFailWhenFrictionsCannotBeRead",
-        "internal/datarsi/complete_reads_test.go#TestHarvestReadsRecordsWithNonFiniteNumbers"
+        "internal/datarsi/complete_reads_test.go#TestHarvestReadsRecordsWithNonFiniteNumbers",
+        "cmd/kernel-agent-rsi/cmd_dataset_test.go#TestCampaignFinishAutoArchivesToDatasetAndCLIHarvestSuite"
       ],
       "occurrences": [
         {
@@ -722,6 +731,13 @@
           "finding": "3",
           "what": "a replay script of tool calls counted as a damaged record, so the strict harvest failed on a workspace with no damaged record",
           "missed_by": "no test had a JSONL file that is not a list of records",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-goal-r6-review",
+          "finding": "1",
+          "what": "the harvest said nothing about .json files whose layout no reader knows, so zero unparsed errors looked like a complete copy of the workspace",
+          "missed_by": "the count of unparsed errors covers only files that a reader tried to read",
           "status": "fixed"
         }
       ]
@@ -972,12 +988,13 @@
       "id": "half-vocabulary",
       "property": "A decision about an outcome that producers name differently covers every name of it.",
       "layer": "check",
-      "since": "2026-12-30",
+      "since": "2026-12-31",
       "enforcers": [
         "scripts/defect_vocab_check.go#scanHalfVocabulary",
         "internal/search/verdict_vocabulary_test.go#TestQuickAndScoreFailuresAreTreatedAlike",
         "internal/search/verdict_vocabulary_test.go#TestAblationHintNeedsCorrectCandidates",
-        "internal/datarsi/learning_verdict_test.go#TestQuickOutcomesTeachLikeScores"
+        "internal/datarsi/learning_verdict_test.go#TestQuickOutcomesTeachLikeScores",
+        "internal/bench/dataset_bench_test.go#TestBuildAndVerifyBenchmarkSuiteIsolatesRegimesAndRestrictedArchs"
       ],
       "occurrences": [
         {
@@ -1006,6 +1023,13 @@
           "finding": "11",
           "what": "the ablation hint counted drafts that never compiled or computed correctly as slow candidates",
           "missed_by": "the check compares synonyms of one outcome, not which outcomes a rule excludes",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-goal-r6-review",
+          "finding": "2",
+          "what": "the harvest did not name a draft that a static check rejected without a verdict: one reader left it empty and the other wrote DONE, and the empty one made the export of the benchmark suite fail",
+          "missed_by": "D5 looks at comparisons of a verdict and not at records that copy one",
           "status": "fixed"
         }
       ]

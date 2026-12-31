@@ -197,6 +197,9 @@ type CorpusCatalog struct {
 	TableChecksums            map[string]string  `json:"table_checksums"`
 	ExternalReferences        []ExternalRefIndex `json:"external_references,omitempty"`
 	UnparsedErrors            []string           `json:"unparsed_errors"`
+	// UnknownJSON counts, by folder, the .json files that the dataset does not hold. It stays out of the published
+	// catalog because most of them are configuration and third-party files.
+	UnknownJSON map[string]int `json:"-"`
 }
 
 var (

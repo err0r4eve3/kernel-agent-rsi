@@ -48,6 +48,7 @@ type corpusCollector struct {
 	meas        map[string]CorpusMeasurement
 	extRefs     map[string]*ExternalRefIndex
 	unparsed    []string
+	unknownJSON map[string]int // folder -> .json files with no known record layout
 	filesSeen   int
 	tarsSeen    int
 	sqlitesSeen int
@@ -70,6 +71,8 @@ func newCorpusCollector(wsRoot, datasetAbs string) *corpusCollector {
 		runs:       make(map[string]*runBundle),
 		meas:       make(map[string]CorpusMeasurement),
 		extRefs:    make(map[string]*ExternalRefIndex),
+
+		unknownJSON: make(map[string]int),
 	}
 }
 
@@ -516,6 +519,16 @@ func (c *corpusCollector) miss(path, what string, err error) {
 		return
 	}
 	c.unparsed = append(c.unparsed, fmt.Sprintf("%s: %s: %v", sanitizePublicPath(c.wsRoot, path), what, err))
+}
+
+// skipUnknown counts a .json file that the dataset leaves out because no reader knows its layout.
+func (c *corpusCollector) skipUnknown(path string) {
+	folder := filepath.Dir(path)
+	if rel, err := filepath.Rel(c.wsRoot, folder); err == nil && filepath.IsLocal(rel) {
+		parts := strings.Split(filepath.ToSlash(rel), "/")
+		folder = strings.Join(parts[:min(2, len(parts))], "/")
+	}
+	c.unknownJSON[folder]++
 }
 
 func tooLarge(size, limit int64) error {
@@ -1047,6 +1060,7 @@ func (c *corpusCollector) extractCampaignFromOpenDB(ctx context.Context, db *sto
 			GeomeanSpeedup float64  `json:"geomean_speedup"`
 			WeightedSOL    float64  `json:"weighted_sol"`
 			Stage          string   `json:"stage"`
+			ErrorStage     string   `json:"error_stage"`
 			Reason         string   `json:"reason"`
 			NRegs          *int     `json:"n_regs"`
 			NSpills        *int     `json:"n_spills"`
@@ -1054,10 +1068,8 @@ func (c *corpusCollector) extractCampaignFromOpenDB(ctx context.Context, db *sto
 			Errors         []string `json:"errors"`
 		}
 		_ = json.Unmarshal([]byte(s.ResultJSON), &res)
-		verdict := strings.TrimSpace(res.Verdict)
-		if verdict == "" {
-			verdict = strings.ToUpper(s.State)
-		}
+		stage := firstNonEmpty(res.ErrorStage, res.Stage)
+		verdict := firstNonEmpty(nameVerdict(res.Verdict, stage), strings.ToUpper(s.State))
 		speedup := res.GeomeanSpeedup
 		if speedup <= 0 && res.GainPct != 0 {
 			speedup = speedupOrZero(res.GainPct)
@@ -1096,7 +1108,7 @@ func (c *corpusCollector) extractCampaignFromOpenDB(ctx context.Context, db *sto
 			tier = CompletenessPartial
 		}
 
-		failClass := classifyStepFailure(verdict, res.Stage, res.Reason, s.Reason)
+		failClass := classifyStepFailure(verdict, stage, res.Reason, s.Reason)
 		antiHack := isAntiHackVerdict(verdict, res.Reason, s.Reason)
 		steps = append(steps, CorpusStep{
 			Schema:             CorpusSchemaV1,
@@ -1300,6 +1312,7 @@ func (c *corpusCollector) finalizeAndWrite(scannedRoots []string) (CorpusCatalog
 		ByCompleteness:       make(map[string]int),
 		TableChecksums:       make(map[string]string),
 		UnparsedErrors:       []string{},
+		UnknownJSON:          c.unknownJSON,
 	}
 	if len(c.unparsed) > 0 {
 		cat.UnparsedErrors = append(cat.UnparsedErrors, c.unparsed...)

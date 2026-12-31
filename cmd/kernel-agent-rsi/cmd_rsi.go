@@ -7,9 +7,11 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"maps"
 	"os"
 	"os/user"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -897,6 +899,15 @@ func cmdRSIHarvest(ctx context.Context, o *rsiOptions) error {
 	})
 	if err != nil {
 		return err
+	}
+	if len(cat.UnknownJSON) > 0 {
+		folders := slices.SortedFunc(maps.Keys(cat.UnknownJSON), func(a, b string) int {
+			return cmp.Or(cmp.Compare(cat.UnknownJSON[b], cat.UnknownJSON[a]), cmp.Compare(a, b))
+		})
+		fmt.Fprintln(os.Stderr, "note: these folders hold .json files that are not in the dataset, because their layout is not known. Keep the originals that you need:")
+		for _, d := range folders {
+			fmt.Fprintf(os.Stderr, "%7d  %s\n", cat.UnknownJSON[d], d)
+		}
 	}
 	unlock, err := datarsi.LockDataset(ctx, outDir)
 	if err != nil {

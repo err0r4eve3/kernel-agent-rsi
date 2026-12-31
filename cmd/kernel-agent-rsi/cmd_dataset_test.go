@@ -69,9 +69,15 @@ func TestCampaignFinishAutoArchivesToDatasetAndCLIHarvestSuite(t *testing.T) {
 	// End-to-end CLI subprocess test for `rsi harvest` + `bench suite` + strict leak-check.
 	harvestOutDir := filepath.Join(f.dir, "harvested-ds")
 	pubDoc := filepath.Join(f.dir, "dataset-catalog.json")
-	hOut, hErr := f.command("rsi", "harvest", "--db", f.root, "--out-dir", harvestOutDir, "--out", pubDoc, "--strict").CombinedOutput()
+	hCmd := f.command("rsi", "harvest", "--db", f.root, "--out-dir", harvestOutDir, "--out", pubDoc, "--strict")
+	var hNote strings.Builder
+	hCmd.Stderr = &hNote
+	hOut, hErr := hCmd.Output()
 	if hErr != nil {
-		t.Fatalf("rsi harvest CLI failed: %v\n%s", hErr, hOut)
+		t.Fatalf("rsi harvest CLI failed: %v\n%s", hErr, hNote.String())
+	}
+	if !strings.Contains(hNote.String(), "not in the dataset") {
+		t.Errorf("rsi harvest did not name the folders with unknown .json files: %q", hNote.String())
 	}
 	var hParsed struct {
 		Catalog        datarsi.CorpusCatalog        `json:"catalog"`

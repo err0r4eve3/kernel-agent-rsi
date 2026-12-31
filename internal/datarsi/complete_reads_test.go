@@ -195,6 +195,9 @@ func TestHarvestReadsRecordsWithNonFiniteNumbers(t *testing.T) {
 		"rows.jsonl":     `[1, 2]` + "\n",
 		"cut.json":       `{"op": "a", "rat`,
 		"monitor-1.json": "monitor version: 2\n{}\n",
+		"summary.json":   `{"rows": [1.5]}`,
+		"list.json":      `[{"p50": 1.5}]`,
+		"profile.json":   `{"p50": 1.5}`,
 	} {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(text), 0o644); err != nil {
 			t.Fatal(err)
@@ -216,5 +219,8 @@ func TestHarvestReadsRecordsWithNonFiniteNumbers(t *testing.T) {
 	got := strings.Join(c.unparsed, "\n")
 	if len(c.unparsed) != 2 || !strings.Contains(got, "rows.jsonl:1") || !strings.Contains(got, "cut.json: invalid json") {
 		t.Errorf("want only rows.jsonl and cut.json, got:\n%s", got)
+	}
+	if c.unknownJSON["."] != 3 || len(c.unknownJSON) != 1 {
+		t.Errorf("want the three files with no known layout, got %v", c.unknownJSON)
 	}
 }

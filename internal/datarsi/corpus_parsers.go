@@ -318,6 +318,12 @@ func classifyOriginRegime(runID, operatorID, originPath string, subCount int) st
 	}
 }
 
+// nameVerdict keeps a verdict as it is. A draft that a static check rejects has no verdict, so it gets the name of
+// the stage that rejected it.
+func nameVerdict(verdict, stage string) string {
+	return firstNonEmpty(strings.TrimSpace(verdict), verify.CanonicalVerdict("", stage))
+}
+
 func classifyStepFailure(verdict, stage, resReason, subReason string) string {
 	v := strings.ToUpper(strings.TrimSpace(verdict))
 	combined := strings.ToLower(v + " " + verify.CanonicalVerdict(v, stage) + " " + stage + " " + resReason + " " + subReason)
@@ -1255,7 +1261,11 @@ func (c *corpusCollector) harvestJSONBytes(originPath string, raw []byte) {
 	case strings.Contains(base, "amdahl") || strings.Contains(base, "profile"):
 		if generic["campaign_plan"] != nil || generic["ranked"] != nil || generic["kernels"] != nil || generic["events"] != nil {
 			c.ingestProfilerJSON(originPath, generic)
+		} else {
+			c.skipUnknown(originPath)
 		}
+	default:
+		c.skipUnknown(originPath)
 	}
 }
 
@@ -1267,6 +1277,7 @@ func (c *corpusCollector) harvestJSONArray(originPath, base string, arr []any) {
 		}
 	}
 	if len(objs) == 0 {
+		c.skipUnknown(originPath)
 		return
 	}
 	switch {
@@ -1284,6 +1295,8 @@ func (c *corpusCollector) harvestJSONArray(originPath, base string, arr []any) {
 		}
 	case strings.HasPrefix(base, "abba_"):
 		c.ingestABBARowArrayJSON(originPath, objs)
+	default:
+		c.skipUnknown(originPath)
 	}
 }
 
@@ -1718,7 +1731,8 @@ func (c *corpusCollector) ingestTimelineMetaJSON(originPath string, doc map[stri
 			}
 			gms := int64(asFloat(sm["gpu_ms"]))
 			gpuMs += gms
-			verdict := asString(sm["verdict"])
+			stage := asString(sm["error_stage"])
+			verdict := nameVerdict(asString(sm["verdict"]), stage)
 			steps = append(steps, CorpusStep{
 				Schema:            CorpusSchemaV1,
 				StepID:            asString(sm["sid"]),
@@ -1739,7 +1753,7 @@ func (c *corpusCollector) ingestTimelineMetaJSON(originPath string, doc map[stri
 				BlobRelPath:       blobRel,
 				ParentBlobRelPath: pBlobRel,
 				GPUMs:             gms,
-				FailClass:         classifyStepFailure(verdict, asString(sm["error_stage"]), "", ""),
+				FailClass:         classifyStepFailure(verdict, stage, "", ""),
 				CreatedAt:         asString(sm["created_at"]),
 				FinishedAt:        asString(sm["finished_at"]),
 			})

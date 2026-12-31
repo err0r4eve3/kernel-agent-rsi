@@ -474,6 +474,14 @@
         "16"
       ],
       "complete": true
+    },
+    {
+      "id": "2027-01-01-verifier-evidence-loop-branch",
+      "date": "2027-01-01",
+      "commit": "c1227d0",
+      "findings": 4,
+      "one_offs": [],
+      "complete": true
     }
   ],
   "classes": [
@@ -2143,7 +2151,8 @@
         "internal/kb/repo_guard_test.go#TestRepositoryCardGuards",
         "internal/harness/op_contract_test.go#TestAKernelThatDidNotBuildBlamesNoPrecondition",
         "cmd/kernel-agent-rsi/agent_memory_reach_test.go#TestOptionsThatFailedToCompileReachTheNextCampaign",
-        "internal/memory/step_test.go#TestIsSourceSlip"
+        "internal/memory/step_test.go#TestIsSourceSlip",
+        "internal/harness/name_rules_test.go#TestLearnNameRulesReadsAllDatasets"
       ],
       "occurrences": [
         {
@@ -2256,6 +2265,13 @@
           "finding": "15",
           "what": "the test for a slip in the source did not know the names that T0 gives to an undefined name, so the slip counted against the advice that the kernel followed",
           "missed_by": "T0 got new rule names, and the list of slips had no test that follows them",
+          "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-verifier-evidence-loop-branch",
+          "finding": "1",
+          "what": "the name rules took every wrong result for a kernel that built, but earlier releases gave that verdict to kernels that the compiler had refused in a contract probe, so one old record cancelled a rule for good",
+          "missed_by": "the tests wrote their steps with the vocabulary of the new contract suite only",
           "status": "fixed"
         }
       ]
@@ -2433,6 +2449,20 @@
           "what": "a contract suite stopped at its first failed probe and the report blamed the precondition of that probe; on 64 defective kernels with a known cause it named a wrong one 25 times",
           "missed_by": "the tests checked that a failed probe is reported, not whether the named precondition is the cause",
           "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-verifier-evidence-loop-branch",
+          "finding": "3",
+          "what": "the contract suite said that a kernel did not build when the driver refused its launch, because Triton raises that error too",
+          "missed_by": "the suite tests raised compiler and launcher errors, and none of the driver",
+          "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-verifier-evidence-loop-branch",
+          "finding": "4",
+          "what": "a second run of the same failed kernel turned the warning of a name rule into a refusal, without new evidence",
+          "missed_by": "the tests gave both campaigns the same source and expected the refusal",
+          "status": "fixed"
         }
       ]
     },
@@ -2460,6 +2490,13 @@
           "finding": "14",
           "what": "the diagnosis of a submission that T0 refused did not read lint_result, where the errors are",
           "missed_by": "the tests of the diagnosis used results of later stages",
+          "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-verifier-evidence-loop-branch",
+          "finding": "2",
+          "what": "the failure text of a contract probe was cut at 400 bytes, inside the statement of the precondition and before the exception",
+          "missed_by": "no test had a contract failure with a long precondition",
           "status": "fixed"
         }
       ]

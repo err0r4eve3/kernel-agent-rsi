@@ -43,7 +43,10 @@ def _karsi_reason(exc):
 
 
 def _karsi_ran(exc):
-    """Tells whether the kernel had started. It had not when Triton itself raised the exception."""
+    """Tells whether the kernel had been built. It had not when Triton itself raised the exception, unless the driver
+    refused the launch: that error comes from Triton too, with a prefix of its own."""
+    if str(exc).startswith("Triton Error ["):
+        return True
     tb = exc.__traceback__
     while tb is not None:
         if str(tb.tb_frame.f_globals.get("__name__")).split(".")[0] == "triton":
@@ -110,7 +113,7 @@ def _karsi_difference(ref_out, got_out):
 
 def _karsi_problem(case, ref_out, candidate, purity_rule):
     """Runs the candidate on one probe. Returns None, or the precondition that the probe measured, what is wrong, and
-    whether the kernel had started."""
+    whether the kernel had been built."""
     import torch
     cargs = case["args"]
     cand_args = [_karsi_copy(t) for t in cargs]

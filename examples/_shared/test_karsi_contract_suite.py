@@ -100,6 +100,10 @@ class ContractSuiteTest(unittest.TestCase):
         ):
             code, _, failures = self.run_suite(triton + body)
             self.assertEqual((code, failures[0]), (want, "small: " + refused), name)
+        driver = triton.replace("KeyError(o)", 'RuntimeError("Triton Error [HIP]: Code: 1, Messsage: " + o)')
+        code, _, failures = self.run_suite(driver + "def run(x):\n    t.launch('invalid argument')\n")
+        self.assertEqual(code, 1, "the driver launches only what was built")
+        self.assertTrue(failures[0].startswith("small: candidate raised RuntimeError: Triton Error [HIP]"), failures[0])
         code, _, failures = self.run_suite(triton + "def run(x):\n    t.launch('fault')\n", works=lambda: False)
         self.assertEqual((code, len(failures)), (1, 1), "a kernel that breaks the device has run")
 

@@ -39,6 +39,7 @@ func TestAPINamesOfAPythonSource(t *testing.T) {
 
 const (
 	launchLimited = "def run(kernel, x):\n    kernel[(1,)](x, maxnreg=64)\n    return x\n"
+	launchOther   = "def go(kernel, y):\n    kernel[(2,)](y, maxnreg=32)\n    return y\n"
 	launchPlain   = "def run(kernel, x):\n    kernel[(1,)](x, num_warps=4)\n    return x\n"
 	unknownArg    = "KeyError: 'Keyword argument maxnreg was specified but unrecognised'"
 )
@@ -55,8 +56,10 @@ func TestNameRulesFollowTheBuilds(t *testing.T) {
 		want   string
 	}{
 		"one campaign":       {[]build{failed("a", launchLimited, unknownArg, day), failed("a", launchLimited, unknownArg, day)}, "warning ER-API-ROCM-ARG-MAXNREG"},
-		"two campaigns":      {[]build{failed("a", launchLimited, unknownArg, 90*day), failed("b", launchLimited, unknownArg, day)}, "error ER-API-ROCM-ARG-MAXNREG"},
-		"long ago":           {[]build{failed("a", launchLimited, unknownArg, 90*day), failed("b", launchLimited, unknownArg, 40*day)}, "warning ER-API-ROCM-ARG-MAXNREG"},
+		"two campaigns":      {[]build{failed("a", launchLimited, unknownArg, 90*day), failed("b", launchOther, unknownArg, day)}, "error ER-API-ROCM-ARG-MAXNREG"},
+		"the same kernel":    {[]build{failed("a", launchLimited, unknownArg, day), failed("b", launchLimited, unknownArg, day)}, "warning ER-API-ROCM-ARG-MAXNREG"},
+		"two kernels":        {[]build{failed("a", launchLimited, unknownArg, day), failed("a", launchOther, unknownArg, day)}, "warning ER-API-ROCM-ARG-MAXNREG"},
+		"long ago":           {[]build{failed("a", launchLimited, unknownArg, 90*day), failed("b", launchOther, unknownArg, 40*day)}, "warning ER-API-ROCM-ARG-MAXNREG"},
 		"a kernel builds":    {[]build{failed("a", launchLimited, unknownArg, day), failed("b", launchLimited, unknownArg, day), built(launchLimited)}, ""},
 		"only in a comment":  {[]build{failed("a", launchLimited, unknownArg, day), built("# maxnreg=64 fails\n" + launchPlain)}, "warning ER-API-ROCM-ARG-MAXNREG"},
 		"not in the kernel":  {[]build{failed("a", launchPlain, unknownArg, day)}, ""},
@@ -132,7 +135,11 @@ func TestLearnNameRulesReadsAllDatasets(t *testing.T) {
 	if got := learned("gfx1100", launchPlain); got != "warning ER-API-ROCM-ARG-MAXNREG" {
 		t.Errorf("after one campaign: %q", got)
 	}
-	writeBuild(t, shared, datarsi.VisibilityPublic, step("b", "gfx1201", "COMPILE_ERROR", unknownArg), launchLimited)
+	writeBuild(t, shared, datarsi.VisibilityPublic, step("b", "gfx1201", "COMPILE_ERROR", unknownArg), launchOther)
+	// Earlier releases called a kernel wrong when the compiler refused it in a contract probe.
+	for i, why := range []string{"candidate raised " + unknownArg, "P1: candidate failed to load: " + unknownArg} {
+		writeBuild(t, shared, datarsi.VisibilityPublic, step("old", "gfx1100", "FAIL_CHECK", why), strings.Repeat("\n", i+1)+launchLimited)
+	}
 	if got := learned("gfx1100", launchPlain); got != "error ER-API-ROCM-ARG-MAXNREG" {
 		t.Errorf("after two campaigns in two datasets: %q", got)
 	}
@@ -161,7 +168,7 @@ func TestAKnownGoodKernelRefutesANameRule(t *testing.T) {
 	src := "def run(kernel, x):\n    kernel[(1,)](x, num_stages=1)\n    return x\n"
 	for _, run := range []string{"a", "b"} {
 		writeBuild(t, dir, datarsi.VisibilityPublic, datarsi.CorpusStep{RunID: run, StepID: run + "-s1", ArchTag: "gfx1100", Verdict: "FAIL_COMPILE",
-			Failure: "ValueError: num_stages is out of range", FinishedAt: now.UTC().Format(time.RFC3339Nano)}, src)
+			Failure: "ValueError: num_stages is out of range", FinishedAt: now.UTC().Format(time.RFC3339Nano)}, "# "+run+"\n"+src)
 	}
 	rules, err := LearnNameRules([]string{dir}, "gfx1100", "", now)
 	if err != nil || len(rules) > 0 {
@@ -172,7 +179,7 @@ func TestAKnownGoodKernelRefutesANameRule(t *testing.T) {
 func TestANameRuleReadsCodeOnly(t *testing.T) {
 	rule := nameRulesFrom([]build{
 		{run: "a", step: "a-s1", source: launchLimited, failure: unknownArg, at: time.Now()},
-		{run: "b", step: "b-s1", source: launchLimited, failure: unknownArg, at: time.Now()},
+		{run: "b", step: "b-s1", source: launchOther, failure: unknownArg, at: time.Now()},
 	}, "rocm", time.Now())
 	target := RuleTarget{Backend: "rocm", WaveWidth: 64}
 	got := CheckVerifierRules("# note\n"+launchLimited, target, rule)

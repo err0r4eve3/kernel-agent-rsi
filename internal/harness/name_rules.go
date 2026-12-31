@@ -17,8 +17,9 @@ import (
 // backend uses it. Each campaign learns the rules anew at its start, so that a kernel that uses the name and builds
 // takes the rule away, and campaigns in other run roots count too.
 const (
-	// nameRuleErrorRuns is the number of campaigns that have to fail on a name before T0 refuses it. One campaign
-	// gives a warning, because a message can name something that is not at fault.
+	// nameRuleErrorRuns is the number of campaigns, and of different kernels, that have to fail on a name before T0
+	// refuses it. One of them gives a warning, because a message can name something that is not at fault, and a second
+	// run of the same kernel says nothing new.
 	nameRuleErrorRuns = 2
 	// nameRuleErrorAge is how long a failure justifies an error. A refused kernel never reaches the compiler, so after
 	// an upgrade of the toolchain only a rule that warns can be proved wrong.
@@ -34,6 +35,9 @@ var (
 		`|(\.\s*[A-Za-z_]\w*)`)
 	pyParamRe   = regexp.MustCompile(`[(,](?:[\s*]|#[^\n]*)*([A-Za-z_]\w*)`)
 	errorWordRe = regexp.MustCompile(`[A-Za-z_]\w{3,}`)
+	// neverRanRe matches a wrong result that has no output behind it. The contract probes of earlier releases gave it
+	// to a kernel that the compiler had refused.
+	neverRanRe = regexp.MustCompile(`\bcandidate (?:raised|failed to load|did not build)\b`)
 )
 
 // apiNames returns the names that a Python source takes from an API, each with the first line that uses it: "name="
@@ -113,6 +117,10 @@ func readBuilds(datasetDir, backend string) ([]build, error) {
 				continue
 			}
 			b.failure = s.Failure
+		case verify.OutcomeWrong:
+			if neverRanRe.MatchString(s.Failure) {
+				continue
+			}
 		}
 		b.at, _ = time.Parse(time.RFC3339Nano, cmp.Or(s.FinishedAt, s.CreatedAt)) // an unknown time is an old one
 		if err := add(b, s.BlobRelPath, s.SourceSHA256); err != nil {
@@ -162,12 +170,12 @@ func nameRulesFrom(builds []build, backend string, now time.Time) []VerifierRule
 	for name, failed := range bad {
 		slices.SortFunc(failed, func(a, b build) int { return cmp.Or(a.at.Compare(b.at), cmp.Compare(a.step, b.step)) })
 		last := failed[len(failed)-1]
-		var steps, runs []string
+		var steps []string
+		runs, kernels := make(map[string]bool), make(map[string]bool)
 		for _, b := range failed {
-			steps, runs = append(steps, b.step), append(runs, b.run)
+			steps = append(steps, b.step)
+			runs[b.run], kernels[b.source] = true, true
 		}
-		slices.Sort(runs)
-		runs = slices.Compact(runs)
 		word, role := strings.Trim(name, ".="), "ATTR"
 		if strings.HasSuffix(name, "=") {
 			role = "ARG"
@@ -182,7 +190,7 @@ func nameRulesFrom(builds []build, backend string, now time.Time) []VerifierRule
 			SourceEpisodeIDs: steps[max(0, len(steps)-8):],
 			Backends:         []string{backend},
 		}
-		if len(runs) >= nameRuleErrorRuns && now.Sub(last.at) < nameRuleErrorAge {
+		if min(len(runs), len(kernels)) >= nameRuleErrorRuns && now.Sub(last.at) < nameRuleErrorAge {
 			r.Severity = "error"
 		}
 		rules = append(rules, r)

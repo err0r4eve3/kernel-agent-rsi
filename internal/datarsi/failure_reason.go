@@ -33,6 +33,10 @@ func FailureReason(resultJSON string) string {
 		LintResult struct {
 			Errors []verify.LintDiagnostic `json:"errors"`
 		} `json:"lint_result"`
+		MicroDiagnostic string `json:"micro_diagnostic"` // of a quick check
+		MicroFailure    struct {
+			Diagnostic string `json:"diagnostic"`
+		} `json:"micro_failure"` // of a score
 		Errors      []string `json:"errors"`
 		CornerError string   `json:"corner_error"`
 		Diagnostic  string   `json:"diagnostic"`
@@ -48,7 +52,9 @@ func FailureReason(resultJSON string) string {
 	if errs := res.LintResult.Errors; len(errs) > 0 {
 		return clipUnredacted(errs[0].RuleID+": "+errs[0].Message, failureReasonBytes)
 	}
-	for _, text := range append(res.Errors, res.CornerError, res.Diagnostic, res.Reason) {
+	// The error text of a contract probe starts with the probes and the precondition, which can fill the whole line.
+	texts := append([]string{res.MicroDiagnostic, res.MicroFailure.Diagnostic}, res.Errors...)
+	for _, text := range append(texts, res.CornerError, res.Diagnostic, res.Reason) {
 		if line := reasonLine(text); line != "" {
 			return clipUnredacted(line, failureReasonBytes)
 		}

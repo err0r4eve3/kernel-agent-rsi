@@ -14,6 +14,8 @@ import (
 // rootHome is a host path that no file of this repository may spell out.
 const rootHome = "/ro" + "ot/"
 
+var longPrecondition = "[Whitebox Micro-Counterexample] failed probes a, b — P4: " + strings.Repeat("the strides of every input matter. ", 20)
+
 // failedResults are texts that real campaigns recorded, shortened, with the line that says why the kernel failed.
 var failedResults = map[string]struct {
 	result map[string]any
@@ -40,6 +42,14 @@ var failedResults = map[string]struct {
 		map[string]any{"verdict": "FAIL_CHECK", "errors": []string{
 			"cases [1 8]: compiled 2 kernel binaries for cases [1, 8]\nWarning: Resource leak detected by SharedSignalPool, 2 Signals leaked.\ncheck-multi failed: case 1 lse[A]: 16/16 elements outside atol=0.0001"}},
 		"check-multi failed: case 1 lse[A]: 16/16 elements outside atol=0.0001"},
+	"a contract probe of a quick check": {
+		map[string]any{"verdict": "FAIL_COMPILE", "stage": "T1_MICRO", "micro_diagnostic": "candidate did not build: KeyError: 'maxnreg'",
+			"errors": []string{longPrecondition + "candidate did not build: KeyError: 'maxnreg'"}},
+		"candidate did not build: KeyError: 'maxnreg'"},
+	"a contract probe of a score": {
+		map[string]any{"verdict": "INCORRECT", "micro_failure": map[string]any{"passed": false, "diagnostic": "out[0] 5/10 elements outside tol"},
+			"errors": []string{longPrecondition + "out[0] 5/10 elements outside tol"}},
+		"out[0] 5/10 elements outside tol"},
 	"a static rule": {
 		map[string]any{"error_stage": "lint", "lint_result": map[string]any{"errors": []map[string]any{
 			{"rule_id": "KP39", "severity": "error", "line": 168, "message": "graph-capture-host-sync: '.item()' triggers device-to-host sync"}}}},

@@ -456,7 +456,7 @@ func buildSubmissionHintsWithContext(o *openCampaign, s store.Submission, budget
 			}
 		}
 	}
-	if stageAdviceDue(s, allSubs) && isCompiledKernelExt(filepath.Ext(o.baseline)) && !hasStageTraceArtifact(o.Dir, s.SourceSHA256) && len(hints) < 3 {
+	if stageAdviceDue(s, allSubs) && verify.IsCompiledSourceExt(filepath.Ext(o.baseline)) && !hasStageTraceArtifact(o.Dir, s.SourceSHA256) && len(hints) < 3 {
 		hint := "Stagnating without phase cycle telemetry: run a zero-correctness ceiling ablation with purpose=\"ablate\""
 		if hdr := stageTraceHeader(); hdr != "" {
 			hint += ", or copy the macros of " + hdr + " (KARSI_PHASE_TRACE_* / KARSI_STAGE_TRACE_*) into the kernel to emit phase_cycles.json/stage_trace.json"
@@ -593,15 +593,6 @@ func findCompiledIRPair(campaignDir, candSHA, parentSHA string) (candIR, parentI
 		return "", ""
 	}
 	return c, p
-}
-
-func isCompiledKernelExt(ext string) bool {
-	switch strings.ToLower(strings.TrimSpace(ext)) {
-	case ".cu", ".hip", ".maca", ".cpp", ".cc", ".c":
-		return true
-	default:
-		return false
-	}
 }
 
 // stageTraceHeader finds the tracing header next to the running program, or gives "" where only the program is

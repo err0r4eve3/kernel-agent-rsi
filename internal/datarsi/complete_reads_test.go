@@ -224,3 +224,21 @@ func TestHarvestReadsRecordsWithNonFiniteNumbers(t *testing.T) {
 		t.Errorf("want the three files with no known layout, got %v", c.unknownJSON)
 	}
 }
+
+func TestHarvestKeepsMacaSources(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "kernel.maca"), []byte("__global__ void k() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	c := newCorpusCollector(dir, filepath.Join(dir, "dataset"))
+	if err := c.walkRoot(context.Background(), dir, 1); err != nil {
+		t.Fatal(err)
+	}
+	if len(c.blobs) != 1 {
+		t.Errorf("got %d stored sources, want kernel.maca", len(c.blobs))
+	}
+	if !isRootLikeParent("parent_kernel.maca") {
+		t.Error("a baseline named by its .maca file is not seen as a root")
+	}
+}

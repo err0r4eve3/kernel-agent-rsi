@@ -76,15 +76,6 @@ func newCorpusCollector(wsRoot, datasetAbs string) *corpusCollector {
 	}
 }
 
-func isKernelSourceExt(ext string) bool {
-	switch strings.ToLower(ext) {
-	case ".py", ".cu", ".hip", ".c", ".cuh", ".cpp", ".cc", ".h", ".hpp":
-		return true
-	default:
-		return false
-	}
-}
-
 func (c *corpusCollector) addSourceBytes(originPath, ext string, raw []byte) string {
 	if len(raw) == 0 || len(raw) > 8*1024*1024 {
 		return ""
@@ -436,7 +427,7 @@ func ArchiveCampaignToDataset(ctx context.Context, db *store.DB, campaignID, cam
 				return nil
 			}
 			ext := strings.ToLower(filepath.Ext(d.Name()))
-			if isKernelSourceExt(ext) || filepath.Base(filepath.Dir(p)) == "sources" {
+			if verify.IsKernelSourceExt(ext) || filepath.Base(filepath.Dir(p)) == "sources" {
 				raw, rerr := os.ReadFile(p)
 				if rerr != nil {
 					col.miss(p, "read", rerr)
@@ -622,7 +613,7 @@ func (c *corpusCollector) handleFile(ctx context.Context, path string, pass int)
 	}
 
 	if pass == 1 {
-		if isKernelSourceExt(ext) || filepath.Base(filepath.Dir(slashed)) == "sources" {
+		if verify.IsKernelSourceExt(ext) || filepath.Base(filepath.Dir(slashed)) == "sources" {
 			raw, err := readUpTo(path, maxSourceBytes)
 			if err != nil {
 				c.miss(path, "read", err)
@@ -719,7 +710,7 @@ func (c *corpusCollector) scanTarArchive(ctx context.Context, archivePath string
 		vpath := archivePath + "::" + inner
 
 		lowInner := strings.ToLower(innerBase)
-		isSource := isKernelSourceExt(ext) || filepath.Base(filepath.Dir(inner)) == "sources"
+		isSource := verify.IsKernelSourceExt(ext) || filepath.Base(filepath.Dir(inner)) == "sources"
 		isTelemetry := !isSource && ext == ".jsonl" && (strings.Contains(lowInner, "meter") || strings.Contains(lowInner, "gateway_audit"))
 		isDB := ext == ".db" || ext == ".sqlite" || ext == ".sqlite3"
 		limit := int64(32 * 1024 * 1024)
@@ -792,7 +783,7 @@ func (c *corpusCollector) scanZipArchive(archivePath string, pass int) error {
 			continue
 		}
 		ext := strings.ToLower(filepath.Ext(base))
-		if !isKernelSourceExt(ext) {
+		if !verify.IsKernelSourceExt(ext) {
 			continue
 		}
 		vpath := archivePath + "::" + zf.Name

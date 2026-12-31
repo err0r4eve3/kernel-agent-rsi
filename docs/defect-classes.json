@@ -194,6 +194,14 @@
       "findings": 3,
       "complete": true,
       "one_offs": []
+    },
+    {
+      "id": "2026-12-31-goal-r8-review",
+      "date": "2026-12-31",
+      "commit": "bec823f",
+      "findings": 1,
+      "complete": true,
+      "one_offs": []
     }
   ],
   "classes": [
@@ -787,7 +795,10 @@
         "cmd/kernel-agent-rsi/agent_breaks_test.go#TestABuildSlipTeachesNothingAndIsNoParent",
         "cmd/kernel-agent-rsi/live_gpu_breaks_test.go#TestPassingQuickDraftWorksAsParentWithEditsRestoreAndSweep",
         "internal/verify/plain_json_test.go#TestPlainJSONReplacesOnlyBareNonFiniteNumbers",
-        "internal/datarsi/complete_reads_test.go#TestHarvestReadsRecordsWithNonFiniteNumbers"
+        "internal/datarsi/complete_reads_test.go#TestHarvestReadsRecordsWithNonFiniteNumbers",
+        "internal/verify/source_ext_test.go#TestSourceExtsCoverEveryBackend",
+        "internal/patch/autofix_test.go#TestAutoFixTreatsMacaSourceAsCuda",
+        "internal/datarsi/complete_reads_test.go#TestHarvestKeepsMacaSources"
       ],
       "occurrences": [
         {
@@ -928,6 +939,13 @@
           "finding": "1",
           "what": "the batch checker accepted the bare NaN and Infinity that Python writes, but only after a colon, and the harvest did not accept them, so twelve experiment files stayed out of the dataset",
           "missed_by": "the tests had only finite numbers",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-goal-r8-review",
+          "finding": "1",
+          "what": "nine lists of source extensions differed: the harvest, the automatic fixes and the masking of baselines did not know .maca, so the source of a MACA kernel would stay out of the dataset and get no fix",
+          "missed_by": "D6 reported the pairs, and they were accepted in the baseline without a decision on each one",
           "status": "fixed"
         }
       ]

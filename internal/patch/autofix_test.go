@@ -168,3 +168,14 @@ func TestAutoFixMissingHeadersAndGuards(t *testing.T) {
 		t.Fatalf("must not alter bytes outside KARSI-EDITABLE markers:\n%s", resEdit.Source)
 	}
 }
+
+func TestAutoFixTreatsMacaSourceAsCuda(t *testing.T) {
+	t.Parallel()
+	src := "void k() { __ballot_sync(0xffffffff, 1); }\n"
+	fix := func(path string) string {
+		return AutoFix(src, AutofixOptions{FilePath: path, TargetWarpSize: 64}).Source
+	}
+	if got, want := fix("k.maca"), fix("k.cu"); got != want || got == src {
+		t.Fatalf("k.maca: %q, k.cu: %q; want the same fix", got, want)
+	}
+}

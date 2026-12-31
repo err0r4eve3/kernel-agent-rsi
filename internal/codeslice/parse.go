@@ -18,14 +18,6 @@ const (
 	maxFileBytes    = 2 * 1024 * 1024
 )
 
-var supportedExts = map[string]bool{
-	".cu": true, ".cuh": true,
-	".c": true, ".cc": true, ".cpp": true, ".cxx": true,
-	".h": true, ".hpp": true, ".hh": true,
-	".hip": true, ".maca": true,
-	".py": true,
-}
-
 var skipDirs = map[string]bool{
 	".git": true, "node_modules": true, "target": true, "build": true,
 	"dist": true, "__pycache__": true, ".venv": true, "venv": true,
@@ -93,7 +85,7 @@ func Build(target string) (*Graph, error) {
 			return nil
 		}
 		ext := strings.ToLower(filepath.Ext(d.Name()))
-		if !supportedExts[ext] {
+		if !verify.IsKernelSourceExt(ext) {
 			return nil
 		}
 		if count >= maxIndexedFiles {

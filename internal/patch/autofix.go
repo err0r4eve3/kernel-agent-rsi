@@ -7,6 +7,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
 const (
@@ -186,14 +188,10 @@ func isPythonSource(ext, src string) bool {
 }
 
 func isCCudaSource(ext, src string) bool {
-	switch ext {
-	case ".cu", ".cuh", ".cpp", ".cc", ".cxx", ".c", ".h", ".hpp", ".hip":
-		return true
-	case "":
+	if ext == "" {
 		return strings.Contains(src, "__shfl_") || strings.Contains(src, "__global__") || strings.Contains(src, "__device__") || strings.Contains(src, "#include")
-	default:
-		return false
 	}
+	return ext != ".py" && verify.IsKernelSourceExt(ext)
 }
 
 var (
@@ -449,7 +447,7 @@ func autofixMissingHeadersAndGuards(src string, opts AutofixOptions, diag string
 	}
 
 	// 3. Header guard on .h/.cuh/.hpp files when requested or on redefinition errors.
-	isHeader := ext == ".h" || ext == ".cuh" || ext == ".hpp"
+	isHeader := isCCudaSource(ext, "") && !verify.IsCompiledSourceExt(ext)
 	wantGuard := isHeader && (opts.EnsureHeaderGuard || strings.Contains(diagLower, "redefinition of"))
 	if wantGuard && !hasHeaderGuard(lines) {
 		guard := makeHeaderGuardName(opts.FilePath)

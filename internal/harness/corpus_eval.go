@@ -37,9 +37,7 @@ func listKernelFiles(dir string) ([]string, error) {
 		if e.IsDir() {
 			continue
 		}
-		ext := strings.ToLower(filepath.Ext(e.Name()))
-		switch ext {
-		case ".py", ".cu", ".c", ".hip", ".maca", ".cpp":
+		if ext := filepath.Ext(e.Name()); strings.EqualFold(ext, ".py") || verify.IsCompiledSourceExt(ext) {
 			out = append(out, filepath.Join(dir, e.Name()))
 		}
 	}

@@ -1,6 +1,11 @@
 package datarsi
 
-import "strings"
+import (
+	"path/filepath"
+	"strings"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
+)
 
 // ClassifyMaskSample implements NeMo Gym v0.7.1 fail-closed sample masking (`mask_sample: true`
 // + `token_id_capture` lineage masking): infrastructure/harness faults, stream truncations,
@@ -72,12 +77,7 @@ func isRootLikeParent(parentID string) bool {
 		return true
 	}
 	// Baseline source filenames recorded by funnel episodes (e.g. "parent_kernel.cu", "mla.py").
-	for _, ext := range []string{".cu", ".py", ".c", ".cc", ".cpp", ".hip", ".h", ".hpp"} {
-		if strings.HasSuffix(strings.ToLower(p), ext) {
-			return true
-		}
-	}
-	return false
+	return verify.IsKernelSourceExt(filepath.Ext(p))
 }
 
 func isOrphanParentID(parentID string, knownID map[string]bool) bool {

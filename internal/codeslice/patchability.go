@@ -4,6 +4,8 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
 // PatchabilityVerdict classifies whether a profiled GPU kernel maps to editable source.
@@ -29,8 +31,6 @@ var generatedCacheMarkers = []string{
 	"triton_cache",
 	"__pycache__",
 }
-
-var editableSourceExts = supportedExts
 
 // ClassifyPatchability applies a filesystem-free gate to rule out precompiled
 // vendor assembly or compiler-generated kernels across ROCm, CUDA, and MACA.
@@ -133,7 +133,7 @@ func isEditableSourcePath(p string) bool {
 		return false
 	}
 	ext := strings.ToLower(filepath.Ext(trimmed))
-	if !editableSourceExts[ext] {
+	if !verify.IsKernelSourceExt(ext) {
 		return false
 	}
 	if ext == ".py" {

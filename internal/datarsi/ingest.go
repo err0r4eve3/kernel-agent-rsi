@@ -216,10 +216,10 @@ func isSourceFilenameRef(id string) bool {
 		return true
 	}
 	switch strings.ToLower(filepath.Ext(s)) {
-	case ".py", ".cu", ".c", ".cc", ".cpp", ".cxx", ".h", ".hpp", ".hip", ".maca", ".triton", ".metal", ".rs", ".ptx":
+	case ".triton", ".metal", ".rs", ".ptx":
 		return true
 	}
-	return false
+	return verify.IsKernelSourceExt(filepath.Ext(s))
 }
 
 // inferChainAndTurn groups multi-turn repair trajectories deterministically.

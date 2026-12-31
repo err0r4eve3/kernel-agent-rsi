@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
 // SealedFiles lists the absolute paths that decide how a spec judges a candidate: the spec itself, its
@@ -47,10 +49,10 @@ func SealedFiles(specPath string) (files, missing []string, err error) {
 // isSealableScriptExt reports whether ext names an adapter script or source file that must never slip unsealed.
 func isSealableScriptExt(ext string) bool {
 	switch strings.ToLower(ext) {
-	case ".py", ".sh", ".cu", ".c", ".cc", ".cpp", ".hip", ".maca":
+	case ".py", ".sh":
 		return true
 	}
-	return false
+	return verify.IsCompiledSourceExt(ext)
 }
 
 func findAncestorRoot(start string) string {

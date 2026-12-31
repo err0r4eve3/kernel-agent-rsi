@@ -4,7 +4,8 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"strings"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
 // collectRootSources reads supported source files under abs directly into sources without
@@ -39,7 +40,7 @@ func collectRootSources(abs string, sources map[string]string) {
 		if d.Type()&os.ModeSymlink != 0 {
 			return nil
 		}
-		if !supportedExts[strings.ToLower(filepath.Ext(d.Name()))] {
+		if !verify.IsKernelSourceExt(filepath.Ext(d.Name())) {
 			return nil
 		}
 		if len(sources) >= maxIndexedFiles {

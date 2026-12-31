@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/codeslice"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
 func newKernelSourceResolver(searchRoots []string, targetArch string) func(prof *RawProfile, i int) codeslice.KernelSourceResolution {
@@ -104,8 +105,7 @@ func collectDefaultSearchRoots(cfg RunConfig) []string {
 		if a == "" || strings.HasPrefix(a, "-") {
 			continue
 		}
-		switch strings.ToLower(filepath.Ext(a)) {
-		case ".py", ".cu", ".cuh", ".hip", ".maca", ".c", ".cc", ".cpp", ".h", ".hpp":
+		if verify.IsKernelSourceExt(filepath.Ext(a)) {
 			if _, err := os.Stat(a); err == nil {
 				roots = append(roots, a)
 			}

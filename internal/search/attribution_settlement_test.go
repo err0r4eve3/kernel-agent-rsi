@@ -253,6 +253,29 @@ func TestUncitedGainMovesTheBest(t *testing.T) {
 	}
 }
 
+// T0 says why it refused a kernel. A misspelled name is no fault of the advice that the kernel followed, a broken rule is.
+func TestAdviceIsNotBlamedForAMisspelledName(t *testing.T) {
+	t.Parallel()
+	for message, blamed := range map[string]bool{
+		"undefined-name: `q` is read here before its first assignment at line 58":            false,
+		"graph-capture-host-sync: '.item()' triggers device-to-host sync and breaks Capture": true,
+	} {
+		raw, err := json.Marshal(map[string]any{"error_stage": "lint", "lint_result": map[string]any{"errors": []map[string]any{{"rule_id": "KP21", "severity": "error", "line": 9, "message": message}}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sub := store.Submission{ID: "s", State: store.SubmissionDone, Purpose: campaign.PurposeQuick, SourceSHA256: "sha", ZeroGPUT0: true, EvidenceRefs: []string{"pb-1"}, ResultJSON: string(raw)}
+		verdict, stage, diag := parseSubmissionDiag(sub)
+		if verdict != "REJECTED_T0" || !strings.Contains(diag, message) {
+			t.Errorf("the diagnosis lost the reason: %s %q", verdict, diag)
+		}
+		st := sessionAttributionState{CreditedSHAs: map[string]bool{}, QuickTentativeRefs: map[string][]string{}}
+		if d, _, _ := decideSettlement(&st, "c", sub, verdict, stage); (len(d.Playbook) > 0) != blamed {
+			t.Errorf("%s: want blamed=%v, got %+v", message, blamed, d.Playbook)
+		}
+	}
+}
+
 func TestSearchHitsDoNotPushOutAnOpenedNote(t *testing.T) {
 	t.Parallel()
 	ctx, dir := t.Context(), t.TempDir()

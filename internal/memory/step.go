@@ -74,21 +74,25 @@ func IsUndecidedVerdict(verdict string) bool {
 }
 
 var (
-	errorLineRe = regexp.MustCompile(`(?i)error\s*:`)
-	slipLineRe  = regexp.MustCompile(`(?i)undeclared|was not declared|unknown type name|identifier "[^"]*" is undefined|error\s*:\s*expected\b|(syntax|name|indentation|tab)error\s*:|syntax error`)
+	errorLineRe = regexp.MustCompile(`(?i)error\s*:|\bKP\d+: `)
+	slipLineRe  = regexp.MustCompile(`(?i)undeclared|was not declared|unknown type name|identifier "[^"]*" is undefined|error\s*:\s*expected\b|(syntax|name|indentation|tab)error\s*:|syntax error|` +
+		`undefined-name|is not defined|cannot access global variable|triton-(non-constexpr-global|module-constexpr-annotation|chained-assignment)`)
+	// Triton prints this line, then an excerpt of the source, then the reason.
+	tritonPlaceRe = regexp.MustCompile(`CompilationError: at \d+:\d+:\s*$`)
 )
 
-// IsSourceSlip reports whether a build failed only for a misspelled name or broken syntax. Such a failure says
-// nothing about the strategy that the source was meant to try, nor about the advice that it followed.
+// IsSourceSlip reports whether a kernel was refused only for a name that the compiler does not know or for broken
+// syntax. Such a failure says nothing about the strategy that the source was meant to try, nor about the advice that it
+// followed.
 func IsSourceSlip(verdict, diag string) bool {
 	if v := verify.CanonicalVerdict(verdict, ""); v != "COMPILE_ERROR" && v != "REJECTED_T0" {
 		return false
 	}
 	slip := false
-	for line := range strings.Lines(diag) {
+	for line := range strings.Lines(strings.ReplaceAll(diag, "; line ", "\nline ")) { // T0 writes "line 3 KP21: ...; line 9 KP39: ..."
 		if slipLineRe.MatchString(line) {
 			slip = true
-		} else if errorLineRe.MatchString(line) {
+		} else if errorLineRe.MatchString(line) && !tritonPlaceRe.MatchString(line) {
 			return false
 		}
 	}

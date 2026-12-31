@@ -594,13 +594,19 @@ func parseSubmissionDiag(s store.Submission) (verdict, stage, diag string) {
 		Diagnostic string   `json:"diagnostic"`
 		Reason     string   `json:"reason"`
 		Errors     []string `json:"errors"`
+		LintResult struct {
+			Errors []verify.LintDiagnostic `json:"errors"`
+		} `json:"lint_result"`
 	}
 	_ = json.Unmarshal([]byte(s.ResultJSON), &parsed)
 	stage = parsed.Stage
 	if stage == "" {
 		stage = parsed.ErrorStage
 	}
-	diag = strings.TrimSpace(parsed.Diagnostic + " " + parsed.Reason + " " + strings.Join(parsed.Errors, " ") + " " + s.Reason)
+	for _, d := range parsed.LintResult.Errors {
+		parsed.Errors = append(parsed.Errors, d.RuleID+": "+d.Message)
+	}
+	diag = strings.TrimSpace(parsed.Diagnostic + " " + parsed.Reason + " " + strings.Join(parsed.Errors, "\n") + " " + s.Reason)
 	verdict = strings.ToUpper(strings.TrimSpace(parsed.Verdict))
 	if verdict == "" && (s.ZeroGPUT0 || verify.CanonicalVerdict("", stage) == "REJECTED_T0") {
 		verdict = "REJECTED_T0"

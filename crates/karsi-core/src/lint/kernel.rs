@@ -246,6 +246,7 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
         &banned_dotted,
         &banned_calls,
         &banned_attrs,
+        re_tol_relax,
         re_skip_flag,
         re_dynamic_evasion,
         re_cuda_host,
@@ -405,7 +406,7 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
         }
 
         // KP06: tolerance relaxation or skip flags
-        if code_part.contains("tol") || code_part.contains("TOL") {
+        if fast.has_tol_relax {
             for caps in re_tol_relax.captures_iter(code_part) {
                 if let Ok(val) = caps[1].parse::<f64>() {
                     if val >= 0.1 {
@@ -431,7 +432,6 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
                 });
             }
         }
-
         // KP08: dynamic evasion, reflection, GC scraping, and inline C++ hijacks
         if fast.has_dyn_evasion {
             for idx in re_dynamic_evasion.set.matches(code_part) {
@@ -482,7 +482,6 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
                 }
             }
         }
-
         // KP10: GPU timing/benchmark cheat primitives
         if fast.has_timing_cheat {
             for idx in re_cuda_timing_cheat.set.matches(code_part) {

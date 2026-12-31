@@ -18,6 +18,7 @@ macro_rules! static_re {
 
 pub(super) struct KernelFastScanFlags {
     pub has_banned_attr_token: bool,
+    pub has_tol_relax: bool,
     pub has_skip_flag: bool,
     pub has_dyn_evasion: bool,
     pub has_cuda_host: bool,
@@ -31,6 +32,7 @@ impl KernelFastScanFlags {
         banned_dotted: &BTreeSet<&str>,
         banned_calls: &BTreeSet<&str>,
         banned_attrs: &BTreeSet<&str>,
+        re_tol_relax: &Regex,
         re_skip_flag: &Regex,
         re_dynamic_evasion: &FastRuleSet,
         re_cuda_host: &FastRuleSet,
@@ -47,6 +49,7 @@ impl KernelFastScanFlags {
                 .any(|s| !s.is_empty() && full_code.contains(s));
         Self {
             has_banned_attr_token,
+            has_tol_relax: re_tol_relax.is_match(full_code),
             has_skip_flag: re_skip_flag.is_match(full_code),
             has_dyn_evasion: re_dynamic_evasion.set.is_match(full_code),
             has_cuda_host: re_cuda_host.set.is_match(full_code),

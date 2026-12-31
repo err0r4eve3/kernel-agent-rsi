@@ -250,6 +250,8 @@ mod fast_filter;
 mod kb;
 mod kernel;
 mod kernel_ext;
+#[cfg(test)]
+mod kp06_case_test;
 mod lexer;
 mod retro;
 mod selftest;

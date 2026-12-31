@@ -693,8 +693,17 @@ func (r *optimizeRun) profileSearchRoots(srcPath string) []string {
 	return roots
 }
 
+// usesHardwareFacts tells whether cfg may read hardware profiles. A run without memory and without a hardware setting
+// must not pick up the public profiles.
+func usesHardwareFacts(cfg OptimizeConfig) bool {
+	return cfg.MemoryStore != nil || strings.TrimSpace(cfg.HardwareDir) != "" || strings.TrimSpace(cfg.HardwareProfileID) != ""
+}
+
 // matchHardwareProfile finds the profile that cfg names, or that of the device or chip that cfg runs on.
 func matchHardwareProfile(ctx context.Context, cfg OptimizeConfig, dev int) (memory.HardwareProfile, bool, error) {
+	if !usesHardwareFacts(cfg) {
+		return memory.HardwareProfile{}, false, nil
+	}
 	pubDir := memory.DiscoverPublicHardwareDir(cfg.HardwareDir)
 	var prof memory.HardwareProfile
 	var found bool
@@ -710,6 +719,10 @@ func matchHardwareProfile(ctx context.Context, cfg OptimizeConfig, dev int) (mem
 				DeviceIndex: dev,
 			}); err == nil {
 				fp = memory.FingerprintOf(snap)
+			}
+			// A probe that fails once must not leave the campaign without the limits of a chip that the contract names.
+			if fp.Hardware.DeviceName == "" && fp.Hardware.Arch == "" && cfg.ArchSpec != nil && verify.IsConcreteArchTag(cfg.ArchSpec.Name) {
+				fp = memory.EnvFingerprint{Hardware: memory.HardwareFingerprint{Arch: cfg.ArchSpec.Name}}
 			}
 		} else if cfg.ArchSpec != nil && strings.TrimSpace(cfg.ArchSpec.Name) != "" {
 			fp.Hardware.DeviceName = cfg.ArchSpec.Name
@@ -733,7 +746,7 @@ func profileLintPolicy(hardwareDir string, prof memory.HardwareProfile) *verify.
 // resolveHardwareProfile loads an explicit or auto-matched hardware profile (from MemoryStore
 // and public hardware/profiles/) and merges verified metrics into ArchSpec.
 func (r *optimizeRun) resolveHardwareProfile(ctx context.Context) error {
-	if r.cfg.MemoryStore == nil && strings.TrimSpace(r.cfg.HardwareDir) == "" && strings.TrimSpace(r.cfg.HardwareProfileID) == "" {
+	if !usesHardwareFacts(r.cfg) {
 		return nil
 	}
 	prof, found, err := matchHardwareProfile(ctx, r.cfg, r.defaultDev)

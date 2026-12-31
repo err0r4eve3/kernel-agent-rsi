@@ -92,11 +92,15 @@ func TestOldArchiveGetsTheLatenciesOfTheLedger(t *testing.T) {
 	arch := NewArchive(StrategyHillClimb, 3, 1, 4)
 	arch.Record(Candidate{ID: "root", Valid: true, CaseLatenciesUs: map[int]float64{1: 100}}, "root")
 	arch.Record(Candidate{ID: "a", ParentID: "root", Valid: true, CaseLatenciesUs: map[int]float64{1: 55}}, "a")
+	arch.Record(Candidate{ID: "a" + dropoutSuffix, ParentID: "root", Valid: true, CaseLatenciesUs: map[int]float64{1: 55}}, "a pruned")
 	done := []store.Submission{{ID: "a", Purpose: "score", ResultJSON: `{"cases":[{"case":1,"baseline_us":110,"candidate_us":55}]}`}}
 	for range 2 { // each evaluation opens the archive again
 		rebaseArchive(arch, done, []int{1})
 		if got := arch.byID["a"].CaseLatenciesUs[1]; math.Abs(got-50) > 1e-9 {
 			t.Fatalf("latency %v, want 50", got)
+		}
+		if got := arch.byID["a"+dropoutSuffix].CaseLatenciesUs[1]; math.Abs(got-50) > 1e-9 {
+			t.Fatalf("latency of the pruned variant %v, want 50", got)
 		}
 	}
 }
@@ -180,5 +184,34 @@ func TestSweepPromotionStepsForEveryState(t *testing.T) {
 		if strings.Contains(got, "Call campaign_result") != waits {
 			t.Errorf("%s: %q", state, got)
 		}
+	}
+}
+
+// Without memory and without a hardware setting, campaign_start must not lock public limits into the contract.
+func TestCampaignWithoutMemoryLocksNoPublicFacts(t *testing.T) {
+	t.Setenv("KARSI_HARDWARE_DIR", filepath.Join("..", "..", "hardware", "profiles"))
+	opt := OptimizeConfig{ArchSpec: &verify.ArchSpec{Name: "NVIDIA A100-SXM4-40GB"}}
+	if err := lockArchSpec(context.Background(), &opt, opt); err != nil {
+		t.Fatal(err)
+	}
+	if opt.ArchSpec.L2CacheBytes != nil || opt.LintPolicy != nil {
+		t.Errorf("locked %+v with policy %+v", opt.ArchSpec, opt.LintPolicy)
+	}
+}
+
+// One failed probe at the start must not lock a contract without the limits of the chip that it names.
+func TestFailedProbeLocksTheLimitsOfTheNamedChip(t *testing.T) {
+	t.Setenv("PATH", t.TempDir()) // no nvidia-smi
+	ms, err := memory.Open(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opt := OptimizeConfig{ArchSpec: &verify.ArchSpec{Name: "sm_80"}, Monitor: "nvidia-smi", MemoryStore: ms, SkipT0: true,
+		HardwareDir: filepath.Join("..", "..", "hardware", "profiles")}
+	if err := lockArchSpec(context.Background(), &opt, opt); err != nil {
+		t.Fatal(err)
+	}
+	if opt.ArchSpec.Name != "sm_80" || opt.ArchSpec.L2CacheBytes == nil {
+		t.Errorf("locked %+v, want the limits of the A100", opt.ArchSpec)
 	}
 }

@@ -110,6 +110,8 @@ type HardwareProfile struct {
 	Metrics     map[string]HardwareMetric `json:"metrics,omitempty"`
 	Findings    []HardwareFinding         `json:"findings,omitempty"`
 	UpdatedAt   string                    `json:"updated_at"`
+
+	hasPublicBase bool // the public profile with the same ID lies under the local entries
 }
 
 func isDirPath(path string) bool {
@@ -443,17 +445,20 @@ func isValidVerifiedMetric(m HardwareMetric) bool {
 	return m.Status == HardwareStatusVerified && !math.IsNaN(m.Value) && !math.IsInf(m.Value, 0) && m.Value > 0
 }
 
+// metricAllowsSpecFallback tells whether the value in the arch spec still counts. A tentative metric says nothing
+// about it; a stale or refuted one takes it away.
 func metricAllowsSpecFallback(metrics map[string]HardwareMetric, key string) bool {
 	m, ok := metrics[key]
-	if !ok {
-		return true
-	}
-	return isValidVerifiedMetric(m)
+	return !ok || isTentativeMetric(m) || isValidVerifiedMetric(m)
+}
+
+func isTentativeMetric(m HardwareMetric) bool {
+	return m.Status == "" || m.Status == HardwareStatusTentative
 }
 
 // syncArchSpecFromMetrics updates p.ArchSpec from verified (non-stale, non-refuted)
 // canonical topology.* and ceiling.* metrics, clearing fields whose recorded metric
-// is stale, refuted, or otherwise unverified.
+// is stale or refuted. A tentative metric leaves the field as it is.
 func syncArchSpecFromMetrics(p *HardwareProfile) {
 	if p == nil {
 		return
@@ -466,7 +471,7 @@ func syncArchSpecFromMetrics(p *HardwareProfile) {
 	changed := p.ArchSpec != nil
 	clearOrSetUint := func(key string, dst **uint64) {
 		m, ok := p.Metrics[key]
-		if !ok {
+		if !ok || isTentativeMetric(m) {
 			return
 		}
 		if isValidVerifiedMetric(m) {
@@ -478,7 +483,7 @@ func syncArchSpecFromMetrics(p *HardwareProfile) {
 	}
 	clearOrSetFloat := func(key string, dst **float64) {
 		m, ok := p.Metrics[key]
-		if !ok {
+		if !ok || isTentativeMetric(m) {
 			return
 		}
 		if isValidVerifiedMetric(m) {
@@ -832,7 +837,7 @@ func (hw HardwareFingerprint) namesHardware() bool {
 // one, and toolchain entries of base are stale when local names another toolchain.
 func overlayHardwareProfile(base, local HardwareProfile) HardwareProfile {
 	out := cloneHardwareProfile(local)
-	out.Public = false
+	out.Public, out.hasPublicBase = false, true
 	if hasToolchainData(local.Fingerprint.Toolchain) &&
 		local.Fingerprint.Toolchain.ToolchainID != base.Fingerprint.Toolchain.ToolchainID {
 		base = markToolchainStale(base, false)
@@ -891,13 +896,13 @@ func (f HardwareFinding) sameAs(o HardwareFinding) bool {
 // withPublicFacts completes a local profile from the public profile of the same chip that has another ID, such as
 // the profile that hw probe writes under the ID of this machine.
 func withPublicFacts(p HardwareProfile, profiles []HardwareProfile) HardwareProfile {
-	if p.Public {
+	if p.Public || p.hasPublicBase {
 		return p
 	}
 	dev := strings.TrimSpace(p.Fingerprint.Hardware.DeviceName)
 	best := -1
 	for i, q := range profiles {
-		if !q.Public || !verify.SameArch(p.Fingerprint.Hardware.Arch, q.Fingerprint.Hardware.Arch) {
+		if !(q.Public || q.hasPublicBase) || !verify.SameArch(p.Fingerprint.Hardware.Arch, q.Fingerprint.Hardware.Arch) {
 			continue
 		}
 		if dev != "" && strings.EqualFold(dev, strings.TrimSpace(q.Fingerprint.Hardware.DeviceName)) {

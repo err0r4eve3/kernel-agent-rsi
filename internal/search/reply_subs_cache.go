@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
@@ -146,6 +147,12 @@ func rebaseArchive(arch *Archive, done []store.Submission, cases []int) {
 		}
 		if lats := submissionLatenciesOn(sub.ResultJSON, cases, root.CaseLatenciesUs); lats != nil {
 			c.CaseLatenciesUs = lats
+		}
+	}
+	// The ledger has no submission for a pruned variant, which carries the latencies of its original.
+	for _, c := range arch.All {
+		if orig := arch.byID[prunedFrom(c.ID)]; orig != nil && len(c.CaseLatenciesUs) > 0 {
+			c.CaseLatenciesUs = maps.Clone(orig.CaseLatenciesUs)
 		}
 	}
 }

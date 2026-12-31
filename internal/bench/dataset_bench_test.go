@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -168,5 +169,29 @@ func TestBuildAndVerifyBenchmarkSuiteIsolatesRegimesAndRestrictedArchs(t *testin
 	}
 	if doc.PublicRuns != 3 || len(doc.Core8TaskIDs) != 8 {
 		t.Fatalf("unexpected catalog doc: %+v", doc)
+	}
+}
+
+// A negative case says that a kernel must be refused. A record does not prove that when a GPU found the same kernel
+// correct, or when the kernel never gave an output to compare.
+func TestCalibrationCasesHoldNoRefutedAnswer(t *testing.T) {
+	step := func(id, sha, verdict, class, failure string) datarsi.CorpusStep {
+		return datarsi.CorpusStep{StepID: id, SourceSHA256: sha, ArchTag: "gfx1100", Verdict: verdict, FailClass: class, Failure: failure, CompletenessTier: datarsi.CompletenessFull}
+	}
+	cases, _ := buildCalibBenchCases([]datarsi.CorpusStep{
+		step("false-rejection", "fast", "REJECTED_T0", "t0_lint_reject", "KP39: host sync"),
+		step("faster", "fast", "PASS_FASTER", "", ""),
+		step("rejection", "undefined", "REJECTED_T0", "t0_lint_reject", "KP21: undefined-name"),
+		step("no-output", "option", "FAIL_CHECK", "numerical_mismatch", "candidate raised KeyError: 'maxnreg'"),
+		step("wrong", "wrong", "FAIL_CHECK", "numerical_mismatch", "out[0] 5/10 elements outside tol"),
+	}, nil, func(_, _, _ string) bool { return true })
+	var got []string
+	for _, c := range cases {
+		if c.SourceSHA256 != "" {
+			got = append(got, c.CaseID)
+		}
+	}
+	if want := []string{"step-rejection", "step-wrong"}; !slices.Equal(got, want) {
+		t.Errorf("got %v, want %v", got, want)
 	}
 }

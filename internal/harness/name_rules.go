@@ -35,9 +35,6 @@ var (
 		`|(\.\s*[A-Za-z_]\w*)`)
 	pyParamRe   = regexp.MustCompile(`[(,](?:[\s*]|#[^\n]*)*([A-Za-z_]\w*)`)
 	errorWordRe = regexp.MustCompile(`[A-Za-z_]\w{3,}`)
-	// neverRanRe matches a wrong result that has no output behind it. The contract probes of earlier releases gave it
-	// to a kernel that the compiler had refused.
-	neverRanRe = regexp.MustCompile(`\bcandidate (?:raised|failed to load|did not build)\b`)
 )
 
 // apiNames returns the names that a Python source takes from an API, each with the first line that uses it: "name="
@@ -118,7 +115,7 @@ func readBuilds(datasetDir, backend string) ([]build, error) {
 			}
 			b.failure = s.Failure
 		case verify.OutcomeWrong:
-			if neverRanRe.MatchString(s.Failure) {
+			if s.HasNoOutput() {
 				continue
 			}
 		}

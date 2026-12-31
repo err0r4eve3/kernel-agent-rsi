@@ -157,6 +157,18 @@ v = tl.load(x_ptr)
 for i in range(4):
     v = v + tl.load(x_ptr + i)
 tl.store(y_ptr, v)",
+        // The statements after `;` belong to the block of the header.
+        "
+for i in range(4): a = tl.load(x_ptr + i); tl.store(y_ptr + i, a)
+if tl.program_id(0) < n: b = tl.load(x_ptr); tl.store(y_ptr, b)
+while tl.program_id(0) < n: c = tl.load(x_ptr); tl.store(y_ptr, c)",
+        // The variable of a static loop is a constant, also when its name held a device value.
+        "
+i = tl.program_id(0)
+for i in tl.static_range(N):
+    if i == 0:
+        v = tl.load(x_ptr)
+    tl.store(y_ptr, v)",
         // The code after `return` in the same block is not compiled.
         "
 tl.store(y_ptr, tl.load(x_ptr))
@@ -234,6 +246,16 @@ fn python_scopes_are_followed() {
             "",
         ),
         ("def f[T](x: T) -> T:\n    return x", ""),
+        ("def f(a, b={1: 2}): c = a; return b, c", ""),
+        (
+            "def f(a):\n    if a: b = 1; a += b\n    else: b = 2; a -= b\n    return a, b",
+            "",
+        ),
+        ("def f(a): c = a; return gone", "gone"),
+        (
+            "def f(a):\n    format = a; other = format\n    return other",
+            "",
+        ),
         (
             "class A[T, *Ts](dict[T, int]):\n    def f(self):\n        return T, Ts",
             "",

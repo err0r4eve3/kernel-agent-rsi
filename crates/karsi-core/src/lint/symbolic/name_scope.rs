@@ -977,6 +977,11 @@ impl<'a> Check<'a, '_> {
                             let mut all = Bindings::default();
                             collect(body, &mut all);
                             inner.seen.extend(all.names);
+                            // The variable of an expanded loop is a constant, whatever it was before.
+                            for name in &e.binds {
+                                inner.device.remove(name);
+                                env.device.remove(name);
+                            }
                         }
                         self.jit_block(walk, body, &mut inner);
                         env.join(&inner);

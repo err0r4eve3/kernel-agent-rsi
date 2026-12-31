@@ -18,9 +18,15 @@ var (
 	exceptionLineRe = regexp.MustCompile(`^(?:[A-Za-z_]\w*\.)*(?:[A-Z]\w*(?:Error|Exception)|OutOfResources)(?:: ?|\(|$)`)
 	// compilerPlaceRe matches the first line of a Triton error, which gives the place in the source and no reason.
 	compilerPlaceRe = regexp.MustCompile(`^[\w.]*CompilationError: at \d+:\d+:$`)
+	// noOutputRe matches the failure of a contract probe that got no output to compare.
+	noOutputRe = regexp.MustCompile(`\bcandidate (?:raised|failed to load|did not build)\b`)
 	// sideNoteRe matches the lines around an error that say nothing about it.
 	sideNoteRe = regexp.MustCompile(`^(?:File "|Warning: |compiled \d+ kernel binar|\.\.\.\[truncated\]|T1 compile failed on case)`)
 )
+
+// HasNoOutput tells that the kernel of the step raised an error in a contract probe. Earlier releases gave such a step
+// the verdict of a wrong result, also when the compiler had refused the kernel.
+func (s CorpusStep) HasNoOutput() bool { return noOutputRe.MatchString(s.Failure) }
 
 // FailureReason returns the line in the result of a submission that says why its kernel failed: the rule that refused
 // it, else the exception, else the first failed check. It is "" for a kernel that is correct, and for a result that

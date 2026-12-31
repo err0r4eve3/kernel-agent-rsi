@@ -482,6 +482,17 @@
       "findings": 4,
       "one_offs": [],
       "complete": true
+    },
+    {
+      "id": "2027-01-01-verifier-evidence-loop-spec-check",
+      "date": "2027-01-01",
+      "commit": "f1aaf89",
+      "findings": 5,
+      "one_offs": [
+        "2",
+        "3"
+      ],
+      "complete": true
     }
   ],
   "classes": [
@@ -2418,7 +2429,8 @@
         "internal/harness/t0_evidence_test.go#TestNewRuleMustNotRejectAKnownFasterKernel",
         "internal/harness/name_rules_test.go#TestAKnownGoodKernelRefutesANameRule",
         "internal/harness/name_rules_test.go#TestNameRulesFollowTheBuilds",
-        "internal/harness/op_contract_test.go#TestMicroFailureBlamesOnlyWhatTheProbesShow"
+        "internal/harness/op_contract_test.go#TestMicroFailureBlamesOnlyWhatTheProbesShow",
+        "internal/bench/dataset_bench_test.go#TestCalibrationCasesHoldNoRefutedAnswer"
       ],
       "since": "2027-01-01",
       "occurrences": [
@@ -2462,6 +2474,27 @@
           "finding": "4",
           "what": "a second run of the same failed kernel turned the warning of a name rule into a refusal, without new evidence",
           "missed_by": "the tests gave both campaigns the same source and expected the refusal",
+          "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-verifier-evidence-loop-spec-check",
+          "finding": "1",
+          "what": "KP21 took the statements after `;` in a one-line block for code outside the block, so T0 refused kernels that are correct",
+          "missed_by": "no test and no known kernel has a one-line block with two statements",
+          "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-verifier-evidence-loop-spec-check",
+          "finding": "4",
+          "what": "KP21 kept the variable of a static loop as a device value when an earlier device value had the same name",
+          "missed_by": "the tests used a new name for each loop",
+          "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-verifier-evidence-loop-spec-check",
+          "finding": "5",
+          "what": "the calibration benchmark took a rejection by T0 for the expected answer, also for a kernel that a GPU had found correct",
+          "missed_by": "no test had two records of one kernel that contradict each other",
           "status": "fixed"
         }
       ]

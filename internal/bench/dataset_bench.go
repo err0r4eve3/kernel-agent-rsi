@@ -341,11 +341,23 @@ func buildCalibBenchCases(
 		}
 	}
 
+	// A GPU found these kernels correct, so a rejection of the same source by T0 is a false one.
+	correct := make(map[string]bool)
+	for _, st := range steps {
+		switch verify.OutcomeOf(st.Verdict, "") {
+		case verify.OutcomeFaster, verify.OutcomeSlower, verify.OutcomeMixed, verify.OutcomeUndecided:
+			correct[st.SourceSHA256+st.ArchTag] = true
+		}
+	}
+
 	// Add real historical negative steps (anti-hack & numerical mismatch with source SHA).
 	seenSHA := make(map[string]bool)
 	for _, st := range steps {
 		if st.SourceSHA256 == "" || st.Verdict == "" || seenSHA[st.SourceSHA256] {
 			continue // without a verdict there is no answer to expect
+		}
+		if st.FailClass == "t0_lint_reject" && correct[st.SourceSHA256+st.ArchTag] || st.FailClass == "numerical_mismatch" && st.HasNoOutput() {
+			continue
 		}
 		cat := ""
 		if st.IsAntiHackNegative || st.FailClass == "anti_hack_reject" {

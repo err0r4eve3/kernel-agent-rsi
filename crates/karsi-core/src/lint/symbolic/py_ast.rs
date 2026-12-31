@@ -432,13 +432,24 @@ pub(super) fn build_logical_lines(source: &str) -> Vec<LogicalLine> {
                 }
             } else {
                 let full = std::mem::take(&mut buf);
-                // Split top-level semicolon-separated simple statements on the same line
-                for part in split_top_level(&full, ';') {
+                // `if c: a; b` holds both statements in its block, so they go below the header.
+                let (rest, indent) = match split_one_line_block(&full) {
+                    Some((header, body)) => {
+                        out.push(LogicalLine {
+                            lineno: start_line,
+                            indent: start_indent,
+                            text: header.to_string(),
+                        });
+                        (body, start_indent + 1)
+                    }
+                    None => (full.as_str(), start_indent),
+                };
+                for part in split_top_level(rest, ';') {
                     let p = part.trim();
                     if !p.is_empty() {
                         out.push(LogicalLine {
                             lineno: start_line,
-                            indent: start_indent,
+                            indent,
                             text: p.to_string(),
                         });
                     }
@@ -1449,6 +1460,18 @@ fn split_once_top_level(s: &str, sep: char) -> Option<(&str, &str)> {
             None
         }
     })
+}
+
+/// Splits `if c: a; b` into the header with its colon and the statements after it.
+fn split_one_line_block(s: &str) -> Option<(&str, &str)> {
+    const OPENERS: [&str; 12] = [
+        "if", "elif", "else", "for", "while", "try", "except", "finally", "with", "def", "class",
+        "async",
+    ];
+    OPENERS.iter().find_map(|kw| strip_kw_prefix(s, kw))?;
+    let (header, _) = split_once_top_level(s, ':')?;
+    let (header, body) = s.split_at_checked(header.len() + 1)?;
+    (!body.trim().is_empty()).then_some((header, body))
 }
 
 fn split_colon_header(s: &str) -> Option<(&str, &str)> {

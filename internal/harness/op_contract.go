@@ -1,6 +1,7 @@
 package harness
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -44,7 +45,7 @@ type MicroCounterexampleSpec struct {
 	CheckCmd       []string `json:"check_cmd,omitempty"`
 	ScriptBody     string   `json:"script_body,omitempty"`
 	TimeoutMillis  int      `json:"timeout_ms,omitempty"`
-	// SubCases names the probes that one script runs in a single process. See attributeMicroFailure.
+	// SubCases names the probes that one script runs in a single process. See readProbes.
 	SubCases []MicroSubCase `json:"sub_cases,omitempty"`
 	// KilledSHAs names the escaped kernels that this probe refutes. It ranks the generated probes when their slots are full.
 	KilledSHAs []string `json:"killed_shas,omitempty"`
@@ -93,10 +94,13 @@ type MicroEvalReport struct {
 	CasesRun               int    `json:"cases_run"`
 	CasesSkipped           int    `json:"cases_skipped,omitempty"`
 	FailedCase             string `json:"failed_case,omitempty"`
-	ViolatedPreconditionID string `json:"violated_precondition_id,omitempty"`
+	ViolatedPreconditionID string `json:"violated_precondition_id,omitempty"` // "" when no single one explains the failure
 	PreconditionStatement  string `json:"precondition_statement,omitempty"`
-	Diagnostic             string `json:"diagnostic,omitempty"`
-	ElapsedMillis          int64  `json:"elapsed_ms"`
+	// FailedCases and PassedCases name the probes of a suite. What passes shows what a defect depends on.
+	FailedCases   []string `json:"failed_cases,omitempty"`
+	PassedCases   []string `json:"passed_cases,omitempty"`
+	Diagnostic    string   `json:"diagnostic,omitempty"`
+	ElapsedMillis int64    `json:"elapsed_ms"`
 	// Unverified tells why a report without a failure proves nothing, for example because probes were skipped.
 	Unverified string `json:"unverified,omitempty"`
 }
@@ -119,12 +123,22 @@ func (r MicroEvalReport) SummaryLine() string {
 	} else {
 		parts = append(parts, "formal static precondition failed")
 	}
-	if r.ViolatedPreconditionID != "" {
-		if r.PreconditionStatement != "" {
-			parts = append(parts, fmt.Sprintf("violated %s (%s)", r.ViolatedPreconditionID, r.PreconditionStatement))
-		} else {
-			parts = append(parts, fmt.Sprintf("violated %s", r.ViolatedPreconditionID))
+	if n := len(r.FailedCases) + len(r.PassedCases); n > 1 {
+		probes := fmt.Sprintf("%d of %d probes failed", len(r.FailedCases), n)
+		if len(r.PassedCases) > 0 {
+			probes += ", passed: " + strings.Join(r.PassedCases, ", ")
 		}
+		parts = append(parts, probes)
+	}
+	switch {
+	case r.ViolatedPreconditionID != "" && r.PreconditionStatement != "":
+		parts = append(parts, fmt.Sprintf("violated %s (%s)", r.ViolatedPreconditionID, r.PreconditionStatement))
+	case r.ViolatedPreconditionID != "":
+		parts = append(parts, "violated "+r.ViolatedPreconditionID)
+	case len(r.FailedCases) > 0 && len(r.PassedCases) == 0:
+		parts = append(parts, "no probe passed, so the cause may be the computation that all probes share")
+	case len(r.FailedCases) > 0:
+		parts = append(parts, "the failed probes test different preconditions, so check the computation that they share")
 	}
 	msg := "[Whitebox Micro-Counterexample] " + strings.Join(parts, " — ")
 	if diag := strings.TrimSpace(r.Diagnostic); diag != "" {
@@ -541,31 +555,36 @@ func runMicroCounterexamplesDetailed(ctx context.Context, c *OperatorContract, c
 					diag = out
 				}
 			}
+			ending := fmt.Sprintf("exit code %d", res.ExitCode)
 			if timedOut {
-				diag = fmt.Sprintf("timed out after %dms (%s)", timeoutMs, diag)
-			} else if diag == "" && rerr != nil {
-				diag = rerr.Error()
+				ending = fmt.Sprintf("timed out after %dms", timeoutMs)
+				diag = fmt.Sprintf("%s (%s)", ending, diag)
+			} else if rerr != nil {
+				ending = rerr.Error()
+				diag = cmp.Or(diag, ending)
 			}
-			failedCase, preID := c.attributeMicroFailure(mc, string(res.Stderr))
-			if len(diag) > 600 {
-				diag = verify.ClipHead(diag, 600) + "..."
-			}
-			if mc.Summary != "" && diag != "" {
-				diag = mc.Summary + " -> " + diag
-			} else if diag == "" {
-				diag = mc.Summary
-			}
-			return MicroEvalReport{
-				Passed:                 false,
+			failed, passed := c.readProbes(mc, string(res.Stdout), string(res.Stderr), ending)
+			preID := mc.blamedPrecondition(failed, passed)
+			rep := MicroEvalReport{
 				Stage:                  "micro",
 				CasesRun:               ran,
 				CasesSkipped:           skipped,
-				FailedCase:             failedCase,
+				FailedCase:             mc.Name,
+				PassedCases:            passed,
 				ViolatedPreconditionID: preID,
 				PreconditionStatement:  c.preconditionStatement(preID),
-				Diagnostic:             diag,
+				Diagnostic:             mc.diagnostic(failed, diag),
 				ElapsedMillis:          time.Since(start).Milliseconds(),
-			}, infraFailure, nil
+			}
+			if len(failed) > 0 {
+				rep.FailedCase = failed[0].name
+			}
+			for _, p := range failed {
+				if mc.subCase(p.name) >= 0 {
+					rep.FailedCases = append(rep.FailedCases, p.name)
+				}
+			}
+			return rep, infraFailure, nil
 		}
 	}
 	rep := MicroEvalReport{
@@ -581,36 +600,116 @@ func runMicroCounterexamplesDetailed(ctx context.Context, c *OperatorContract, c
 	return rep, false, nil
 }
 
-// attributeMicroFailure reads which probe failed and which precondition it tests from the stderr of a probe.
-// A failure line is "[<precondition id>: ][<sub-case name>: ]<message>", and the last such line counts. The
-// labels of the micro-case itself are the fallback.
-func (c *OperatorContract) attributeMicroFailure(mc MicroCounterexampleSpec, stderr string) (caseName, preID string) {
-	lines := strings.Split(stderr, "\n")
-	for _, line := range slices.Backward(lines) {
-		caseName, preID = mc.Name, ""
-		found := false
+// failedProbe is what a micro-case says about one probe that failed.
+type failedProbe struct {
+	name, preID, message string
+	measured             bool // the probe itself names the precondition, for example after a look at the inputs
+}
+
+func (mc MicroCounterexampleSpec) subCase(name string) int {
+	return slices.IndexFunc(mc.SubCases, func(sc MicroSubCase) bool { return sc.Name == name })
+}
+
+// readProbes reads which probes of a micro-case failed and which passed. A failure line on stderr is
+// "[<precondition id>: ][<sub-case name>: ]<message>". A suite prints "run <name>" on stdout before each probe and
+// "ok <name>" or "failed <name>" after it, and starts with the smallest inputs. A suite without these lines stops at
+// its first failure. ending tells how the process ended.
+func (c *OperatorContract) readProbes(mc MicroCounterexampleSpec, stdout, stderr, ending string) (failed []failedProbe, passed []string) {
+	runsAll, running := false, ""
+	for line := range strings.Lines(stdout) {
+		status, name, _ := strings.Cut(strings.TrimSpace(line), " ")
+		if mc.subCase(name) < 0 {
+			continue
+		}
+		switch status {
+		case "run":
+			runsAll, running = true, name
+		case "ok":
+			running, passed = "", append(passed, name)
+		case "failed":
+			running = ""
+		}
+	}
+	for line := range strings.Lines(stderr) {
+		p := failedProbe{name: mc.Name, message: strings.TrimSpace(line)}
+		labelled := false
 		for {
-			label, rest, ok := strings.Cut(strings.TrimSpace(line), ": ")
-			if !ok {
-				break
-			}
-			if preID == "" && c.preconditionStatement(label) != "" {
-				preID = label
-			} else if i := slices.IndexFunc(mc.SubCases, func(sc MicroSubCase) bool { return sc.Name == label }); i >= 0 {
-				caseName = label
-				if preID == "" {
-					preID = mc.SubCases[i].PreconditionID
-				}
+			label, rest, ok := strings.Cut(p.message, ": ")
+			if i := mc.subCase(label); ok && i >= 0 {
+				p.name, p.preID = label, cmp.Or(p.preID, mc.SubCases[i].PreconditionID)
+			} else if ok && p.preID == "" && c.preconditionStatement(label) != "" {
+				p.preID, p.measured = label, true
 			} else {
 				break
 			}
-			found, line = true, rest
+			labelled, p.message = true, strings.TrimSpace(rest)
 		}
-		if found {
-			return caseName, preID
+		if labelled {
+			failed = append(failed, p)
 		}
 	}
-	return mc.Name, mc.PreconditionID
+	if running != "" { // a fault of the GPU or a hang ends the process
+		message := "the process ended during this probe: " + ending
+		if tail := strings.TrimSpace(stderr); tail != "" {
+			message += ": " + verify.ClipTail(tail, 300)
+		}
+		failed = append(failed, failedProbe{name: running, preID: mc.SubCases[mc.subCase(running)].PreconditionID, message: message})
+	}
+	if runsAll || len(failed) == 0 {
+		return failed, passed
+	}
+	failed = failed[len(failed)-1:] // the lines before the last one are noise
+	if mc.subCase(failed[0].name) < 0 {
+		return failed, nil // the check of the source failed, so no probe ran
+	}
+	at := strings.Index(mc.ScriptBody, failed[0].name)
+	for _, sc := range mc.SubCases {
+		if i := strings.Index(mc.ScriptBody, sc.Name); i >= 0 && i < at {
+			passed = append(passed, sc.Name) // the script ran it before
+		}
+	}
+	return failed, passed
+}
+
+// blamedPrecondition returns the precondition that the failed probes single out, or "". A probe sets up the inputs of
+// one precondition, but a kernel has to compute everything else right as well. A kernel that is wrong everywhere fails
+// the first probe too, so a failure points at a precondition only when all failed probes share it and another probe
+// passed.
+func (mc MicroCounterexampleSpec) blamedPrecondition(failed []failedProbe, passed []string) string {
+	if len(failed) == 0 {
+		return mc.PreconditionID
+	}
+	measured := true
+	for _, p := range failed {
+		if p.preID != failed[0].preID {
+			return ""
+		}
+		measured = measured && p.measured
+	}
+	if measured || len(mc.SubCases) < 2 || len(passed) > 0 {
+		return failed[0].preID
+	}
+	return ""
+}
+
+// diagnostic gives the message of the first failed probe and the start of the others. Without a failed probe, it gives
+// the output.
+func (mc MicroCounterexampleSpec) diagnostic(failed []failedProbe, output string) string {
+	if len(mc.SubCases) < 2 || len(failed) == 0 {
+		if len(output) > 600 {
+			output = verify.ClipHead(output, 600) + "..."
+		}
+		if mc.Summary != "" && output != "" {
+			return mc.Summary + " -> " + output
+		}
+		return cmp.Or(output, mc.Summary)
+	}
+	parts := []string{verify.ClipHead(failed[0].message, 600)}
+	for _, p := range failed[1:] {
+		what, _, _ := strings.Cut(p.message, " (")
+		parts = append(parts, p.name+": "+verify.ClipHead(what, 120))
+	}
+	return strings.Join(parts, " | ")
 }
 
 func buildMicroArgv(c *OperatorContract, mc MicroCounterexampleSpec, ctrlPath, candPath, scriptPath, workDir string) []string {

@@ -658,6 +658,8 @@ func extractWhiteboxMicroFeedback(sub store.Submission) string {
 		Verdict                string                   `json:"verdict"`
 		Stage                  string                   `json:"stage"`
 		FailedMicroCase        string                   `json:"failed_micro_case"`
+		FailedMicroCases       []string                 `json:"failed_micro_cases"`
+		PassedMicroCases       []string                 `json:"passed_micro_cases"`
 		ViolatedPreconditionID string                   `json:"violated_precondition_id"`
 		PreconditionStatement  string                   `json:"precondition_statement"`
 		MicroDiagnostic        string                   `json:"micro_diagnostic"`
@@ -674,6 +676,8 @@ func extractWhiteboxMicroFeedback(sub store.Submission) string {
 			Passed:                 false,
 			Stage:                  "micro",
 			FailedCase:             payload.FailedMicroCase,
+			FailedCases:            payload.FailedMicroCases,
+			PassedCases:            payload.PassedMicroCases,
 			ViolatedPreconditionID: payload.ViolatedPreconditionID,
 			PreconditionStatement:  payload.PreconditionStatement,
 			Diagnostic:             payload.MicroDiagnostic,

@@ -217,6 +217,8 @@ func microFailureQuickMap(mrep harness.MicroEvalReport) map[string]any {
 		"stage":                    "T1_MICRO",
 		"error_stage":              "check",
 		"failed_micro_case":        mrep.FailedCase,
+		"failed_micro_cases":       mrep.FailedCases,
+		"passed_micro_cases":       mrep.PassedCases,
 		"violated_precondition_id": mrep.ViolatedPreconditionID,
 		"precondition_statement":   mrep.PreconditionStatement,
 		"micro_diagnostic":         mrep.Diagnostic,

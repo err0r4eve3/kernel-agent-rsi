@@ -59,33 +59,7 @@ func currentSubmissionCols(ctx context.Context, q interface {
 
 func loadV17TableCols() map[string]map[string]bool {
 	v17ColsOnce.Do(func() {
-		memDB, err := sql.Open("sqlite", ":memory:")
-		if err != nil {
-			return
-		}
-		defer memDB.Close()
-		if _, err := memDB.Exec(schemaSQL); err != nil {
-			return
-		}
-		tRows, err := memDB.Query(`SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'`)
-		if err != nil {
-			return
-		}
-		var names []string
-		for tRows.Next() {
-			var n string
-			if tRows.Scan(&n) == nil && n != "" {
-				names = append(names, n)
-			}
-		}
-		_ = tRows.Close()
-		m := make(map[string]map[string]bool, len(names))
-		for _, tbl := range names {
-			if cols, cerr := queryTableColumnsRaw(context.Background(), memDB, tbl); cerr == nil && len(cols) > 0 {
-				m[tbl] = cols
-			}
-		}
-		v17TableCols = m
+		v17TableCols = parseSchemaTableCols(schemaSQL)
 	})
 	return v17TableCols
 }

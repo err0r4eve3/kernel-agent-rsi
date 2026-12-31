@@ -270,12 +270,13 @@ func (l *agentLauncher) sessionWithExtraEnv(ctx context.Context, command []strin
 		return err
 	}
 	defer log.Close()
-	if l.workerID == 1 && l.prefixLeadOnce != nil {
+	isLead := (l.prefixLead || l.workerID == 1) && l.prefixLeadOnce != nil
+	if isLead {
 		defer l.prefixLeadOnce.Do(func() { close(l.prefixLeadDone) })
 	}
 	var teeWriter interface{ Write([]byte) (int, error) } = log
-	if l.workerID == 1 && l.prefixLeadOnce != nil {
-		teeWriter = &prefixLeadWriter{dst: log, once: l.prefixLeadOnce, done: l.prefixLeadDone, threshold: 128}
+	if isLead {
+		teeWriter = &prefixLeadWriter{dst: log, once: l.prefixLeadOnce, done: l.prefixLeadDone, threshold: 128, awaitModelEvent: true}
 	}
 	env := append(append([]string{}, l.sessionEnv()...), agentGPUIsolationEnv(l.isolateAgentGPU)...)
 	if l.workerID > 0 {
@@ -357,23 +358,6 @@ func usageJSON(led datarsi.SessionTokenLedger) json.RawMessage {
 		"output_tokens":               led.OutputTokens,
 	})
 	return b
-}
-
-type prefixLeadWriter struct {
-	dst       *os.File
-	once      *sync.Once
-	done      chan struct{}
-	threshold int
-	written   int
-}
-
-func (w *prefixLeadWriter) Write(p []byte) (int, error) {
-	n, err := w.dst.Write(p)
-	w.written += n
-	if w.written >= w.threshold {
-		w.once.Do(func() { close(w.done) })
-	}
-	return n, err
 }
 
 // canCrossRelayEndpoints prevents private/custom endpoint runs (e.g. LiteLLM via

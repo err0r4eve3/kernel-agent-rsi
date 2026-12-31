@@ -12,7 +12,7 @@ import (
 
 // DefaultCampaignPromptTemplate is the canonical launcher prompt consumed by campaign run
 // when no evolved campaign_prompt.md override has been promoted to LiveDir yet.
-const DefaultCampaignPromptTemplate = `Optimize the GPU kernel of campaign "{campaign}".
+const DefaultCampaignPromptTemplate = `Optimize the GPU kernel in the active campaign.
 
 1. Edit the pre-staged kernel file in the current directory directly using surgical Edit hunks (avoid full-file Write once the file exists). Use the inline Campaign Snapshot below if present — submit Turn 1 directly without calling Read on the pre-staged kernel first, do NOT call campaign_next at startup, do NOT read workloads.json (runtime tensor values like seqlens are generated at eval time), and do NOT run ad-hoc python test scripts.
 2. Screen and score every candidate in ONE call: campaign_submit(purpose="quick", auto_promote=true, wait_seconds=240) — you may pass edits=[{search, replace}] (or patch) inline to fuse surgical edit + evaluation in a single turn. Read its inline case_us, t0_warnings, hints, and next_state (parent_id, dominant_bound, saturated_buckets, lagging_cases, synthesis_headroom_pct, team_delta) directly — do NOT call campaign_next after every submission or Read full_report_path.
@@ -25,9 +25,9 @@ const DefaultCampaignPromptTemplate = `Optimize the GPU kernel of campaign "{cam
 5. Avoid drafting full verbatim kernel code inside thinking; reason through bottlenecks and tile/index math as needed, then write code directly in the tool call. Iterate surgical edits until the budget is exhausted. Do not finish the campaign: the launcher re-tests the best candidate afterwards.
 
 Rules: only ledger numbers count. Never edit the evaluation adapter, baseline, or campaign directory. Report workflow bugs once via campaign_friction (0 quota).
-If campaign_ MCP tools are missing, use CLI: {worker_bin} campaign next|submit|restore-parent|sweep|result|friction --root {root} --campaign "{campaign}" (plus lint|profile|diag|kb|hw|memory recall).
 
-First turn: pick ONE bottleneck and submit the smallest edit that tests it. You do not need the final design now: each submission returns measured per-case times within about a minute, and you have several turns to build on them. Decide from measurements, not from long derivations.`
+First turn: pick ONE bottleneck and submit the smallest edit that tests it. You do not need the final design now: each submission returns measured per-case times within about a minute, and you have several turns to build on them. Decide from measurements, not from long derivations.
+If campaign_ MCP tools are missing, use CLI: {worker_bin} campaign next|submit|restore-parent|sweep|result|friction --root {root} --campaign "{campaign}" (plus lint|profile|diag|kb|hw|memory recall).`
 
 // HintPolicy governs active weak-model guardrails inside CampaignService (hint_policy.json).
 type HintPolicy struct {

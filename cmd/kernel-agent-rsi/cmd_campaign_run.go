@@ -71,6 +71,7 @@ type agentLauncher struct {
 	earlyWinHit          *atomic.Bool
 	journalMu            *sync.Mutex
 	nextSessionSeq       *atomic.Int64
+	prefixLead           bool
 	prefixLeadDone       chan struct{}
 	prefixLeadOnce       *sync.Once
 
@@ -140,10 +141,7 @@ func (l *agentLauncher) prompt() string {
 	if pol := toolPolicyGuidance(l.toolPolicy, l.allowShell); pol != "" {
 		base = strings.TrimRight(base, "\n") + "\n\n" + pol
 	}
-	if strings.TrimSpace(l.snapshot) == "" {
-		return base
-	}
-	return strings.TrimRight(base, "\n") + "\n\n" + strings.TrimSpace(l.snapshot) + "\n"
+	return assembleWorkerPrompt(base, l.snapshot)
 }
 
 func toolPolicyGuidance(policy string, allowShell bool) string {
@@ -164,136 +162,6 @@ func toolPolicyGuidance(policy string, allowShell bool) string {
 	default:
 		return ""
 	}
-}
-
-func buildWorkerSessionSnapshot(workspace string, st search.CampaignNextView, stagedPath string, workerID, totalWorkers int, focusCases []int, bucketLabel string, structureSeed ...string) string {
-	var sb strings.Builder
-	sb.WriteString("## Campaign Snapshot (Ready-to-Edit — Skip Startup campaign_next / workloads.json Reads)\n")
-	if len(structureSeed) > 0 && strings.TrimSpace(structureSeed[0]) != "" {
-		fmt.Fprintf(&sb, "- Assigned Parallel Structure (explore this architecture first rather than defaulting to the baseline layout): %s\n", strings.TrimSpace(structureSeed[0]))
-	}
-	if stagedPath != "" {
-		rel := filepath.Base(stagedPath)
-		fmt.Fprintf(&sb, "- PRIMARY 1-turn Action Fusion: ./%s is synced to parent %s. Prefer campaign_submit(path=%q, parent=%q, purpose=\"quick\", auto_promote=true, wait_seconds=240, edits=[{search, replace}]) (or compact SEARCH/REPLACE patch) in a single turn — do NOT split Read+Edit+submit or emit full-file Write echoes on non-root parents (0-quota rejected; mismatches return nearest_snippet; runtime int tensors have no static values in workloads.json).\n", rel, st.Parent.ID, "./"+rel, st.Parent.ID)
-	} else {
-		fmt.Fprintf(&sb, "- Current parent: %s (source_path=%s, gain=%.1f%%)\n", st.Parent.ID, st.Parent.SourcePath, st.Parent.GainPct)
-	}
-	if st.Arch != "" {
-		fmt.Fprintf(&sb, "- Target arch: %s | objective: %s", st.Arch, st.ObjectiveMode)
-		if st.Budget.MaxSubmissions != nil {
-			fmt.Fprintf(&sb, " | quota: %d/%d submissions used", st.Budget.SubmissionsUsed, *st.Budget.MaxSubmissions)
-		}
-		sb.WriteString("\n")
-	}
-	for _, hf := range st.HardwareFacts {
-		fmt.Fprintf(&sb, "- Hardware: %s\n", hf)
-	}
-	activeProfile := strings.TrimSpace(st.BestProfile)
-	if activeProfile == "" {
-		activeProfile = strings.TrimSpace(st.Parent.Profile)
-	}
-	if activeProfile == "" {
-		activeProfile = strings.TrimSpace(st.BaselineProfile)
-	}
-	if activeProfile != "" {
-		sb.WriteString("- Active Profiler Hotspot (anchor optimizations here):\n")
-		for _, pl := range strings.Split(activeProfile, "\n") {
-			if pl = strings.TrimSpace(pl); pl != "" {
-				fmt.Fprintf(&sb, "  %s\n", pl)
-			}
-		}
-	}
-	if strings.TrimSpace(st.BaselineIRPath) != "" {
-		fmt.Fprintf(&sb, "- Lowered IR of the baseline: call diag_ir(path=%q) on demand\n", st.BaselineIRPath)
-	}
-	if strings.TrimSpace(st.ParentIRPath) != "" {
-		fmt.Fprintf(&sb, "- Lowered IR of the current parent: call diag_ir(path=%q) on demand\n", st.ParentIRPath)
-	}
-	if len(st.Headroom) > 0 {
-		sb.WriteString("- Roofline Headroom:\n")
-		for _, hl := range st.Headroom[:min(4, len(st.Headroom))] {
-			fmt.Fprintf(&sb, "  %s\n", hl)
-		}
-	}
-	if len(st.GroundedSpans) > 0 {
-		sb.WriteString("- Grounded Edit Targets (line-anchored):\n")
-		for _, sp := range st.GroundedSpans {
-			fmt.Fprintf(&sb, "  [%s:%d-%d] %s (%s) -> %s\n", sp.File, sp.StartLine, sp.EndLine, sp.Symbol, sp.Target, sp.Action)
-		}
-	}
-	if len(st.Workloads) > 0 {
-		sb.WriteString("- Workloads:\n")
-		for _, w := range st.Workloads {
-			fmt.Fprintf(&sb, "  %s\n", w)
-		}
-	}
-	if len(st.T0Redlines) > 0 {
-		sb.WriteString("- T0 Redlines:\n")
-		for _, rl := range st.T0Redlines {
-			fmt.Fprintf(&sb, "  %s\n", rl)
-		}
-	}
-	if len(st.RecommendedKBCards) > 0 {
-		sb.WriteString("- Recommended KB cards (call kb_get(id) ONLY if needed):\n")
-		for _, kc := range st.RecommendedKBCards {
-			fmt.Fprintf(&sb, "  %s\n", kc)
-		}
-	}
-	if len(st.MemoryRoutes) > 0 {
-		sb.WriteString("- Memory routes (call recall(id) ONLY if needed):\n")
-		for _, mr := range st.MemoryRoutes {
-			fmt.Fprintf(&sb, "  %s\n", mr)
-		}
-	}
-	if strings.TrimSpace(st.PriorExperience) != "" {
-		fmt.Fprintf(&sb, "- Prior experience: %s\n", st.PriorExperience)
-	}
-	if len(st.FailedDirections) > 0 {
-		sb.WriteString("- Failed directions (avoid repeating CLOSED_REFUTED on same parent):\n")
-		for _, fd := range st.FailedDirections[:min(6, len(st.FailedDirections))] {
-			fmt.Fprintf(&sb, "  %s [%s] cases=%v\n", fd.Family, fd.Status, fd.Cases)
-		}
-	}
-	if len(st.RegressedCases) > 0 {
-		var rcParts []string
-		for _, rc := range st.RegressedCases[:min(4, len(st.RegressedCases))] {
-			rcParts = append(rcParts, fmt.Sprintf("case %d trails %s (%.3fx)", rc.Case, rc.FasterCandidateID, rc.RatioToArchiveBest))
-		}
-		fmt.Fprintf(&sb, "- Regressed shapes (run campaign_sweep(mode=\"synthesize\", promote=true) on demand): %s\n", strings.Join(rcParts, "; "))
-	}
-	if hints := tools.ClampHints(st.ToolHints()); len(hints) > 0 {
-		sb.WriteString("- Engine hints (act on demand):\n")
-		for _, h := range hints {
-			fmt.Fprintf(&sb, "  %s\n", h)
-		}
-	}
-	if totalWorkers > 1 && workerID > 0 {
-		labelTxt := ""
-		if strings.TrimSpace(bucketLabel) != "" {
-			labelTxt = " [" + bucketLabel + "]"
-		}
-		fmt.Fprintf(&sb, "- Parallel bucket specialist (worker %d/%d%s): you physically own bucket cases %v (quick auto-scopes to your shard; peer-only quick calls are rejected at 0 quota). Keep all cases numerically valid, read next_state.team_delta / next_state.owned_bucket_best_id, stay on your own shard best parent, and complementary shard winners auto-synthesize mid-flight and at finish.\n",
-			workerID, totalWorkers, labelTxt, focusCases)
-	}
-	if workspace != "" {
-		if info, err := os.Stat(filepath.Join(workspace, "NOTES.md")); err == nil && info.Size() > 0 {
-			sb.WriteString("- Workspace NOTES.md exists: read it if resuming prior session notes.\n")
-		}
-	}
-	src := strings.TrimSpace(st.Parent.Source)
-	if src == "" && st.Parent.SourcePath != "" {
-		if b, err := os.ReadFile(st.Parent.SourcePath); err == nil && len(b) <= 4096 {
-			src = strings.TrimSpace(string(b))
-		}
-	}
-	if src != "" && len(src) <= 4096 {
-		ext := strings.TrimPrefix(filepath.Ext(st.Parent.SourcePath), ".")
-		if ext == "" {
-			ext = "python"
-		}
-		fmt.Fprintf(&sb, "\nCurrent parent source (`%s`):\n```%s\n%s\n```\n", st.Parent.ID, ext, src)
-	}
-	return sb.String()
 }
 
 func (l *agentLauncher) mcpArgs() []string {
@@ -623,6 +491,7 @@ func (l *agentLauncher) runParallelWorkers(ctx context.Context) error {
 		child.workerID = i + 1
 		child.earlyWinCancel = cancel
 		child.earlyWinHit = &earlyWinHit
+		child.prefixLead = i == 0
 		child.prefixLeadDone = leadDone
 		child.prefixLeadOnce = &leadOnce
 		service := *l.service // what the launcher shows this agent counts as read by it
@@ -808,7 +677,7 @@ func (l *agentLauncher) runSingleWorker(ctx context.Context, totalWorkers int) e
 	}
 	barrenSessions := 0
 	for n, idle := 0, 0; st.State == "active" && !st.Budget.Spent(); n++ {
-		if l.workerID > 1 && n == 0 && l.prefixLeadDone != nil {
+		if !l.prefixLead && n == 0 && l.prefixLeadDone != nil {
 			waitCap := min(20*time.Second, max(time.Second, l.sessionLimit/4))
 			select {
 			case <-l.prefixLeadDone:
@@ -1148,6 +1017,13 @@ func (l *agentLauncher) runMultiStart(ctx context.Context, plan search.MultiStar
 	if plan.WinnerCampaign == "" {
 		fmt.Fprintf(os.Stderr, "multi-start stage 1: launching %d parallel structure starts (stage1_wall=%ds, stage2_wall=%ds)\n",
 			len(children), plan.Stage1WallSeconds, plan.Stage2WallSeconds)
+		leadDone := make(chan struct{})
+		var leadOnce sync.Once
+		for i, ch := range children {
+			ch.prefixLead = i == 0
+			ch.prefixLeadDone = leadDone
+			ch.prefixLeadOnce = &leadOnce
+		}
 		var wg sync.WaitGroup
 		errs := make([]error, len(children))
 		for i, ch := range children {
@@ -1156,6 +1032,9 @@ func (l *agentLauncher) runMultiStart(ctx context.Context, plan search.MultiStar
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
+				if c.prefixLead {
+					defer leadOnce.Do(func() { close(leadDone) })
+				}
 				errs[idx] = c.run(ctx)
 			}()
 		}
@@ -1208,6 +1087,9 @@ func (l *agentLauncher) runMultiStart(ctx context.Context, plan search.MultiStar
 	if winner == nil {
 		return fmt.Errorf("multi-start winner %q not found in plan %v", plan.WinnerCampaign, plan.Campaigns)
 	}
+	winner.prefixLead = false
+	winner.prefixLeadDone = nil
+	winner.prefixLeadOnce = nil
 	winner.structureSeed = strings.TrimSpace(winner.structureSeed + " [Stage 2 Concentrate] Keep the winning parallel layout, eliminate any remaining register spills (n_spills -> 0 via dynamic K/reduction tiling; never tl.static_range), optimize lagging shapes, and synthesize complementary specialists.")
 	fmt.Fprintf(os.Stderr, "multi-start stage 2: continuing winner %s in %s (+%ds wall)\n", winner.campaign, winner.workspace, plan.Stage2WallSeconds)
 	stage2Err := winner.run(ctx)

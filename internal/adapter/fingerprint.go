@@ -20,7 +20,11 @@ func fingerprint(parts ...any) string {
 // adapter file, adapter spec, harness, and the Python scripts its commands run when those import local files. Results from different fingerprints differ.
 func (r *Runner) Fingerprint() (string, error) {
 	parts := []any{r.BridgeCmd}
-	if b, err := os.ReadFile(r.AdapterPath); err == nil {
+	if r.AdapterPath != "" {
+		b, err := os.ReadFile(r.AdapterPath)
+		if err != nil {
+			return "", setupf("%w", err)
+		}
 		parts = append(parts, b)
 	}
 	specPath, raw, spec, ok := r.bridgeSpec()

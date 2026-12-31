@@ -108,3 +108,28 @@ def eval_latency_for_case(src, c):
 		t.Fatalf("Start() = %v, want the damaged rules file", err)
 	}
 }
+
+// A damaged contract read as a missing one, and the next step could write a new contract over it.
+func TestDamagedOperatorContractIsKeptAndReported(t *testing.T) {
+	t.Parallel()
+	svc, base := newLongEffTestService(t, t.TempDir(), `
+def eval_latency_for_case(src, c):
+    return 100.0
+`)
+	if _, err := svc.Start(t.Context(), tools.CampaignStartArgs{Campaign: "camp", Baseline: base}); err != nil {
+		t.Fatal(err)
+	}
+	path := store.ContractPath(svc.Root, memory.CanonicalTaskName(base))
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("{"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := svc.EnsureCampaignContract(t.Context(), "camp", "", ""); err == nil {
+		t.Error("the damaged contract reads as a missing one")
+	}
+	if b, err := os.ReadFile(path); err != nil || string(b) != "{" {
+		t.Errorf("the damaged contract is gone: %q %v", b, err)
+	}
+}

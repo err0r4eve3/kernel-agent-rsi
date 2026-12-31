@@ -217,3 +217,29 @@ func TestDreamFailsOnDamagedUsageStats(t *testing.T) {
 		t.Fatal("Dream() passed with damaged usage counts")
 	}
 }
+
+// The pool holds the trial counts that evict a note. Without them the gate keeps notes that did harm.
+func TestDreamFailsOnDamagedRatchetPool(t *testing.T) {
+	vc, err := verify.NewClient("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer vc.Close()
+	st, err := memory.Open(filepath.Join(t.TempDir(), "memory"), vc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	ep := campaignEpisode("ep-1", time.Now().UTC().Format(time.RFC3339), "Fuse both passes into one kernel", "-20.0%")
+	if _, err := st.AppendEpisode(memory.EpisodeInput{ID: ep.ID, Timestamp: ep.Timestamp, Kind: ep.Kind, Family: ep.Family,
+		Verdict: ep.Verdict, Summary: ep.Summary, Content: ep.Content, Metadata: ep.Metadata}); err != nil {
+		t.Fatal(err)
+	}
+	rsiDir := t.TempDir()
+	if err := os.WriteFile(store.RatchetPoolPath(rsiDir), []byte("{"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if res, err := RunDreamGateApply(st, DreamApplyConfig{RunID: "pool", RSIDir: rsiDir}); err == nil || res.Applied {
+		t.Fatalf("applied=%v err=%v, want the damaged pool", res.Applied, err)
+	}
+}

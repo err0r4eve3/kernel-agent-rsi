@@ -142,7 +142,7 @@ func TestResolveCandidateIRPathVirtualRefs(t *testing.T) {
 	if err != nil {
 		t.Fatalf("StartLedger: %v", err)
 	}
-	l.WorkerCmd = []string{"/bin/sh", "-c", "exit 0"}
+	l.WorkerCmd = idleWorkerCmd // one that ends at once is recorded while the test removes its directory
 
 	candBytes := []byte("__global__ void k(float* x) { x[0] = 2.0f; }\n")
 	sub, _, err := l.Submit(ctx, campaign.SubmitRequest{

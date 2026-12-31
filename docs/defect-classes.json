@@ -228,6 +228,16 @@
       "one_offs": [
         "7"
       ]
+    },
+    {
+      "id": "2026-12-31-goal-r12-review",
+      "date": "2026-12-31",
+      "commit": "346fe58",
+      "findings": 7,
+      "complete": true,
+      "one_offs": [
+        "7"
+      ]
     }
   ],
   "classes": [
@@ -623,7 +633,10 @@
         "internal/mcp/unread_errors_test.go#TestToolResultThatCannotBeEncodedIsAnError",
         "internal/mcp/unread_errors_test.go#TestScopeReportsDamagedVerifierRules",
         "internal/search/hardware_setup_test.go#TestStartFailsOnDamagedVerifierRules",
-        "internal/rsi/lesson_test.go#TestDreamFailsOnDamagedUsageStats"
+        "internal/rsi/lesson_test.go#TestDreamFailsOnDamagedUsageStats",
+        "internal/datarsi/redact_failure_test.go#TestExportFailsWhenItCannotRedact",
+        "internal/search/hardware_setup_test.go#TestDamagedOperatorContractIsKeptAndReported",
+        "internal/rsi/lesson_test.go#TestDreamFailsOnDamagedRatchetPool"
       ],
       "occurrences": [
         {
@@ -897,6 +910,48 @@
           "finding": "6",
           "what": "the store read a table whose columns it could not list as one with every column, and three reads of a candidate, an episode, and the submissions dropped their errors",
           "missed_by": "the errors of reads are outside the scope of D2",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-goal-r12-review",
+          "finding": "1",
+          "what": "the dataset export wrote text without the redaction of the verifier when the verifier failed",
+          "missed_by": "D9 does not see an error that is read and then ignored",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-goal-r12-review",
+          "finding": "2",
+          "what": "a damaged or changed operator contract read as a missing one, so a shipped or new contract could replace it",
+          "missed_by": "D9 does not see an error that is read and then ignored",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-goal-r12-review",
+          "finding": "3",
+          "what": "the gate of a dream kept notes whose trial counts were in a pool that it could not read",
+          "missed_by": "D9 does not see an error that is read and then ignored",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-goal-r12-review",
+          "finding": "4",
+          "what": "the fingerprint of an adapter left out an adapter file that it could not read",
+          "missed_by": "D9 does not see an error that is read and then ignored",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-goal-r12-review",
+          "finding": "5",
+          "what": "a campaign closed without settling the attribution of its results when it could not list them",
+          "missed_by": "D9 does not see an error that is read and then ignored",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-goal-r12-review",
+          "finding": "6",
+          "what": "gc reported success when it could not list the campaigns, and a multi-start plan took an unknown elapsed time for zero",
+          "missed_by": "D9 does not see an error that is read and then ignored",
           "status": "fixed"
         }
       ]

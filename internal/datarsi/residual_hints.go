@@ -87,7 +87,10 @@ func SynthesizeResidualDiagnosis(items []Trajectory, verifier *verify.Client) (T
 
 	ft, hyp, nextDir, check := mapFailureToDiagnosis(rep.FailClass, rep.Verdict, rep.BottleneckTag)
 	rawEv := firstNonEmpty(rep.TraceExcerpt, rep.Summary, rep.FailClass, rep.Verdict)
-	cleanEv := sanitizeHintEvidence(rawEv, verifier)
+	cleanEv, err := sanitizeHintEvidence(rawEv, verifier)
+	if err != nil {
+		return TeacherDiagnosis{}, err
+	}
 	if cleanEv == "" {
 		cleanEv = fmt.Sprintf("Previous valid attempt ended with %s (%s) under %s bottleneck.",
 			rep.Verdict, firstNonEmpty(rep.FailClass, "unspecified"), firstNonEmpty(rep.BottleneckTag, "general"))
@@ -136,18 +139,18 @@ func mapFailureToDiagnosis(failClass, verdict, bottleneck string) (ft, hyp, next
 	}
 }
 
-func sanitizeHintEvidence(s string, verifier *verify.Client) string {
-	if s == "" {
-		return ""
+func sanitizeHintEvidence(s string, verifier *verify.Client) (string, error) {
+	s, err := redactText(s, verifier)
+	if err != nil {
+		return "", err
 	}
-	s = redactText(s, verifier)
 	s = hintCodeFenceRe.ReplaceAllString(s, " ")
 	s = hintAbsPathRe.ReplaceAllString(s, "[path]")
 	s = hintSeedPathRe.ReplaceAllString(s, "seed=[REDACTED]")
 	s = hintFloatLitRe.ReplaceAllString(s, "[num]")
 	s = hintLeakPatternRe.ReplaceAllString(s, "[REDACTED]")
 	s = strings.Join(strings.Fields(s), " ")
-	return truncateRunes(s, hintMaxOverlookedEvidenceChars)
+	return truncateRunes(s, hintMaxOverlookedEvidenceChars), nil
 }
 
 func truncateRunes(s string, limit int) string {

@@ -445,30 +445,32 @@ func cmdGC(args []string) error {
 	}
 
 	if resolvedRoot != "" {
-		if ids, lerr := db.ListCampaignIDs(ctx); lerr == nil {
-			for _, cid := range ids {
-				c, cerr := db.GetCampaign(ctx, cid)
-				if cerr != nil || c.State != "closed" {
-					continue
-				}
-				evalDir := filepath.Join(resolvedRoot, cid, "eval")
-				manifests, merr := db.ListSealedManifests(ctx, cid)
-				if merr != nil {
-					return fmt.Errorf("list sealed manifests for %s: %w", cid, merr)
-				}
-				sealedKeep := sealedEvalKeepSet(resolvedRoot, cid, manifests)
-				cnt, bytesFreed, gerr := cleanClosedCampaignEvalDir(evalDir, sealedKeep, *dryRun)
-				if gerr != nil {
-					return gerr
-				}
-				if cnt > 0 {
-					out.Campaigns = append(out.Campaigns, gcCampaignReport{
-						Campaign:       cid,
-						RemovedEntries: cnt,
-						ReclaimedBytes: bytesFreed,
-					})
-					out.TotalReclaimed += bytesFreed
-				}
+		ids, err := db.ListCampaignIDs(ctx)
+		if err != nil {
+			return err
+		}
+		for _, cid := range ids {
+			c, cerr := db.GetCampaign(ctx, cid)
+			if cerr != nil || c.State != "closed" {
+				continue
+			}
+			evalDir := filepath.Join(resolvedRoot, cid, "eval")
+			manifests, merr := db.ListSealedManifests(ctx, cid)
+			if merr != nil {
+				return fmt.Errorf("list sealed manifests for %s: %w", cid, merr)
+			}
+			sealedKeep := sealedEvalKeepSet(resolvedRoot, cid, manifests)
+			cnt, bytesFreed, gerr := cleanClosedCampaignEvalDir(evalDir, sealedKeep, *dryRun)
+			if gerr != nil {
+				return gerr
+			}
+			if cnt > 0 {
+				out.Campaigns = append(out.Campaigns, gcCampaignReport{
+					Campaign:       cid,
+					RemovedEntries: cnt,
+					ReclaimedBytes: bytesFreed,
+				})
+				out.TotalReclaimed += bytesFreed
 			}
 		}
 	}

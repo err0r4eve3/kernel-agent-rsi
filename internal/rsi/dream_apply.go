@@ -2,6 +2,7 @@ package rsi
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -34,57 +35,64 @@ type DreamApplyResult struct {
 
 // BuildRatchetItemsFromUsage merges note usage stats (real Trials/Passes) with optional
 // ratchet_pool.json entries so Dream's Gate enforces empirical negative-contribution eviction.
-func BuildRatchetItemsFromUsage(st *memory.Store, rsiDir string) []RatchetItem {
+func BuildRatchetItemsFromUsage(st *memory.Store, rsiDir string) ([]RatchetItem, error) {
 	byID := make(map[string]RatchetItem)
 	if st != nil {
-		if stats, err := st.UsageStats(); err == nil {
-			for k, us := range stats {
-				if !strings.HasPrefix(k, "note:") {
-					continue
-				}
-				id := strings.TrimSuffix(strings.TrimPrefix(k, "note:"), ".md")
-				if id == "" {
-					continue
-				}
-				trials := us.HelpfulCount + us.HarmfulCount
-				byID[id] = RatchetItem{
-					ID:          id,
-					Trials:      trials,
-					Passes:      us.HelpfulCount,
-					LastUpdated: us.LastUsedAt,
-				}
+		stats, err := st.UsageStats()
+		if err != nil {
+			return nil, err
+		}
+		for k, us := range stats {
+			if !strings.HasPrefix(k, "note:") {
+				continue
+			}
+			id := strings.TrimSuffix(strings.TrimPrefix(k, "note:"), ".md")
+			if id == "" {
+				continue
+			}
+			trials := us.HelpfulCount + us.HarmfulCount
+			byID[id] = RatchetItem{
+				ID:          id,
+				Trials:      trials,
+				Passes:      us.HelpfulCount,
+				LastUpdated: us.LastUsedAt,
 			}
 		}
 	}
 	if strings.TrimSpace(rsiDir) != "" {
-		if b, err := os.ReadFile(store.RatchetPoolPath(rsiDir)); err == nil && len(strings.TrimSpace(string(b))) > 0 {
-			var pool []RatchetItem
-			if json.Unmarshal(b, &pool) == nil {
-				for _, it := range pool {
-					if !strings.HasPrefix(it.ID, "note:") {
-						continue
-					}
-					id := strings.TrimSuffix(strings.TrimPrefix(it.ID, "note:"), ".md")
-					if id == "" {
-						continue
-					}
-					prev := byID[id]
-					if it.Trials >= prev.Trials {
-						it.ID = id
-						byID[id] = it
-					}
-				}
+		b, err := os.ReadFile(store.RatchetPoolPath(rsiDir))
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
+		var pool []RatchetItem
+		if len(strings.TrimSpace(string(b))) > 0 {
+			if err := json.Unmarshal(b, &pool); err != nil {
+				return nil, fmt.Errorf("parse %s: %w", store.RatchetPoolPath(rsiDir), err)
+			}
+		}
+		for _, it := range pool {
+			if !strings.HasPrefix(it.ID, "note:") {
+				continue
+			}
+			id := strings.TrimSuffix(strings.TrimPrefix(it.ID, "note:"), ".md")
+			if id == "" {
+				continue
+			}
+			prev := byID[id]
+			if it.Trials >= prev.Trials {
+				it.ID = id
+				byID[id] = it
 			}
 		}
 	}
 	if len(byID) == 0 {
-		return nil
+		return nil, nil
 	}
 	out := make([]RatchetItem, 0, len(byID))
 	for _, it := range byID {
 		out = append(out, it)
 	}
-	return out
+	return out, nil
 }
 
 // RunDreamGateApply is the sole production orchestrator for Dream -> Gate -> Apply.
@@ -168,13 +176,17 @@ func RunDreamGateApply(st *memory.Store, cfg DreamApplyConfig) (DreamApplyResult
 	if rsiDir == "" {
 		rsiDir = store.RSIDir(filepath.Dir(filepath.Clean(st.Root)))
 	}
+	ratchet, err := BuildRatchetItemsFromUsage(st, rsiDir)
+	if err != nil {
+		return res, err
+	}
 	rec, err := RunGate(st, GateConfig{
 		RunID:               dr.RunID,
 		StagingDir:          dr.StagingDir,
 		Cases:               cases,
 		RequireNoMemoryFail: cfg.RequireNoMemoryFail,
 		StrictSources:       len(eps) > 0,
-		RatchetItems:        BuildRatchetItemsFromUsage(st, rsiDir),
+		RatchetItems:        ratchet,
 	})
 	if err != nil {
 		return res, err

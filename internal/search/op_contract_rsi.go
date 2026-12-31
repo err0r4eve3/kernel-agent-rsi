@@ -410,7 +410,11 @@ func (s *CampaignService) EnsureCampaignContract(ctx context.Context, campaignID
 	}
 
 	// 1. A contract of an earlier campaign is used as it is, and stamped once its checks have run on this control.
-	if existing, lerr := harness.LoadOperatorContract(runtimePath); lerr == nil && existing != nil {
+	existing, lerr := harness.LoadOperatorContract(runtimePath)
+	if lerr != nil && !errors.Is(lerr, os.ErrNotExist) {
+		return nil, "", lerr // the steps below would write a new contract over the damaged one
+	}
+	if lerr == nil {
 		if existing.ControlVerifiedSHA == o.contract.BaselineSHA256 {
 			return existing, runtimePath, nil
 		}

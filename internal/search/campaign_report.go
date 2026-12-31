@@ -124,7 +124,11 @@ func (s *CampaignService) Finish(ctx context.Context, a tools.CampaignFinishArgs
 		}
 		if target == nil || target.Confirmed != nil {
 			closeReason := "finished"
-			if subs, lerr := o.DB.ListSubmissions(ctx, o.ID, ""); lerr == nil && len(subs) == 0 {
+			subs, err := o.DB.ListSubmissions(ctx, o.ID, "")
+			if err != nil {
+				return nil, err
+			}
+			if len(subs) == 0 {
 				closeReason = "empty_no_submissions"
 				_, _, _ = o.DB.RecordFriction(ctx, store.Friction{
 					CampaignID: o.ID,
@@ -219,10 +223,12 @@ func (s *CampaignService) confirmTarget(ctx context.Context, o *openCampaign) (*
 func (s *CampaignService) close(ctx context.Context, o *openCampaign, reason string) (any, error) {
 	settleCtx := context.WithoutCancel(ctx)
 	o.observeAll(settleCtx) // an agent may never have read some results
-	if subs, lerr := o.DB.ListSubmissions(settleCtx, o.ID, store.SubmissionDone); lerr == nil {
-		for _, sub := range subs {
-			s.settleSubmissionAttribution(settleCtx, o, sub)
-		}
+	subs, err := o.DB.ListSubmissions(settleCtx, o.ID, store.SubmissionDone)
+	if err != nil {
+		return nil, err
+	}
+	for _, sub := range subs {
+		s.settleSubmissionAttribution(settleCtx, o, sub)
 	}
 	_, _ = o.DB.CloseStaleSchedulerJobs(settleCtx, o.ID, "campaign closed: "+reason)
 	rep, err := o.rawReport(settleCtx, store.Campaign{State: "closed", CloseReason: &reason})

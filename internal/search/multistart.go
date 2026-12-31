@@ -666,11 +666,11 @@ func (s *CampaignService) PrepareMultiStart(ctx context.Context, campaignSpecArg
 	// so all starts receive a full, fair Stage1WallSeconds window.
 	var s1WallMs, s1GPUMs *int64
 	if stage1WallPtr != nil {
-		parentElapsedMs := int64(0)
-		if u, uerr := rw.GetCampaignUsage(ctx, parentID); uerr == nil && u.WallMillis > 0 {
-			parentElapsedMs = u.WallMillis
+		u, err := rw.GetCampaignUsage(ctx, parentID)
+		if err != nil {
+			return MultiStartPlan{}, true, err
 		}
-		ms := parentElapsedMs + *stage1WallPtr*1000
+		ms := max(u.WallMillis, 0) + *stage1WallPtr*1000
 		s1WallMs = &ms
 	}
 	if stage1GPUPtr != nil {

@@ -1,6 +1,7 @@
 package datarsi
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"database/sql"
@@ -311,19 +312,21 @@ var (
 	homePathRe     = regexp.MustCompile(`/(Users|home)/[A-Za-z0-9._\-]+`)
 )
 
-func redactText(s string, verifier *verify.Client) string {
+// redactText fails when the verifier cannot redact, because the patterns below know fewer kinds of secret.
+func redactText(s string, verifier *verify.Client) (string, error) {
 	if s == "" {
-		return ""
+		return "", nil
 	}
 	if verifier != nil {
-		if clean, _, err := verifier.RedactSecrets(s); err == nil {
-			s = clean
+		clean, _, err := verifier.RedactSecrets(s)
+		if err != nil {
+			return "", fmt.Errorf("redact secrets: %w", err)
 		}
+		s = clean
 	}
 	s = secretBearerRe.ReplaceAllString(s, "${1}[REDACTED]")
 	s = secretKeyRe.ReplaceAllString(s, "[REDACTED_SECRET]")
-	s = homePathRe.ReplaceAllString(s, "/$1/[REDACTED_USER]")
-	return s
+	return homePathRe.ReplaceAllString(s, "/$1/[REDACTED_USER]"), nil
 }
 
 func loadRegradeOverrides(path string, extra map[string]string) (map[string]string, string, error) {
@@ -592,6 +595,12 @@ func ExportDatasetArm(ctx context.Context, db *store.DB, opts ExportArmOptions) 
 	var sb strings.Builder
 	antiHackCnt := 0
 	posCnt := 0
+	var redactErr error
+	redact := func(s string) string {
+		clean, err := redactText(s, opts.Verifier)
+		redactErr = cmp.Or(redactErr, err)
+		return clean
+	}
 	for _, t := range working {
 		if t.IsAntiHackNegative {
 			antiHackCnt++
@@ -623,20 +632,20 @@ func ExportDatasetArm(ctx context.Context, db *store.DB, opts ExportArmOptions) 
 			CompileRecovered:    t.CompileRecovered,
 			IsAntiHackNegative:  t.IsAntiHackNegative,
 			MaskSample:          t.MaskSample,
-			MaskReason:          redactText(t.MaskReason, opts.Verifier),
+			MaskReason:          redact(t.MaskReason),
 			DifficultyBucket:    t.DifficultyBucket,
 			FailClass:           t.FailClass,
 			Cases:               t.Cases,
-			BeforeSlice:         redactText(t.BeforeSlice, opts.Verifier),
-			AfterSlice:          redactText(t.AfterSlice, opts.Verifier),
-			DiffHunk:            redactText(t.DiffHunk, opts.Verifier),
-			TraceExcerpt:        redactText(t.TraceExcerpt, opts.Verifier),
-			Summary:             redactText(t.Summary, opts.Verifier),
+			BeforeSlice:         redact(t.BeforeSlice),
+			AfterSlice:          redact(t.AfterSlice),
+			DiffHunk:            redact(t.DiffHunk),
+			TraceExcerpt:        redact(t.TraceExcerpt),
+			Summary:             redact(t.Summary),
 			ChainTurnCount:      chainCounts[t.ChainID],
 		}
 		if opts.Arm == ArmRewritten {
-			rec.ContrastiveHint = redactText(contrastiveByBN[t.BottleneckTag], opts.Verifier)
-			rec.PitfallNote = redactText(pitfallByBN[t.BottleneckTag], opts.Verifier)
+			rec.ContrastiveHint = redact(contrastiveByBN[t.BottleneckTag])
+			rec.PitfallNote = redact(pitfallByBN[t.BottleneckTag])
 		}
 		if hm, ok := hintMetaByID[t.EpisodeID]; ok {
 			rec.GroupKey = hm.groupKey
@@ -649,6 +658,9 @@ func ExportDatasetArm(ctx context.Context, db *store.DB, opts ExportArmOptions) 
 			rec.ChecklistGain = pc.checklistGain
 			rec.ProcessCredit = pc.processCredit
 			rec.SemanticRegression = pc.semanticRegression
+		}
+		if redactErr != nil {
+			return DatasetManifest{}, redactErr
 		}
 		line, jerr := json.Marshal(rec)
 		if jerr != nil {

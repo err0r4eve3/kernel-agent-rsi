@@ -98,6 +98,7 @@ fn parse_frontmatter(content: &str) -> Frontmatter {
         if let Some((k, v)) = trimmed.split_once(':') {
             let key = k.trim().to_string();
             let val = v.trim();
+            let unquoted = super::guard_lint::unquote_outer(val);
             if key == "sources" {
                 if val.is_empty() {
                     in_sources = true;
@@ -109,10 +110,10 @@ fn parse_frontmatter(content: &str) -> Frontmatter {
                         }
                     }
                 } else {
-                    sources.push(val.trim_matches('"').trim_matches('\'').into());
+                    sources.push(unquoted.into());
                 }
             }
-            fields.insert(key, val.trim_matches('"').trim_matches('\'').into());
+            fields.insert(key, unquoted.into());
         }
     }
 
@@ -376,6 +377,18 @@ pub fn lint_memory_note(content: &str, cfg: &MemoryLintConfig) -> LintReport {
             });
         }
     }
+
+    let wg = fm
+        .fields
+        .get("when_guard")
+        .map(String::as_str)
+        .unwrap_or("");
+    let bg = fm
+        .fields
+        .get("boundary_guard")
+        .map(String::as_str)
+        .unwrap_or("");
+    super::guard_lint::check_guard_lint("ML11", wg, bg, &mut diags);
 
     build_report("memory", diags)
 }

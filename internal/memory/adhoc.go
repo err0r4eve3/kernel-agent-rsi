@@ -239,7 +239,7 @@ func splitFrontmatterFields(content string) (map[string]string, string) {
 		}
 		if k, v, ok := strings.Cut(t, ":"); ok {
 			key := strings.ToLower(strings.TrimSpace(k))
-			val := strings.Trim(strings.TrimSpace(v), `"'`)
+			val := verify.UnquoteOuter(v)
 			if key != "" && val != "" {
 				fields[key] = val
 			}

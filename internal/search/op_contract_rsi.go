@@ -12,7 +12,6 @@ import (
 	"strings"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
-	"github.com/err0r4eve3/kernel-agent-rsi/internal/campaign"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/gateway"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/harness"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
@@ -644,28 +643,8 @@ func (s *CampaignService) settleCampaignContractOnClose(ctx context.Context, o *
 		}
 	}
 
-	// Optional S1 evolution when FAIL_CHECK escapes occurred and gateway env is configured.
-	baseURL := strings.TrimSpace(os.Getenv("KARSI_LLM_BASE_URL"))
-	if baseURL == "" {
-		baseURL = strings.TrimSpace(os.Getenv("OPENAI_BASE_URL"))
-	}
-	model := strings.TrimSpace(os.Getenv("KARSI_CONTRACT_MODEL"))
-	if baseURL == "" || model == "" {
-		return nil
-	}
-	var escapedSeeds []string
-	for _, sub := range subs {
-		if sub.Purpose != campaign.PurposeQuick && sub.Purpose != campaign.PurposeScore {
-			continue
-		}
-		if !failedCheck(sub) || extractWhiteboxMicroFeedback(sub) != "" { // a probe already catches it
-			continue
-		}
-		if src, ok, gerr := o.DB.GetCampaignSource(ctx, o.ID, sub.SourceSHA256); gerr == nil && ok && strings.TrimSpace(src.Content) != "" {
-			escapedSeeds = append(escapedSeeds, src.Content)
-		}
-	}
-	if len(escapedSeeds) == 0 {
+	escapedSeeds, escapedPaths := collectCloseEscapedCandidates(ctx, o, subs)
+	if len(escapedSeeds) == 0 && len(escapedPaths) == 0 {
 		return nil
 	}
 	champs, cerr := s.collectConfirmedChampionSources(ctx, o.DB, task, filepath.Ext(o.baseline))
@@ -675,6 +654,18 @@ func (s *CampaignService) settleCampaignContractOnClose(ctx context.Context, o *
 	}
 	if champPath != "" {
 		champs = append(champs, champPath)
+	}
+
+	contract = promoteCloseEpochCEGIS(ctx, o, cPath, task, ctrlPath, escapedPaths, champs, contract)
+
+	// Optional S1 evolution via internal/gateway when FAIL_CHECK escapes remain and gateway env is configured.
+	baseURL := strings.TrimSpace(os.Getenv("KARSI_LLM_BASE_URL"))
+	if baseURL == "" {
+		baseURL = strings.TrimSpace(os.Getenv("OPENAI_BASE_URL"))
+	}
+	model := strings.TrimSpace(os.Getenv("KARSI_CONTRACT_MODEL"))
+	if baseURL == "" || model == "" {
+		return nil
 	}
 	_, _, err = ExtractAndGateOperatorContract(ctx, ContractExtractOptions{
 		RuntimeRoot:       s.Root,

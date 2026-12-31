@@ -21,11 +21,12 @@ const (
 // RecallOptions scopes memory recall, L0 routing, and ReadItem by architecture,
 // same-task holdout, and ratchet-evicted IDs.
 type RecallOptions struct {
-	Limit           int             `json:"limit,omitempty"`
-	Arch            string          `json:"arch,omitempty"`
-	HoldoutTask     string          `json:"holdout_task,omitempty"`
-	AllowCampaignID string          `json:"allow_campaign_id,omitempty"`
-	ExcludedIDs     map[string]bool `json:"excluded_ids,omitempty"`
+	Limit           int                `json:"limit,omitempty"`
+	Arch            string             `json:"arch,omitempty"`
+	HoldoutTask     string             `json:"holdout_task,omitempty"`
+	AllowCampaignID string             `json:"allow_campaign_id,omitempty"`
+	ExcludedIDs     map[string]bool    `json:"excluded_ids,omitempty"`
+	GuardState      *verify.GuardState `json:"guard_state,omitempty"`
 }
 
 // MemoryReadResult returns a bounded line slice of one L1 note or L2 episode.
@@ -228,7 +229,7 @@ func IsEpisodeAllowed(ep Episode, superseded map[string]bool, opts RecallOptions
 	return true, ""
 }
 
-// isItemAllowed enforces ratchet exclusion, 3-layer architecture isolation, and same-task holdout
+// isItemAllowed enforces ratchet exclusion, 3-layer architecture isolation, formal guard satisfiability, and same-task holdout
 // identically across RecallWithOptions, RoutesForScope, and ReadItem.
 func isItemAllowed(layer, id, rawNote string, epMap map[string]Episode, old map[string]bool, opts RecallOptions) (bool, string) {
 	if isExcludedID(layer, id, opts.ExcludedIDs) {
@@ -285,6 +286,9 @@ func isItemAllowed(layer, id, rawNote string, epMap map[string]Episode, old map[
 				}
 			}
 		}
+		if disp, reason := evalNoteFormalGuard(rawNote, opts.GuardState); disp == verify.GuardRefuted {
+			return false, reason
+		}
 		return true, ""
 	default:
 		return true, ""
@@ -340,7 +344,7 @@ func (s *Store) RecallWithOptions(query string, opts RecallOptions) ([]RecallHit
 		}
 		if h.Layer == "note" {
 			st := usageStats[NormalizeUsageKey("note:"+h.ID)]
-			h.Score *= utilityMultiplier(st)
+			h.Score = scoreNoteRecallHit(rawNote, h.Score, st, opts.GuardState)
 		} else if h.Layer == "episode" {
 			st := usageStats[NormalizeUsageKey("ep:"+h.ID)]
 			h.Score *= utilityMultiplier(st)
@@ -720,6 +724,7 @@ type rankedNoteEntry struct {
 	net        int
 	usage      int
 	signalTier int
+	entailed   bool
 }
 
 func (s *Store) rankedActiveNotes(opts RecallOptions, checkScope bool) ([]rankedNoteEntry, error) {
@@ -764,6 +769,7 @@ func (s *Store) rankedActiveNotes(opts RecallOptions, checkScope bool) ([]ranked
 		slug := strings.TrimSuffix(name, ".md")
 		fm, _ := splitFrontmatterFields(body)
 		st := usageStats[NormalizeUsageKey("note:"+slug)]
+		disp, _ := evalNoteFormalGuard(body, opts.GuardState)
 		entries = append(entries, rankedNoteEntry{
 			name:       name,
 			slug:       slug,
@@ -773,24 +779,13 @@ func (s *Store) rankedActiveNotes(opts RecallOptions, checkScope bool) ([]ranked
 			net:        st.net(),
 			usage:      st.RecentUsage(now),
 			signalTier: classifyNoteSignalTier(body),
+			entailed:   disp == verify.GuardEntailed,
 		})
 	}
 	s.mu.RUnlock()
 
 	sort.Slice(entries, func(i, j int) bool {
-		if entries[i].net != entries[j].net {
-			return entries[i].net > entries[j].net
-		}
-		if entries[i].usage != entries[j].usage {
-			return entries[i].usage > entries[j].usage
-		}
-		if entries[i].signalTier != entries[j].signalTier {
-			return entries[i].signalTier > entries[j].signalTier
-		}
-		if entries[i].verified != entries[j].verified {
-			return entries[i].verified > entries[j].verified
-		}
-		return entries[i].name < entries[j].name
+		return lessRankedNoteEntries(entries[i], entries[j])
 	})
 	return entries, nil
 }

@@ -33,6 +33,7 @@ use crate::oracle::{
     attention_roofline, byte_floor_check, roofline_check, run_variant_zoo_audit, selftest_ulp_bias,
     selftest_variant_zoo, AttentionWorkloadSpec, OracleGateConfig, ZooVariant,
 };
+use crate::predicate::{ipc_check_guard_conflicts, ipc_eval_guard, selftest_predicate};
 use crate::profiler::{
     align_stage_trace, analyze_profile, selftest_profiler, ArchSpec, ProfileAnalyzeRequest,
     StageTraceAlignRequest,
@@ -108,13 +109,19 @@ pub fn run_full_selftest() -> Value {
     let verdict_formal_ok = selftest_verdict_formal();
     let ulp_bias_ok = selftest_ulp_bias();
     let megakernel_ok = selftest_megakernel();
-    let passed = zoo.passed
-        && lint.passed
-        && uq_ok
-        && profiler_ok
-        && verdict_formal_ok
-        && ulp_bias_ok
-        && megakernel_ok;
+    let predicate_ok = selftest_predicate();
+    let passed = [
+        zoo.passed,
+        lint.passed,
+        uq_ok,
+        profiler_ok,
+        verdict_formal_ok,
+        ulp_bias_ok,
+        megakernel_ok,
+        predicate_ok,
+    ]
+    .into_iter()
+    .all(|ok| ok);
     json!({
         "schema": IPC_SCHEMA,
         "passed": passed,
@@ -125,6 +132,7 @@ pub fn run_full_selftest() -> Value {
         "verdict_formal_ok": verdict_formal_ok,
         "ulp_bias_ok": ulp_bias_ok,
         "megakernel_ok": megakernel_ok,
+        "predicate_ok": predicate_ok,
     })
 }
 
@@ -879,6 +887,10 @@ fn handle_op(op: &str, payload: Value) -> Result<Value, String> {
             let rep = scan_path(&root, &extra)?;
             serde_json::to_value(rep).map_err(|e| e.to_string())
         }
+
+        "eval_guard" => ipc_eval_guard(payload),
+
+        "check_guard_conflicts" => ipc_check_guard_conflicts(payload),
 
         other => Err(format!("unknown IPC op: {other}")),
     }

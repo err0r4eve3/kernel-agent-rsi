@@ -7,6 +7,8 @@ import (
 	"sort"
 	"strings"
 	"unicode"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
 // Card represents one read-only hardware constraint or Kernel Zoo reference card.
@@ -22,6 +24,9 @@ type Card struct {
 	Stage           string   `json:"stage,omitempty"`     // q1_draft | q2_refine
 	CostVeto        string   `json:"cost_veto,omitempty"` // explicit compute/register/accuracy trade-off veto
 	Boundary        string   `json:"boundary,omitempty"`
+	WhenGuard       string   `json:"when_guard,omitempty"`
+	BoundaryGuard   string   `json:"boundary_guard,omitempty"`
+	ActionKey       string   `json:"action_key,omitempty"`
 	RequiresSignals []string `json:"requires_signals,omitempty"`
 	BottleneckTags  []string `json:"bottleneck_tags,omitempty"`
 	Status          string   `json:"status,omitempty"`
@@ -44,7 +49,7 @@ type Card struct {
 // a field whose text the content already has.
 func (c Card) ForAgent() Card {
 	c.Tags, c.BottleneckTags, c.SourceRefs, c.DerivedFrom = nil, nil, nil, nil
-	c.Path, c.SchemaVersion, c.PortableScope = "", "", ""
+	c.Path, c.SchemaVersion, c.PortableScope, c.ActionKey = "", "", "", ""
 	content := wordsOnly(c.Content)
 	for _, f := range []*string{&c.Summary, &c.WhenNarrow, &c.WhenBroad, &c.CostVeto, &c.Boundary, &c.FailureCategory, &c.Title} {
 		if strings.Contains(content, wordsOnly(*f)) {
@@ -110,6 +115,7 @@ type SearchOptions struct {
 	ExcludeCardIDs     map[string]bool    // card IDs evicted by online ratchet_evicted.json / ratchet_pool.json
 	HoldoutTask        string             // hide the cards about this operator (kb_holdout_same_task)
 	RatchetMultipliers map[string]float64 // empirical score multipliers loaded from ratchet_pool.json
+	GuardState         *verify.GuardState // projected quantifier-free state vector for formal guard filtering
 }
 
 const (

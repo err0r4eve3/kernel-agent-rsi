@@ -22,6 +22,10 @@ type BehavioralRubric struct {
 	Behavior      string   `json:"behavior"`
 	Applicability string   `json:"applicability,omitempty"`
 	Boundary      string   `json:"boundary"`
+	WhenGuard     string   `json:"when_guard,omitempty"`
+	BoundaryGuard string   `json:"boundary_guard,omitempty"`
+	ActionKey     string   `json:"action_key,omitempty"`
+	Polarity      string   `json:"polarity,omitempty"`
 	EvidenceIDs   []string `json:"evidence_ids"`
 }
 
@@ -61,7 +65,7 @@ func ValidateBehavioralRubric(r BehavioralRubric) error {
 	if !hasEv {
 		return errors.New("evidence_ids must cite at least one submission or episode")
 	}
-	return nil
+	return validateRubricFormalGuard(r)
 }
 
 type parsedSubOutcome struct {
@@ -166,38 +170,8 @@ func DiagnoseCampaignSubmissionsWithPolicy(subs []store.Submission, workloadTags
 		return nil
 	}
 
-	var out []BehavioralRubric
-	addIfValid := func(r BehavioralRubric) {
-		if len(out) >= 3 {
-			return
-		}
-		if ValidateBehavioralRubric(r) == nil {
-			out = append(out, r)
-		}
-	}
-
-	// 1. Quick winner never promoted via score submission.
-	var unscoredQuickIDs []string
-	for _, s := range finished {
-		if s.Purpose != "quick" || scoredSHAs[s.SourceSHA256] {
-			continue
-		}
-		o := parseSubOutcome(s.ResultJSON)
-		if o.Verdict == "PASS_FASTER" || (o.Verdict == "GAIN" && o.GainVsPar > 0) {
-			unscoredQuickIDs = append(unscoredQuickIDs, s.ID)
-		}
-	}
-	if len(unscoredQuickIDs) > 0 {
-		addIfValid(BehavioralRubric{
-			ID:            "promote-verified-quick-winner",
-			Behavior:      "Submit a quick-verified faster candidate unchanged for full scoring before exploring new edits.",
-			Applicability: "When a quick evaluation beats both parent and baseline without a matching full-score submission.",
-			Boundary:      "Do not promote quick evaluations whose verdict is noisy, inconclusive, slower, or already scored.",
-			EvidenceIDs:   unscoredQuickIDs,
-		})
-	}
-
-	// 2. Repeated hard failures (>= 3) on the same (parent_sha, family) tunnel vision.
+	// Build deterministic formal guard state from submission history and workload tags.
+	slowerStreak := TrailingSlowerStreak(finished)
 	type dirKey struct{ parent, family string }
 	failStreak := make(map[dirKey][]string)
 	for _, s := range finished {
@@ -221,23 +195,75 @@ func DiagnoseCampaignSubmissionsWithPolicy(subs []store.Submission, workloadTags
 			worstStreak = ids
 		}
 	}
+	slowerN := int64(len(slowerStreak))
+	failN := int64(len(worstStreak))
+	ablateN := int64(ablateCount)
+	guardState := verify.ProjectGuardState(verify.GuardProjectionInput{
+		WorkloadTags: workloadTags,
+		SlowerStreak: &slowerN,
+		FailStreak:   &failN,
+		AblateCount:  &ablateN,
+	})
+
+	var out []BehavioralRubric
+	var guardPool []verify.GuardedActionItem
+	addIfValid := func(r BehavioralRubric) {
+		if len(out) >= 3 {
+			return
+		}
+		if !admitRubricWithFormalGuard(r, guardState, &guardPool) {
+			return
+		}
+		out = append(out, r)
+	}
+
+	// 1. Quick winner never promoted via score submission.
+	var unscoredQuickIDs []string
+	for _, s := range finished {
+		if s.Purpose != "quick" || scoredSHAs[s.SourceSHA256] {
+			continue
+		}
+		o := parseSubOutcome(s.ResultJSON)
+		if o.Verdict == "PASS_FASTER" || (o.Verdict == "GAIN" && o.GainVsPar > 0) {
+			unscoredQuickIDs = append(unscoredQuickIDs, s.ID)
+		}
+	}
+	if len(unscoredQuickIDs) > 0 {
+		addIfValid(BehavioralRubric{
+			ID:            "promote-verified-quick-winner",
+			Behavior:      "Submit a quick-verified faster candidate unchanged for full scoring before exploring new edits.",
+			Applicability: "When a quick evaluation beats both parent and baseline without a matching full-score submission.",
+			Boundary:      "Do not promote quick evaluations whose verdict is noisy, inconclusive, slower, or already scored.",
+			ActionKey:     "promote_quick_winner",
+			Polarity:      "positive",
+			EvidenceIDs:   unscoredQuickIDs,
+		})
+	}
+
+	// 2. Repeated hard failures (>= maxFailedRepairs) on the same (parent_sha, family) tunnel vision.
 	if len(worstStreak) >= maxFailedRepairs {
 		addIfValid(BehavioralRubric{
 			ID:            "pivot-after-three-failed-repairs",
 			Behavior:      "Abandon a failing edit approach or switch parent after three consecutive compile or correctness failures in the same direction.",
 			Applicability: "When three submissions on the same parent and family fail compilation, lint, or correctness checks.",
 			Boundary:      "Exclude transient infrastructure errors, voided runs, or directions retried on a structurally new parent.",
+			WhenGuard:     fmt.Sprintf("fail_streak >= %d", maxFailedRepairs),
+			ActionKey:     "local_repair_retry",
+			Polarity:      "negative",
 			EvidenceIDs:   worstStreak[len(worstStreak)-maxFailedRepairs:],
 		})
 	}
 
 	// 2b. Repeated valid-but-slower submissions (>= 3 in a row): force structural pivot beyond knob retuning.
-	if slowerStreak := TrailingSlowerStreak(finished); len(slowerStreak) >= 3 {
+	if len(slowerStreak) >= 3 {
 		addIfValid(BehavioralRubric{
 			ID:            "pivot-structure-after-three-slower",
 			Behavior:      "Stop retuning tile sizes or knobs on the current kernel layout after three consecutive slower results; change parallelization axis, loop reduction structure, or kernel split-fusion decomposition.",
 			Applicability: "When three or more consecutive valid candidate evaluations are slower than the parent or yield no speedup.",
 			Boundary:      "Do not trigger when candidates fail compilation or correctness checks, or immediately after an edit beats the parent.",
+			WhenGuard:     "slower_streak >= 3",
+			ActionKey:     "knob_micro_retune",
+			Polarity:      "negative",
 			EvidenceIDs:   slices.Clone(slowerStreak),
 		})
 	}
@@ -265,6 +291,10 @@ func DiagnoseCampaignSubmissionsWithPolicy(subs []store.Submission, workloadTags
 				Behavior:      "Restructure memory coalescing or skip invalid tiles when input statistics show sparse validity or non-unit strides.",
 				Applicability: "When real workload tensors exhibit sparse valid fractions or non-contiguous strides and arithmetic micro-tuning stalls.",
 				Boundary:      "Do not apply when input tensors are dense and unit-stride or when profiler confirms pure compute saturation.",
+				WhenGuard:     "stride_regime in ['ragged_paged', 'outer_strided', 'inner_strided']",
+				BoundaryGuard: "bottleneck == 'compute_mma'",
+				ActionKey:     "coalesce_or_skip_invalid",
+				Polarity:      "positive",
 				EvidenceIDs:   stalledLocal[len(stalledLocal)-2:],
 			})
 		}
@@ -286,6 +316,10 @@ func DiagnoseCampaignSubmissionsWithPolicy(subs []store.Submission, workloadTags
 				Behavior:      "Measure a stage's maximum latency headroom with an ablation submission before investing in multi-step rewrites.",
 				Applicability: "When two or more correct candidates bring no speedup and no stage ablation has been measured yet.",
 				Boundary:      "Skip ablation for trivial single-loop kernels or stages whose latency ceiling was already measured.",
+				WhenGuard:     "ablate_count == 0",
+				BoundaryGuard: "ablate_count >= 1",
+				ActionKey:     "stage_ablation",
+				Polarity:      "positive",
 				EvidenceIDs:   unrewarded[len(unrewarded)-2:],
 			})
 		}

@@ -276,7 +276,7 @@ func (s *CampaignService) Next(ctx context.Context, a tools.CampaignNextArgs) (a
 	}
 	if firstScreen {
 		out.T0Redlines = buildT0Redlines(o.spec.Optimize)
-		out.RecommendedKBCards = firstScreenKBIndex(r.cfg.KBStore, out.Arch, o.spec.Optimize.ControlPath, snap.parentSource, store.RSIDir(s.Root), holdoutTask(o.spec.Optimize))
+		out.RecommendedKBCards = firstScreenKBIndex(r.cfg.KBStore, out.Arch, firstScreenTaskPath(o.spec.Optimize), snap.parentSource, store.RSIDir(s.Root), holdoutTask(o.spec.Optimize))
 		if !o.spec.Optimize.KBHoldoutSameTask {
 			sameTask := nonEmpty(o.spec.Optimize.taskName, kb.TaskName(nonEmpty(o.spec.Optimize.originControlPath, o.spec.Optimize.ControlPath)))
 			out.SameTaskKBCards = r.cfg.KBStore.SameTaskCards(sameTask)
@@ -294,11 +294,19 @@ func (s *CampaignService) Next(ctx context.Context, a tools.CampaignNextArgs) (a
 		}
 		if r.cfg.MemoryStore != nil {
 			evicted, _ := kb.LoadRatchetFilter(store.RSIDir(s.Root))
+			routeState := verify.ProjectGuardState(verify.GuardProjectionInput{
+				Arch:         out.Arch,
+				TaskOrPath:   nonEmpty(o.spec.Optimize.taskName, nonEmpty(o.spec.Optimize.originControlPath, o.spec.Optimize.ControlPath)),
+				Source:       snap.parentSource,
+				WorkloadTags: adapter.LoadWorkloadTags(filepath.Join(o.Dir, "workloads.json")),
+				Constants:    memory.ExtractKernelScopeConstants(snap.parentSource),
+			})
 			routes, auditRefs, merr := r.cfg.MemoryStore.RoutesForScope(memory.RecallOptions{
 				Arch:            out.Arch,
 				HoldoutTask:     holdoutTask(o.spec.Optimize),
 				AllowCampaignID: o.ID,
 				ExcludedIDs:     evicted,
+				GuardState:      &routeState,
 			}, 900)
 			if merr != nil {
 				recordEngineRSIFailure(ctx, o.DB, o.ID, "rsi:memory_routes_failed", merr)

@@ -72,6 +72,7 @@ func (r *optimizeRun) buildSnapshotLocked(iter int) loopSnapshot {
 					HoldoutTask:     holdout,
 					AllowCampaignID: r.campaignID,
 					ExcludedIDs:     evicted,
+					GuardState:      verify.GuardStateForArch(archName),
 				}
 				for _, mh := range m {
 					ep, ok := epByID[mh.EpisodeID]

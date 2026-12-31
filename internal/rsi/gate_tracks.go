@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"math"
 	"strings"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
 // GateVerdict classifies the deterministic admission outcome for one candidate KB card.
@@ -30,6 +32,9 @@ type CandidateCard struct {
 	WhenNarrow       string             `json:"when_narrow,omitempty"`
 	WhenBroad        string             `json:"when_broad,omitempty"`
 	Boundary         string             `json:"boundary,omitempty"`
+	WhenGuard        string             `json:"when_guard,omitempty"`
+	BoundaryGuard    string             `json:"boundary_guard,omitempty"`
+	ActionKey        string             `json:"action_key,omitempty"`
 	IndexSummary     string             `json:"index_summary,omitempty"`
 	FailureCategory  string             `json:"failure_category,omitempty"` // hardware_limit | toolchain_bug | perf_regression
 	SymptomOrWhen    string             `json:"symptom_or_when_to_use,omitempty"`
@@ -67,11 +72,12 @@ type ExtractedEvidence struct {
 
 // HardwareLimits supplies dynamic per-architecture physical limits (zero hardcoded gfx1100 constants).
 type HardwareLimits struct {
-	MaxLDSBytes      int64   `json:"max_lds_bytes,omitempty"`
-	MaxVGPRPerThread int64   `json:"max_vgpr_per_thread,omitempty"`
-	MinSpeedup       float64 `json:"min_speedup,omitempty"` // default 1.05
-	MaxSpreadPct     float64 `json:"max_spread_pct,omitempty"`
-	RequireBoundary  bool    `json:"require_boundary,omitempty"`
+	MaxLDSBytes      int64                      `json:"max_lds_bytes,omitempty"`
+	MaxVGPRPerThread int64                      `json:"max_vgpr_per_thread,omitempty"`
+	MinSpeedup       float64                    `json:"min_speedup,omitempty"` // default 1.05
+	MaxSpreadPct     float64                    `json:"max_spread_pct,omitempty"`
+	RequireBoundary  bool                       `json:"require_boundary,omitempty"`
+	ExistingGuards   []verify.GuardedActionItem `json:"existing_guards,omitempty"`
 }
 
 // RuntimeEnv describes the active target hardware and toolchain stack for drift checks.
@@ -129,6 +135,9 @@ func EvaluateCandidateCard(card CandidateCard, ev ExtractedEvidence, limits Hard
 	if strings.TrimSpace(card.Source) != "kernel_wiki" {
 		return TrackGateResult{Verdict: VerdictReject, Reasons: []string{"source must be kernel_wiki"}}
 	}
+	if rej := validateCandidateCardFormalGuard(card, limits.ExistingGuards); rej != nil {
+		return *rej
+	}
 	statusLow := strings.ToLower(strings.TrimSpace(card.Status))
 	if statusLow == "unstable" || statusLow == "unknown" {
 		return TrackGateResult{Verdict: VerdictReject, Reasons: []string{"unstable or unknown status cannot be admitted as reusable knowledge"}}
@@ -149,15 +158,12 @@ func EvaluateCandidateCard(card CandidateCard, ev ExtractedEvidence, limits Hard
 			return TrackGateResult{Verdict: VerdictReject, Reasons: []string{fmt.Sprintf("card hardcodes benchmark problem ID %q; generalize to operator family and physical condition", bid)}}
 		}
 	}
-	minMech := 25
+	minMech, mechMsg := 25, "mechanism must be at least 25 characters explaining the hardware/compiler cause"
 	if card.Type == "anti-strategy" {
-		minMech = 40
+		minMech, mechMsg = 40, "anti-strategy mechanism must be at least 40 characters explaining the hardware/compiler cause"
 	}
 	if len([]rune(strings.TrimSpace(card.Mechanism))) < minMech {
-		if card.Type == "anti-strategy" {
-			return TrackGateResult{Verdict: VerdictReject, Reasons: []string{"anti-strategy mechanism must be at least 40 characters explaining the hardware/compiler cause"}}
-		}
-		return TrackGateResult{Verdict: VerdictReject, Reasons: []string{"mechanism must be at least 25 characters explaining the hardware/compiler cause"}}
+		return TrackGateResult{Verdict: VerdictReject, Reasons: []string{mechMsg}}
 	}
 	if card.Type == "anti-strategy" {
 		if isVacuousOutcomeMechanism(card.Mechanism) {

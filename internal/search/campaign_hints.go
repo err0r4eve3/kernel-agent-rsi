@@ -74,6 +74,7 @@ func matchRelatedEpisodes(memRoot, arch, holdout, excludeID, family, diagText st
 		Arch:        arch,
 		HoldoutTask: canonHoldout,
 		ExcludedIDs: excluded,
+		GuardState:  verify.GuardStateForArch(arch),
 	}
 	for idx, ep := range effective {
 		if ep.ID == excludeID || excludeID != "" && ep.Metadata[memory.MetaSubmissionID] == excludeID {

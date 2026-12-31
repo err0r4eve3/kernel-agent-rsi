@@ -294,6 +294,7 @@ func memoryEpisodeCmd(st *memory.Store, sub string, o *memoryOptions, cctx cliCa
 		arch := o.archTag
 		allowCamp, holdout := "", ""
 		var excluded map[string]bool
+		var guardState *verify.GuardState
 		if hasCamp && cctx.svc != nil {
 			allowCamp = cctx.campaignID
 			if arch == "" && cctx.scope.ArchSpec != nil {
@@ -302,11 +303,13 @@ func memoryEpisodeCmd(st *memory.Store, sub string, o *memoryOptions, cctx cliCa
 			if kbScope, kerr := cctx.svc.ActiveKBScope(context.Background(), cctx.campaignID); kerr == nil {
 				holdout = kbScope.HoldoutTask
 				excluded = kbScope.ExcludeCardIDs
+				guardState = kbScope.GuardState
 			}
 		} else {
 			excluded, _ = kb.LoadRatchetFilter(store.RSIDir(defaultCampaignRoot()))
 		}
 		opts := memory.BuildRecallOptions(o.limit, arch, allowCamp, holdout, excluded)
+		opts.GuardState = cmp.Or(guardState, opts.GuardState)
 		maxLines := o.limit
 		if !limitSet {
 			maxLines = 80

@@ -755,9 +755,7 @@ func synthesizeDeterministic(episodes []memory.Episode, liveNotes map[string]str
 		if k.arch != "" {
 			sb.WriteString("arch: " + k.arch + "\n")
 		}
-		if len(taskList) > 0 {
-			sb.WriteString("derived_from: [" + strings.Join(taskList, ", ") + "]\n")
-		}
+		writeDreamTaskFrontmatter(&sb, taskList)
 		sb.WriteString("sources:\n")
 		sb.WriteString(strings.Join(srcLines, "\n") + "\n")
 		sb.WriteString("---\n\n")

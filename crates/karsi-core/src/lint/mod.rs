@@ -247,6 +247,7 @@ impl Default for PreflightPolicy {
 
 mod artifact;
 mod fast_filter;
+mod guard_lint;
 mod kb;
 mod kernel;
 mod kernel_ext;

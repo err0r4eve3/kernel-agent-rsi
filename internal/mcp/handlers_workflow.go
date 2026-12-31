@@ -256,6 +256,7 @@ func (s *Server) toolKBSearch(argsRaw json.RawMessage) map[string]any {
 		ExcludeCardIDs:     scope.ExcludeCardIDs,
 		HoldoutTask:        scope.HoldoutTask,
 		RatchetMultipliers: scope.RatchetMultipliers,
+		GuardState:         scope.GuardState,
 	})
 	return wrapToolResult(kb.CompactSearchResponse(hits, args.IndexOnly), false)
 }
@@ -347,6 +348,7 @@ func (s *Server) toolKBGet(argsRaw json.RawMessage) map[string]any {
 					HoldoutTask:     scope.HoldoutTask,
 					AllowCampaignID: sc.CampaignID,
 					ExcludedIDs:     scope.ExcludeCardIDs,
+					GuardState:      scope.GuardState,
 				}
 				ep, eok, eerr := mem.GetEpisode(id)
 				if eerr != nil {

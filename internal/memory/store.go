@@ -1136,7 +1136,7 @@ func (s *Store) Recall(query string, limit int) ([]RecallHit, error) {
 // RecallForArch searches L1 notes, L2 episodes, and hardware profiles scoped to arch (when non-empty).
 // Foreign architecture notes, episodes, and hardware profiles are filtered out so cross-arch noise never crowds out relevant records.
 func (s *Store) RecallForArch(query string, limit int, arch string) ([]RecallHit, error) {
-	return s.RecallWithOptions(query, RecallOptions{Limit: limit, Arch: arch})
+	return s.RecallWithOptions(query, RecallOptions{Limit: limit, Arch: arch, GuardState: verify.GuardStateForArch(arch)})
 }
 
 func formatEpisodeRecallSnippet(ep Episode, maxRunes int) string {

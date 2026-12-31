@@ -70,7 +70,7 @@ func LoadRatchetFilter(rsiDir string) (evicted map[string]bool, multipliers map[
 // used when no active campaign scope is present.
 func RatchetOnlyOptions(rsiDir string) SearchOptions {
 	evicted, mults := LoadRatchetFilter(rsiDir)
-	return SearchOptions{ExcludeCardIDs: evicted, RatchetMultipliers: mults}
+	return SearchOptions{ExcludeCardIDs: evicted, RatchetMultipliers: mults, GuardState: nil}
 }
 
 // TaskName returns the operator that a baseline file implements: its file name, or its directory when
@@ -195,7 +195,7 @@ func (s *Store) SelectLayeredEcosystemCards(arch, controlPath, sourceText string
 			return false
 		}
 		card, ok := s.Get(id)
-		if !ok || heldOut(card) || !cardMatchesStrictScope(card, opts) {
+		if !cardEligibleForEcosystemSlot(card, ok, heldOut, opts) {
 			return false
 		}
 		// Skip stale/unreverified cards or persistently harmful cards in fixed ecosystem slots.

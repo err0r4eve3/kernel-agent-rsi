@@ -198,6 +198,7 @@ func (s *CampaignService) Worker(ctx context.Context, id, jobID string) error {
 					return
 				}
 				s.settleSubmissionAttribution(ctx, o, done)
+				s.maybePromoteCEGISCounterexample(ctx, o, done, path)
 			}
 		}
 		return ev, err

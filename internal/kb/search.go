@@ -10,7 +10,7 @@ import (
 )
 
 func (s *Store) Search(query string, limit int) []SearchHit {
-	return s.SearchWithOptions(query, SearchOptions{Limit: limit, MaxSnippetRunes: DefaultSnippetRunes})
+	return s.SearchWithOptions(query, SearchOptions{Limit: limit, MaxSnippetRunes: DefaultSnippetRunes, GuardState: nil})
 }
 
 // cardOwnedByBackend reports whether a card is written for backend. Tags are ignored: a generic
@@ -227,13 +227,8 @@ func (s *Store) SearchWithOptions(query string, opts SearchOptions) []SearchHit 
 		if !archAllowed {
 			continue
 		}
-		if !cardMatchesWaveMode(c, effWave) {
-			continue
-		}
-		if !cardMatchesTypes(c, opts.CardTypes) {
-			continue
-		}
-		if !cardPassesSignalVeto(c, strings.ToLower(query), qset, opts.ActiveSignals) {
+		guardDisp, preOK := cardPassesSearchPrefilters(c, effWave, strings.ToLower(query), qset, opts)
+		if !preOK {
 			continue
 		}
 		excluded := false
@@ -267,6 +262,7 @@ func (s *Store) SearchWithOptions(query string, opts SearchOptions) []SearchHit 
 			dl := float64(s.dl[i])
 			score += idf * (tf * (k1 + 1.0)) / (tf + k1*(1.0-b+b*dl/avgDL))
 		}
+		score = adjustBM25WithCardGuard(score, guardDisp, c)
 		if score > 0 {
 			if archExact {
 				score *= 1.5

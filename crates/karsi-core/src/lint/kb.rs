@@ -73,6 +73,8 @@ struct ParsedKbCard {
     when_narrow: String,
     when_broad: String,
     boundary: String,
+    when_guard: String,
+    boundary_guard: String,
     cost_veto: String,
     mechanism: String,
     has_provenance: bool,
@@ -121,7 +123,7 @@ fn parse_md_kb(content: &str) -> ParsedKbCard {
                 }
                 if let Some((k, v)) = trimmed.split_once(':') {
                     let key = k.trim().to_ascii_lowercase();
-                    let val = v.trim().trim_matches('"').trim_matches('\'').to_string();
+                    let val = super::guard_lint::unquote_outer(v).to_string();
                     if key == "sources" {
                         if val.is_empty() {
                             in_sources = true;
@@ -167,6 +169,8 @@ fn parse_md_kb(content: &str) -> ParsedKbCard {
     let when_narrow = fields.get("when_narrow").cloned().unwrap_or_default();
     let when_broad = fields.get("when_broad").cloned().unwrap_or_default();
     let boundary = fields.get("boundary").cloned().unwrap_or_default();
+    let when_guard = fields.get("when_guard").cloned().unwrap_or_default();
+    let boundary_guard = fields.get("boundary_guard").cloned().unwrap_or_default();
     let cost_veto = fields.get("cost_veto").cloned().unwrap_or_default();
     let verified_ok = fields
         .get("verified")
@@ -199,6 +203,8 @@ fn parse_md_kb(content: &str) -> ParsedKbCard {
         when_narrow,
         when_broad,
         boundary,
+        when_guard,
+        boundary_guard,
         cost_veto,
         mechanism: String::new(),
         has_provenance: verified_ok || has_sources,
@@ -289,10 +295,9 @@ fn parse_json_kb(val: &Value) -> Option<ParsedKbCard> {
         .map(|w| str_field(w, "when_broad"))
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| str_field(obj, "when_broad"));
-    let boundary = wc
-        .map(|w| str_field(w, "boundary"))
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| str_field(obj, "boundary"));
+    let boundary = super::guard_lint::wc_or_root_str(wc, obj, "boundary");
+    let when_guard = super::guard_lint::wc_or_root_str(wc, obj, "when_guard");
+    let boundary_guard = super::guard_lint::wc_or_root_str(wc, obj, "boundary_guard");
     let cost_veto = wc
         .map(|w| str_field(w, "cost_veto"))
         .filter(|s| !s.is_empty())
@@ -339,6 +344,8 @@ fn parse_json_kb(val: &Value) -> Option<ParsedKbCard> {
         when_narrow,
         when_broad,
         boundary,
+        when_guard,
+        boundary_guard,
         cost_veto,
         mechanism,
         has_provenance: has_prov_anchor,
@@ -607,6 +614,14 @@ pub fn lint_kb_card(content: &str, cfg: &KbLintConfig) -> LintReport {
             }
         }
     }
+
+    // KL09: formal-guard-syntax-or-vacuity
+    super::guard_lint::check_guard_lint(
+        "KL09",
+        &parsed.when_guard,
+        &parsed.boundary_guard,
+        &mut diags,
+    );
 
     build_report("kb", diags)
 }

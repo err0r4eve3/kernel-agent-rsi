@@ -42,10 +42,16 @@ type structuredJSONCard struct {
 	} `json:"applies_to"`
 	PortableScope  string `json:"portable_scope"`
 	Boundary       string `json:"boundary"`
+	WhenGuard      string `json:"when_guard"`
+	BoundaryGuard  string `json:"boundary_guard"`
+	ActionKey      string `json:"action_key"`
 	WhenConditions *struct {
 		WhenNarrow      string   `json:"when_narrow"`
 		WhenBroad       string   `json:"when_broad"`
 		Boundary        string   `json:"boundary"`
+		WhenGuard       string   `json:"when_guard"`
+		BoundaryGuard   string   `json:"boundary_guard"`
+		ActionKey       string   `json:"action_key"`
 		CostVeto        string   `json:"cost_veto"`
 		RequiresSignals []string `json:"requires_signals"`
 		BottleneckTags  []string `json:"bottleneck_tags"`
@@ -108,6 +114,9 @@ func parseJSONCard(path string, raw []byte) (Card, bool) {
 		Stage:           strings.ToLower(strings.TrimSpace(sc.Stage)),
 		CostVeto:        strings.TrimSpace(sc.CostVeto),
 		Boundary:        strings.TrimSpace(sc.Boundary),
+		WhenGuard:       strings.TrimSpace(sc.WhenGuard),
+		BoundaryGuard:   strings.TrimSpace(sc.BoundaryGuard),
+		ActionKey:       strings.TrimSpace(sc.ActionKey),
 		PortableScope:   strings.TrimSpace(sc.PortableScope),
 		RequiresSignals: append([]string(nil), sc.RequiresSignals...),
 		BottleneckTags:  append([]string(nil), sc.BottleneckTags...),
@@ -164,6 +173,9 @@ func parseJSONCard(path string, raw []byte) (Card, bool) {
 		c.WhenBroad = strings.TrimSpace(sc.WhenConditions.WhenBroad)
 		c.CostVeto = firstNonEmpty(c.CostVeto, sc.WhenConditions.CostVeto)
 		c.Boundary = firstNonEmpty(c.Boundary, sc.WhenConditions.Boundary)
+		c.WhenGuard = firstNonEmpty(sc.WhenConditions.WhenGuard, c.WhenGuard)
+		c.BoundaryGuard = firstNonEmpty(sc.WhenConditions.BoundaryGuard, c.BoundaryGuard)
+		c.ActionKey = firstNonEmpty(sc.WhenConditions.ActionKey, c.ActionKey)
 		c.RequiresSignals = appendUnique(c.RequiresSignals, sc.WhenConditions.RequiresSignals...)
 		c.BottleneckTags = appendUnique(c.BottleneckTags, sc.WhenConditions.BottleneckTags...)
 	}
@@ -289,13 +301,10 @@ func parseMarkdownCard(path, text string) Card {
 			body = strings.TrimSpace(text[4+end+4:])
 			for _, line := range strings.Split(fm, "\n") {
 				line = strings.TrimSpace(line)
+				if applyMarkdownStringField(&card, line) {
+					continue
+				}
 				switch {
-				case strings.HasPrefix(line, "id:"):
-					card.ID = strings.TrimSpace(strings.TrimPrefix(line, "id:"))
-				case strings.HasPrefix(line, "title:"):
-					card.Title = strings.TrimSpace(strings.TrimPrefix(line, "title:"))
-				case strings.HasPrefix(line, "backend:"):
-					card.Backend = strings.TrimSpace(strings.TrimPrefix(line, "backend:"))
 				case strings.HasPrefix(line, "tags:"):
 					card.Tags = parseListValue(strings.TrimPrefix(line, "tags:"))
 				case strings.HasPrefix(line, "arch:"):
@@ -304,14 +313,10 @@ func parseMarkdownCard(path, text string) Card {
 					}
 				case strings.HasPrefix(line, "wave_mode:"):
 					card.WaveMode = strings.ToLower(strings.TrimSpace(strings.TrimPrefix(line, "wave_mode:")))
-				case strings.HasPrefix(line, "card_type:"):
-					card.CardType = strings.TrimSpace(strings.TrimPrefix(line, "card_type:"))
 				case strings.HasPrefix(line, "stage:"):
 					card.Stage = strings.ToLower(strings.TrimSpace(strings.TrimPrefix(line, "stage:")))
 				case strings.HasPrefix(line, "cost_veto:"):
 					card.CostVeto = strings.Trim(strings.TrimSpace(strings.TrimPrefix(line, "cost_veto:")), `"'`)
-				case strings.HasPrefix(line, "boundary:"):
-					card.Boundary = strings.Trim(strings.TrimSpace(strings.TrimPrefix(line, "boundary:")), `"'`)
 				case strings.HasPrefix(line, "portable_scope:"):
 					card.PortableScope = strings.Trim(strings.TrimSpace(strings.TrimPrefix(line, "portable_scope:")), `"'`)
 				case strings.HasPrefix(line, "requires_signals:"):
@@ -326,18 +331,6 @@ func parseMarkdownCard(path, text string) Card {
 					card.DerivedFrom = parseListValue(strings.TrimPrefix(line, "derived_from:"))
 				case strings.HasPrefix(line, "sources:"):
 					card.SourceRefs = parseListValue(strings.TrimPrefix(line, "sources:"))
-				case strings.HasPrefix(line, "status:"):
-					card.Status = strings.TrimSpace(strings.TrimPrefix(line, "status:"))
-				case strings.HasPrefix(line, "when_narrow:"):
-					card.WhenNarrow = strings.TrimSpace(strings.TrimPrefix(line, "when_narrow:"))
-				case strings.HasPrefix(line, "when_broad:"):
-					card.WhenBroad = strings.TrimSpace(strings.TrimPrefix(line, "when_broad:"))
-				case strings.HasPrefix(line, "summary:"):
-					card.Summary = strings.TrimSpace(strings.TrimPrefix(line, "summary:"))
-				case strings.HasPrefix(line, "failure_category:"):
-					card.FailureCategory = strings.TrimSpace(strings.TrimPrefix(line, "failure_category:"))
-				case strings.HasPrefix(line, "toolchain:"):
-					card.Toolchain = strings.TrimSpace(strings.TrimPrefix(line, "toolchain:"))
 				case strings.HasPrefix(line, "helpful:"):
 					if n, err := strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(line, "helpful:"))); err == nil {
 						card.Helpful = n

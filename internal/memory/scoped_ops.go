@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
 // BuildRecallOptions constructs scoped RecallOptions from campaign arch, holdout task, and KB/ratchet exclusions.
@@ -14,6 +16,7 @@ func BuildRecallOptions(limit int, arch, allowCampaignID, holdoutTask string, ex
 		Arch:            strings.TrimSpace(arch),
 		HoldoutTask:     strings.TrimSpace(holdoutTask),
 		AllowCampaignID: strings.TrimSpace(allowCampaignID),
+		GuardState:      verify.GuardStateForArch(arch),
 	}
 	if len(excludeIDs) > 0 {
 		opts.ExcludedIDs = make(map[string]bool, len(excludeIDs))

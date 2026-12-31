@@ -13,6 +13,7 @@ pub mod leak;
 pub mod lint;
 pub mod megakernel;
 pub mod oracle;
+pub mod predicate;
 pub mod profiler;
 pub mod uq;
 pub mod verdict;

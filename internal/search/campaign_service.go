@@ -702,6 +702,7 @@ func (s *CampaignService) ActiveKBScope(ctx context.Context, campaignID string) 
 	if hasPrecFail {
 		opts.ActiveSignals = append(opts.ActiveSignals, "precision_fail")
 	}
+	opts.GuardState = projectActiveCampaignGuardState(o, arch, opts, subs)
 	return opts, nil
 }
 
@@ -735,6 +736,7 @@ func firstScreenKBIndex(kbs *kb.Store, arch, controlPath, sourceText, rsiDir, ho
 		ExcludeCardIDs:     evicted,
 		RatchetMultipliers: mults,
 		HoldoutTask:        holdoutTaskName,
+		GuardState:         projectFirstScreenGuardState(arch, controlPath, sourceText),
 	}
 	hits := kbs.SelectLayeredEcosystemCards(arch, controlPath, sourceText, sopts)
 	if len(hits) == 0 {

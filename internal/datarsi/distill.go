@@ -230,6 +230,7 @@ func DistillCampaign(ctx context.Context, db *store.DB, cfg DistillConfig, calle
 	if cfg.MaxTrajectories > 0 && len(trajs) > cfg.MaxTrajectories {
 		trajs = trajs[:cfg.MaxTrajectories]
 	}
+	var sessionAdmittedGuards []verify.GuardedActionItem
 
 	for _, t := range trajs {
 		if t.MaskSample {
@@ -309,7 +310,8 @@ func DistillCampaign(ctx context.Context, db *store.DB, cfg DistillConfig, calle
 			continue
 		}
 
-		gate := rsi.EvaluateCandidateCard(card, ev, cfg.Limits)
+		gateLimits := prepareDistillGuardLimits(cfg, sessionAdmittedGuards)
+		gate := rsi.EvaluateCandidateCard(card, ev, gateLimits)
 		if gate.Status != "" {
 			card.Status = gate.Status
 		}
@@ -330,6 +332,7 @@ func DistillCampaign(ctx context.Context, db *store.DB, cfg DistillConfig, calle
 		}
 		seenDedup[dk] = true
 		card.ID = assignCardID(card, dk)
+		recordSessionCardGuard(&sessionAdmittedGuards, card)
 		rep.Admitted++
 
 		if !cfg.DryRun && cfg.OutDir != "" {
@@ -413,6 +416,7 @@ func deterministicDistill(t Trajectory, pkt DistillEvidencePacket, ev rsi.Extrac
 	if arch == "" || arch == "unknown" {
 		return out
 	}
+	whenGuard, actionKey := inferDeterministicCardGuardFields(t, pkt, op, arch)
 	if ev.CorrectnessPass && ev.EngagementVerified && ev.SpeedupMedian >= 1.05 {
 		out.ShouldEmitCard = true
 		out.CandidateCard = &rsi.CandidateCard{
@@ -428,6 +432,8 @@ func deterministicDistill(t Trajectory, pkt DistillEvidencePacket, ev rsi.Extrac
 			WhenNarrow:       fmt.Sprintf("%s on %s", op, arch),
 			WhenBroad:        fmt.Sprintf("Verified gain for %s family on %s", op, arch),
 			Boundary:         fmt.Sprintf("Do not apply outside %s or when input shape/stride lacks %s headroom.", arch, op),
+			WhenGuard:        whenGuard,
+			ActionKey:        actionKey,
 			IndexSummary:     fmt.Sprintf("Apply %s optimization on %s (measured %.2fx).", op, arch, ev.SpeedupMedian),
 			Mechanism:        fmt.Sprintf("Measured execution on %s confirmed %s achieved %.2fx speedup (SOL delta %+.3f) with valid output.", arch, op, ev.SpeedupMedian, t.SOLDelta),
 			Procedure:        clipChars(firstNonEmpty(t.DiffHunk, t.Summary), 400),
@@ -458,6 +464,8 @@ func deterministicDistill(t Trajectory, pkt DistillEvidencePacket, ev rsi.Extrac
 			WhenNarrow:       fmt.Sprintf("%s triggers %s on %s", op, fc, arch),
 			WhenBroad:        fmt.Sprintf("Deterministic %s failure mode on %s", cat, arch),
 			Boundary:         fmt.Sprintf("Specific to %s (%s); re-evaluate if resource limits or toolchain change.", arch, cat),
+			WhenGuard:        whenGuard,
+			ActionKey:        actionKey,
 			IndexSummary:     fmt.Sprintf("Avoid %s pattern causing %s on %s.", op, fc, arch),
 			Mechanism:        fmt.Sprintf("Deterministic %s (%s) observed on %s during %s evaluation: %s", cat, fc, arch, op, clipChars(firstNonEmpty(t.TraceExcerpt, t.Summary), 200)),
 			MeasuredEvidence: pkt.MeasuredEvidence,
@@ -611,12 +619,8 @@ func marshalCardJSON(dir string, c rsi.CandidateCard, pkt DistillEvidencePacket,
 			"dsl":       c.DSL,
 			"operators": c.Operators,
 		},
-		"when_conditions": map[string]any{
-			"when_narrow": c.WhenNarrow,
-			"when_broad":  c.WhenBroad,
-			"boundary":    c.Boundary,
-		},
-		"index_summary": c.IndexSummary,
+		"when_conditions": buildCardWhenConditionsMap(c),
+		"index_summary":   c.IndexSummary,
 		"payload": map[string]any{
 			"failure_category":               c.FailureCategory,
 			"symptom_or_when_to_use":         c.SymptomOrWhen,

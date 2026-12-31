@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
 func (s *Server) toolRecall(argsRaw json.RawMessage) map[string]any {
@@ -41,9 +42,11 @@ func (s *Server) toolRecall(argsRaw json.RawMessage) map[string]any {
 	}
 	holdout := ""
 	var excluded map[string]bool
+	var guardState *verify.GuardState
 	if kbScope, kerr := s.kbScope(args.Campaign); kerr == nil {
 		holdout = kbScope.HoldoutTask
 		excluded = kbScope.ExcludeCardIDs
+		guardState = kbScope.GuardState
 	}
 	opts := memory.BuildRecallOptions(
 		args.Limit,
@@ -52,6 +55,7 @@ func (s *Server) toolRecall(argsRaw json.RawMessage) map[string]any {
 		holdout,
 		excluded,
 	)
+	opts.GuardState = cmp.Or(guardState, opts.GuardState)
 	item, hits, err := mem.ExecuteScopedRecall(args.ID, args.Query, args.LineOffset, args.MaxLines, opts)
 	if err != nil {
 		return wrapToolResult(map[string]any{"error": err.Error()}, true)

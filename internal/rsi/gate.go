@@ -53,27 +53,28 @@ type GateConfig struct {
 }
 
 type GateReceipt struct {
-	Schema          string              `json:"schema"`
-	RunID           string              `json:"run_id"`
-	Timestamp       string              `json:"timestamp"`
-	StagingDir      string              `json:"staging_dir"`
-	SandboxDir      string              `json:"sandbox_dir"`
-	OutsideHome     bool                `json:"outside_home"`
-	Passed          bool                `json:"passed"`
-	LintErrors      int                 `json:"lint_errors"`
-	LintDetails     []verify.LintReport `json:"lint_details,omitempty"`
-	BaselinePassed  int                 `json:"baseline_passed"`
-	CandidatePassed int                 `json:"candidate_passed"`
-	NoMemoryPassed  int                 `json:"no_memory_passed"`
-	Regressions     int                 `json:"regressions"`
-	InvalidCases    int                 `json:"invalid_cases"`
-	Outcomes        []CaseOutcome       `json:"outcomes"`
-	StrictSources   bool                `json:"strict_sources,omitempty"`
-	RatchetEvicted  []string            `json:"ratchet_evicted,omitempty"`
-	StagedHashes    map[string]string   `json:"staged_hashes,omitempty"`
-	Reasons         []string            `json:"reasons,omitempty"`
-	RatchetReasons  map[string]string   `json:"ratchet_reasons,omitempty"` // evicted note ID -> why
-	RemovedNotes    []string            `json:"removed_notes,omitempty"`
+	Schema          string                 `json:"schema"`
+	RunID           string                 `json:"run_id"`
+	Timestamp       string                 `json:"timestamp"`
+	StagingDir      string                 `json:"staging_dir"`
+	SandboxDir      string                 `json:"sandbox_dir"`
+	OutsideHome     bool                   `json:"outside_home"`
+	Passed          bool                   `json:"passed"`
+	LintErrors      int                    `json:"lint_errors"`
+	LintDetails     []verify.LintReport    `json:"lint_details,omitempty"`
+	BaselinePassed  int                    `json:"baseline_passed"`
+	CandidatePassed int                    `json:"candidate_passed"`
+	NoMemoryPassed  int                    `json:"no_memory_passed"`
+	Regressions     int                    `json:"regressions"`
+	InvalidCases    int                    `json:"invalid_cases"`
+	Outcomes        []CaseOutcome          `json:"outcomes"`
+	StrictSources   bool                   `json:"strict_sources,omitempty"`
+	RatchetEvicted  []string               `json:"ratchet_evicted,omitempty"`
+	StagedHashes    map[string]string      `json:"staged_hashes,omitempty"`
+	Reasons         []string               `json:"reasons,omitempty"`
+	RatchetReasons  map[string]string      `json:"ratchet_reasons,omitempty"` // evicted note ID -> why
+	RemovedNotes    []string               `json:"removed_notes,omitempty"`
+	GuardConflicts  []verify.GuardConflict `json:"guard_conflicts,omitempty"`
 }
 
 // hasUsableReplay reports whether any replay case survived the no_memory control.
@@ -358,14 +359,8 @@ func RunGate(live *memory.Store, cfg GateConfig) (GateReceipt, error) {
 		}
 	}
 
-	if err := baseStore.Reindex(); err != nil {
-		return rec, fmt.Errorf("reindex baseline sandbox: %w", err)
-	}
-	if err := candStore.Reindex(); err != nil {
-		return rec, fmt.Errorf("reindex candidate sandbox: %w", err)
-	}
-	if err := emptyStore.Reindex(); err != nil {
-		return rec, fmt.Errorf("reindex no_memory sandbox: %w", err)
+	if err := checkCandidateNotesFormalGuardsAndReindex(live, filepath.Join(candDir, "notes"), &rec, baseStore, candStore, emptyStore); err != nil {
+		return rec, err
 	}
 
 	// Evaluate all 3 arms across ReplayCases.

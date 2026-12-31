@@ -372,7 +372,7 @@ func buildCampaignBudgetPoints(subs []store.Submission, parsed []rawTrajectoryRe
 		r := parsed[idx]
 		cumGPU += float64(s.GPUMillis) / 1000.0
 		score := 1.0
-		if spd := quickCandidateSpeedup(r); spd > 0 && !isScoreHardGateFailure(r.Verdict) {
+		if spd := quickCandidateSpeedup(r); spd > 0 && !verify.IsDisqualified(r.Verdict, "") {
 			score = spd
 		}
 		pts = append(pts, BudgetPoint{
@@ -413,7 +413,7 @@ func collectT0Signals(subs []store.Submission, parsed []rawTrajectoryResult) []T
 	seenSubRule := make(map[string]bool)
 	for i, s := range subs {
 		r := parsed[i]
-		isLint := s.ZeroGPUT0 || strings.EqualFold(r.ErrorStage, "lint") || r.Verdict == "REJECTED_T0"
+		isLint := s.ZeroGPUT0 || verify.CanonicalVerdict("", r.ErrorStage) == "REJECTED_T0" || verify.CanonicalVerdict(r.Verdict, "") == "REJECTED_T0"
 		if !isLint && len(r.LintResult.Errors) == 0 {
 			continue
 		}
@@ -485,14 +485,6 @@ func isQuickPass(r rawTrajectoryResult) bool {
 	return r.Gate.AllCorrect && r.Gate.CasesTotal > 0
 }
 
-func isScoreHardGateFailure(v string) bool {
-	switch verify.CanonicalVerdict(v, "") {
-	case "INCORRECT", "COMPILE_ERROR", "SANITIZER_ERROR", "REJECTED_T0", "CHECK_MEASUREMENT":
-		return true
-	}
-	return strings.HasPrefix(v, "INCORRECT") || strings.HasPrefix(v, "FAIL_")
-}
-
 func collectQuickScoreGateGaps(subs []store.Submission, parsed []rawTrajectoryResult) []QuickScoreGateGap {
 	quickPassBySHA := make(map[string]string)
 	var out []QuickScoreGateGap
@@ -507,7 +499,7 @@ func collectQuickScoreGateGaps(subs []store.Submission, parsed []rawTrajectoryRe
 			}
 			continue
 		}
-		if s.Purpose == "score" && isScoreHardGateFailure(r.Verdict) {
+		if s.Purpose == "score" && verify.IsDisqualified(r.Verdict, "") {
 			if qid, ok := quickPassBySHA[s.SourceSHA256]; ok {
 				out = append(out, QuickScoreGateGap{
 					SourceSHA256:    s.SourceSHA256,

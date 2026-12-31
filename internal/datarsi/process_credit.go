@@ -8,6 +8,7 @@ import (
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
 const (
@@ -75,10 +76,10 @@ func hasObjectiveToolEvidence(trace string) bool {
 // Weights match ProcEvo App. B.5: t0_legality=1, t1_oracle_correctness=3, hw_mechanism_evidence=2 (max potential=6).
 func checklistMaturities(t Trajectory, seenTemplate bool) (mT0, mT1, mHW float64, suppressed bool) {
 	v := learningVerdict(t.Verdict, "")
-	switch v {
-	case "COMPILE_ERROR", "REJECTED_T0":
+	switch verify.OutcomeOf(v, "") {
+	case verify.OutcomeNotBuilt:
 		return 0.0, 0.0, 0.0, seenTemplate
-	case "CONTROL_ONLY", "INFRA_ERROR", "VOID":
+	case verify.OutcomeControl, verify.OutcomeBrokeOff, verify.OutcomeVoided:
 		return 0.0, 0.0, 0.0, false
 	default:
 		mT0 = 1.0
@@ -105,7 +106,7 @@ func checklistMaturities(t Trajectory, seenTemplate bool) (mT0, mT1, mHW float64
 	}
 	if v == "GAIN" && t.SpeedupPct >= 2.0 {
 		mHW = 1.0
-	} else if (mT1 >= 0.5 && strings.TrimSpace(t.DiffHunk) != "" && v != "REGRESSION" && v != "REGRESSION_VS_PARENT") || hasObjectiveToolEvidence(t.TraceExcerpt) {
+	} else if (mT1 >= 0.5 && strings.TrimSpace(t.DiffHunk) != "" && !verify.IsSlowerVerdict(v)) || hasObjectiveToolEvidence(t.TraceExcerpt) {
 		mHW = 0.5
 	} else {
 		mHW = 0.0

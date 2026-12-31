@@ -145,7 +145,7 @@ func computeBundleHash(b ExperienceBundle) (string, error) {
 
 func skipUnverifiedEpisode(ep Episode) bool {
 	v := strings.ToUpper(strings.TrimSpace(ep.Verdict))
-	if v == "VOID" || v == "CONTROL_ONLY" || v == "INFRA" || v == "CHECK_MEASUREMENT" {
+	if v == "CONTROL_ONLY" || v == "INFRA" || v == "CHECK_MEASUREMENT" || verify.OutcomeOf(v, "") == verify.OutcomeVoided {
 		return true
 	}
 	if ep.Metadata != nil && strings.EqualFold(strings.TrimSpace(ep.Metadata["provisional"]), "true") {

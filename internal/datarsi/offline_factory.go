@@ -812,7 +812,7 @@ func Regrade(ctx context.Context, db *store.DB, cfg RegradeRebuildConfig) (Regra
 			if !strings.EqualFold(oldV, nv) {
 				rep.FlippedCount++
 				rep.Flips[trajs[i].EpisodeID] = fmt.Sprintf("%s -> %s", oldV, nv)
-				if oldV == "GAIN" && memory.IsAntiHackVerdict(nv) {
+				if oldV == "GAIN" && verify.IsDisqualified(nv, "") {
 					rep.GainToInvalidFlips++
 				}
 			}

@@ -178,7 +178,7 @@ func (o *openCampaign) reply(ctx context.Context, s store.Submission) (Submissio
 		out.NextStep = "max_gain_pct is the most that a faster version of this stage can gain. If it is large, optimize the stage in the parent source and test it with purpose=quick; if it is small or not resolved, work on another stage. The ablated file is no candidate."
 	case resultVerdict(s) == "ABLATION_FAILED":
 		out.NextStep = "The ablated file did not run, so this stage has no upper bound yet. Fix the stub so that it compiles and terminates, then submit it with purpose=ablate again."
-	case s.Purpose == campaign.PurposeScore && (resultVerdict(s) == "REGRESSION" || resultVerdict(s) == "REGRESSION_VS_PARENT"):
+	case s.Purpose == campaign.PurposeScore && verify.IsSlowerVerdict(resultVerdict(s)):
 		if mixedMsg := mixedEffectNextStep(s); mixedMsg != "" {
 			out.NextStep = mixedMsg
 		} else {
@@ -227,7 +227,7 @@ func (o *openCampaign) reply(ctx context.Context, s store.Submission) (Submissio
 		if s.Purpose == campaign.PurposeQuick && resultVerdict(s) == "PASS_FASTER" && hasSpill {
 			out.NextStep = spillLead(nSpills) + out.NextStep
 		}
-		if s.Purpose == campaign.PurposeScore && (resultVerdict(s) == "REGRESSION" || resultVerdict(s) == "REGRESSION_VS_PARENT") &&
+		if s.Purpose == campaign.PurposeScore && verify.IsSlowerVerdict(resultVerdict(s)) &&
 			out.NextState != nil && len(out.NextState.ComplementaryWinCases) > 0 && out.NextState.SynthesisHeadroomPct >= 1.5 {
 			out.NextStep = fmt.Sprintf(
 				"Complementary specialist: lost overall geomean to %s, but beat best on case(s) %v (>=5%% faster, ledger synthesis headroom +%.1f%%). Merge the fast branch directly or run campaign_sweep(mode=\"synthesize\", promote=true) to combine specialists.",

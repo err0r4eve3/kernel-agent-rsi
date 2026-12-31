@@ -1,6 +1,7 @@
 package funnel
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -9,17 +10,6 @@ import (
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
-
-// verdictSeverity orders verdicts from best to worst for aggregation across cases.
-var verdictSeverity = map[string]int{
-	"GAIN":              0,
-	"CONTROL_ONLY":      1,
-	"INCONCLUSIVE":      2,
-	"NOISY":             3,
-	"REGRESSION":        4,
-	"CHECK_MEASUREMENT": 5,
-	"INCORRECT":         6,
-}
 
 // Aggregate summarizes per-case verdicts into the selection objective.
 type Aggregate struct {
@@ -73,15 +63,10 @@ func AggregateVerdictsWithMode(verdicts []verify.VerdictResult, weights map[int]
 	if m != "geomean" {
 		m = "total_time"
 	}
-	agg := Aggregate{WorstVerdict: "UNKNOWN", ObjectiveMode: m}
-	worstSev := -1
+	agg := Aggregate{WorstVerdict: cmp.Or(verify.WorstVerdict(verdicts), "UNKNOWN"), ObjectiveMode: m}
 	var wCtrl, wCand float64
 	var logRatioSum, wSum float64
 	for _, v := range verdicts {
-		if sev, ok := verdictSeverity[v.Verdict]; ok && sev > worstSev {
-			worstSev = sev
-			agg.WorstVerdict = v.Verdict
-		}
 		switch v.Verdict {
 		case "GAIN":
 			agg.HasGain = true

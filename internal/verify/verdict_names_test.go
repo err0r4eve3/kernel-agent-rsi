@@ -1,29 +1,57 @@
 package verify
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
-func TestVerdictNamesAgreeBetweenQuickAndScore(t *testing.T) {
-	for _, tc := range []struct{ verdict, stage, canonical string }{
-		{"FAIL_COMPILE", "compile", "COMPILE_ERROR"},
-		{"fail_check ", "", "INCORRECT"},
-		{"FAIL_CORNER_CHECK", "corner_check", "INCORRECT"},
-		{"INCORRECT_ORACLE", "oracle", "INCORRECT"},
-		{"", "lint", "REJECTED_T0"},
-		{"", "T0", "REJECTED_T0"},
-		{"", "check", "INCORRECT"},
-		{"", "", ""},
-		{"PASS_FASTER", "", "PASS_FASTER"}, // a quick win is no GAIN for the agent
-		{"PASS_SLOWER", "", "PASS_SLOWER"},
-		{"PASS_SLOWER_ON_TAIL", "", "PASS_SLOWER_ON_TAIL"},
-		{"NOISY", "", "NOISY"},
-	} {
-		if got := CanonicalVerdict(tc.verdict, tc.stage); got != tc.canonical {
-			t.Errorf("CanonicalVerdict(%q, %q) = %q, want %q", tc.verdict, tc.stage, got, tc.canonical)
+// The tables must close: a synonym or a stage that leads to a name without an outcome would be read as unknown.
+func TestVerdictVocabularyIsClosed(t *testing.T) {
+	for name, to := range verdictSynonyms {
+		if verdictOutcomes[to] == OutcomeUnknown {
+			t.Errorf("synonym %s leads to %s, which has no outcome", name, to)
+		}
+		if verdictOutcomes[name] != OutcomeUnknown {
+			t.Errorf("%s is a synonym and has an outcome of its own", name)
 		}
 	}
-	for quick, score := range verdictSynonyms {
-		if CanonicalVerdict(score, "") != score {
-			t.Errorf("%s maps to %s, which is a synonym itself", quick, score)
+	for stage, to := range stageVerdicts {
+		if verdictOutcomes[to] == OutcomeUnknown {
+			t.Errorf("stage %s leads to %s, which has no outcome", stage, to)
+		}
+		if stage != strings.ToLower(stage) || !StoppedEarly(strings.ToUpper(stage)) {
+			t.Errorf("stage %s: a run that stopped there counts as checked", stage)
+		}
+	}
+	for name, o := range verdictOutcomes {
+		if o == OutcomeUnknown {
+			t.Errorf("%s has no outcome", name)
+		}
+		if IsDisqualified(name, "") && (SkippedCorrectness(name, "") || IsSlowerVerdict(name)) {
+			t.Errorf("%s is in two exclusive groups", name)
+		}
+	}
+}
+
+func TestWorstVerdictPrefersAWrongResult(t *testing.T) {
+	rows := func(names ...string) (out []VerdictResult) {
+		for _, n := range names {
+			out = append(out, VerdictResult{Verdict: n})
+		}
+		return out
+	}
+	for _, tc := range []struct {
+		rows []VerdictResult
+		want string
+	}{
+		{rows("GAIN", "INCORRECT", "CHECK_MEASUREMENT"), "INCORRECT"}, // a repeat cannot repair a wrong result
+		{rows("CHECK_MEASUREMENT", "REGRESSION"), "CHECK_MEASUREMENT"},
+		{rows("GAIN", "NOISY", "CONTROL_ONLY"), "NOISY"},
+		{rows("SOMETHING_NEW"), ""},
+		{nil, ""},
+	} {
+		if got := WorstVerdict(tc.rows); got != tc.want {
+			t.Errorf("WorstVerdict(%v) = %q, want %q", tc.rows, got, tc.want)
 		}
 	}
 }

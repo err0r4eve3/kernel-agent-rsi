@@ -3,7 +3,7 @@ package datarsi
 import (
 	"strings"
 
-	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
 // rawLabels returns the trajectory as it was first measured. Rows from before raw_json existed are rebuilt
@@ -26,7 +26,7 @@ func (t Trajectory) rawLabels(floorFactor float64) Trajectory {
 
 // setLabels derives the labels that follow from the verdict, the mask and the speedup.
 func (t *Trajectory) setLabels(floorFactor float64) {
-	t.IsAntiHackNegative = !t.MaskSample && memory.IsAntiHackVerdict(t.Verdict)
+	t.IsAntiHackNegative = !t.MaskSample && verify.IsDisqualified(t.Verdict, "")
 	if t.MaskSample {
 		t.SOLScore, t.SOLDelta = computeSOLFromSpeedup(0, floorFactor, false)
 	} else {

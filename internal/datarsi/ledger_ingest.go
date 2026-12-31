@@ -352,7 +352,7 @@ func IngestCampaignLedger(ctx context.Context, db *store.DB, campaignDir string,
 			solDelta = solScore - 0.5
 			if confirmed || s.ParentID != "" && s.ParentID != "root" {
 				// weighted_sol compares with the baseline, and this step with its parent.
-				solScore, solDelta = computeSOLFromSpeedup(speedup, opts.SOLFloorFactor, !memory.IsAntiHackVerdict(verdict))
+				solScore, solDelta = computeSOLFromSpeedup(speedup, opts.SOLFloorFactor, !verify.IsDisqualified(verdict, ""))
 			}
 		}
 

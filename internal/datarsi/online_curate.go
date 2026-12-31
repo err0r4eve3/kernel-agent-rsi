@@ -242,7 +242,7 @@ func CurateOnline(ctx context.Context, db *store.DB, cfg OnlineCurateConfig) (On
 
 		// 2. Failures & regressions -> negative KOPE experience edge + decoupled anti-strategy bullet.
 		outcome := "fail"
-		if v == "REGRESSION" || v == "REGRESSION_VS_PARENT" || v == "REJECTED_T1" {
+		if verify.IsSlowerVerdict(v) || v == "REJECTED_T1" {
 			outcome = "loss"
 		}
 		if !seenEdge[t.EpisodeID] {

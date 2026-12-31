@@ -1,6 +1,7 @@
 package memory
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -62,7 +63,7 @@ func (s *Store) Regrade(newOracleVersion string, newOpts verify.VerdictOptions) 
 			return RegradeArtifact{}, fmt.Errorf("regrade %s failed: %w", ep.ID, err)
 		}
 		// Aggregate episode verdict: worst verdict takes precedence.
-		agg := aggregateVerdicts(res.Verdicts)
+		agg := cmp.Or(verify.WorstVerdict(res.Verdicts), "INCONCLUSIVE")
 		oldV := ep.Verdict
 		if oldV == "" {
 			oldV = "INCONCLUSIVE"
@@ -95,26 +96,4 @@ func (s *Store) Regrade(newOracleVersion string, newOpts verify.VerdictOptions) 
 		return RegradeArtifact{}, err
 	}
 	return art, nil
-}
-
-func aggregateVerdicts(results []verify.VerdictResult) string {
-	if len(results) == 0 {
-		return "INCONCLUSIVE"
-	}
-	priority := map[string]int{
-		"CHECK_MEASUREMENT": 7,
-		"INCORRECT":         6,
-		"NOISY":             5,
-		"REGRESSION":        4,
-		"INCONCLUSIVE":      3,
-		"CONTROL_ONLY":      2,
-		"GAIN":              1,
-	}
-	worst := results[0].Verdict
-	for _, r := range results[1:] {
-		if priority[r.Verdict] > priority[worst] {
-			worst = r.Verdict
-		}
-	}
-	return worst
 }

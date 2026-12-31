@@ -335,19 +335,19 @@ func buildConditionalSearchRules(k dreamGroupKey, eps []memory.Episode, inherite
 			anchorID = id
 		}
 		lesson := ep.Lesson(maxLessonRunes)
-		switch verify.CanonicalVerdict(ep.Verdict, "") {
-		case "GAIN":
+		switch v := verify.CanonicalVerdict(ep.Verdict, ""); {
+		case v == "GAIN":
 			// A gain without a hypothesis proposes nothing; it stays a bullet under Verified Gains.
 			if !hasProposal && ep.NamesTechnique() && isConfirmedGainEpisode(ep) {
 				hasProposal = true
 				fresh = append(fresh, fmt.Sprintf("- [%s] `PROPOSAL`: When optimizing %s -> prioritize structural pattern (%s); except when target bucket is >=75%% roofline-saturated.", id, scope, lesson))
 			}
-		case "COMPILE_ERROR", "SANITIZER_ERROR", "INCORRECT", "REJECTED_T0", "CHECK_MEASUREMENT":
+		case verify.IsDisqualified(v, ""):
 			if !hasDiag {
 				hasDiag = true
 				fresh = append(fresh, fmt.Sprintf("- [%s] `DIAGNOSIS`: When %s hits %s -> verify host/device dispatch geometry, bounds, and types against (%s) before spending another GPU run.", id, scope, ep.Verdict, lesson))
 			}
-		case "REGRESSION":
+		case v == "REGRESSION":
 			if !hasSwitch {
 				hasSwitch = true
 				fresh = append(fresh, fmt.Sprintf("- [%s] `SWITCHING`: When %s regresses (%s) -> price extra global-memory scans + kernel launches against stage ceiling and pivot parent instead of retuning tile sizes.", id, scope, lesson))
@@ -718,14 +718,14 @@ func synthesizeDeterministic(episodes []memory.Episode, liveNotes map[string]str
 			}
 			lesson := ep.Lesson(maxLessonRunes)
 			line := fmt.Sprintf("- %s[%s] `%s`: %s%s", prefix, oneLineField(ep.ID), v, lesson, handles)
-			switch verify.CanonicalVerdict(v, "") {
-			case "GAIN":
+			switch failure := verify.CanonicalVerdict(v, ""); {
+			case failure == "GAIN":
 				if isConfirmedGainEpisode(ep) {
 					gainLines = append(gainLines, line)
 				} else {
 					otherLines = append(otherLines, fmt.Sprintf("- %s[%s] (provisional-unconfirmed) `%s`: %s%s", prefix, oneLineField(ep.ID), v, lesson, handles))
 				}
-			case "COMPILE_ERROR", "SANITIZER_ERROR", "INCORRECT", "REGRESSION", "REJECTED_T0", "CHECK_MEASUREMENT":
+			case failure == "REGRESSION" || verify.IsDisqualified(failure, ""):
 				antiLines = append(antiLines, line)
 			default:
 				otherLines = append(otherLines, line)

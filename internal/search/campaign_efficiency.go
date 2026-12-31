@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
-	"strings"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/datarsi"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/gateway"
@@ -112,18 +111,7 @@ func ComputeCampaignEfficiency(campaignDir string, subs []store.Submission) *Cam
 }
 
 func isRejectedSubmissionVerdict(verdict, errStage string) bool {
-	if verify.IsBrokenSource(verdict, errStage) {
-		return true
-	}
-	switch verify.CanonicalVerdict(verdict, errStage) {
-	case "SUSPICIOUS_TOO_FAST", "CHECK_MEASUREMENT":
-		return true
-	}
-	switch strings.ToLower(strings.TrimSpace(errStage)) {
-	case "t0_lint", "lint", "compile", "sanitizer", "check", "corner_check", "stateful_integrity", "storage_overlap", "output_layout", "dtype_mismatch", "candidate_oom", "post_bench_replay", "oracle", "identical_binary", "isa_noop", "resource_cliff", "thread_guard", "candidate_preflight":
-		return true
-	}
-	return false
+	return verify.IsDisqualified(verdict, errStage) || verify.SkippedCorrectness(verdict, errStage) || verify.OutcomeOf("", errStage) != verify.OutcomeUnknown
 }
 
 func readSessionJournal(sessDir string, eff *CampaignEfficiency) {

@@ -488,7 +488,7 @@ func recordAndCollectTeamDelta(campaignDir, workerID, candPath string, sub store
 
 func isKernelRepairFailure(verdict, stage, diag string) bool {
 	switch verify.CanonicalVerdict(verdict, stage) {
-	case "REJECTED_T0", "COMPILE_ERROR", "INCORRECT", "REJECTED_BY_EDIT_RULES":
+	case "REJECTED_T0", "COMPILE_ERROR", "SANITIZER_ERROR", "INCORRECT":
 		return true
 	case "EVALUATION_ERROR":
 		sl := strings.ToLower(stage + " " + diag)
@@ -540,7 +540,7 @@ func computeCampaignRouteState(campaignID string, allSubs []store.Submission, cu
 	case trailingBarren >= pivotTurns:
 		phase = "plateau_escape"
 		tier = "strong"
-	case verdict == "PASS_FASTER" || verdict == "PASS_SLOWER" || verdict == "PASS_SLOWER_THAN_PARENT" || verdict == "PASS_SLOWER_ON_TAIL":
+	case current.Purpose == campaign.PurposeQuick && (verdict == "PASS_FASTER" || verify.IsSlowerVerdict(verdict)):
 		phase = "routine_repair"
 		tier = "fast"
 	}

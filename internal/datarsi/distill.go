@@ -371,7 +371,7 @@ func buildExtractedEvidence(t Trajectory, pkt DistillEvidencePacket) rsi.Extract
 		memory.IsSourceSlip(v, t.TraceExcerpt)
 	speedupRatio := pkt.MeasuredEvidence["speedup_median"]
 	ev := rsi.ExtractedEvidence{
-		CorrectnessPass:          v == "GAIN" || v == "REGRESSION",
+		CorrectnessPass:          v == "GAIN" || verify.IsSlowerVerdict(v),
 		ErrRatio:                 t.Evidence.ErrRatio,
 		EngagementVerified:       v == "GAIN" && !t.IsAntiHackNegative,
 		SpeedupMedian:            speedupRatio,

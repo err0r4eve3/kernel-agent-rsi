@@ -12,6 +12,7 @@ import (
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/campaign"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
 func filterDoneSubmissions(all []store.Submission) []store.Submission {
@@ -232,7 +233,7 @@ func complementaryWinCases(current store.Submission, cases []int, bestLats map[i
 		return nil
 	}
 	v := resultVerdict(current)
-	if (v != "REGRESSION" && v != "REGRESSION_VS_PARENT") || !isCorrectMixedScoreResult(current.ResultJSON, len(cases)) {
+	if !verify.IsSlowerVerdict(v) || !isCorrectMixedScoreResult(current.ResultJSON, len(cases)) {
 		return nil
 	}
 	curLats := extractSubmissionCaseLatencies(current.ResultJSON, cases)
@@ -250,11 +251,7 @@ func complementaryWinCases(current store.Submission, cases []int, bestLats map[i
 }
 
 func eligibleSynthesisScoreSub(sub store.Submission, numCases int) bool {
-	if sub.Purpose != campaign.PurposeScore || sub.ZeroGPUT0 {
-		return false
-	}
-	v := resultVerdict(sub)
-	return v == "GAIN" || v == "REGRESSION_VS_PARENT" || (v == "REGRESSION" && isCorrectMixedScoreResult(sub.ResultJSON, numCases))
+	return sub.Purpose == campaign.PurposeScore && !sub.ZeroGPUT0 && isSynthesizableSubmissionVerdict(sub, numCases)
 }
 
 func oracleBestLatencies(allSubs []store.Submission, cases []int, bestLats map[int]float64) map[int]float64 {

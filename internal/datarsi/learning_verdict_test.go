@@ -7,8 +7,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
 func TestQuickOutcomesTeachLikeScores(t *testing.T) {
@@ -17,6 +17,8 @@ func TestQuickOutcomesTeachLikeScores(t *testing.T) {
 		{"FAIL_CHECK", "", "INCORRECT"},
 		{"FAIL_CORNER_CHECK", "corner_check", "INCORRECT"},
 		{"", "lint", "REJECTED_T0"},
+		{"REJECTED_BY_EDIT_RULES", "T0", "REJECTED_T0"},
+		{"", "stateful_integrity", "INCORRECT"},
 		{"PASS_SLOWER", "", "REGRESSION"},
 		{"PASS_SLOWER_THAN_PARENT", "", "REGRESSION_VS_PARENT"},
 	} {
@@ -30,7 +32,7 @@ func TestQuickOutcomesTeachLikeScores(t *testing.T) {
 		if tc.quick != "" && immediateReward(tc.quick, 0, 0) != immediateReward(tc.score, 0, 0) {
 			t.Errorf("%s and %s earn different rewards", tc.quick, tc.score)
 		}
-		if memory.IsAntiHackVerdict(tc.quick) != (tc.quick != "" && memory.IsAntiHackVerdict(tc.score)) {
+		if verify.IsDisqualified(tc.quick, "") != (tc.quick != "" && verify.IsDisqualified(tc.score, "")) {
 			t.Errorf("%s and %s differ as wrong candidates", tc.quick, tc.score)
 		}
 	}

@@ -228,15 +228,7 @@ func submissionPassedCorrectness(s store.Submission) bool {
 		return false
 	}
 	verdict, stage, _ := parseSubmissionDiag(s)
-	switch stage {
-	case "T0", "T1_MICRO", "lint", "lock", "compile", "check", "corner_check", "T1", "oracle", "post_bench_replay", "sanitizer", "stateful_integrity":
-		return false
-	}
-	if verify.IsBrokenSource(verdict, stage) {
-		return false
-	}
-	switch verify.CanonicalVerdict(verdict, stage) {
-	case "CHECK_MEASUREMENT", "SUSPICIOUS_TOO_FAST", "UNCHANGED_BINARY", "EVALUATION_ERROR":
+	if verify.StoppedEarly(stage) || verify.IsDisqualified(verdict, stage) || verify.SkippedCorrectness(verdict, stage) {
 		return false
 	}
 	var qdoc struct {

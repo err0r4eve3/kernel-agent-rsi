@@ -44,7 +44,7 @@ func TestMonotoneNeedsAMeasurementOfEveryCase(t *testing.T) {
 		want     *bool
 	}{
 		"nothing measured":     {nil, nil},
-		"all gained":           {[]string{"GAIN", "PASS_NO_GAIN"}, &yes},
+		"all gained":           {[]string{"GAIN", "PASS_FASTER"}, &yes},
 		"one noisy case":       {[]string{"GAIN", "NOISY"}, nil},
 		"one control-only":     {[]string{"control_only", "GAIN"}, nil},
 		"one bad measurement":  {[]string{"GAIN", "CHECK_MEASUREMENT"}, nil},

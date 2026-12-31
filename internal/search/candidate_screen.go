@@ -1,6 +1,7 @@
 package search
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"os"
@@ -70,24 +71,10 @@ func (r *optimizeRun) screenCandidate(ctx context.Context, c *candidateEval) att
 }
 
 func verdictForStage(rep funnel.ScreenReport) string {
-	switch rep.ErrorStage {
-	case "compile":
-		return "COMPILE_ERROR"
-	case "sanitizer":
-		return "SANITIZER_ERROR"
-	case "check", "corner_check", "post_bench_replay":
-		return "INCORRECT"
-	case "oracle":
-		return "INCORRECT_ORACLE"
-	case "identical_binary":
-		return "UNCHANGED_BINARY"
-	case "isa_noop":
-		return "UNCHANGED_ISA"
-	case "resource_cliff":
-		return "RESOURCE_CLIFF"
-	default:
-		return "REJECTED_" + rep.StageReached
+	if rep.ErrorStage == "oracle" {
+		return "INCORRECT_ORACLE" // the oracle ran apart from the check of the adapter
 	}
+	return cmp.Or(verify.CanonicalVerdict("", rep.ErrorStage), "REJECTED_"+rep.StageReached)
 }
 
 // computeParentDeltaPct returns the candidate's relative latency reduction % vs its parent.
@@ -120,7 +107,7 @@ func (r *optimizeRun) episodeParent(id string) *funnel.EpisodeParent {
 // error, an early stop, a wrong result, or an invalid protocol says nothing about speed.
 func trustedTiming(rep funnel.ScreenReport) bool {
 	for _, v := range rep.Verdicts {
-		if v.Verdict == "INCORRECT" || v.Verdict == "CHECK_MEASUREMENT" {
+		if verify.IsDisqualified(v.Verdict, "") {
 			return false
 		}
 	}
@@ -230,8 +217,7 @@ func (r *optimizeRun) scoreCandidate(ctx context.Context, c *candidateEval) {
 			r.lastOutcomeLine += " [" + strings.Join(parts, " ") + "us]"
 		}
 	}
-	switch verify.CanonicalVerdict(c.verdict, "") {
-	case "REGRESSION", "REGRESSION_VS_PARENT", "INCORRECT", "COMPILE_ERROR":
+	if v := verify.CanonicalVerdict(c.verdict, ""); verify.IsSlowerVerdict(v) || v == "INCORRECT" || v == "COMPILE_ERROR" {
 		r.lastGuardrailLine = fmt.Sprintf("avoid %s (%s)", c.fam, c.verdict)
 		r.sum.LastGuardrail = r.lastGuardrailLine
 	}

@@ -359,7 +359,7 @@ func clipDiffExcerpt(s string) string {
 
 func classifyPhysicalRegime(st KernelStructureFingerprint, nSpills *int, verdict string) string {
 	v := strings.ToUpper(strings.TrimSpace(verdict))
-	if isScoreHardGateFailure(v) {
+	if verify.IsDisqualified(v, "") {
 		return "gate_or_compile_fail"
 	}
 	spills := -1
@@ -585,12 +585,13 @@ func buildCampaignWhiteBoxAudit(
 			voidedScoreSHAs[s.SourceSHA256] && !scoredDoneSHAs[s.SourceSHA256] &&
 			(confirmedOrChamp == 0 || st.SpeedupVsRoot >= confirmedOrChamp*1.05)
 
+		failure := verify.CanonicalVerdict(st.Verdict, r.ErrorStage)
 		switch {
 		case s.Purpose == store.PurposeConfirm:
 			st.CausalRole = "confirm_seal"
-		case s.ZeroGPUT0 || strings.EqualFold(r.ErrorStage, "lint") || st.Verdict == "REJECTED_T0" || st.Verdict == "FAIL_COMPILE" || st.Verdict == "COMPILE_ERROR":
+		case s.ZeroGPUT0 || failure == "REJECTED_T0" || failure == "COMPILE_ERROR":
 			st.CausalRole = "t0_or_compile_reject"
-		case isScoreHardGateFailure(st.Verdict):
+		case verify.IsDisqualified(st.Verdict, ""):
 			st.CausalRole = "check_fail"
 		case isVoidCutoffWinner:
 			st.CausalRole = "quick_win_void_cutoff"
@@ -600,7 +601,7 @@ func buildCampaignWhiteBoxAudit(
 			}
 		case s.ParentID == "root" || s.ParentID == "":
 			st.CausalRole = "root_anchor"
-		case st.Verdict == "PASS_SLOWER_THAN_PARENT" || st.Verdict == "REGRESSION_VS_PARENT" || st.Verdict == "REGRESSION":
+		case verify.IsSlowerVerdict(st.Verdict) && st.Verdict != "PASS_SLOWER_ON_TAIL":
 			if s.Purpose == "score" && st.DeltaVsParentPct > 0 {
 				st.CausalRole = "quick_score_flip"
 			} else {
@@ -704,7 +705,7 @@ func aggregateInjectedAttribution(steps []WhiteBoxStep) []InjectedRefAttribution
 				a.RegressionOrFailSteps++
 			case st.Verdict == "GAIN" || st.Verdict == "PASS_FASTER":
 				a.GainSteps++
-			case isScoreHardGateFailure(st.Verdict) || st.Verdict == "PASS_SLOWER_THAN_PARENT" || st.Verdict == "REGRESSION_VS_PARENT" || st.Verdict == "REGRESSION":
+			case verify.IsDisqualified(st.Verdict, "") || verify.IsSlowerVerdict(st.Verdict) && st.Verdict != "PASS_SLOWER_ON_TAIL":
 				a.RegressionOrFailSteps++
 			}
 			if st.DeltaSpills != nil && *st.DeltaSpills <= -256 {

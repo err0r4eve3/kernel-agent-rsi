@@ -137,11 +137,17 @@ func normalizedCaseSet(cases []int) []int {
 	return slices.Compact(out)
 }
 
+// isSynthesizableSubmissionVerdict reports whether a submission can give a router a branch: it is correct, and it
+// beats something on at least one case.
 func isSynthesizableSubmissionVerdict(sub store.Submission, numCases int) bool {
 	v := resultVerdict(sub)
-	okTop := v == "GAIN" || v == "PASS_FASTER" || v == "PASS_SLOWER_ON_TAIL" ||
-		v == "PASS_SLOWER_THAN_PARENT" || v == "PASS_SLOWER" || v == "REGRESSION_VS_PARENT" ||
-		((v == "REGRESSION" || v == "NOISY" || v == "INCONCLUSIVE") && isCorrectMixedScoreResult(sub.ResultJSON, numCases))
+	okTop := false
+	switch o := verify.OutcomeOf(v, ""); {
+	case v == "REGRESSION" || o == verify.OutcomeUndecided:
+		okTop = isCorrectMixedScoreResult(sub.ResultJSON, numCases)
+	case o == verify.OutcomeFaster || o == verify.OutcomeSlower:
+		okTop = true
+	}
 	if !okTop {
 		return false
 	}
@@ -156,13 +162,11 @@ func isSynthesizableSubmissionVerdict(sub store.Submission, numCases int) bool {
 		if doc.CornerChecksPassed != nil && !*doc.CornerChecksPassed {
 			return false
 		}
-		switch doc.Stage {
-		case "T0", "T1_MICRO", "lint", "lock", "compile", "check", "corner_check", "oracle", "post_bench_replay", "sanitizer", "stateful_integrity":
+		if verify.StoppedEarly(doc.Stage) {
 			return false
 		}
 		for _, c := range doc.Cases {
-			switch verify.CanonicalVerdict(c.Verdict, "") {
-			case "INCORRECT", "CHECK_MEASUREMENT", "SUSPICIOUS_TOO_FAST", "UNCHANGED_BINARY", "SANITIZER_ERROR":
+			if verify.IsDisqualified(c.Verdict, "") || verify.SkippedCorrectness(c.Verdict, "") {
 				return false
 			}
 		}

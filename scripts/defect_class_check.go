@@ -9,6 +9,8 @@
 //   - D7: text that is cut to a size limit is cut between two characters
 //   - D8: a loop that reads to the end asks whether an error ended it
 //   - D9: a result that this module's code returns with an error is not used after the error goes to _
+//   - D10: a decision that names some verdicts of an outcome names all of them, or asks for the outcome
+//   - D11: every verdict and error stage that a producer writes is in the vocabulary
 //
 // docs/defect-classes.json records the classes, their occurrences, and the known violations.
 package main
@@ -105,6 +107,8 @@ func runClassScan(rt *repoTypes) *classScan {
 	s.scanTextCuts()
 	s.scanUnreadErrors()
 	s.scanReadEnds()
+	s.scanHalfOutcome()
+	s.scanUnknownNames()
 	sort.SliceStable(s.hits, func(i, j int) bool {
 		a, b := s.hits[i], s.hits[j]
 		if a.Check != b.Check {

@@ -453,7 +453,7 @@ func (r *optimizeRun) evalScore(ctx context.Context, s store.Submission, path, s
 	case c.verdict != "":
 		line, _, _ := strings.Cut(r.lastCandidateEvidence, "\nprofile: ")
 		out.Evidence, out.Profile = clipMiddle(line, 2500), clipMiddle(r.lastProfile, 2500)
-		if c.rep.StageReached == "T0" || c.verdict == "REJECTED_T0" {
+		if c.rep.StageReached == "T0" || verify.CanonicalVerdict(c.verdict, "") == "REJECTED_T0" {
 			isZeroGPUT0 = true
 		}
 	case c.evalStart.IsZero():

@@ -2,6 +2,7 @@ package datarsi
 
 import (
 	"encoding/json"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 	"math"
 	"slices"
 )
@@ -27,11 +28,11 @@ func MonotoneCases(verdicts []string) *bool {
 	}
 	ok, measured := true, true
 	for _, v := range verdicts {
-		switch learningVerdict(v, "") {
-		case "", "NOISY", "CONTROL_ONLY", "CHECK_MEASUREMENT":
-			measured = false
-		case "REGRESSION", "REGRESSION_VS_PARENT", "INCORRECT":
+		switch {
+		case verify.IsSlowerVerdict(v) || verify.IsBrokenSource(v, ""):
 			ok = false
+		case verify.OutcomeOf(v, "") != verify.OutcomeFaster:
+			measured = false
 		}
 	}
 	if ok && !measured {

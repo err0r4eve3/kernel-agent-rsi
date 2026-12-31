@@ -22,7 +22,7 @@ func ClassifyMaskSample(verdict, trace, summary, diff string, regraded, brokenLi
 
 	// 1. Explicit infrastructure, setup, tampered-seal, or LLM stream truncation faults.
 	switch v {
-	case "INFRA", "INFRA_ERROR", "ERR_INFRA", "VOID", "SETUP_ERROR", "HOST_GUARD", "CANCELED", "ABORTED":
+	case "INFRA", "ERR_INFRA", "SETUP_ERROR", "HOST_GUARD", "CANCELED", "ABORTED", "INFRA_ERROR", "VOID":
 		return true, "infra_or_void_verdict:" + strings.ToLower(v)
 	}
 	for _, marker := range []string{

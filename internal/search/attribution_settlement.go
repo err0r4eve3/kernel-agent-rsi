@@ -92,7 +92,7 @@ func (s *CampaignService) settleSubmissionAttribution(ctx context.Context, o *op
 
 // settles reports whether a verdict decides anything about the advice that a submission followed.
 func settles(verdict string) bool {
-	return verdict != "" && verdict != "EVALUATION_ERROR" && !memory.IsUndecidedVerdict(verdict)
+	return verdict != "" && verify.OutcomeOf(verdict, "") != verify.OutcomeBrokeOff && !memory.IsUndecidedVerdict(verdict)
 }
 
 // decideSettlement judges one submission. It is not final for a quick win, which waits for the full score.
@@ -102,7 +102,7 @@ func decideSettlement(st *sessionAttributionState, campaignID string, sub store.
 	adopted := adoptedRefs(appendRefs(slices.Clone(sub.EvidenceRefs), st.QuickTentativeRefs[sub.SourceSHA256]...), sub.InjectedContext)
 	gained := verdict == "GAIN" || verdict == "PASS_FASTER"
 	failure := verify.CanonicalVerdict(verdict, stage)
-	compiledOK := stage != "T0" && stage != "compile" && failure != "COMPILE_ERROR" && failure != "REJECTED_T0" && failure != "REJECTED_BY_EDIT_RULES"
+	compiledOK := stage != "T0" && stage != "compile" && failure != "COMPILE_ERROR" && failure != "REJECTED_T0"
 	d := store.AttributionSettlement{SubmissionID: sub.ID, CampaignID: campaignID, ContextRefs: seen, CompiledOK: compiledOK, Gained: gained}
 	eff := settlementEffects{SourceSHA: sub.SourceSHA256, ContextRefs: seen, Gained: gained}
 	if sub.SourceSHA256 != "" && st.CreditedSHAs[sub.SourceSHA256] {

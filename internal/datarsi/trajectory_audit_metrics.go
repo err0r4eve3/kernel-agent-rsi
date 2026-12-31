@@ -10,6 +10,7 @@ import (
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
 const (
@@ -171,7 +172,7 @@ func computeFunnelEfficiency(subs []store.Submission, parsed []rawTrajectoryResu
 			continue
 		}
 		r := parsed[i]
-		if len(r.Buckets) < 2 || isScoreHardGateFailure(r.Verdict) || r.Buckets[0].SpeedupVsParent <= 0 {
+		if len(r.Buckets) < 2 || verify.IsDisqualified(r.Verdict, "") || r.Buckets[0].SpeedupVsParent <= 0 {
 			continue
 		}
 		esTotalBuckets += len(r.Buckets)
@@ -297,7 +298,7 @@ func analyzeShapeTrajectories(subs []store.Submission, parsed []rawTrajectoryRes
 			continue
 		}
 		r := parsed[i]
-		if isScoreHardGateFailure(r.Verdict) || len(r.Cases) == 0 {
+		if verify.IsDisqualified(r.Verdict, "") || len(r.Cases) == 0 {
 			continue
 		}
 		n := scoredNode{

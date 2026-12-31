@@ -299,15 +299,6 @@ func materializeProposal(parentSource, brokenSource string, prop ProposalRespons
 	return "", 0, firstErr
 }
 
-func isStageableVerdict(verdict string) bool {
-	switch verify.CanonicalVerdict(verdict, "") {
-	case "INCORRECT", "CHECK_MEASUREMENT", "COMPILE_ERROR", "REJECTED_T0", "UNCHANGED_BINARY", "SANITIZER_ERROR", "SUSPICIOUS_TOO_FAST":
-		return false
-	default:
-		return true
-	}
-}
-
 func checkStagingResourceExpect(rd *verify.ResourceDiffReport, expect string) (ok bool, improved bool) {
 	exp := strings.ToLower(strings.TrimSpace(expect))
 	if rd == nil {

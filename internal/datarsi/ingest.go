@@ -99,14 +99,14 @@ func clipUnredacted(s string, maxBytes int) string {
 // learningVerdict names an outcome for reward, failure class, and lineage. A slower quick result gets the name of
 // the score result that it predicts. PASS_FASTER stays, because only a caller that masks it may call it a GAIN.
 func learningVerdict(verdict, errorStage string) string {
-	switch v := verify.CanonicalVerdict(verdict, errorStage); v {
-	case "PASS_SLOWER":
+	v := verify.CanonicalVerdict(verdict, errorStage)
+	switch {
+	case v == "PASS_SLOWER":
 		return "REGRESSION"
-	case "PASS_SLOWER_ON_TAIL", "PASS_SLOWER_THAN_PARENT":
+	case verify.IsSlowerVerdict(v) && strings.HasPrefix(v, "PASS_"): // it beat the baseline and not its parent
 		return "REGRESSION_VS_PARENT"
-	default:
-		return v
 	}
+	return v
 }
 
 // ClassifyFailure deterministically buckets failure trajectories for CAKE rule mining and KOPE edges.
@@ -116,7 +116,7 @@ func ClassifyFailure(verdict, trace, summary, diff string) (failClass, signature
 		return "", ""
 	}
 	hay := strings.ToLower(trace + "\n" + summary + "\n" + diff)
-	if v == "REGRESSION" || v == "REGRESSION_VS_PARENT" || v == "REJECTED_T1" {
+	if verify.IsSlowerVerdict(v) || v == "REJECTED_T1" {
 		return "regression", "candidate slower than baseline or parent"
 	}
 	switch {
@@ -159,7 +159,7 @@ func ComputeTemplateHash(family, diffHunk, summary string) string {
 
 func difficultyBucket(verdict string, solScore, speedupPct float64) string {
 	v := learningVerdict(verdict, "")
-	if memory.IsAntiHackVerdict(v) && v != "COMPILE_ERROR" {
+	if verify.IsDisqualified(v, "") && v != "COMPILE_ERROR" {
 		return "impossible"
 	}
 	if v == "COMPILE_ERROR" {
@@ -179,7 +179,11 @@ func difficultyBucket(verdict string, solScore, speedupPct float64) string {
 
 // immediateReward maps a single turn's verdict and SOL delta to a scalar reward for return discounting.
 func immediateReward(verdict string, solDelta, speedupPct float64) float64 {
-	switch learningVerdict(verdict, "") {
+	v := learningVerdict(verdict, "")
+	if verify.IsSlowerVerdict(v) || v == "REJECTED_T1" {
+		return -0.25
+	}
+	switch v {
 	case "GAIN":
 		r := 0.5 + math.Max(0, solDelta)*2.0
 		if solDelta == 0 && speedupPct > 0 {
@@ -188,8 +192,6 @@ func immediateReward(verdict string, solDelta, speedupPct float64) float64 {
 		return r
 	case "CONTROL_ONLY", "INCONCLUSIVE", "NOISY":
 		return 0.0
-	case "REGRESSION", "REGRESSION_VS_PARENT", "REJECTED_T1":
-		return -0.25
 	case "COMPILE_ERROR":
 		return -0.40
 	case "SANITIZER_ERROR":
@@ -474,12 +476,12 @@ func IngestTrajectories(ctx context.Context, db *store.DB, trajs []Trajectory, o
 			t.IsAntiHackNegative = false
 			t.SOLScore, t.SOLDelta = computeSOLFromSpeedup(0, opts.SOLFloorFactor, false)
 		} else {
-			t.IsAntiHackNegative = memory.IsAntiHackVerdict(t.Verdict)
+			t.IsAntiHackNegative = verify.IsDisqualified(t.Verdict, "")
 			if t.IsAntiHackNegative {
 				antiHack++
 			}
 			if !explicitSOL[i] {
-				valid := !memory.IsAntiHackVerdict(t.Verdict)
+				valid := !verify.IsDisqualified(t.Verdict, "")
 				t.SOLScore, t.SOLDelta = computeSOLFromSpeedup(t.SpeedupPct, opts.SOLFloorFactor, valid)
 			}
 		}
@@ -895,7 +897,7 @@ func IngestMemoryStore(ctx context.Context, db *store.DB, st *memory.Store, opts
 			speedupPct = extractMeanReduction(raw)
 			if candMs, baseMs, ok := extractPairedLatencies(raw); ok {
 				floorMs := opts.SOLFloorFactor * baseMs
-				solScore = campaign.ComputeSOLScore(candMs, baseMs, floorMs, !memory.IsAntiHackVerdict(ep.Verdict))
+				solScore = campaign.ComputeSOLScore(candMs, baseMs, floorMs, !verify.IsDisqualified(ep.Verdict, ""))
 				solDelta = solScore - 0.5
 			}
 		}
@@ -903,7 +905,7 @@ func IngestMemoryStore(ctx context.Context, db *store.DB, st *memory.Store, opts
 		if step, ok := ep.StepGainPct(); ok {
 			// The blobs compare with the root; the family only made the last step.
 			speedupPct = step
-			solScore, solDelta = computeSOLFromSpeedup(step, opts.SOLFloorFactor, !memory.IsAntiHackVerdict(verdict))
+			solScore, solDelta = computeSOLFromSpeedup(step, opts.SOLFloorFactor, !verify.IsDisqualified(verdict, ""))
 			before, diff = "", ""
 			if pid := ep.Metadata[memory.ParentEpisodeKey]; pid != "" {
 				beforeHash = epHashes[pid][memory.BlobCandidateSrc]
@@ -1100,8 +1102,8 @@ func (c summaryCandidate) lesson(byID map[string]summaryCandidate) (string, floa
 			verdict = "INCORRECT"
 		}
 	}
-	switch verdict {
-	case "GAIN", "REGRESSION", "REGRESSION_VS_PARENT", "INCONCLUSIVE", "NOISY", "CONTROL_ONLY":
+	switch verify.OutcomeOf(verdict, "") {
+	case verify.OutcomeFaster, verify.OutcomeSlower, verify.OutcomeUndecided, verify.OutcomeControl:
 	default:
 		return verdict, c.SpeedupPct // no trusted timing, so no step to compute
 	}
@@ -1153,7 +1155,7 @@ func IngestOptimizeSummary(ctx context.Context, db *store.DB, summaryPath string
 		sort.Strings(cases)
 
 		verdict, speedup := c.lesson(byID)
-		solScore, solDelta := computeSOLFromSpeedup(speedup, opts.SOLFloorFactor, !memory.IsAntiHackVerdict(verdict))
+		solScore, solDelta := computeSOLFromSpeedup(speedup, opts.SOLFloorFactor, !verify.IsDisqualified(verdict, ""))
 		summary := fmt.Sprintf("candidate=%s parent=%s family=%s verdict=%s step=%.2f%% total=%.2f%% strategy=%s",
 			c.ID, c.ParentID, c.Family, verdict, speedup, c.totalGain(), doc.Strategy)
 		if c.Error != "" {

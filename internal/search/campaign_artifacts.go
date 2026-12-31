@@ -13,6 +13,7 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/profiler"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/tools"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
 var _ tools.CampaignArtifactResolver = (*CampaignService)(nil)
@@ -268,8 +269,7 @@ func compileLogFromSubmission(sub store.Submission) string {
 			nonEmpty(sub.ID, "kernel"), regs, smem, spills)
 	}
 	stage := strings.ToLower(nonEmpty(doc.Stage, doc.ErrorStage))
-	verdict := strings.ToUpper(strings.TrimSpace(doc.Verdict))
-	if strings.Contains(stage, "compile") || verdict == "FAIL_COMPILE" || verdict == "COMPILE_ERROR" {
+	if strings.Contains(stage, "compile") || verify.CanonicalVerdict(doc.Verdict, "") == "COMPILE_ERROR" {
 		return strings.TrimSpace(strings.Join([]string{strings.Join(doc.Errors, "\n"), doc.Diagnostic, doc.Reason, sub.Reason}, "\n"))
 	}
 	return ""

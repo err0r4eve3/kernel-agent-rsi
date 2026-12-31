@@ -181,32 +181,16 @@ D5 funnel.AggregateVerdictsWithMode -> v.Verdict
 D5 funnel.evaluateGuardrail -> v.Verdict
 D5 funnel.screenRun.applyAggregate -> v.Verdict
 D5 funnel.screenRun.checkPhysics -> v.Verdict
-D5 search.trustedTiming -> v.Verdict
 
 # Pairs that existed when D6 was added on 2026-12-30. Most lists differ on purpose (kernel sources to seal, to harvest, or to compile; failures to punish, to stage, or to count). They were not judged one by one.
 # 2026-12-31: D6 now reports exact copies too. The first pair decides about different things (which episode gets a
 # diagnosis line, which score contradicts a quick pass). The second pair is the column names of two vendors' files.
-D6 datarsi.isScoreHardGateFailure ~ memory.IsAntiHackVerdict
-D6 datarsi.isScoreHardGateFailure ~ rsi.synthesizeDeterministic
-D6 datarsi.isScoreHardGateFailure ~ search.isStageableVerdict
 D6 datarsi.knownOperators ~ rsi.KnownBenchmarkProblemIDs
 D6 funnel.FindArtifactInCache ~ search.specialistCompiledSig
 D6 funnel.screenRun.applyAggregate ~ funnel.screenRun.t1CheckCandidate
-D6 funnel.screenRun.applyAggregate ~ search.isRejectedSubmissionVerdict
-D6 funnel.screenRun.t1CheckCandidate ~ search.isRejectedSubmissionVerdict
 D6 main.cmdDoctor ~ probe.detectProfilerReadinessWithVendorDirs
 D6 mcp.focusedTools ~ search.CampaignService.ObserveContextReadWithResult
-D6 memory.IsAntiHackVerdict ~ rsi.buildConditionalSearchRules
-D6 memory.IsAntiHackVerdict ~ rsi.synthesizeDeterministic
-D6 memory.IsAntiHackVerdict ~ search.isStageableVerdict
 D6 patch.isPythonLineComment ~ search.lexCodeWithoutComments
-D6 rsi.buildConditionalSearchRules ~ rsi.synthesizeDeterministic
-D6 rsi.buildConditionalSearchRules ~ search.isStageableVerdict
-D6 rsi.synthesizeDeterministic ~ search.isStageableVerdict
-D6 search.isRejectedSubmissionVerdict ~ search.isSynthesizableSubmissionVerdict
-D6 search.isStageableVerdict ~ search.isSynthesizableSubmissionVerdict
-D6 search.isSynthesizableSubmissionVerdict ~ search.submissionPassedCorrectness
-D6 datarsi.isScoreHardGateFailure ~ rsi.buildConditionalSearchRules
 D6 profiler.ParseNSysCSV ~ profiler.ParseRocprofCSV
 
 # The demo command screens one fixed example outside any campaign, so it has no campaign inputs.
@@ -267,3 +251,35 @@ D3 main.cliToolOptions.memory @ main.cmdKB #2
 D3 main.cliToolOptions.memory @ main.cmdLint
 D3 main.cliToolOptions.verifier @ main.cmdKB
 D3 main.cliToolOptions.verifier @ main.cmdKB #2
+
+# D11, added 2026-12-31. These name the result of a confirmation, a review, an ablation, or a proxy calibration, not of one candidate.
+D11 verdict ABLATION_FAILED
+D11 verdict ABLATION_TIMED
+D11 verdict CONFIRMED
+D11 verdict CONFIRMED_GAIN
+D11 verdict CONTINUE_RECOMMENDED
+D11 verdict EXIT_JUSTIFIED
+D11 verdict INVALID_INPUT
+D11 verdict NOT_CONFIRMED
+D11 verdict NOT_SUPPORTED
+D11 verdict PASS
+D11 verdict REJECT_PROXY
+D11 verdict UNCONFIRMED
+
+# D11. These describe a row of the corpus or a note, not a candidate that the funnel judged.
+D11 verdict ABBA_FAIL
+D11 verdict ABBA_MEASURED
+D11 verdict ABBA_PASS
+D11 verdict ABBA_REGRESSION
+D11 verdict CALIBRATION_RECORDED
+D11 verdict EXPORTED_SAMPLE
+D11 verdict INGESTED_TRAJECTORY
+D11 verdict LOGGED
+D11 verdict MEASURED
+D11 verdict OBSERVATION
+D11 verdict PROFILED
+D11 verdict RECORDED
+D11 verdict RECORDED_CORPUS
+D11 verdict TIMELINE_INDEXED
+D11 verdict VERIFIED
+D11 verdict WORKLOAD_SUITE

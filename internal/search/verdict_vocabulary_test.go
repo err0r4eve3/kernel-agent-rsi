@@ -8,9 +8,11 @@ import (
 	"testing"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/campaign"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/funnel"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/harness"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/rsi"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
 // A quick test and a full score name the same failure differently. Everything that reacts to a failure must
@@ -38,7 +40,7 @@ func TestQuickAndScoreFailuresAreTreatedAlike(t *testing.T) {
 			if !isRejectedSubmissionVerdict(verdict, stage) {
 				t.Errorf("%s %s: counts as a valid timed submission", tc.name, s.Purpose)
 			}
-			if submissionPassedCorrectness(s) || isStageableVerdict(verdict) {
+			if submissionPassedCorrectness(s) || !verify.IsDisqualified(verdict, stage) {
 				t.Errorf("%s %s: counts as correct", tc.name, s.Purpose)
 			}
 			if _, eff, _ := decideSettlement(&sessionAttributionState{}, "c", s, verdict, stage); eff.Gained {
@@ -47,6 +49,28 @@ func TestQuickAndScoreFailuresAreTreatedAlike(t *testing.T) {
 			if got := strings.Join(buildSubmissionHintsWithContext(o, s, CampaignBudget{}, nil, []store.Submission{s}, false), "\n"); !strings.Contains(got, tc.hint) {
 				t.Errorf("%s %s: hints %q lack %q", tc.name, s.Purpose, got, tc.hint)
 			}
+		}
+	}
+}
+
+// A score that stops before the correctness check proves nothing, so nothing may be measured against it.
+func TestEarlyStopIsNoCorrectParent(t *testing.T) {
+	for _, tc := range []struct{ errorStage, reached, want string }{
+		{"isa_noop", "PREFLIGHT", "UNCHANGED_ISA"},
+		{"resource_cliff", "PREFLIGHT", "RESOURCE_CLIFF"},
+		{"stateful_integrity", "T1", "INCORRECT"},
+		{"candidate_oom", "T1", "INCORRECT"},
+		{"", "T1", "REJECTED_T1"},
+	} {
+		rep := funnel.ScreenReport{ErrorStage: tc.errorStage, StageReached: tc.reached}
+		v := verdictForStage(rep)
+		if v != tc.want || funnel.EpisodeVerdict(rep) != tc.want {
+			t.Errorf("%s at %s: score says %s, memory says %s, want %s", tc.errorStage, tc.reached, v, funnel.EpisodeVerdict(rep), tc.want)
+		}
+		s := store.Submission{ID: "s1", Purpose: campaign.PurposeScore, State: store.SubmissionDone,
+			ResultJSON: `{"verdict":"` + v + `","stage":"` + tc.reached + `"}`}
+		if submissionPassedCorrectness(s) {
+			t.Errorf("%s at %s counts as a correct parent", tc.errorStage, tc.reached)
 		}
 	}
 }

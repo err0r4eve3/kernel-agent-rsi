@@ -381,8 +381,7 @@ func countSynthesisSpecialists(subs []store.Submission, numCases int) int {
 		if sub.ZeroGPUT0 || sub.State != store.SubmissionDone || sub.Purpose == store.PurposeConfirm || sub.Purpose == campaign.PurposeAblate {
 			continue
 		}
-		v := resultVerdict(sub)
-		if v == "GAIN" || v == "PASS_FASTER" || v == "PASS_SLOWER_ON_TAIL" || v == "PASS_SLOWER_THAN_PARENT" || v == "PASS_SLOWER" || v == "REGRESSION_VS_PARENT" || (v == "REGRESSION" && isCorrectMixedScoreResult(sub.ResultJSON, numCases)) {
+		if isSynthesizableSubmissionVerdict(sub, numCases) {
 			n++
 		}
 	}

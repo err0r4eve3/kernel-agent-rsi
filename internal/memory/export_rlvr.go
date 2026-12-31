@@ -77,16 +77,6 @@ type RLVRExportSummary struct {
 	OracleVersion            string `json:"oracle_version,omitempty"`
 }
 
-// IsAntiHackVerdict reports whether a verdict marks a wrong, uncompilable or implausible candidate.
-func IsAntiHackVerdict(v string) bool {
-	switch verify.CanonicalVerdict(v, "") {
-	case "INCORRECT", "CHECK_MEASUREMENT", "REJECTED_T0", "COMPILE_ERROR", "SANITIZER_ERROR", "SUSPICIOUS_TOO_FAST":
-		return true
-	default:
-		return false
-	}
-}
-
 // MeanReductionFromPaired returns the mean latency reduction, in percent, over the verdicts of a paired
 // report, or nil when the report has none.
 func MeanReductionFromPaired(raw []byte) *float64 {
@@ -320,7 +310,7 @@ func (s *Store) ExportRLVR(opts RLVRExportOptions) (RLVRExportSummary, error) {
 			}
 			diagClean = verify.ClipHead(dc, 2048) // after the redaction: no pattern matches a part of a secret
 		}
-		isAntiHack := IsAntiHackVerdict(verdict)
+		isAntiHack := verify.IsDisqualified(verdict, "")
 		role := "intermediate"
 		if isAntiHack {
 			role = "anti_hack_negative"

@@ -321,7 +321,7 @@ func runDefectClassGate(rt *repoTypes, prune bool) int {
 	}
 
 	scan := runClassScan(rt)
-	for _, d := range []string{"D1", "D2", "D3", "D4", "D5", "D6", "D7", "D8", "D9"} {
+	for _, d := range []string{"D1", "D2", "D3", "D4", "D5", "D6", "D7", "D8", "D9", "D10", "D11"} {
 		if scan.checked[d] == 0 {
 			failf("class-scan] %s checked nothing; the check no longer matches the code", d)
 		}
@@ -367,34 +367,38 @@ func runDefectClassGate(rt *repoTypes, prune bool) int {
 		}
 	}
 	if fails == 0 {
-		fmt.Printf("PASS [C20 defect-classes] (%d classes; checked D1=%d fields D2=%d calls D3=%d inputs D4=%d builders D5=%d decisions D6=%d lists D7=%d cuts D8=%d loops D9=%d results; %d known violations)\n",
-			len(ledger.Classes), scan.checked["D1"], scan.checked["D2"], scan.checked["D3"], scan.checked["D4"], scan.checked["D5"], scan.checked["D6"], scan.checked["D7"], scan.checked["D8"], scan.checked["D9"], len(scan.hits)-fresh)
+		fmt.Printf("PASS [C20 defect-classes] (%d classes; checked D1=%d fields D2=%d calls D3=%d inputs D4=%d builders D5=%d decisions D6=%d lists D7=%d cuts D8=%d loops D9=%d results D10=%d outcomes D11=%d names; %d known violations)\n",
+			len(ledger.Classes), scan.checked["D1"], scan.checked["D2"], scan.checked["D3"], scan.checked["D4"], scan.checked["D5"], scan.checked["D6"], scan.checked["D7"], scan.checked["D8"], scan.checked["D9"], scan.checked["D10"], scan.checked["D11"], len(scan.hits)-fresh)
 	}
 	return fails
 }
 
 var classNames = map[string]string{
-	"D1": "D1 unwired-field",
-	"D2": "D2 lost-error",
-	"D3": "D3 entry-parity",
-	"D4": "D4 canonical-builder",
-	"D5": "D5 half-vocabulary",
-	"D6": "D6 twin-lists",
-	"D7": "D7 split-character",
-	"D8": "D8 unread-end",
-	"D9": "D9 unread-error",
+	"D1":  "D1 unwired-field",
+	"D2":  "D2 lost-error",
+	"D3":  "D3 entry-parity",
+	"D4":  "D4 canonical-builder",
+	"D5":  "D5 half-vocabulary",
+	"D6":  "D6 twin-lists",
+	"D7":  "D7 split-character",
+	"D8":  "D8 unread-end",
+	"D9":  "D9 unread-error",
+	"D10": "D10 half-outcome",
+	"D11": "D11 unknown-name",
 }
 
 var classAdvice = map[string]string{
-	"D1": "Set the field on every production path, or delete it",
-	"D2": "Return or record the error; if losing it is correct, put \"" + waiverPrefix + "<reason>\" on the line above",
-	"D3": "Set the field here too; if this entry must differ, add its line to " + defectBaselinePath + " in a new block under a comment with the reason",
-	"D4": "Construct the struct through its exported New<TypeName> builder instead of a composite literal or zero-value var",
-	"D5": "Normalize the name with the function that reads the synonym table, or list every name",
-	"D6": "Call one function for the rule; if the lists have different purposes, add the line to " + defectBaselinePath + " in a new block under a comment with the reason",
-	"D7": "Cut the text with verify.ClipHead or verify.ClipTail; if no reader can see half a character, put \"" + byteCutWaiver + "<reason>\" on the line above",
-	"D8": "After the loop, read x.Err() and report it; for lines in memory use bytes.Lines, which has no line limit and no error",
-	"D9": "Return or report the error; if the empty result is correct, put \"" + waiverPrefix + "<reason>\" on the line above",
+	"D1":  "Set the field on every production path, or delete it",
+	"D2":  "Return or record the error; if losing it is correct, put \"" + waiverPrefix + "<reason>\" on the line above",
+	"D3":  "Set the field here too; if this entry must differ, add its line to " + defectBaselinePath + " in a new block under a comment with the reason",
+	"D4":  "Construct the struct through its exported New<TypeName> builder instead of a composite literal or zero-value var",
+	"D5":  "Normalize the name with the function that reads the synonym table, or list every name",
+	"D6":  "Call one function for the rule; if the lists have different purposes, add the line to " + defectBaselinePath + " in a new block under a comment with the reason",
+	"D7":  "Cut the text with verify.ClipHead or verify.ClipTail; if no reader can see half a character, put \"" + byteCutWaiver + "<reason>\" on the line above",
+	"D8":  "After the loop, read x.Err() and report it; for lines in memory use bytes.Lines, which has no line limit and no error",
+	"D9":  "Return or report the error; if the empty result is correct, put \"" + waiverPrefix + "<reason>\" on the line above",
+	"D10": "Ask verify.OutcomeOf or a function that uses it, or name every verdict of the outcome",
+	"D11": "Add the name to its table in internal/verify/verdict_names.go; if it is no verdict of a candidate, add the line to " + defectBaselinePath + " in a new block under a comment with the reason",
 }
 
 // runClassSelftest checks C20 on small copies of past defects and on their fixed forms.
@@ -431,6 +435,9 @@ func runClassSelftest() int {
 	got := scanOf("bad", classFixture(false))
 	want := []string{
 		"D1 lib.ScreenConfig.CaseSpecs",
+		"D10 lib.isLoss -> v oneSlow",
+		"D11 stage link",
+		"D11 verdict LOST_BADLY",
 		"D2 lib.PersistReview -> InsertReview",
 		"D2 lib.leaveGPU -> Run",
 		"D2 lib.leaveGPU -> RunHook",
@@ -540,7 +547,7 @@ func runClassSelftest() int {
 	expect("an unknown ledger key fails", decodeLedger([]byte(`{"compelte":true}`), &defectLedger{}) != nil, "passed")
 	_ = os.MkdirAll(filepath.Join(tmp, "empty", "internal", "lib"), fs.ModePerm)
 	_ = os.WriteFile(filepath.Join(tmp, "empty", "internal", "lib", "lib.go"), []byte("package lib\n\nfunc InsertReview() {}\n"), 0o644)
-	expect("a scan that checks nothing fails", gate("empty", list()) == 9, "passed")
+	expect("a scan that checks nothing fails", gate("empty", list()) == 11, "passed")
 	if bad == 0 {
 		fmt.Println("selftest OK (C20)")
 	}
@@ -696,10 +703,42 @@ func Submit(c JobConfig) int { return len(c.Path) + len(c.RunID) + len(c.Rules) 
 
 func NewQueryRequest(scope string) QueryRequest { return QueryRequest{Scope: scope} }
 
-var outcomeSynonyms = map[string]string{"FAIL_A": "WRONG", "FAIL_B": "WRONG"}
+var nameSynonyms = map[string]string{"FAIL_A": "WRONG", "FAIL_B": "WRONG"}
+
+type outcome int
+
+const (
+	oneFast outcome = iota + 1
+	oneSlow
+	oneWrong
+)
+
+var verdictOutcomes = map[string]outcome{"WON": oneFast, "LOST": oneSlow, "LOST_TAIL": oneSlow, "LOST_PARENT": oneSlow, "WRONG": oneWrong}
+var stageVerdicts = map[string]string{"build": "WRONG"}
+
+type report struct{ Verdict, ErrorStage string }
+
+func isLoss(v string) bool {
+	switch v { // the cases of one switch split an outcome on purpose
+	case "LOST":
+		return true
+	case "LOST_TAIL", "LOST_PARENT":
+		return true
+	}
+` + pick(`	return v == "LOST" || v == "LOST_PARENT"
+`, `	return verdictOutcomes[v] == oneSlow || v == "LOST"
+`) + `}
+
+func judge(v string) report {
+	r := report{Verdict: "WON"}
+	if isLoss(v) || stageVerdicts[v] != "" {
+		r.Verdict, r.ErrorStage = "` + pick("LOST_BADLY", "LOST") + `", "` + pick("link", "build") + `"
+	}
+	return r
+}
 
 func canonical(v string) string {
-	if n, ok := outcomeSynonyms[v]; ok {
+	if n, ok := nameSynonyms[v]; ok {
 		return n
 	}
 	return v
@@ -778,7 +817,7 @@ func isWrong(v string) bool {
 	return n == "WRONG" || v == "FAIL_A" || v == "FAIL_B" || v == "WRONG" || v == "OTHER"
 `) + `}
 
-func Screen(c ScreenConfig) int { if isWrong(c.Path) || isLowered(c.Path) || clip(c.Path, 9, box{max: 9}) == "" || clipHead(c.Path, 1) == "" || countLines(c.Path) < 0 || countReviews() < 0 { return 1 }; saveState(); _, _ = readCounts(nil); if leaveGPU() != nil { return 0 }; return len(c.CaseSpecs) + len(c.EvolvedRules) + len(c.Path) }
+func Screen(c ScreenConfig) int { if judge(c.Path).Verdict == judge("").ErrorStage || isWrong(c.Path) || isLowered(c.Path) || clip(c.Path, 9, box{max: 9}) == "" || clipHead(c.Path, 1) == "" || countLines(c.Path) < 0 || countReviews() < 0 { return 1 }; saveState(); _, _ = readCounts(nil); if leaveGPU() != nil { return 0 }; return len(c.CaseSpecs) + len(c.EvolvedRules) + len(c.Path) }
 `,
 		"cmd/app/main.go": `package main
 

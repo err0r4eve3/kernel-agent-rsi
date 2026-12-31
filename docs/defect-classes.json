@@ -332,6 +332,14 @@
       "one_offs": [
         "10"
       ]
+    },
+    {
+      "id": "2026-12-31-outcome-table-r1",
+      "date": "2026-12-31",
+      "commit": "b9ec09e",
+      "findings": 8,
+      "complete": true,
+      "one_offs": []
     }
   ],
   "classes": [
@@ -832,7 +840,8 @@
         "internal/tools/arch_audit_tools_test.go#TestRecallFailsWhenScopeUnavailable",
         "cmd/kernel-agent-rsi/cli_mcp_parity_test.go#TestRecallFailsWhenScopeUnavailableCLI",
         "internal/search/arch_audit_remediation_test.go#TestCorruptEvictionListGivesNoHints",
-        "internal/search/arch_audit_remediation_test.go#TestAuditFlagsCampaignWithoutRealPreflight"
+        "internal/search/arch_audit_remediation_test.go#TestAuditFlagsCampaignWithoutRealPreflight",
+        "internal/search/verdict_vocabulary_test.go#TestEarlyStopIsNoCorrectParent"
       ],
       "occurrences": [
         {
@@ -1233,6 +1242,20 @@
           "what": "a placeholder probe wrote preflight_status=pass, so the audit accepted a campaign that checked neither host nor GPU",
           "missed_by": "the audit counted only skipped preflights, and the placeholder kept that count at zero",
           "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-outcome-table-r1",
+          "finding": "2",
+          "what": "a score that stopped at preflight as UNCHANGED_ISA or RESOURCE_CLIFF counted as correct, so other candidates could be measured against it",
+          "missed_by": "the predicate listed failing names and stages, and any other name passed",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-outcome-table-r1",
+          "finding": "5",
+          "what": "an evaluation that broke off earned half of the correctness maturity",
+          "missed_by": "the switch gave every name that it did not list the same credit as a checked kernel",
+          "status": "fixed"
         }
       ]
     },
@@ -1258,7 +1281,9 @@
         "scripts/arch_lint.sh",
         "cmd/kernel-agent-rsi/cli_mcp_parity_test.go#TestProfileLocksRequestedDevice",
         "scripts/ast_boundary_check.go#cliToolBypasses",
-        "cmd/kernel-agent-rsi/cli_mcp_parity_test.go#TestCLIAndMCPReturnSameResult"
+        "cmd/kernel-agent-rsi/cli_mcp_parity_test.go#TestCLIAndMCPReturnSameResult",
+        "scripts/defect_outcome_check.go#scanHalfOutcome",
+        "internal/verify/verdict_names_test.go#TestWorstVerdictPrefersAWrongResult"
       ],
       "occurrences": [
         {
@@ -1442,6 +1467,27 @@
           "what": "12 shared tools had one implementation in cmd and one behind MCP, with different defaults and error handling",
           "missed_by": "C16 compared the MCP schema with the MCP handlers and never looked at cmd",
           "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-outcome-table-r1",
+          "finding": "3",
+          "what": "three functions named the verdict of an error stage; the score path called stateful_integrity and candidate_oom REJECTED_T1, which the learning side reads as slower and not as wrong",
+          "missed_by": "D6 compares lists of string literals, and one copy was a chain of comparisons",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-outcome-table-r1",
+          "finding": "4",
+          "what": "the regrade ranked CHECK_MEASUREMENT above INCORRECT and the funnel ranked it below, so a regrade could hide a wrong result behind a repeatable one",
+          "missed_by": "D6 reads slices and case lists, not the keys of a map",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-outcome-table-r1",
+          "finding": "8",
+          "what": "three rules said which submission gives a router a branch, and only one looked at the verdicts of the cases, so the reported headroom counted submissions that synthesis rejects",
+          "missed_by": "D6 compares lists of string literals, and these were chains of comparisons",
+          "status": "fixed"
         }
       ]
     },
@@ -1541,7 +1587,10 @@
         "internal/datarsi/learning_verdict_test.go#TestQuickOutcomesTeachLikeScores",
         "internal/bench/dataset_bench_test.go#TestBuildAndVerifyBenchmarkSuiteIsolatesRegimesAndRestrictedArchs",
         "internal/search/arch_audit_remediation_test.go#TestBrokenLockDirIsNeverChargedToCandidate",
-        "internal/search/arch_audit_remediation_test.go#TestInspectOnceDefersOnPreflightFailure"
+        "internal/search/arch_audit_remediation_test.go#TestInspectOnceDefersOnPreflightFailure",
+        "scripts/defect_outcome_check.go#scanHalfOutcome",
+        "scripts/defect_outcome_check.go#scanUnknownNames",
+        "internal/verify/verdict_names_test.go#TestVerdictVocabularyIsClosed"
       ],
       "occurrences": [
         {
@@ -1591,6 +1640,27 @@
           "finding": "6",
           "what": "inspectOnce deferred on a lock timeout but not on a failed preflight, so a busy host made campaign_start fail",
           "missed_by": "the only test covered the lock timeout",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-outcome-table-r1",
+          "finding": "1",
+          "what": "the engine writes REJECTED_BY_EDIT_RULES, and the learning side did not know the name: no penalty, full T0 maturity, and milestone correct_no_gain",
+          "missed_by": "D5 reads only names that a synonym table lists, and this name was in no table",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-outcome-table-r1",
+          "finding": "6",
+          "what": "the experience bundle left out INFRA, and the engine writes INFRA_ERROR",
+          "missed_by": "the names are no synonyms in the table",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-outcome-table-r1",
+          "finding": "7",
+          "what": "readers of quick and score results listed only REGRESSION, or only the two parent names: PASS_SLOWER was no failure in the attribution of hints, and a kernel slower than its parent was not correct for the distiller",
+          "missed_by": "no check asked whether a decision covers every name of an outcome",
           "status": "fixed"
         }
       ]

@@ -10,6 +10,7 @@ import (
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
 func buildCampaignBoard(
@@ -108,7 +109,7 @@ func classifyBoardStep(s store.Submission, ex rawBoardExtra, ratchet float64) (B
 		st.Kind, st.Glyph, st.Tag = "neutral", "◌", strings.ToUpper(s.State)
 		return st, false
 	}
-	if s.ZeroGPUT0 || strings.EqualFold(ex.ErrorStage, "lint") || ex.Verdict == "REJECTED_T0" || len(ex.LintResult.Errors) > 0 {
+	if s.ZeroGPUT0 || verify.CanonicalVerdict("", ex.ErrorStage) == "REJECTED_T0" || verify.CanonicalVerdict(ex.Verdict, "") == "REJECTED_T0" || len(ex.LintResult.Errors) > 0 {
 		rule := "T0"
 		if len(ex.LintResult.Errors) > 0 && ex.LintResult.Errors[0].RuleID != "" {
 			rule = "T0:" + ex.LintResult.Errors[0].RuleID
@@ -128,7 +129,7 @@ func classifyBoardStep(s store.Submission, ex rawBoardExtra, ratchet float64) (B
 	case "score":
 		spd := scoreExtraSpeedup(ex)
 		st.Speedup = roundAudit(spd)
-		if isScoreHardGateFailure(ex.Verdict) || (ex.CornerPassed != nil && !*ex.CornerPassed) || len(ex.Errors) > 0 {
+		if verify.IsDisqualified(ex.Verdict, "") || (ex.CornerPassed != nil && !*ex.CornerPassed) || len(ex.Errors) > 0 {
 			st.Kind, st.Glyph, st.Tag = "fail", "✖", compactFailTag(ex, s.Reason)
 			return st, false
 		}
@@ -147,7 +148,7 @@ func classifyBoardStep(s store.Submission, ex rawBoardExtra, ratchet float64) (B
 		st.Kind, st.Glyph, st.Tag = "neutral", "◇", "ABLATE"
 		return st, false
 	default: // quick
-		if (ex.CornerPassed != nil && !*ex.CornerPassed) || len(ex.Errors) > 0 || isScoreHardGateFailure(ex.Verdict) {
+		if (ex.CornerPassed != nil && !*ex.CornerPassed) || len(ex.Errors) > 0 || verify.IsDisqualified(ex.Verdict, "") {
 			st.Kind, st.Glyph, st.Tag = "fail", "✖", compactFailTag(ex, s.Reason)
 			return st, false
 		}
@@ -242,14 +243,14 @@ func compactFailTag(ex rawBoardExtra, reason string) string {
 }
 
 func compactVerdict(v string) string {
-	switch v {
-	case "REGRESSION_VS_PARENT", "REGRESSION":
-		return "REGR"
-	case "NO_GAIN", "NEUTRAL":
+	switch {
+	case v == "NO_GAIN" || v == "NEUTRAL":
 		return "FLAT"
-	case "NOISY", "INCONCLUSIVE":
+	case verify.IsSlowerVerdict(v):
+		return "REGR"
+	case verify.OutcomeOf(v, "") == verify.OutcomeUndecided:
 		return "NOISY"
-	case "":
+	case v == "":
 		return "—"
 	default:
 		if len(v) > 10 {

@@ -69,6 +69,7 @@ fn compile_extra_rules(extra_patterns: &[String]) -> Result<Vec<(String, Regex)>
         }
         let re = RegexBuilder::new(trimmed)
             .case_insensitive(true)
+            .multi_line(true)
             .build()
             .map_err(|e| format!("invalid custom pattern {trimmed:?}: {e}"))?;
         out.push((format!("custom_{}", idx + 1), re));
@@ -125,10 +126,8 @@ fn redact_leak_excerpt(
     rules: &[(&'static str, Regex)],
     extra: &[(String, Regex)],
 ) -> String {
-    let mut masked = line.trim().to_string();
-    let sshpass_arg_re = Regex::new(&format!(r"(?i)\bssh{}\s+-p\s+\S+", "pass")).unwrap();
-    masked = sshpass_arg_re
-        .replace_all(&masked, "[REDACTED:sshpass_literal]")
+    let mut masked = crate::leak_fast::sshpass_redact_re()
+        .replace_all(line.trim(), "[REDACTED:sshpass_literal]")
         .into_owned();
     for (name, re) in rules {
         let tag = format!("[REDACTED:{name}]");
@@ -155,11 +154,13 @@ pub fn scan_path(root: &Path, extra_patterns: &[String]) -> Result<LeakReport, S
         let bytes = fs::read(file_path)
             .map_err(|e| format!("failed to read {}: {e}", file_path.display()))?;
         // Skip binary files cleanly.
-        let text = match std::str::from_utf8(&bytes) {
-            Ok(t) => t,
-            Err(_) => continue,
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            continue;
         };
         scanned += 1;
+        if !crate::leak_fast::file_may_have_leak(text, rules, &extra) {
+            continue;
+        }
         let display_path = file_path.display().to_string();
         for (idx, line) in text.lines().enumerate() {
             let lineno = idx + 1;

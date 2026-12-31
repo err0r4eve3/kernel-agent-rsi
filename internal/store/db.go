@@ -87,45 +87,9 @@ func Open(path string) (*DB, error) {
 		_ = sqlDB.Close()
 		return nil, fmt.Errorf("store schema user_version %d is newer than supported SchemaVersion %d; refusing to downgrade", userVer, SchemaVersion)
 	}
-	if _, err := sqlDB.Exec(schemaSQL); err != nil {
+	if err := ensureSchemaAtOpen(sqlDB, path, userVer); err != nil {
 		_ = sqlDB.Close()
-		return nil, fmt.Errorf("apply schema: %w", err)
-	}
-	if err := migrateToV4(sqlDB); err != nil {
-		_ = sqlDB.Close()
-		return nil, fmt.Errorf("migrate v4: %w", err)
-	}
-	if err := migrateToV7(sqlDB); err != nil {
-		_ = sqlDB.Close()
-		return nil, fmt.Errorf("migrate v7: %w", err)
-	}
-	if err := migrateToV9(sqlDB); err != nil {
-		_ = sqlDB.Close()
-		return nil, fmt.Errorf("migrate v9: %w", err)
-	}
-	if err := migrateToV10(sqlDB); err != nil {
-		_ = sqlDB.Close()
-		return nil, fmt.Errorf("migrate v10: %w", err)
-	}
-	if err := migrateToV12(sqlDB); err != nil {
-		_ = sqlDB.Close()
-		return nil, fmt.Errorf("migrate v12: %w", err)
-	}
-	if err := migrateToV14(sqlDB); err != nil {
-		_ = sqlDB.Close()
-		return nil, fmt.Errorf("migrate v14: %w", err)
-	}
-	if err := migrateToV15(sqlDB); err != nil {
-		_ = sqlDB.Close()
-		return nil, fmt.Errorf("migrate v15: %w", err)
-	}
-	if err := migrateToV16(sqlDB); err != nil {
-		_ = sqlDB.Close()
-		return nil, fmt.Errorf("migrate v16: %w", err)
-	}
-	if _, err := sqlDB.Exec(fmt.Sprintf("PRAGMA user_version = %d;", SchemaVersion)); err != nil {
-		_ = sqlDB.Close()
-		return nil, fmt.Errorf("set user_version: %w", err)
+		return nil, err
 	}
 	return &DB{sql: sqlDB, path: path}, nil
 }
@@ -328,6 +292,7 @@ func (d *DB) Close() error {
 	if d == nil || d.sql == nil {
 		return nil
 	}
+	unmarkCurrentDB(d.sql)
 	return d.sql.Close()
 }
 

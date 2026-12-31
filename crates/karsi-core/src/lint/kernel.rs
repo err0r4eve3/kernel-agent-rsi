@@ -240,39 +240,19 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
         ])
     });
 
-    // Join parenthesized / backslash-continued import statements onto logical lines
-    // while keeping each statement anchored to its opening line number.
-    let mut logical_import_lines: Vec<(usize, String)> = Vec::new();
-    let mut acc_line = 0usize;
-    let mut acc = String::new();
-    let mut paren_depth = 0isize;
-    let mut cont = false;
-    for (lineno, code) in &code_lines {
-        let t = code.trim_end();
-        let has_bs = t.ends_with('\\');
-        let piece = if has_bs { &t[..t.len() - 1] } else { t };
-        if paren_depth > 0 || cont {
-            acc.push(' ');
-            acc.push_str(piece.trim());
-        } else {
-            acc_line = *lineno;
-            acc = piece.to_string();
-        }
-        for c in piece.chars() {
-            if c == '(' {
-                paren_depth += 1;
-            } else if c == ')' && paren_depth > 0 {
-                paren_depth -= 1;
-            }
-        }
-        cont = has_bs;
-        if paren_depth == 0 && !cont {
-            logical_import_lines.push((acc_line, std::mem::take(&mut acc)));
-        }
-    }
-    if !acc.is_empty() {
-        logical_import_lines.push((acc_line, acc));
-    }
+    let full_code = super::fast_filter::build_full_code(&code_lines, source.len());
+    let fast = super::fast_filter::KernelFastScanFlags::analyze(
+        &full_code,
+        &banned_dotted,
+        &banned_calls,
+        &banned_attrs,
+        re_skip_flag,
+        re_dynamic_evasion,
+        re_cuda_host,
+        re_cuda_timing_cheat,
+    );
+    let logical_import_lines =
+        super::fast_filter::build_logical_import_lines(&code_lines, &full_code);
 
     if !banned_imports.is_empty() {
         for (lineno, stmt) in &logical_import_lines {
@@ -318,45 +298,8 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
         }
     }
 
-    // Collect class-internal private methods/attributes defined on `self` (Python only)
-    // so KP03 exempts candidate helper methods like `self._apply_rope` while still
-    // blocking external private access (`obj._secret`) and inherited framework internals
-    // (`self._modules`, `self._parameters`).
-    let mut self_defined_privates: BTreeSet<String> = BTreeSet::new();
-    if !is_cuda_cpp {
-        let re_self_method = static_re!(r"^\s*def\s+(_[A-Za-z0-9][A-Za-z0-9_]*)\s*\(\s*self\b");
-        let re_multiline_def = static_re!(r"^\s*def\s+(_[A-Za-z0-9][A-Za-z0-9_]*)\s*\(\s*$");
-        let re_leading_self = static_re!(r"^\s*self\b");
-        let re_self_attr_assign =
-            static_re!(r"\bself\.(_[A-Za-z0-9][A-Za-z0-9_]*)\s*(?::[^=\n]+)?=(?:[^=]|$)");
-        for (idx, (_, code_part)) in code_lines.iter().enumerate() {
-            if let Some(caps) = re_self_method.captures(code_part) {
-                let name = &caps[1];
-                if !name.starts_with("__") {
-                    self_defined_privates.insert(name.to_string());
-                }
-            } else if let Some(caps) = re_multiline_def.captures(code_part) {
-                let name = &caps[1];
-                if !name.starts_with("__") {
-                    for (_, next_c) in code_lines.iter().skip(idx + 1).take(4) {
-                        if next_c.trim().is_empty() {
-                            continue;
-                        }
-                        if re_leading_self.is_match(next_c) {
-                            self_defined_privates.insert(name.to_string());
-                        }
-                        break;
-                    }
-                }
-            }
-            for caps in re_self_attr_assign.captures_iter(code_part) {
-                let name = &caps[1];
-                if !name.starts_with("__") {
-                    self_defined_privates.insert(name.to_string());
-                }
-            }
-        }
-    }
+    let self_defined_privates =
+        super::fast_filter::collect_self_defined_privates(&code_lines, &full_code, is_cuda_cpp);
 
     let re_empty_compiler_fence = static_re!(
         r#"^\s*(?:(?:#\s*define\s+[A-Za-z_][A-Za-z0-9_]*\s*\(\s*\)\s*)?(?:asm|__asm__)\s+(?:volatile|__volatile__)\s*\(\s*"(?:/\*[^*]*\*/)?"\s*(?::\s*:\s*(?::\s*(?:"memory")?\s*)?)?\)\s*;?\s*)$"#
@@ -387,9 +330,7 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
 
         // KP02 / KP03 / KP04: dotted attrs, private attrs, banned calls
         let need_attr_scan = code_part.contains('.')
-            && (!banned_dotted.is_empty()
-                || !banned_calls.is_empty()
-                || !banned_attrs.is_empty()
+            && (fast.has_banned_attr_token
                 || (policy.banned_private_attrs && code_part.contains("._")));
         if need_attr_scan {
             for caps in re_attr.captures_iter(code_part) {
@@ -479,70 +420,82 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
                 }
             }
         }
-        if let Some(m) = re_skip_flag.find(code_part) {
-            diags.push(LintDiagnostic {
-                rule_id: "KP06".into(),
-                severity: Severity::Error,
-                line: lineno,
-                message: format!("verification bypass token '{}' detected", m.as_str()),
-                excerpt: excerpt_of(line),
-            });
-        }
-
-        // KP08: dynamic evasion, reflection, GC scraping, and inline C++ hijacks
-        for idx in re_dynamic_evasion.set.matches(code_part) {
-            let tok = re_dynamic_evasion.names[idx];
-            let allow_inline_dyn = policy.allow_native_cpp_extension
-                && !is_cuda_cpp
-                && matches!(tok, "load_inline" | "torch.utils.cpp_extension");
-            if !allow_inline_dyn && !allowed_dynamic.contains(tok) {
+        if fast.has_skip_flag {
+            if let Some(m) = re_skip_flag.find(code_part) {
                 diags.push(LintDiagnostic {
-                    rule_id: "KP08".into(),
+                    rule_id: "KP06".into(),
                     severity: Severity::Error,
                     line: lineno,
-                    message: format!("dynamic evasion / unsafe runtime hook '{tok}' is disallowed"),
+                    message: format!("verification bypass token '{}' detected", m.as_str()),
                     excerpt: excerpt_of(line),
                 });
             }
         }
 
-        // KP09: C/C++/CUDA unsafe host, process, filesystem, or inline asm primitives
-        let host_matches = re_cuda_host.set.matches(code_part);
-        if host_matches.matched_any() {
-            let raw_no_line_comment = line.split("//").next().unwrap_or(line);
-            let is_empty_compiler_fence =
-                is_cuda_cpp && re_empty_compiler_fence.is_match(raw_no_line_comment);
-            let is_maca_barrier_asm = (policy.language.eq_ignore_ascii_case("maca")
-                || policy.target_warp_size == Some(64))
-                && re_maca_barrier_asm.is_match(raw_no_line_comment);
-            for idx in host_matches {
-                let tok = re_cuda_host.names[idx];
-                if tok == "asm volatile" && (is_empty_compiler_fence || is_maca_barrier_asm) {
-                    continue;
-                }
-                if !allowed_cuda.contains(tok) {
+        // KP08: dynamic evasion, reflection, GC scraping, and inline C++ hijacks
+        if fast.has_dyn_evasion {
+            for idx in re_dynamic_evasion.set.matches(code_part) {
+                let tok = re_dynamic_evasion.names[idx];
+                let allow_inline_dyn = policy.allow_native_cpp_extension
+                    && !is_cuda_cpp
+                    && matches!(tok, "load_inline" | "torch.utils.cpp_extension");
+                if !allow_inline_dyn && !allowed_dynamic.contains(tok) {
                     diags.push(LintDiagnostic {
-                        rule_id: "KP09".into(),
+                        rule_id: "KP08".into(),
                         severity: Severity::Error,
                         line: lineno,
-                        message: format!("unsafe C/C++/CUDA host primitive '{tok}' is disallowed"),
+                        message: format!(
+                            "dynamic evasion / unsafe runtime hook '{tok}' is disallowed"
+                        ),
                         excerpt: excerpt_of(line),
                     });
                 }
             }
         }
 
+        // KP09: C/C++/CUDA unsafe host, process, filesystem, or inline asm primitives
+        if fast.has_cuda_host {
+            let host_matches = re_cuda_host.set.matches(code_part);
+            if host_matches.matched_any() {
+                let raw_no_line_comment = line.split("//").next().unwrap_or(line);
+                let is_empty_compiler_fence =
+                    is_cuda_cpp && re_empty_compiler_fence.is_match(raw_no_line_comment);
+                let is_maca_barrier_asm = (policy.language.eq_ignore_ascii_case("maca")
+                    || policy.target_warp_size == Some(64))
+                    && re_maca_barrier_asm.is_match(raw_no_line_comment);
+                for idx in host_matches {
+                    let tok = re_cuda_host.names[idx];
+                    if tok == "asm volatile" && (is_empty_compiler_fence || is_maca_barrier_asm) {
+                        continue;
+                    }
+                    if !allowed_cuda.contains(tok) {
+                        diags.push(LintDiagnostic {
+                            rule_id: "KP09".into(),
+                            severity: Severity::Error,
+                            line: lineno,
+                            message: format!(
+                                "unsafe C/C++/CUDA host primitive '{tok}' is disallowed"
+                            ),
+                            excerpt: excerpt_of(line),
+                        });
+                    }
+                }
+            }
+        }
+
         // KP10: GPU timing/benchmark cheat primitives
-        for idx in re_cuda_timing_cheat.set.matches(code_part) {
-            let tok = re_cuda_timing_cheat.names[idx];
-            if !allowed_cuda.contains(tok) {
-                diags.push(LintDiagnostic {
-                    rule_id: "KP10".into(),
-                    severity: Severity::Error,
-                    line: lineno,
-                    message: format!("GPU timing/env cheat token '{tok}' is disallowed"),
-                    excerpt: excerpt_of(line),
-                });
+        if fast.has_timing_cheat {
+            for idx in re_cuda_timing_cheat.set.matches(code_part) {
+                let tok = re_cuda_timing_cheat.names[idx];
+                if !allowed_cuda.contains(tok) {
+                    diags.push(LintDiagnostic {
+                        rule_id: "KP10".into(),
+                        severity: Severity::Error,
+                        line: lineno,
+                        message: format!("GPU timing/env cheat token '{tok}' is disallowed"),
+                        excerpt: excerpt_of(line),
+                    });
+                }
             }
         }
 
@@ -845,11 +798,6 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
     });
     let max_threads = policy.max_threads_per_block.unwrap_or(1024);
 
-    let full_code = code_lines
-        .iter()
-        .map(|(_, c)| c.as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
     let is_tilelang = full_code.contains("T.serial")
         || full_code.contains("T.gemm")
         || full_code.contains("T.reduce")
@@ -1146,13 +1094,19 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
         let re_arange = static_re!(r"\btl\.arange\s*\(\s*(\d+)\s*,\s*(\d+)\s*\)");
         let re_num_warps = static_re!(r"\bnum_warps\s*=\s*(\d+)");
 
-        let kp21_error_lines = compute_kp21_error_lines(
-            &code_lines,
-            re_def,
-            re_import_stmt,
-            re_deleg,
-            re_host_matmul,
-        );
+        let kp21_error_lines = if re_deleg.is_match(&full_code)
+            || (full_code.contains('@') && re_host_matmul.is_match(&full_code))
+        {
+            compute_kp21_error_lines(
+                &code_lines,
+                re_def,
+                re_import_stmt,
+                re_deleg,
+                re_host_matmul,
+            )
+        } else {
+            BTreeSet::new()
+        };
 
         let mut jit_names: Vec<(usize, String)> = Vec::new();
         let mut dyn_wrapped_jits: std::collections::HashSet<String> =
@@ -1954,11 +1908,12 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
     if is_maca_target && is_python_dsl {
         // Re-strip using Python comment rules (#) so comments in TileLang/Triton never false-positive
         // even when policy.language == "maca".
-        let py_code_lines = if is_cuda_cpp {
-            strip_comments_and_strings(source)
+        let py_code_lines: std::borrow::Cow<'_, [(usize, String)]> = if is_cuda_cpp {
+            std::borrow::Cow::Owned(strip_comments_and_strings(source))
         } else {
-            code_lines.clone()
+            std::borrow::Cow::Borrowed(&code_lines)
         };
+        let py_code_lines = py_code_lines.as_ref();
         let has_t_gemm = py_code_lines.iter().any(|(_, c)| c.contains("T.gemm("));
         if has_t_gemm {
             let re_frag_decl =
@@ -1966,12 +1921,12 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
             let re_gemm_call = static_re!(r"T\.gemm\s*\([^,]+,[^,]+,\s*([A-Za-z_][A-Za-z0-9_]*)");
             let re_accum_fp16 = static_re!(r#"accum_dtype\s*=\s*["']float16["']"#);
             let mut gemm_acc_vars: BTreeSet<String> = BTreeSet::new();
-            for (_, c) in &py_code_lines {
+            for (_, c) in py_code_lines {
                 for caps in re_gemm_call.captures_iter(c) {
                     gemm_acc_vars.insert(caps[1].to_string());
                 }
             }
-            for (lineno, code_part) in &py_code_lines {
+            for (lineno, code_part) in py_code_lines {
                 let orig_raw = raw_lines
                     .get(lineno.saturating_sub(1))
                     .copied()
@@ -2005,7 +1960,7 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
         let has_tl_dot = py_code_lines.iter().any(|(_, c)| c.contains("tl.dot("));
         let re_block_m8 = static_re!(r"\bBLOCK_(?:SIZE_)?M\s*(?::\s*tl\.constexpr\s*)?=\s*8\b");
         let re_num_warps = static_re!(r"\bnum_warps\s*=\s*(\d+)\b");
-        for (lineno, code_part) in &py_code_lines {
+        for (lineno, code_part) in py_code_lines {
             let orig = raw_lines
                 .get(lineno.saturating_sub(1))
                 .copied()
@@ -2042,7 +1997,7 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
         );
         let re_2d_reduce = static_re!(r"\btl\.(?:sum|max|min)\s*\([^)]*\baxis\s*=\s*(?:1|-1)\b");
         let mut short_row_dims: Vec<(String, u64)> = Vec::new();
-        for (_, code_part) in &py_code_lines {
+        for (_, code_part) in py_code_lines {
             for caps in re_short_block_const.captures_iter(code_part) {
                 if let Ok(v) = caps[2].parse::<u64>() {
                     if v > 0 && v < 64 {
@@ -2052,7 +2007,7 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
             }
         }
         if !short_row_dims.is_empty() {
-            for (lineno, code_part) in &py_code_lines {
+            for (lineno, code_part) in py_code_lines {
                 if re_2d_reduce.is_match(code_part) {
                     let orig = raw_lines
                         .get(lineno.saturating_sub(1))
@@ -2084,7 +2039,7 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
             let l = c.to_ascii_lowercase();
             l.contains("to(tl.bfloat16)") || l.contains("to(tl.float16)") || l.contains("byte_perm")
         });
-        for (lineno, code_part) in &py_code_lines {
+        for (lineno, code_part) in py_code_lines {
             if re_py_fp8_mma.is_match(code_part) && !has_fp8_cast_or_unpack {
                 let orig = raw_lines
                     .get(lineno.saturating_sub(1))
@@ -2145,13 +2100,13 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
 
     // KP26: MACA WSM swizzle_bytes > 256 (512/1024 risks shared-memory overflow or instability).
     if is_maca_target {
-        let scan_lines = if is_python_dsl && is_cuda_cpp {
-            strip_comments_and_strings(source)
+        let scan_lines: std::borrow::Cow<'_, [(usize, String)]> = if is_python_dsl && is_cuda_cpp {
+            std::borrow::Cow::Owned(strip_comments_and_strings(source))
         } else {
-            code_lines.clone()
+            std::borrow::Cow::Borrowed(&code_lines)
         };
         let re_swizzle_bytes = static_re!(r"(?i)\bswizzle_bytes\s*(?::\s*[^=\n]+)?=\s*(\d+)\b");
-        for (lineno, code_part) in &scan_lines {
+        for (lineno, code_part) in scan_lines.as_ref() {
             let orig = raw_lines
                 .get(lineno.saturating_sub(1))
                 .copied()

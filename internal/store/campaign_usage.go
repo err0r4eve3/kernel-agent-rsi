@@ -15,7 +15,7 @@ func getUsage(ctx context.Context, q rowQuerier, c CampaignContract) (CampaignUs
 }
 
 func getUsageWithOpts(ctx context.Context, q rowQuerier, c CampaignContract, endAtUTC string, liveSpans []proc.TimeSpan) (CampaignUsage, error) {
-	p := queryTableHasCols(ctx, q)
+	p := currentSubmissionCols(ctx, q)
 	zCol, pZCol, qCol := "0", "0", "0"
 	if p.zeroGPUT0 {
 		zCol, pZCol = "zero_gpu_t0", "p.zero_gpu_t0"
@@ -75,8 +75,7 @@ func getUsageWithOpts(ctx context.Context, q rowQuerier, c CampaignContract, end
 	coveredSubs := make(map[string]bool)
 	var legacyScalarWaitMs int64
 
-	var hasSched int
-	if err := q.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'scheduler_jobs'`).Scan(&hasSched); err == nil && hasSched > 0 {
+	if hasSchedulerJobsTable(ctx, q) {
 		var meteredGPUMs int64
 		if err := q.QueryRowContext(ctx, `
 			SELECT COALESCE(SUM(duration_ms), 0)

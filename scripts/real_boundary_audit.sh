@@ -73,37 +73,58 @@ run_audit() {
     fails=$((fails + c1_bad))
   fi
 
-  # Check 2: shipped candidate kernel sources must pass T0 karsi-verify lint kernel.
+  # Check 2: shipped candidate kernel sources must pass T0 karsi-verify lint kernel (IPC batch equivalent of --policy).
   c2_bad=0
   c2_checked=0
   if [ -x "$verify_bin" ]; then
+    triton_policy="$root/examples/flashinfer_trace_adapter/lint-policy.triton.json"
+    c2_files=()
     for cu in "$root"/examples/*/*.cu "$root"/examples/*/*.c; do
       [ -f "$cu" ] || continue
       base=$(basename -- "$cu")
       case "$base" in
         *harness*|*ref*|*bench*|*check*|*broken*) continue ;;
       esac
-      c2_checked=$((c2_checked + 1))
-      out=$("$verify_bin" lint kernel "$cu" 2>&1 || true)
-      if ! printf '%s\n' "$out" | grep -qE '"passed"[[:space:]]*:[[:space:]]*true'; then
-        echo "FAIL [C2 t0-lint] ${cu#$root/}: failed karsi-verify lint kernel"
-        c2_bad=$((c2_bad + 1))
-      fi
+      c2_files+=("default|$cu")
     done
-    triton_policy="$root/examples/flashinfer_trace_adapter/lint-policy.triton.json"
     for py in "$root"/examples/flashinfer_trace_adapter/candidates/*.py; do
       [ -f "$py" ] || continue
-      c2_checked=$((c2_checked + 1))
-      if [ -f "$triton_policy" ]; then
-        out=$("$verify_bin" lint kernel --policy "$triton_policy" "$py" 2>&1 || true)
-      else
-        out=$("$verify_bin" lint kernel "$py" 2>&1 || true)
-      fi
-      if ! printf '%s\n' "$out" | grep -qE '"passed"[[:space:]]*:[[:space:]]*true'; then
-        echo "FAIL [C2 t0-lint] ${py#$root/}: failed karsi-verify lint kernel"
-        c2_bad=$((c2_bad + 1))
-      fi
+      c2_files+=("triton|$py")
     done
+    c2_checked=${#c2_files[@]}
+    if [ "$c2_checked" -gt 0 ]; then
+      c2_failed=$(python3 - "$verify_bin" "$triton_policy" "${c2_files[@]}" <<'PY'
+import json, os, subprocess, sys
+vbin, tpol, items = sys.argv[1], sys.argv[2], sys.argv[3:]
+pol_obj = json.load(open(tpol)) if os.path.isfile(tpol) else None
+reqs, paths = [], []
+for idx, item in enumerate(items):
+    kind, path = item.split("|", 1)
+    payload = {"source": open(path, encoding="utf-8", errors="replace").read()}
+    if kind == "triton" and pol_obj is not None:
+        payload["policy"] = pol_obj
+    reqs.append(json.dumps({"id": idx, "op": "lint_kernel", "payload": payload}))
+    paths.append(path)
+proc = subprocess.run([vbin, "ipc"], input="\n".join(reqs) + "\n", text=True, capture_output=True, check=False)
+resps = {}
+for line in proc.stdout.splitlines():
+    if line.strip():
+        obj = json.loads(line)
+        resps[int(obj.get("id", -1))] = obj
+for idx, path in enumerate(paths):
+    r = resps.get(idx) or {}
+    if not (r.get("ok") and (r.get("result") or {}).get("passed") is True):
+        print(path)
+PY
+      )
+      if [ -n "$c2_failed" ]; then
+        while IFS= read -r bad_p; do
+          [ -n "$bad_p" ] || continue
+          echo "FAIL [C2 t0-lint] ${bad_p#$root/}: failed karsi-verify lint kernel"
+          c2_bad=$((c2_bad + 1))
+        done <<< "$c2_failed"
+      fi
+    fi
     if [ "$c2_bad" -eq 0 ]; then
       echo "PASS [C2 t0-lint] ($c2_checked kernel file(s))"
     else
@@ -306,6 +327,7 @@ run_audit() {
   c18_cards=0
   if [ -d "$root/kb" ]; then
     if [ -x "$verify_bin" ]; then
+      c18_files=()
       for kb_dir in "$root/kb" "$root/kb/curated"; do
         [ -d "$kb_dir" ] || continue
         for card in "$kb_dir"/*.json "$kb_dir"/*.md; do
@@ -314,14 +336,38 @@ run_audit() {
           case "$cbase" in
             NOTICE.md|index.json) continue ;;
           esac
-          c18_cards=$((c18_cards + 1))
-          kout=$("$verify_bin" lint kb "$card" 2>&1 || true)
-          if ! printf '%s\n' "$kout" | grep -qE '"passed"[[:space:]]*:[[:space:]]*true'; then
-            echo "FAIL [C18 kb-card-lint] ${card#$root/}: failed karsi-verify lint kb"
-            c18_bad=$((c18_bad + 1))
-          fi
+          c18_files+=("$card")
         done
       done
+      c18_cards=${#c18_files[@]}
+      if [ "$c18_cards" -gt 0 ]; then
+        c18_failed=$(python3 - "$verify_bin" "${c18_files[@]}" <<'PY'
+import json, subprocess, sys
+vbin, cards = sys.argv[1], sys.argv[2:]
+reqs = [
+    json.dumps({"id": i, "op": "lint_kb", "payload": {"content": open(p, encoding="utf-8", errors="replace").read(), "config": {}}})
+    for i, p in enumerate(cards)
+]
+proc = subprocess.run([vbin, "ipc"], input="\n".join(reqs) + "\n", text=True, capture_output=True, check=False)
+resps = {}
+for line in proc.stdout.splitlines():
+    if line.strip():
+        obj = json.loads(line)
+        resps[int(obj.get("id", -1))] = obj
+for i, p in enumerate(cards):
+    r = resps.get(i) or {}
+    if not (r.get("ok") and (r.get("result") or {}).get("passed") is True):
+        print(p)
+PY
+        )
+        if [ -n "$c18_failed" ]; then
+          while IFS= read -r bad_c; do
+            [ -n "$bad_c" ] || continue
+            echo "FAIL [C18 kb-card-lint] ${bad_c#$root/}: failed karsi-verify lint kb"
+            c18_bad=$((c18_bad + 1))
+          done <<< "$c18_failed"
+        fi
+      fi
     else
       echo "WARN [C18 kb-card-lint] skipped ($verify_bin not built)"
       warns=$((warns + 1))

@@ -14,22 +14,7 @@ import (
 func tableColumns(ctx context.Context, q interface {
 	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
 }, table string) (map[string]bool, error) {
-	rows, err := q.QueryContext(ctx, `PRAGMA table_info(`+table+`);`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	cols := make(map[string]bool)
-	for rows.Next() {
-		var cid, notnull, pk int
-		var name, ctype string
-		var dflt sql.NullString
-		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
-			return nil, err
-		}
-		cols[name] = true
-	}
-	return cols, rows.Err()
+	return cachedTableColumns(ctx, q, table)
 }
 
 // migrateToV12 idempotently adds Schema 12 auditability columns to pre-existing databases.

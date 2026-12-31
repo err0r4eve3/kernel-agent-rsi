@@ -1034,7 +1034,7 @@ def _load_ref(path):
         return torch.load(path)
 
 
-def _run_candidate_checks(defn, inputs, fresh, set_a, set_b, seed, fn, ref, big, sums_before, active_slots=None, prefix="", source_path=None, zipf_alpha=None):
+def _run_candidate_checks(defn, inputs, fresh, set_a, set_b, seed, fn, ref, big, sums_before, active_slots=None, prefix="", source_path=None, zipf_alpha=None, cert_cache_dir=""):
     """Run candidate across Set A, Set B, algebraic probe, corner CSR buckets, and TensorLean checks.
     Returns (errors, mutated, oracle_doc, stateful_meta)."""
     names = list(defn["outputs"].keys())
@@ -1199,16 +1199,9 @@ def _run_candidate_checks(defn, inputs, fresh, set_a, set_b, seed, fn, ref, big,
                     errors.append(e)
         errors.extend(
             verify_flashinfer_certified_gate(
-                defn,
-                inputs,
-                set_a,
-                outs_a,
-                fn,
-                as_tuple,
-                seed=seed,
-                allow_atomic=allow_atomic,
-                probes_enabled=TL_PROBES_ENABLED,
-                prefix=prefix,
+                defn, inputs, set_a, outs_a, fn, as_tuple,
+                ref_outs_a=ref["A"], seed=seed, cache_dir=cert_cache_dir,
+                allow_atomic=allow_atomic, probes_enabled=TL_PROBES_ENABLED, prefix=prefix,
             )
         )
 
@@ -1274,7 +1267,8 @@ def cmd_check(defn):
     sums_before, active_slots = _snapshot_history(inputs, fresh, defn=defn)
     fn = load_candidate()
     errors, _, oracle_doc, _ = _run_candidate_checks(
-        defn, inputs, fresh, set_a, set_b, ARGS.seed, fn, ref, big, sums_before, active_slots=active_slots
+        defn, inputs, fresh, set_a, set_b, ARGS.seed, fn, ref, big, sums_before,
+        active_slots=active_slots, cert_cache_dir=os.path.dirname(os.path.abspath(ARGS.ref)),
     )
     if ARGS.check_graph_capture:
         gc_ok, gc_err, gc_meta = _run_fi_graph_capture_gate(defn, fn, inputs, set_a, set_b)
@@ -1926,6 +1920,7 @@ def cmd_resident(defn):
                     active_slots=active_slots,
                     source_path=req.get("source_path"),
                     zipf_alpha=alpha,
+                    cert_cache_dir=ref_disk_dir,
                 )
             except Exception:
                 _evict_input_key(key_c)
@@ -2149,7 +2144,8 @@ def cmd_check_multi(defn):
         big = [k for k, v in inputs.items() if torch.is_tensor(v) and k not in fresh]
         sums_before, active_slots = _snapshot_history(inputs, fresh, defn=defn)
         errs, _, oracle_doc, _ = _run_candidate_checks(
-            defn, inputs, fresh, set_a, set_b, case_seed, fn, ref, big, sums_before, active_slots=active_slots, prefix=f"case {case} "
+            defn, inputs, fresh, set_a, set_b, case_seed, fn, ref, big, sums_before,
+            active_slots=active_slots, prefix=f"case {case} ", cert_cache_dir=ARGS.ref_dir,
         )
         if ARGS.check_graph_capture:
             gc_ok, gc_err, gc_meta = _run_fi_graph_capture_gate(defn, fn, inputs, set_a, set_b, prefix=f"case {case} ")

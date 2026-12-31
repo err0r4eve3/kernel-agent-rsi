@@ -1271,7 +1271,7 @@ fn strip_inline_comment(line: &str) -> &str {
     s.trim()
 }
 
-fn is_ir_code_line(raw: &str) -> Option<&str> {
+pub(crate) fn is_ir_code_line(raw: &str) -> Option<&str> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
         || trimmed.starts_with("//")
@@ -2156,25 +2156,6 @@ fn analyze_ir_flow(ir_text: &str, format: &str, spill_op_count: usize) -> IrFlow
     }
 }
 
-fn normalized_ir_skeleton(ir_text: &str, mask_regs: bool) -> Vec<String> {
-    let re_ws = static_re!(r"\s+");
-    let re_reg_num = static_re!(r"(%[a-zA-Z]+|\b(?:vns|ur|sr|[vVaAsSrRtTxX]))\d+");
-    let mut out = Vec::new();
-    for raw in ir_text.lines() {
-        let Some(clean) = is_ir_code_line(raw) else {
-            continue;
-        };
-        let norm = re_ws.replace_all(clean, " ").trim().to_ascii_lowercase();
-        let line = if mask_regs {
-            re_reg_num.replace_all(&norm, "$1<R>").into_owned()
-        } else {
-            norm
-        };
-        out.push(line);
-    }
-    out
-}
-
 /// Compares control and candidate lowered IR to verify PAIR-V transformation realization,
 /// detect compiler-eliminated `ir_noop` edits, and flag post-RA WAR/WAW false dependences.
 pub fn diff_lowered_ir(
@@ -2204,18 +2185,9 @@ pub fn diff_lowered_ir(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "general".into());
 
-    let ctrl_exact = normalized_ir_skeleton(control_ir, false);
-    let cand_exact = normalized_ir_skeleton(candidate_ir, false);
-    let ctrl_masked = normalized_ir_skeleton(control_ir, true);
-    let cand_masked = normalized_ir_skeleton(candidate_ir, true);
-
     let is_recolor =
         fam.contains("recolor") || fam.contains("false-dep") || fam.contains("false_dep");
-    let ir_noop = if is_recolor {
-        ctrl_exact == cand_exact
-    } else {
-        ctrl_exact == cand_exact || ctrl_masked == cand_masked
-    };
+    let ir_noop = crate::diag_fast::ir_skeletons_noop(control_ir, candidate_ir, is_recolor);
 
     let delta_false_war = candidate.false_war_count as i64 - control.false_war_count as i64;
     let delta_false_waw = candidate.false_waw_count as i64 - control.false_waw_count as i64;
@@ -2419,7 +2391,6 @@ pub fn diagnose_lowered_ir(ir_text: &str, format_hint: Option<&str>) -> IrDiagRe
     let format = detect_ir_format(ir_text, format_hint);
     let re_llvm_vec = static_re!(r"<\s*(\d+)\s*x\s*(float|double|half|bfloat|i8|i16|i32|i64)\s*>");
     let re_ptx_ld = static_re!(r"\bld\.global(?:\.[a-z0-9]+)*");
-    let re_spill_bytes = static_re!(r"(\d+)\s+bytes?\s+spill\s+(?:stores?|loads?)");
     let re_maca_mt = static_re!(
         r"(?i)(?:\bused\s+(\d+)\s+mtregisters?\b|\bmt(?:reg(?:isters?)?)?\s*[:=]\s*(\d+)\b|\b(\d+)\s+mt\b)"
     );
@@ -2429,7 +2400,6 @@ pub fn diagnose_lowered_ir(ir_text: &str, format_hint: Option<&str>) -> IrDiagRe
     let re_maca_wsm = static_re!(
         r"(?i)(?:\bwsm\s*[:=]?\s*(\d+)\s*(kib|kb|bytes?|b)?\b|\b(\d+)\s*(kib|kb|bytes?|b)\s+(?:shared(?:\s+mem(?:ory)?)?|wsm|bsm)\b|\bgroup_segment_fixed_size\s*[:=]\s*(\d+)\b)"
     );
-    let re_maca_stack = static_re!(r"(?i)(\d+)\s+bytes?\s+stack\s+frame");
     let re_maca_mma = static_re!(
         r"(?:__builtin_mxc_mma_[A-Za-z0-9_]*|@llvm\.mxc\.mma[A-Za-z0-9_.]*|\bmma_16x16[A-Za-z0-9_]*|\bv_mfma_[A-Za-z0-9_]*|\bv_wmma_[A-Za-z0-9_]*|\bmma\.sync\b)"
     );
@@ -2459,9 +2429,9 @@ pub fn diagnose_lowered_ir(ir_text: &str, format_hint: Option<&str>) -> IrDiagRe
 
     for raw in ir_text.lines() {
         let line = raw.trim();
-        let low_pre = line.to_ascii_lowercase();
-        if low_pre.starts_with(".vgpr_spill_count:") || low_pre.starts_with("vgpr_spill_count:") {
-            if let Some(v) = low_pre
+        let low = line.to_ascii_lowercase();
+        if low.starts_with(".vgpr_spill_count:") || low.starts_with("vgpr_spill_count:") {
+            if let Some(v) = low
                 .split(':')
                 .nth(1)
                 .and_then(|s| s.trim().parse::<usize>().ok())
@@ -2472,10 +2442,10 @@ pub fn diagnose_lowered_ir(ir_text: &str, format_hint: Option<&str>) -> IrDiagRe
             }
             continue;
         }
-        if low_pre.starts_with(".private_segment_fixed_size:")
-            || low_pre.starts_with("private_segment_fixed_size:")
+        if low.starts_with(".private_segment_fixed_size:")
+            || low.starts_with("private_segment_fixed_size:")
         {
-            if let Some(nb) = low_pre
+            if let Some(nb) = low
                 .split(':')
                 .nth(1)
                 .and_then(|s| s.trim().parse::<u64>().ok())
@@ -2503,24 +2473,11 @@ pub fn diagnose_lowered_ir(ir_text: &str, format_hint: Option<&str>) -> IrDiagRe
         {
             continue;
         }
-        let low = line.to_ascii_lowercase();
-        for caps in re_spill_bytes.captures_iter(&low) {
+        let (sp_ops, sp_bytes, sp_saw) = crate::diag_fast::scan_ir_line_spill_and_stack(&low);
+        if sp_saw {
             saw_spill_meta = true;
-            if let Ok(nb) = caps[1].parse::<u64>() {
-                if nb > 0 {
-                    spill_op_count += 1;
-                    spill_bytes_total = spill_bytes_total.saturating_add(nb);
-                }
-            }
-        }
-        if let Some(caps) = re_maca_stack.captures(&low) {
-            saw_spill_meta = true;
-            if let Ok(nb) = caps[1].parse::<u64>() {
-                if nb > 0 {
-                    spill_op_count += 1;
-                    spill_bytes_total = spill_bytes_total.saturating_add(nb);
-                }
-            }
+            spill_op_count += sp_ops;
+            spill_bytes_total = spill_bytes_total.saturating_add(sp_bytes);
         }
         if format == "maca_asm"
             || low.starts_with("maca info")

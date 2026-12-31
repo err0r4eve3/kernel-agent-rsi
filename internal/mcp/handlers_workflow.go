@@ -234,15 +234,11 @@ func (s *Server) toolKBSearch(argsRaw json.RawMessage) map[string]any {
 	if err := json.Unmarshal(argsRaw, &args); err != nil {
 		return wrapToolResult(map[string]any{"error": err.Error()}, true)
 	}
-	sc, err := s.scope(args.Campaign)
-	if err != nil {
-		return wrapToolResult(map[string]any{"error": err.Error()}, true)
-	}
-	st, err := kb.Load(kb.DiscoverDir(cmp.Or(sc.KBDir, s.KBDir)))
-	if err != nil {
-		return wrapToolResult(map[string]any{"error": err.Error()}, true)
-	}
 	scope, err := s.kbScope(args.Campaign)
+	if err != nil {
+		return wrapToolResult(map[string]any{"error": err.Error()}, true)
+	}
+	st, err := kb.Load(kb.DiscoverDir(cmp.Or(scope.KBDir, s.KBDir)))
 	if err != nil {
 		return wrapToolResult(map[string]any{"error": err.Error()}, true)
 	}

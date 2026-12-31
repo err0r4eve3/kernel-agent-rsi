@@ -65,22 +65,7 @@ func BuildSearchGraph(roots []string) *Graph {
 			continue
 		}
 		seenRoot[abs] = true
-		g, err := Build(abs)
-		if err != nil || g == nil {
-			continue
-		}
-		for _, rel := range g.Files {
-			if len(sources) >= maxIndexedFiles {
-				break
-			}
-			full := rel
-			if !filepath.IsAbs(rel) {
-				full = filepath.Clean(filepath.Join(g.Root, filepath.FromSlash(rel)))
-			}
-			if _, exists := sources[full]; !exists {
-				sources[full] = g.fileSources[rel]
-			}
-		}
+		collectRootSources(abs, sources)
 		if len(sources) >= maxIndexedFiles {
 			break
 		}

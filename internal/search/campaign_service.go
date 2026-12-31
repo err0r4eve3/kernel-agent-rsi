@@ -655,8 +655,7 @@ func (s *CampaignService) ActiveKBScope(ctx context.Context, campaignID string) 
 	arch := campaignArchName(o.spec.Optimize)
 	prefer, exclude := inferBackendFilters(arch, o.spec.Optimize.ControlPath)
 	evicted, mults := kb.LoadRatchetFilter(store.RSIDir(s.Root))
-	opts := kb.SearchOptions{
-		RequireArch:        arch,
+	opts := kb.SearchOptions{KBDir: o.spec.KBDir, RequireArch: arch,
 		RequireWaveMode:    verify.WaveModeTag(arch),
 		PreferBackends:     prefer,
 		ExcludeBackends:    exclude,

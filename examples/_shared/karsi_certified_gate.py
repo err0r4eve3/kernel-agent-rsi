@@ -9,22 +9,22 @@ from __future__ import annotations
 
 import hashlib
 import os
-from collections import OrderedDict
 from typing import Any, Callable
 
+from karsi_certified_cache import (
+    align_cand_to_cert,
+    cert_cache_for_dir as _cache_for_dir,
+    compile_cached_fn,
+    resolve_fi_ref_outs,
+)
 from karsi_certified_check import (
-    CertifiedIntervalCache,
     _try_import_torch,
     build_adversarial_micro_views,
     build_inner_strided_micro_views,
     build_input_signature,
     build_prime_tail_micro_views,
     estimate_shadow_bytes,
-    promote_reference_source_to_fp64,
 )
-
-_GLOBAL_CERT_CACHE = CertifiedIntervalCache(max_entries=64)
-_SHADOW_FN_CACHE: OrderedDict[str, Any] = OrderedDict()
 
 
 def _is_real_torch(torch_mod: Any) -> bool:
@@ -40,27 +40,7 @@ def _certified_enabled() -> bool:
 
 
 def _compile_promoted_shadow_fn(ref_source: str, entry_symbol: str) -> Any | None:
-    key = hashlib.sha256(f"{entry_symbol}:{ref_source}".encode("utf-8")).hexdigest()
-    if key in _SHADOW_FN_CACHE:
-        _SHADOW_FN_CACHE.move_to_end(key)
-        return _SHADOW_FN_CACHE[key]
-    try:
-        fp64_src = promote_reference_source_to_fp64(ref_source)
-        ns: dict[str, Any] = {}
-        exec(compile(fp64_src, "<karsi-fp64-shadow>", "exec"), ns)
-        sym = ns.get(entry_symbol)
-    except Exception:
-        sym = None
-    _SHADOW_FN_CACHE[key] = sym
-    while len(_SHADOW_FN_CACHE) > 64:
-        _SHADOW_FN_CACHE.popitem(last=False)
-    return sym
-
-
-def _cache_for_dir(cache_dir: str) -> CertifiedIntervalCache:
-    if not cache_dir:
-        return _GLOBAL_CERT_CACHE
-    return CertifiedIntervalCache(max_entries=32, cache_dir=cache_dir)
+    return compile_cached_fn(ref_source, entry_symbol, promote_fp64=True)
 
 
 def verify_flashinfer_certified_gate(
@@ -71,6 +51,7 @@ def verify_flashinfer_certified_gate(
     cand_fn: Callable[..., Any],
     as_tuple_fn: Callable[[Any, dict[str, Any]], Any],
     *,
+    ref_outs_a: list[Any] | None = None,
     seed: int = 0,
     cache_dir: str = "",
     allow_atomic: bool = False,
@@ -89,49 +70,31 @@ def verify_flashinfer_certified_gate(
         return []
 
     in_keys = list((defn.get("inputs") or {}).keys()) or list(inputs.keys())
-    base_map: dict[str, Any] = {}
-    for k in in_keys:
-        if k in set_a:
-            base_map[k] = set_a[k]
-        elif k in inputs:
-            base_map[k] = inputs[k]
-    ordered_args = [base_map[k] for k in in_keys if k in base_map]
+    base_map = {**inputs, **set_a}
     ordered_keys = [k for k in in_keys if k in base_map]
+    ordered_args = [base_map[k] for k in ordered_keys]
     if len(ordered_args) != len(in_keys):
         return []
 
-    shadow_run = _compile_promoted_shadow_fn(str(defn["reference"]), "run")
-    ref_run = None
-    try:
-        ns_ref: dict[str, Any] = {}
-        exec(compile(str(defn["reference"]), "<karsi-fi-ref>", "exec"), ns_ref)
-        ref_run = ns_ref.get("run")
-    except Exception:
-        ref_run = None
+    ref_src = str(defn["reference"])
+    shadow_run = _compile_promoted_shadow_fn(ref_src, "run")
+    ref_run = compile_cached_fn(ref_src, "run", promote_fp64=False)
     if not callable(shadow_run) or not callable(ref_run):
         return []
 
     errs: list[str] = []
+    ref_outs: list[Any] = []
     try:
-        with torch_mod.no_grad():
-            ref_kw0 = {
-                k: (v.clone() if torch_mod.is_tensor(v) else v)
-                for k, v in zip(ordered_keys, ordered_args)
-            }
-            ref_outs = list(as_tuple_fn(ref_run(**ref_kw0), defn))
+        ref_outs = resolve_fi_ref_outs(torch_mod, defn, ref_run, as_tuple_fn, ordered_keys, ordered_args, ref_outs_a)
 
         def _shadow_eval(arg_list: list[Any]) -> list[Any]:
-            kw = dict(zip(ordered_keys, arg_list))
-            return list(as_tuple_fn(shadow_run(**kw), defn))
+            return list(as_tuple_fn(shadow_run(**dict(zip(ordered_keys, arg_list))), defn))
 
-        op_id = f"fi:{defn.get('name', 'op')}:{hashlib.sha256(str(defn['reference']).encode()).hexdigest()[:12]}"
+        op_id = f"fi:{defn.get('name', 'op')}:{hashlib.sha256(ref_src.encode()).hexdigest()[:12]}"
         sig = build_input_signature(op_id, ordered_args, seed=seed)
         cert = _cache_for_dir(cache_dir).get_or_create(sig, ordered_args, ref_outs, _shadow_eval, seed=seed)
         if cert.certified:
-            aligned_cand = [
-                c.to(r.device) if torch_mod.is_tensor(c) and torch_mod.is_tensor(r) else c
-                for c, r in zip(outs_a, ref_outs)
-            ]
+            aligned_cand = align_cand_to_cert(torch_mod, outs_a, cert, ref_outs)
             if not cert.accepts(aligned_cand):
                 diag = cert.violation_summary(aligned_cand)
                 errs.append(f"{prefix}certified_interval[A]: {diag}")

@@ -96,6 +96,7 @@ type SearchHit struct {
 
 // SearchOptions controls BM25 ranking, strict arch/wave/signal global veto rules, Q1/Q2 stage ranking, and snippet size.
 type SearchOptions struct {
+	KBDir              string
 	Limit              int
 	MaxSnippetRunes    int
 	ExcludeBackends    []string

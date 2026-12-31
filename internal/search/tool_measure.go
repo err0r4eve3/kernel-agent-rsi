@@ -263,6 +263,7 @@ func (r *optimizeRun) storeBaseline(m caseMeasurements) {
 	}
 	r.mu.Unlock()
 	r.recordControlOracleSamples(m)
+	r.saveDiskRouteBaseline(m)
 	if len(r.ctrlRaw) > 0 {
 		r.storeSourceTimings(string(r.ctrlRaw), m)
 	}
@@ -347,34 +348,42 @@ func (r *optimizeRun) baselineFor(ctx context.Context, route measureRoute, cases
 	return out
 }
 
-func (r *optimizeRun) baselineForWithCacheHit(ctx context.Context, route measureRoute, cases []int) (map[int]float64, bool) {
-	sameRouteAsScore := (route == routeResident && r.cfg.SearchResidentT2 && r.cfg.T1Resident != nil) ||
-		(route != routeResident && (!r.cfg.SearchResidentT2 || r.cfg.T1Resident == nil))
-	known := func() (map[int]float64, []int) {
-		r.mu.Lock()
-		defer r.mu.Unlock()
-		out := make(map[int]float64, len(cases))
-		var missing []int
-		var rootLats map[int]float64
-		if sameRouteAsScore && r.arch != nil {
-			if root := r.arch.byID["root"]; root != nil {
-				rootLats = root.CaseLatenciesUs
-			}
+func (r *optimizeRun) knownRouteBaseline(route measureRoute, cases []int) (map[int]float64, []int) {
+	sameRouteAsScore := (route == routeResident) == (r.cfg.SearchResidentT2 && r.cfg.T1Resident != nil)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make(map[int]float64, len(cases))
+	var missing []int
+	var rootLats map[int]float64
+	if sameRouteAsScore && r.arch != nil {
+		if root := r.arch.byID["root"]; root != nil {
+			rootLats = root.CaseLatenciesUs
 		}
-		for _, cid := range cases {
-			if us := r.routeBaselineUs[route][cid]; us > 0 {
-				out[cid] = us
-			} else if sameRouteAsScore && r.baselineUs[cid] > 0 {
-				out[cid] = r.baselineUs[cid]
-			} else if sameRouteAsScore && rootLats[cid] > 0 {
-				out[cid] = rootLats[cid]
-			} else {
-				missing = append(missing, cid)
-			}
-		}
-		return out, missing
 	}
-	out, missing := known()
+	for _, cid := range cases {
+		us := cmp.Or(r.routeBaselineUs[route][cid], pickIf(sameRouteAsScore, cmp.Or(r.baselineUs[cid], rootLats[cid])))
+		if us > 0 {
+			out[cid] = us
+		} else {
+			missing = append(missing, cid)
+		}
+	}
+	return out, missing
+}
+
+func pickIf(cond bool, v float64) float64 {
+	if cond {
+		return v
+	}
+	return 0
+}
+
+func (r *optimizeRun) baselineForWithCacheHit(ctx context.Context, route measureRoute, cases []int) (map[int]float64, bool) {
+	out, missing := r.knownRouteBaseline(route, cases)
+	if len(missing) > 0 {
+		r.loadDiskRouteBaseline(route, missing)
+		out, missing = r.knownRouteBaseline(route, cases)
+	}
 	if len(missing) == 0 {
 		return out, len(cases) > 0
 	}
@@ -387,7 +396,7 @@ func (r *optimizeRun) baselineForWithCacheHit(ctx context.Context, route measure
 	if err == nil {
 		r.storeBaseline(m)
 	}
-	out, _ = known()
+	out, _ = r.knownRouteBaseline(route, cases)
 	return out, false
 }
 

@@ -64,7 +64,15 @@ pub(super) fn triton_deductive_contract_diags(
     }
 
     // KP38 (Error): conflicting tl.load cache_modifier + eviction_policy (ptxas compile error).
-    let mut i = 0usize;
+    let has_conflicting_cache_kw = code_lines.iter().any(|(_, c)| c.contains("cache_modifier"))
+        && code_lines
+            .iter()
+            .any(|(_, c)| c.contains("eviction_policy"));
+    let mut i = if has_conflicting_cache_kw {
+        0usize
+    } else {
+        raw_lines.len()
+    };
     while i < raw_lines.len() {
         let line_no_cmt = raw_lines[i].split('#').next().unwrap_or(raw_lines[i]);
         if re_tl_load_call.is_match(line_no_cmt) {
@@ -245,40 +253,6 @@ fn line_number_at(source: &str, byte_idx: usize) -> usize {
         + 1
 }
 
-fn extract_py_triple_quoted_kw(source: &str, kw: &str) -> Vec<(usize, String)> {
-    let mut out = Vec::new();
-    let inline_pat = format!(r#"(?s)\b{kw}\s*=\s*[rRuUbBfF]?(?:"""(.*?)"""|'''(.*?)''')"#);
-    let re_inline = Regex::new(&inline_pat).unwrap();
-    for caps in re_inline.captures_iter(source) {
-        if let Some(m) = caps.get(1).or_else(|| caps.get(2)) {
-            out.push((line_number_at(source, m.start()), m.as_str().to_string()));
-        }
-    }
-    let var_pat = format!(r"\b{kw}\s*=\s*([A-Za-z_][A-Za-z0-9_]*)\b");
-    let re_var = Regex::new(&var_pat).unwrap();
-    let mut seen_vars: BTreeSet<String> = BTreeSet::new();
-    for caps in re_var.captures_iter(source) {
-        let vname = caps[1].to_string();
-        if vname == kw
-            || matches!(vname.as_str(), "None" | "True" | "False")
-            || !seen_vars.insert(vname.clone())
-        {
-            continue;
-        }
-        let bind_pat = format!(
-            r#"(?s)(?:^|\n)[ \t]*{}\s*=\s*[rRuUbBfF]?(?:"""(.*?)"""|'''(.*?)''')"#,
-            regex::escape(&vname)
-        );
-        let re_bind = Regex::new(&bind_pat).unwrap();
-        for bc in re_bind.captures_iter(source) {
-            if let Some(m) = bc.get(1).or_else(|| bc.get(2)) {
-                out.push((line_number_at(source, m.start()), m.as_str().to_string()));
-            }
-        }
-    }
-    out
-}
-
 pub(super) fn audit_embedded_native_cpp(
     source: &str,
     raw_lines: &[&str],
@@ -308,7 +282,7 @@ pub(super) fn audit_embedded_native_cpp(
     sub_pol.allow_native_cpp_extension = false;
 
     for kw in ["cuda_sources", "cpp_sources"] {
-        for (start_line, snippet) in extract_py_triple_quoted_kw(source, kw) {
+        for (start_line, snippet) in super::fast_filter::extract_py_triple_quoted_kw(source, kw) {
             let rep = lint_kernel_source(&snippet, &sub_pol);
             for mut d in rep.diagnostics {
                 if kw == "cpp_sources" && d.rule_id == "KP17" {

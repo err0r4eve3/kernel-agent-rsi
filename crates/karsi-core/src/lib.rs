@@ -3,7 +3,9 @@
 
 #[macro_use]
 mod re_cache;
+mod diag_fast;
 mod diag_ptxas;
+mod leak_fast;
 
 pub mod diag;
 pub mod ipc;

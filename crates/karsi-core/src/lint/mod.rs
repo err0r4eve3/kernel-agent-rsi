@@ -246,12 +246,14 @@ impl Default for PreflightPolicy {
 }
 
 mod artifact;
+mod fast_filter;
 mod kb;
 mod kernel;
 mod kernel_ext;
 mod lexer;
 mod retro;
 mod selftest;
+mod strip;
 pub mod symbolic;
 #[cfg(test)]
 mod tests;
@@ -259,7 +261,7 @@ mod tests;
 pub use artifact::{lint_ledger_tsv, lint_memory_note, MemoryLintConfig};
 pub use kb::{lint_kb_card, KbLintConfig};
 pub use kernel::lint_kernel_source;
-pub use lexer::{strip_comments_and_strings, strip_comments_and_strings_for_lang};
 pub use retro::{lint_retro_artifact, RetroLintConfig};
 pub use selftest::{selftest_lint, LintSelftestReport};
+pub use strip::{strip_comments_and_strings, strip_comments_and_strings_for_lang};
 pub use symbolic::{verify_kernel_symbolic_with_sig, DimSpec, OperatorSig, SymbolicBoundKind};

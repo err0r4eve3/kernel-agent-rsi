@@ -559,7 +559,7 @@ func (d *DB) GetSubmission(ctx context.Context, id string) (Submission, error) {
 // submissionSelectCols replaces the columns that a ledger from before schema 6 or 7 lacks. A read-only audit
 // never migrates such a ledger.
 func (d *DB) submissionSelectCols(ctx context.Context) string {
-	return formatSubmissionCols(queryTableHasCols(ctx, d.sql))
+	return formatSubmissionCols(currentSubmissionCols(ctx, d.sql))
 }
 
 func marshalJSONArray[T any](items []T) string {

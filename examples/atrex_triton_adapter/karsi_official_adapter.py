@@ -1603,7 +1603,7 @@ def main(argv=None):
             torch.save(_build_reference_doc(prob, case, c_seed), tmp_path)
             os.replace(tmp_path, out_path)
 
-    def _check_one(prob, mod, case, seed, ref, oracle_path):
+    def _check_one(prob, mod, case, seed, ref, oracle_path, cert_cache_dir=""):
         _, init_kw, inputs_a, inputs_b = build_inputs(prob, case, seed)
         fn = make_runner(mod, init_kw)
         saved_a = {k: checksum(v) for k, v in inputs_a.items() if torch.is_tensor(v)}
@@ -1636,16 +1636,8 @@ def main(argv=None):
                 errors.extend(compare_output_list(tag_a, outs_a, ref["A"], prob["atol"], prob["rtol"]))
                 errors.extend(
                     verify_atrex_certified_gate(
-                        prob,
-                        fn,
-                        as_tuple,
-                        init_kw,
-                        inputs_a,
-                        outs_a,
-                        ref["A"],
-                        label=tag_a,
-                        seed=seed,
-                        cache_dir=args.ref_dir,
+                        prob, fn, as_tuple, init_kw, inputs_a, outs_a, ref["A"],
+                        label=tag_a, seed=seed, cache_dir=cert_cache_dir,
                     )
                 )
                 if oracle_path:
@@ -1689,7 +1681,7 @@ def main(argv=None):
     def cmd_check(prob):
         ref = torch.load(args.ref)
         mod = load_candidate_mod(args.source)
-        errors = _check_one(prob, mod, args.case, args.seed, ref, args.oracle_out)
+        errors = _check_one(prob, mod, args.case, args.seed, ref, args.oracle_out, os.path.dirname(os.path.abspath(args.ref)))
         if args.check_graph_capture and not errors:
             _, init_kw, ia, ib = build_inputs(prob, args.case, args.seed)
             allowed_a = ref.get("allowed_alias_a") or get_ref_allowed_aliases(prob, args.case, init_kw, ia)
@@ -1716,7 +1708,7 @@ def main(argv=None):
             ref_path = os.path.join(args.ref_dir, f"ref_case_{case}_{args.mode}_seed_{case_seed}{psuf}.bin")
             ref = torch.load(ref_path)
             op = os.path.join(args.oracle_dir, f"case_{case}_seed_{case_seed}.oracle.json") if args.oracle_dir else ""
-            c_errs = _check_one(prob, mod, case, case_seed, ref, op)
+            c_errs = _check_one(prob, mod, case, case_seed, ref, op, args.ref_dir)
             if args.check_graph_capture and not c_errs:
                 _, init_kw, ia, ib = build_inputs(prob, case, case_seed)
                 allowed_a = ref.get("allowed_alias_a") or get_ref_allowed_aliases(prob, case, init_kw, ia)

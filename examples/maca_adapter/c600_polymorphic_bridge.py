@@ -390,6 +390,7 @@ def cmd_check_multi(manifest: dict[str, Any], args: argparse.Namespace) -> int:
                 _compare_values,
                 atol=args.atol,
                 rtol=args.rtol,
+                cache_dir=os.environ.get("KARSI_SHARED_CACHE_ROOT", ""),
             )
         except Exception as exc:  # keep going: the funnel trusts every case this command does not name
             ok, max_err, error = False, float("inf"), f"{type(exc).__name__}: {exc}"

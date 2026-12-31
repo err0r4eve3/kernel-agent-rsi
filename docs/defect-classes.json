@@ -249,6 +249,14 @@
         "1",
         "2"
       ]
+    },
+    {
+      "id": "2026-12-31-goal-r14-review",
+      "date": "2026-12-31",
+      "commit": "e3e17f1",
+      "findings": 2,
+      "complete": true,
+      "one_offs": []
     }
   ],
   "classes": [
@@ -314,7 +322,9 @@
         "internal/search/window_reads_test.go#TestUnsealedWorkloadsAreReported",
         "internal/search/m2_defects_regression_test.go#TestSettleStage1KeepsEveryStartWhenResultsCannotBeCollected",
         "internal/gateway/audit_gateway_test.go#TestGatewayReportsALostAuditLog",
-        "internal/search/profile_gate_test.go#TestProfileSaysWhyTheSchedulerRefusedIt"
+        "internal/search/profile_gate_test.go#TestProfileSaysWhyTheSchedulerRefusedIt",
+        "internal/adapter/resident_test.go#TestResidentWorkerCrashNamesItsReason",
+        "internal/queue/queue_test.go#TestQueueKeepsTheReasonOfAFailedStart"
       ],
       "occurrences": [
         {
@@ -427,6 +437,20 @@
           "finding": "3",
           "what": "the collection of a finished job reported success when it could not write the log or the summary",
           "missed_by": "known violations of D2 in the baseline",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-goal-r14-review",
+          "finding": "1",
+          "what": "the stderr of the resident worker was discarded, so a crash of the worker read as EOF",
+          "missed_by": "D2 does not see a stream that is not connected, and no test read the message of a crash",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-goal-r14-review",
+          "finding": "2",
+          "what": "the queue marked a job that could not start as failed and did not keep the error",
+          "missed_by": "D2 does not see an error that is read and then ignored",
           "status": "fixed"
         }
       ]

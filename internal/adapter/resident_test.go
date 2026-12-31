@@ -153,3 +153,17 @@ if line:
 		t.Fatalf("expected distinct respawned worker PIDs, got p1=%q p2=%q", p1, p2)
 	}
 }
+
+// The worker's traceback went nowhere, so a crash at import read as "EOF".
+func TestResidentWorkerCrashNamesItsReason(t *testing.T) {
+	t.Parallel()
+	src := filepath.Join(t.TempDir(), "cand.py")
+	if err := os.WriteFile(src, []byte("x = 1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rw := &ResidentWorker{Cmd: []string{"python3", "-c", "import sys; sys.stdin.readline(); raise RuntimeError('no kernel module 编译失败')"}}
+	defer rw.Close()
+	if _, err := rw.Profile(t.Context(), src, []int{1}, 1, ""); err == nil || !strings.Contains(err.Error(), "RuntimeError: no kernel module 编译失败") {
+		t.Fatalf("err = %v, want the traceback of the worker", err)
+	}
+}

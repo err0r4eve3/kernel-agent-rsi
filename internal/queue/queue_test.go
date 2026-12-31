@@ -200,3 +200,25 @@ func TestQueueSSHWritesPIDInRemoteDirAndRunsSequentially(t *testing.T) {
 		t.Fatalf("Drain: %v", err)
 	}
 }
+
+func TestQueueKeepsTheReasonOfAFailedStart(t *testing.T) {
+	t.Parallel()
+	q, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	job, err := q.Enqueue(EnqueueRequest{ID: "a", Command: []string{"/bin/true"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(job.AttemptDir, "job.log"), 0o755); err != nil { // the log cannot be opened
+		t.Fatal(err)
+	}
+	st, err := q.Tick()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := st.Jobs[0]; got.State != StateFailed || !strings.Contains(got.Error, "job.log") {
+		t.Fatalf("job = %+v, want a failed start that names job.log", got)
+	}
+}

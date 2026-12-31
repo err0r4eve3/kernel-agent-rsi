@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
 // ResidentWorker keeps a single persistent JSON-lines worker subprocess alive
@@ -29,12 +30,15 @@ type ResidentWorker struct {
 	stdin  io.WriteCloser
 	reader *bufio.Reader
 	disarm func() // disarms the orphan guard of the worker group
+	stderr func() []byte
 	seq    int64
 }
 
 const (
 	maxResidentLine = 64 << 20 // one reply line
 	maxStaleReplies = 16       // extra lines skipped while looking for the current id
+	residentStderr  = 4 << 10  // the end of a traceback, which names the error
+	residentWait    = 2 * time.Second
 )
 
 type residentRequest struct {
@@ -80,6 +84,9 @@ func (w *ResidentWorker) ensureLocked() error {
 	if err != nil {
 		return err
 	}
+	stderr, stderrTail := proc.NewTail(residentStderr)
+	cmd.Stderr = stderr
+	cmd.WaitDelay = residentWait // a process that left the group can hold stderr open
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		_ = stdin.Close()
@@ -91,6 +98,7 @@ func (w *ResidentWorker) ensureLocked() error {
 	}
 	w.proc = cmd
 	w.stdin = stdin
+	w.stderr = stderrTail
 	w.reader = bufio.NewReaderSize(stdout, 64*1024)
 	w.disarm = proc.GuardGroup(cmd.Process.Pid)
 	return nil
@@ -407,7 +415,7 @@ func (w *ResidentWorker) exchangeLocked(ctx context.Context, reqTimeout time.Dur
 				if attempt == 0 && wasRunning {
 					continue
 				}
-				return none, fmt.Errorf("resident worker write failed: %w", werr)
+				return none, w.failedLocked(fmt.Errorf("resident worker write failed: %w", werr))
 			}
 		case <-ctx.Done():
 			w.killLocked()
@@ -418,7 +426,7 @@ func (w *ResidentWorker) exchangeLocked(ctx context.Context, reqTimeout time.Dur
 			w.killLocked()
 			<-writeCh
 			w.waitLocked()
-			return none, fmt.Errorf("resident worker timed out after %v", timeout)
+			return none, w.failedLocked(fmt.Errorf("resident worker timed out after %v", timeout))
 		}
 
 		type readRes struct {
@@ -440,7 +448,7 @@ func (w *ResidentWorker) exchangeLocked(ctx context.Context, reqTimeout time.Dur
 				if attempt == 0 && wasRunning && isResidentPipeClosedErr(rr.err) {
 					continue
 				}
-				return none, rr.err
+				return none, w.failedLocked(rr.err)
 			}
 			return rr.resp, nil
 		case <-ctx.Done():
@@ -453,10 +461,18 @@ func (w *ResidentWorker) exchangeLocked(ctx context.Context, reqTimeout time.Dur
 			w.killLocked()
 			<-ch
 			w.waitLocked()
-			return none, fmt.Errorf("resident worker timed out after %v", timeout)
+			return none, w.failedLocked(fmt.Errorf("resident worker timed out after %v", timeout))
 		}
 	}
 	return none, errors.New("resident worker exchange failed after respawn")
+}
+
+// failedLocked adds what the worker wrote to stderr. Call it after the worker was waited for.
+func (w *ResidentWorker) failedLocked(err error) error {
+	if text := strings.TrimSpace(verify.ClipTail(string(w.stderr()), residentStderr)); text != "" {
+		return fmt.Errorf("%w; worker stderr: %s", err, text)
+	}
+	return err
 }
 
 // readReply skips replies to older requests. A reply without an id (0) is accepted for

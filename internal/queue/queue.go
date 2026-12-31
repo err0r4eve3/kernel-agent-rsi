@@ -33,6 +33,7 @@ type Job struct {
 	StartedAt  string   `json:"started_at,omitempty"`
 	FinishedAt string   `json:"finished_at,omitempty"`
 	ExitCode   *int     `json:"exit_code,omitempty"`
+	Error      string   `json:"error,omitempty"` // why the job could not start
 }
 
 type EnqueueRequest struct {
@@ -179,6 +180,7 @@ func (q *Queue) Tick() (StatusReport, error) {
 					if j.State == StateQueued {
 						if _, err := runner.Start(j.AttemptDir); err != nil {
 							j.State = StateFailed
+							j.Error = err.Error()
 							j.FinishedAt = time.Now().UTC().Format(time.RFC3339Nano)
 							continue
 						}

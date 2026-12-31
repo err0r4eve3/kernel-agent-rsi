@@ -1,5 +1,7 @@
 package proc
 
+import "io"
+
 // DefaultMaxOutputBytes bounds each captured stream of one child.
 const DefaultMaxOutputBytes = 64 << 20
 
@@ -29,4 +31,14 @@ func (b *tailBuffer) trim() {
 func (b *tailBuffer) result() ([]byte, bool) {
 	b.trim()
 	return b.data, b.truncated
+}
+
+// NewTail returns a writer that keeps the last max bytes, and a function that gives them. Call the function
+// only when nothing writes any more, for example after Wait.
+func NewTail(max int) (w io.Writer, tail func() []byte) {
+	b := &tailBuffer{max: max}
+	return b, func() []byte {
+		out, _ := b.result()
+		return out
+	}
 }

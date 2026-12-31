@@ -18,6 +18,7 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/queue"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
 // Submission purposes an agent may ask for. store.PurposeConfirm is reserved for the engine.
@@ -415,7 +416,7 @@ func (l *Ledger) Pump(ctx context.Context) error {
 		}
 		settledDeadWorker = true
 		reason := fmt.Sprintf("worker %s ended before it reported a result", s.WorkerJob)
-		if tail := logTail(j.AttemptDir); tail != "" {
+		if tail := failureText(j); tail != "" {
 			reason += ": " + tail
 		}
 		if _, err := l.DB.FinishSubmission(context.WithoutCancel(ctx), s.ID, store.SubmissionOutcome{State: store.SubmissionInfra, Reason: reason, GPUMillis: l.spentBeforeDeath(s)}); err != nil {
@@ -443,7 +444,7 @@ func (l *Ledger) Pump(ctx context.Context) error {
 			break
 		}
 		reason := fmt.Sprintf("the evaluation worker could not start %d times", failed)
-		if tail := logTail(last.AttemptDir); tail != "" {
+		if tail := failureText(last); tail != "" {
 			reason += ": " + tail
 		}
 		if _, err := l.DB.FinishSubmission(ctx, waiting[0].ID, store.SubmissionOutcome{State: store.SubmissionInfra, Reason: reason}); err != nil {
@@ -511,16 +512,17 @@ func (l *Ledger) spentBeforeDeath(s store.Submission) int64 {
 	return max(0, st.ModTime().Sub(start).Milliseconds())
 }
 
-func logTail(attemptDir string) string {
-	if attemptDir == "" {
-		return ""
+// failureText says why a job ended: the error of its start, or the end of its log.
+func failureText(j queue.Job) string {
+	if j.Error != "" || j.AttemptDir == "" {
+		return j.Error
 	}
-	b, err := os.ReadFile(filepath.Join(attemptDir, "job.log"))
+	b, err := os.ReadFile(filepath.Join(j.AttemptDir, "job.log"))
 	if err != nil {
 		return ""
 	}
 	const keep = 600
-	return strings.TrimSpace(string(b[max(0, len(b)-keep):]))
+	return strings.TrimSpace(verify.ClipTail(string(b), keep))
 }
 
 func (l *Ledger) settlingPath(id string) string {

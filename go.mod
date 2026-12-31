@@ -2,7 +2,7 @@ module github.com/err0r4eve3/kernel-agent-rsi
 
 go 1.26.0
 
-toolchain go1.26.9
+toolchain go1.26.12
 
 require (
 	golang.org/x/sys v0.49.0

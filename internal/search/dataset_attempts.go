@@ -40,11 +40,13 @@ func (s *CampaignService) datasetAttempts(onlyID string, q tools.AttemptQuery, i
 		}
 		type source struct{ run, sha string }
 		sourceOf := func(st datarsi.CorpusStep) source { return source{st.RunID, cmp.Or(st.SourceSHA256, st.StepID)} }
-		confirmed, veiled, shown := make(map[source]bool), make(map[source]bool), make(map[source]datarsi.CorpusStep)
+		retests, veiled, shown := make(map[source]string), make(map[source]bool), make(map[source]datarsi.CorpusStep)
 		var order []source
 		for _, st := range steps {
 			src := sourceOf(st)
-			confirmed[src] = confirmed[src] || st.Verdict == "CONFIRMED"
+			if isRetestVerdict(st.Verdict) {
+				retests[src] = st.Verdict
+			}
 			veiled[src] = veiled[src] || hidden[st.StepID]
 			if onlyID != "" && st.StepID != onlyID || !isDatasetAttempt(st) {
 				continue
@@ -62,7 +64,7 @@ func (s *CampaignService) datasetAttempts(onlyID string, q tools.AttemptQuery, i
 		}
 		for _, src := range order {
 			if !veiled[src] {
-				out = append(out, datasetAttempt(dir, shown[src], confirmed[src]))
+				out = append(out, datasetAttempt(dir, shown[src], retests[src]))
 			}
 		}
 	}
@@ -82,7 +84,7 @@ func isDatasetAttempt(st datarsi.CorpusStep) bool {
 	return true
 }
 
-func datasetAttempt(dir string, st datarsi.CorpusStep, confirmed bool) attempt {
+func datasetAttempt(dir string, st datarsi.CorpusStep, retest string) attempt {
 	facts := make(map[string]any)
 	for name, v := range map[string]float64{"objective_speedup": st.SpeedupVsBase, "gain_vs_baseline_pct": st.GainVsBasePct,
 		"gain_vs_parent_pct": st.GainVsParentPct} {
@@ -100,7 +102,7 @@ func datasetAttempt(dir string, st datarsi.CorpusStep, confirmed bool) attempt {
 		Submission: store.Submission{ID: st.StepID, CampaignID: st.RunID, ParentID: st.ParentStepID, Purpose: st.Purpose, Family: st.Family,
 			Hypothesis: st.Hypothesis, SourceSHA256: st.SourceSHA256, SourceExt: st.SourceExt, CreatedAt: st.CreatedAt},
 		arch: st.ArchTag, task: st.OperatorID, view: SubmissionView{Result: result},
-		verdict: st.Verdict, diagnostic: strings.ReplaceAll(st.FailClass, "_", " "), confirmed: confirmed,
+		verdict: st.Verdict, diagnostic: strings.ReplaceAll(st.FailClass, "_", " "), retest: retest,
 		datasetDir: dir, blob: st.BlobRelPath, diff: st.DiffHunk,
 	}
 }

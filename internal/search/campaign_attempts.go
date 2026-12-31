@@ -32,7 +32,7 @@ type attempt struct {
 	view       SubmissionView
 	verdict    string
 	diagnostic string // what the compiler or the check said
-	confirmed  bool
+	retest     string // CONFIRMED, NOT_CONFIRMED, or "" when nobody re-tested the source
 
 	datasetDir string // "" when the attempt is in the ledger
 	blob, diff string // where the dataset keeps the source
@@ -66,11 +66,11 @@ func (s *CampaignService) ledgerAttempts(ctx context.Context, db *store.DB, only
 	if err != nil {
 		return nil, err
 	}
-	confirmed := make(map[string]bool) // campaign and source
+	retests := make(map[string]string) // by campaign and source
 	for _, sub := range subs {
 		seen[sub.ID] = true
-		if resultVerdict(sub) == "CONFIRMED" {
-			confirmed[sub.CampaignID+"\x00"+sub.SourceSHA256] = true
+		if v := resultVerdict(sub); isRetestVerdict(v) {
+			retests[sub.CampaignID+"\x00"+sub.SourceSHA256] = v
 		}
 	}
 	type setting struct {
@@ -131,7 +131,7 @@ func (s *CampaignService) ledgerAttempts(ctx context.Context, db *store.DB, only
 			continue
 		}
 		out = append(out, attempt{Submission: sub, arch: st.arch, task: st.task, view: summarizeSubmission(sub),
-			verdict: verdict, diagnostic: verify.ClipHead(cmp.Or(res.Diagnostic, strings.Join(res.Errors, "; ")), attemptErrorBytes), confirmed: confirmed[sub.CampaignID+"\x00"+sub.SourceSHA256]})
+			verdict: verdict, diagnostic: verify.ClipHead(cmp.Or(res.Diagnostic, strings.Join(res.Errors, "; ")), attemptErrorBytes), retest: retests[sub.CampaignID+"\x00"+sub.SourceSHA256]})
 	}
 	return out, nil
 }
@@ -140,12 +140,18 @@ func (a attempt) title() string {
 	return fmt.Sprintf("%s %s: %s", a.Purpose, cmp.Or(a.Family, "attempt"), a.outcome())
 }
 
+// isRetestVerdict reports whether the verdict says how a re-test of a speedup ended.
+func isRetestVerdict(v string) bool { return v == "CONFIRMED" || v == "NOT_CONFIRMED" }
+
 // outcome names the verdict. A speedup that no re-test confirmed says so, because a quick test is noisy.
 func (a attempt) outcome() string {
 	switch verify.CanonicalVerdict(a.verdict, "") {
 	case "GAIN", "PASS_FASTER":
-		if !a.confirmed {
+		switch a.retest {
+		case "":
 			return a.verdict + " (unconfirmed)"
+		case "NOT_CONFIRMED":
+			return a.verdict + " (a re-test did not confirm it)"
 		}
 	}
 	return a.verdict
@@ -162,6 +168,8 @@ func (a attempt) outcomeWords() string {
 		return "does not compile"
 	case v == "REJECTED_T0":
 		return "rejected by the static check"
+	case v == "NOT_CONFIRMED", a.retest == "NOT_CONFIRMED" && (v == "GAIN" || v == "PASS_FASTER"):
+		return "no reliable gain, not confirmed"
 	case v == "GAIN", v == "PASS_FASTER", v == "CONFIRMED":
 		return "faster, speedup"
 	}

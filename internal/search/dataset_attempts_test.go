@@ -56,6 +56,8 @@ func TestDatasetAttemptsKeepIsolation(t *testing.T) {
 			s.SourceSHA256, s.Seq, s.Purpose, s.Hypothesis = "win", 3, "confirm", ""
 		}),
 		datasetStep("lone", "GAIN", nil),
+		datasetStep("refuted", "GAIN", func(s *datarsi.CorpusStep) { s.SourceSHA256 = "ref"; s.Seq = 1 }),
+		datasetStep("refuted-confirm", "NOT_CONFIRMED", func(s *datarsi.CorpusStep) { s.SourceSHA256, s.Seq, s.Purpose = "ref", 2, "confirm" }),
 		datasetStep("cuda", "GAIN", func(s *datarsi.CorpusStep) { s.ArchTag = "sm_89" }),
 		datasetStep("no-arch", "GAIN", func(s *datarsi.CorpusStep) { s.ArchTag = "" }),
 		datasetStep("private", "GAIN", func(s *datarsi.CorpusStep) { s.Visibility = datarsi.VisibilityPrivate }),
@@ -80,12 +82,12 @@ func TestDatasetAttemptsKeepIsolation(t *testing.T) {
 		return out
 	}
 	gfx := memory.RecallOptions{Arch: "gfx1100"}
-	if got, want := ids(tools.AttemptQuery{Options: gfx}), []string{"amd-rx7900xtx-1", "lone", "win-score", "wrong"}; !slices.Equal(got, want) {
+	if got, want := ids(tools.AttemptQuery{Options: gfx}), []string{"amd-rx7900xtx-1", "lone", "refuted", "win-score", "wrong"}; !slices.Equal(got, want) {
 		t.Errorf("hits = %v, want %v", got, want)
 	}
 	// An evicted quick test takes its later score along, and IDs with a host alias match their public form.
 	gfx.ExcludedIDs = map[string]bool{"ep:win-quick": true}
-	if got, want := ids(tools.AttemptQuery{Options: gfx, Skip: map[string]bool{"winHome-1": true}}), []string{"lone", "wrong"}; !slices.Equal(got, want) {
+	if got, want := ids(tools.AttemptQuery{Options: gfx, Skip: map[string]bool{"winHome-1": true}}), []string{"lone", "refuted", "wrong"}; !slices.Equal(got, want) {
 		t.Errorf("hits after eviction = %v, want %v", got, want)
 	}
 	if got := ids(tools.AttemptQuery{Options: memory.RecallOptions{Arch: "gfx1100", HoldoutTask: "other_op"}}); len(got) != 0 {
@@ -107,6 +109,9 @@ func TestDatasetAttemptsKeepIsolation(t *testing.T) {
 	}
 	if got := read("lone"); !strings.Contains(got, "GAIN (unconfirmed)") {
 		t.Errorf("a win without a re-test must say so: %s", got)
+	}
+	if got := read("refuted"); !strings.Contains(got, "GAIN (a re-test did not confirm it)") {
+		t.Errorf("a refuted win must say so: %s", got)
 	}
 	for _, id := range []string{"cuda", "no-arch", "private", "synthetic", "void"} {
 		if got := read(id); got != "" {

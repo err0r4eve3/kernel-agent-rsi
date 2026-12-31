@@ -258,8 +258,19 @@ func main() {
 	flag.BoolVar(&checkClasses, "classes", false, "run only C20: the defect ledger and the defect-class checks D1-D8")
 	flag.BoolVar(&classSelftest, "class-selftest", false, "check that C20 rejects past defects and accepts correct code")
 	flag.BoolVar(&pruneBaseline, "prune-baseline", false, "with --classes, delete fixed violations from the baseline")
+	var clippyLog string
+	var updateBaseline, clippySelftest bool
+	flag.StringVar(&clippyLog, "clippy-ratchet", "", "run only the Rust lint ratchet on this cargo clippy JSON output (see scripts/lint.sh)")
+	flag.BoolVar(&updateBaseline, "update-baseline", false, "with --clippy-ratchet, write the baseline again after a fix")
+	flag.BoolVar(&clippySelftest, "clippy-ratchet-selftest", false, "check that the Rust lint ratchet rejects new hits")
 	flag.Parse()
 
+	if clippySelftest {
+		os.Exit(runClippyRatchetSelftest())
+	}
+	if clippyLog != "" {
+		os.Exit(runClippyRatchet(root, clippyLog, updateBaseline))
+	}
 	if classSelftest {
 		os.Exit(runClassSelftest())
 	}

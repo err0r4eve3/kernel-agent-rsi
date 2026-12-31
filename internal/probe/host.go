@@ -228,7 +228,7 @@ func ReadProcessThreads() (int, error) {
 				}
 			}
 		}
-		return 0, fmt.Errorf("Threads field not found in /proc/self/status")
+		return 0, fmt.Errorf("no Threads field in /proc/self/status")
 	}
 	return runtime.NumGoroutine(), nil
 }

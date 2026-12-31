@@ -304,7 +304,7 @@ pub(super) fn audit_embedded_native_cpp(
     let mut saw_resource_flag = false;
     for caps in re_flags_block.captures_iter(source) {
         let kw = &caps[1];
-        let body = caps.get(2).unwrap();
+        let body = caps.get(2).expect("group 2 always takes part in the match");
         let lineno = line_number_at(source, body.start());
         let orig = raw_lines
             .get(lineno.saturating_sub(1))
@@ -355,7 +355,7 @@ pub(super) fn audit_embedded_native_cpp(
 
     let re_build_dir = static_re!(r#"\bbuild_directory\s*=\s*["']([^"']+)["']"#);
     for caps in re_build_dir.captures_iter(source) {
-        let val = caps.get(1).unwrap();
+        let val = caps.get(1).expect("group 1 always takes part in the match");
         let path = val.as_str();
         if path.starts_with('/')
             && !path.starts_with("/tmp/karsi")

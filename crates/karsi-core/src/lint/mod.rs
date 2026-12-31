@@ -74,7 +74,7 @@ pub(crate) fn secret_rules() -> &'static [(&'static str, Regex)] {
         vec![
             (
                 "macos_home_path",
-                Regex::new(r"/Users/[A-Za-z0-9._-]+/").unwrap(),
+                Regex::new(r"/Users/[A-Za-z0-9._-]+/").expect("valid static regex"),
             ),
             (
                 "linux_home_path",
@@ -82,23 +82,23 @@ pub(crate) fn secret_rules() -> &'static [(&'static str, Regex)] {
                     r"/(?:{0}|[a-z]+_{0})/[A-Za-z0-9._-]+(?:/|\b)",
                     "home"
                 ))
-                .unwrap(),
+                .expect("valid static regex"),
             ),
             (
                 "github_token",
-                Regex::new(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b").unwrap(),
+                Regex::new(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b").expect("valid static regex"),
             ),
             (
                 "openai_key",
-                Regex::new(r"\bsk-[A-Za-z0-9_-]{20,}\b").unwrap(),
+                Regex::new(r"\bsk-[A-Za-z0-9_-]{20,}\b").expect("valid static regex"),
             ),
             (
                 "aws_access_key",
-                Regex::new(r"\bAKIA[0-9A-Z]{16}\b").unwrap(),
+                Regex::new(r"\bAKIA[0-9A-Z]{16}\b").expect("valid static regex"),
             ),
             (
                 "slack_token",
-                Regex::new(r"\bxox[baprs]-[A-Za-z0-9-]{16,}\b").unwrap(),
+                Regex::new(r"\bxox[baprs]-[A-Za-z0-9-]{16,}\b").expect("valid static regex"),
             ),
             (
                 "private_key_block",
@@ -106,11 +106,11 @@ pub(crate) fn secret_rules() -> &'static [(&'static str, Regex)] {
                     r"-----{} [A-Z0-9 ]*{}-----",
                     "BEGIN", "PRIVATE KEY"
                 ))
-                .unwrap(),
+                .expect("valid static regex"),
             ),
             (
                 "sshpass_literal",
-                Regex::new(&format!(r"(?i)\bssh{}\s+-p\b", "pass")).unwrap(),
+                Regex::new(&format!(r"(?i)\bssh{}\s+-p\b", "pass")).expect("valid static regex"),
             ),
         ]
     })

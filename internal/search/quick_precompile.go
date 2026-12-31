@@ -154,7 +154,7 @@ func buildQuickCliffMap(cases []int, totalCases int, dr adapter.MeasureResult, r
 }
 
 func (r *optimizeRun) quickResourceCliffReport(ctx context.Context, src string, cases []int, dRes map[int]adapter.MeasureResult) (map[string]any, bool) {
-	sc := r.cfg.BuildScreenConfig(nil, "")
+	sc := r.cfg.BuildScreenConfig(ctx, "")
 	if sc.DisableISAGate || r.cfg.Verifier == nil || strings.TrimSpace(r.cfg.ControlPath) == "" {
 		return nil, false
 	}

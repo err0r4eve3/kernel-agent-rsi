@@ -62,7 +62,7 @@ run_audit() {
     for rel in $paths; do
       clean_rel="${rel#\{spec_dir\}/}"
       if [ ! -e "$cfg_dir/$clean_rel" ] && [ ! -e "$root/$clean_rel" ]; then
-        echo "FAIL [C1 missing-example-ref] ${cfg#$root/}: $rel"
+        echo "FAIL [C1 missing-example-ref] ${cfg#"$root"/}: $rel"
         c1_bad=$((c1_bad + 1))
       fi
     done
@@ -126,7 +126,7 @@ run_audit() {
         c2_path=${c2_item#*|}
         c2_line=$(printf '%s\n' "$c2_res" | sed -n "${c2_idx}p")
         if ! printf '%s\n' "$c2_line" | grep -qE '"passed"[[:space:]]*:[[:space:]]*true'; then
-          echo "FAIL [C2 t0-lint] ${c2_path#$root/}: failed karsi-verify lint kernel"
+          echo "FAIL [C2 t0-lint] ${c2_path#"$root"/}: failed karsi-verify lint kernel"
           c2_bad=$((c2_bad + 1))
         fi
       done
@@ -201,7 +201,7 @@ run_audit() {
           }
         ' "$sp")
         if [ -n "$hit" ]; then
-          echo "FAIL [C4 spec-gomod-conflict] ${sp#$root/}: claims zero external deps, but go.mod requires $first_dep"
+          echo "FAIL [C4 spec-gomod-conflict] ${sp#"$root"/}: claims zero external deps, but go.mod requires $first_dep"
           c4_bad=$((c4_bad + 1))
         fi
       fi
@@ -258,7 +258,7 @@ run_audit() {
       unfmt=$(gofmt -l $gf_targets 2>/dev/null || true)
       if [ -n "$unfmt" ]; then
         for uf in $unfmt; do
-          echo "FAIL [C7 gofmt] ${uf#$root/} is not gofmt-formatted"
+          echo "FAIL [C7 gofmt] ${uf#"$root"/} is not gofmt-formatted"
           fails=$((fails + 1))
         done
       else
@@ -310,7 +310,7 @@ run_audit() {
     [ -f "$tf" ] || continue
     case "$tf" in *_test.go) continue ;; esac
     if grep -vE '^[[:space:]]*//' "$tf" | grep -qF "Optimize GPU kernel with strict oracle checks."; then
-      echo "FAIL [C11 anti-regression-contract] ${tf#$root/} re-introduced hardcoded 2-line toy BaseTree stub; synthesize evaluation tasks from SQLite via harness.RunHarnessRSI"
+      echo "FAIL [C11 anti-regression-contract] ${tf#"$root"/} re-introduced hardcoded 2-line toy BaseTree stub; synthesize evaluation tasks from SQLite via harness.RunHarnessRSI"
       c11_bad=$((c11_bad + 1))
     fi
   done
@@ -372,7 +372,7 @@ run_audit() {
           c18_idx=$((c18_idx + 1))
           c18_line=$(printf '%s\n' "$c18_res" | sed -n "${c18_idx}p")
           if ! printf '%s\n' "$c18_line" | grep -qE '"passed"[[:space:]]*:[[:space:]]*true'; then
-            echo "FAIL [C18 kb-card-lint] ${c18_card#$root/}: failed karsi-verify lint kb"
+            echo "FAIL [C18 kb-card-lint] ${c18_card#"$root"/}: failed karsi-verify lint kb"
             c18_bad=$((c18_bad + 1))
           fi
         done
@@ -483,6 +483,7 @@ run_selftest() {
   # Bad C16 (2026-12-26 audit): shadowed builtin tool + MCP handler arg missing from inputSchema
   printf 'func toolDefs(){}\nfunc (s *Server) callTool(name string) map[string]any {\n\tswitch name {\n\tcase "screen":\n\t\treturn s.toolScreen()\n\t}\n\treturn nil\n}\n' >> "$bad_root/internal/mcp/server.go"
   printf 'package mcp\nfunc defs() []map[string]any {\n\treturn []map[string]any{{"name": "screen", "inputSchema": map[string]any{"type": "object", "properties": map[string]any{"cases": map[string]any{"type": "array"}}}}} \n}\n' > "$bad_root/internal/mcp/tool_defs.go"
+  # shellcheck disable=SC2016 # the fixture is Go or Rust source text
   printf 'package mcp\nfunc (s *Server) toolScreen() map[string]any {\n\tvar args struct { EarlyStopLambda float64 `json:"early_stop_lambda"` }\n\t_ = args\n\treturn nil\n}\n' > "$bad_root/internal/mcp/handlers_workflow.go"
   printf 'var _ = ToolDef{Name: "shadowed_tool"}\n' >> "$bad_root/internal/tools/builtin.go"
   # Bad C16 (2026-12-31 arch audit): a CLI command runs its own copy of a registered tool and only reports its use
@@ -492,6 +493,7 @@ run_selftest() {
   printf 'fn dispatch(op: &str) { match op {\n    "calibrate_stopper" => {},\n    _ => {}\n}}\n' > "$bad_root/crates/karsi-core/src/ipc.rs"
   printf 'pub struct ArchSpec {\n    pub name: Option<String>,\n}\n' > "$bad_root/crates/karsi-core/src/profiler.rs"
   printf 'pub struct TaskGraphSpec {\n    pub workers: usize,\n    pub inter_worker_handoff_us: f64,\n}\n' > "$bad_root/crates/karsi-core/src/megakernel.rs"
+  # shellcheck disable=SC2016 # the fixture is Go or Rust source text
   printf 'package verify\ntype ArchSpec struct {\n\tName string `json:"name,omitempty"`\n\tL2CacheBytes uint64 `json:"l2_cache_bytes,omitempty"`\n}\ntype TaskGraphSpec struct {\n\tWorkers int `json:"workers"`\n}\n' > "$bad_root/internal/verify/client.go"
   printf 'package verify\nfunc (c *Client) ZooAudit() {}\n' > "$bad_root/internal/verify/zoo.go"
   # Bad C11 (2026-12-24 audit): EXACT_SHAPE_ROUTE lookup table, 2D static grid SKILL.md drift, and toy BaseTree stub

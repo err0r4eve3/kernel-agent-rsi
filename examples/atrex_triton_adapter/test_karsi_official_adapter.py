@@ -737,12 +737,6 @@ class TestOfficialAdapterM2(unittest.TestCase):
                     n *= d
                 return n
 
-            def stride(self):
-                return (self.shape[1], 1) if self.ndim == 2 else (1,)
-
-            def is_contiguous(self):
-                return True
-
             def element_size(self):
                 return 4
 

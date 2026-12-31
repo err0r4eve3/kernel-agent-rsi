@@ -123,8 +123,7 @@ elif cmd == "bench-multi":
 
 	bridgeCmd := []string{buildCLIForSearch(t), "adapter-cmd", "--spec", specPath}
 
-	var svc *CampaignService
-	svc = &CampaignService{
+	svc := &CampaignService{
 		Root: root,
 		Prepare: func(a tools.CampaignStartArgs) (CampaignSpec, []string, error) {
 			return CampaignSpec{

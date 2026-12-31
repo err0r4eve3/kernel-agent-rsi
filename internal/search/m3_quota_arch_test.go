@@ -77,8 +77,7 @@ else:
 		t.Fatal(err)
 	}
 
-	var svc *CampaignService
-	svc = &CampaignService{
+	svc := &CampaignService{
 		Root:     root,
 		FastWait: -1, // run worker inline in test so we control every step deterministically
 		Prepare: func(a tools.CampaignStartArgs) (CampaignSpec, []string, error) {

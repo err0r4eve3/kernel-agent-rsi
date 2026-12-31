@@ -57,7 +57,7 @@ jobs:
                 rust=true
                 go=true
                 ;;
-              crates/*|Cargo.toml|Cargo.lock)
+              crates/*|Cargo.toml|Cargo.lock|clippy.toml|docs/clippy-baseline.txt|scripts/lint.sh|scripts/clippy_ratchet.go)
                 rust=true
                 go=true
                 ;;
@@ -155,6 +155,7 @@ jobs:
           start "real_boundary_audit" sh -c './scripts/real_boundary_audit.sh && ./scripts/real_boundary_audit.sh --selftest'
           start "go vet (zero CGO)" env CGO_ENABLED=0 go vet ./...
           start "karsi-verify selftest" sh -c './target/release/karsi-verify selftest > /dev/null'
+          start "lint: go, shell, python" sh -c './scripts/lint.sh go shell python && ./scripts/lint.sh --selftest'
           start "leak-check" sh -c './bin/kernel-agent-rsi leak-check --selftest > /dev/null && ./bin/kernel-agent-rsi leak-check .'
           start "demo" ./bin/kernel-agent-rsi demo
 
@@ -181,11 +182,21 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Read the pinned Rust version
+        id: pin
+        run: echo "rust=$(sed -n 's/^RUST_VERSION=//p' scripts/lint.sh)" >> "$GITHUB_OUTPUT"
+
       - name: Setup Rust
         id: rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: ${{ steps.pin.outputs.rust }}
           components: rustfmt, clippy
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
 
       - name: Cache Cargo test deps
         uses: actions/cache@v4
@@ -204,7 +215,7 @@ jobs:
       - name: Run Rust formatting, clippy, and workspace tests
         run: |
           cargo fmt --all -- --check
-          cargo clippy --workspace --all-targets -- -D warnings
+          ./scripts/lint.sh rust
           cargo test --locked --workspace --lib --bins --tests
 
   go-cmd-zero-cgo:

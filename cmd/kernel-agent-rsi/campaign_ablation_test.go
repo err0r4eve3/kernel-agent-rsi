@@ -142,8 +142,10 @@ func TestAblationsKeepTheStopHookPatient(t *testing.T) {
 		}
 		return strings.Contains(string(out), `"decision": "block"`)
 	}
-	if !blocks() || !blocks() || blocks() {
-		t.Fatal("an agent without a submission must be released at the third stop")
+	for i, want := range []bool{true, true, false} {
+		if got := blocks(); got != want {
+			t.Fatalf("stop %d: blocked=%t, want %t: an agent without a submission is sent back twice and then released", i+1, got, want)
+		}
 	}
 	var abl search.AblationOutcome
 	sub := f.judged(&abl, kernelSource(80, "a += 1;"), "ablate", "root", "")

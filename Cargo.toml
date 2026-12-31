@@ -1,3 +1,11 @@
 [workspace]
 members = ["crates/karsi-core"]
 resolver = "2"
+
+# These lints are errors through -D warnings. Hits of the ratchet lints are in docs/clippy-baseline.txt (scripts/lint.sh).
+# expect() stays allowed: its message states why the value is always there.
+[workspace.lints.clippy]
+unwrap_used = "warn"
+todo = "warn"
+unimplemented = "warn"
+dbg_macro = "warn"

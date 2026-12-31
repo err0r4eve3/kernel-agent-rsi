@@ -608,8 +608,10 @@ func TestStopHookKeepsTheAgentAtWork(t *testing.T) {
 		return strings.Contains(string(out), `"decision": "block"`)
 	}
 	var score search.ScoreOutcome
-	if !blocks() || !blocks() || blocks() {
-		t.Fatal("an agent without a submission must be sent back twice and then released")
+	for i, want := range []bool{true, true, false} {
+		if got := blocks(); got != want {
+			t.Fatalf("stop %d: blocked=%t, want %t: an agent without a submission is sent back twice and then released", i+1, got, want)
+		}
 	}
 	f.judged(&score, kernelSource(80, "a += 1;"), "score", "root", "tiling")
 	if !blocks() {

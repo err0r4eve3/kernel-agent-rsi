@@ -27,7 +27,7 @@ func (r *optimizeRun) checkTuneParams(space TuneSpace) string {
 
 // screenCandidate runs the evaluation funnel in the candidate's GPU slot.
 func (r *optimizeRun) screenCandidate(ctx context.Context, c *candidateEval) attemptResult {
-	screenCfg := r.screenConfig(c.id, c.path, c.fam)
+	screenCfg := r.screenConfig(ctx, c.id, c.path, c.fam)
 	screenCfg.CampaignID = r.campaignID
 	screenCfg.Task = nonEmpty(r.cfg.taskName, verify.CanonicalTaskName(r.cfg.ControlPath))
 	screenCfg.Hypothesis = c.prop.Hypothesis
@@ -145,7 +145,7 @@ func (r *optimizeRun) recheckDirectParentABBA(ctx context.Context, c *candidateE
 	if _, err := os.Stat(parentPath); err != nil {
 		return 0, false
 	}
-	h2hCfg := r.screenConfig(c.id+"-h2h-"+c.snap.parentID, c.path, c.fam)
+	h2hCfg := r.screenConfig(ctx, c.id+"-h2h-"+c.snap.parentID, c.path, c.fam)
 	h2hCfg.ControlPath = parentPath
 	h2hCfg.Parent = nil
 	h2hCfg.MemoryStore = nil

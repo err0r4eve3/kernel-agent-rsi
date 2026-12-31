@@ -124,7 +124,7 @@ const (
 // dropoutT1Gain screens a source at T1. Every variant goes through here, so their gains are comparable
 // with each other, but not with a T2 gain. A partial or failed screen has no gain.
 func (r *optimizeRun) dropoutT1Gain(ctx context.Context, id, path, family string) (float64, bool) {
-	scfg := r.screenConfig(id, path, family)
+	scfg := r.screenConfig(ctx, id, path, family)
 	scfg.T1Only = true
 	scfg.MemoryStore = nil
 	rep, err := r.screen(ctx, scfg)
@@ -144,7 +144,7 @@ func (r *optimizeRun) notSlowerThan(ctx context.Context, original *Candidate, pr
 		_ = r.cfg.T1Resident.Close()
 	}
 	id := "dropout-" + original.ID + "-paired"
-	scfg := r.screenConfig(id, prunedPath, original.Family)
+	scfg := r.screenConfig(ctx, id, prunedPath, original.Family)
 	scfg.ControlPath = original.SourcePath
 	scfg.MemoryStore = nil // the control is not the root, so the result is no experience
 	scfg.T1Resident = nil

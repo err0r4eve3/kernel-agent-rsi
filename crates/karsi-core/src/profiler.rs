@@ -381,7 +381,11 @@ fn analyze_occupancy(
     let (resident_ctas, limiting_factor) = if candidates.is_empty() {
         (None, "unknown".to_string())
     } else {
-        let min_val = candidates.iter().map(|(_, v)| *v).min().unwrap();
+        let min_val = candidates
+            .iter()
+            .map(|(_, v)| *v)
+            .min()
+            .expect("candidates is not empty");
         let names: Vec<&str> = candidates
             .iter()
             .filter(|(_, v)| *v == min_val)
@@ -1261,10 +1265,18 @@ pub fn selftest_formal_occupancy_and_directional_bounds() -> bool {
     // while copy-only flags it suspicious and impossible 900us is still caught.
     let c600 = &archs[2];
     let gib = 1u64 << 30;
-    let copy_bw = c600.copy_bandwidth_gbps.unwrap();
-    let read_bw = c600.pure_read_bandwidth_gbps.unwrap();
-    let write_bw = c600.pure_write_bandwidth_gbps.unwrap();
-    let lf = c600.launch_floor_us.unwrap();
+    let copy_bw = c600
+        .copy_bandwidth_gbps
+        .expect("the C600 fixture sets copy bandwidth");
+    let read_bw = c600
+        .pure_read_bandwidth_gbps
+        .expect("the C600 fixture sets pure-read bandwidth");
+    let write_bw = c600
+        .pure_write_bandwidth_gbps
+        .expect("the C600 fixture sets pure-write bandwidth");
+    let lf = c600
+        .launch_floor_us
+        .expect("the C600 fixture sets a launch floor");
     let pure_read_us = lf + (gib as f64) / (read_bw * 1e3); // ~1100.0 us
 
     let copy_only = match byte_floor_check(pure_read_us, gib, copy_bw, lf, 0.05) {

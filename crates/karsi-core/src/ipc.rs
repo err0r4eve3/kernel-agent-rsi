@@ -98,12 +98,17 @@ impl IpcResponse {
 pub fn run_full_selftest() -> Value {
     let zoo = selftest_variant_zoo();
     let lint = selftest_lint();
-    let mut cal = ConformalRiskCalibrator::new(4, 0.10, 0, 0.0, false, 42).unwrap();
+    let mut cal = ConformalRiskCalibrator::new(4, 0.10, 0, 0.0, false, 42)
+        .expect("valid calibrator settings");
     for _ in 0..8 {
-        cal.update(&[0.0, 0.0, 0.0, 0.0]).unwrap();
+        cal.update(&[0.0, 0.0, 0.0, 0.0]).expect("losses in [0, 1]");
     }
     let locked = cal.state().k == 0;
-    let unlocked = cal.update(&[0.0, 0.0, 0.0, 0.0]).unwrap().k == 3;
+    let unlocked = cal
+        .update(&[0.0, 0.0, 0.0, 0.0])
+        .expect("losses in [0, 1]")
+        .k
+        == 3;
     let uq_ok = locked && unlocked;
     let profiler_ok = selftest_profiler();
     let verdict_formal_ok = selftest_verdict_formal();

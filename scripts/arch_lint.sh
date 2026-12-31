@@ -147,7 +147,7 @@ run_lint() {
   a2_bad=0
   if [ -s "$tmp_files" ]; then
     while IFS= read -r f; do
-      rel="${f#$root/}"
+      rel="${f#"$root"/}"
       if in_allowlist "$rel" "$http_allow"; then continue; fi
       if grep -qE '(^[[:space:]]*|import[[:space:]]+([A-Za-z_][A-Za-z0-9_]*[[:space:]]+)?|[(;][[:space:]]*([A-Za-z_][A-Za-z0-9_]*[[:space:]]+)?)"net/http"|/chat/completions' "$f"; then
         echo "FAIL [A2 direct-http] $rel must route HTTP/LLM calls through internal/gateway"
@@ -167,7 +167,7 @@ run_lint() {
   a3_bad=0
   if [ -s "$tmp_files" ]; then
     while IFS= read -r f; do
-      rel="${f#$root/}"
+      rel="${f#"$root"/}"
       if in_allowlist "$rel" "$probe_allow"; then continue; fi
       if grep -nE 'exec\.Command(Context)?\([^)]*"(nvidia-smi|rocm-smi|mx-smi|vm_stat)"|Command:[[:space:]]*\[\]string\{[^}]*"(nvidia-smi|rocm-smi|mx-smi|vm_stat)"|os\.ReadFile\("/proc/(meminfo|loadavg)"\)' "$f" >/dev/null 2>&1; then
         echo "FAIL [A3 direct-probe-exec] $rel executes SMI or reads /proc/vm_stat outside internal/probe"
@@ -187,7 +187,7 @@ run_lint() {
   a4_bad=0
   if [ -s "$tmp_files" ]; then
     while IFS= read -r f; do
-      rel="${f#$root/}"
+      rel="${f#"$root"/}"
       if in_allowlist "$rel" "$pgid_allow"; then continue; fi
       if grep -qE 'Setpgid:|syscall\.Kill\(-' "$f"; then
         echo "FAIL [A4 adhoc-pgid] $rel must reuse internal/proc.RunIsolated or KillGroup"
@@ -259,7 +259,7 @@ run_lint() {
   a7_bad=0
   if [ -s "$tmp_files" ]; then
     while IFS= read -r f; do
-      rel="${f#$root/}"
+      rel="${f#"$root"/}"
       if in_allowlist "$rel" "$exec_allow"; then continue; fi
       if grep -qE '(^[[:space:]]*|import[[:space:]]+([A-Za-z_][A-Za-z0-9_]*[[:space:]]+)?|[(;][[:space:]]*([A-Za-z_][A-Za-z0-9_]*[[:space:]]+)?)"os/exec"' "$f"; then
         echo "FAIL [A7 direct-exec] $rel imports os/exec outside allowlist; route subprocesses through internal/proc.RunIsolated"
@@ -282,7 +282,7 @@ run_lint() {
   a9_bad=0
   if [ -s "$tmp_files" ]; then
     while IFS= read -r f; do
-      rel="${f#$root/}"
+      rel="${f#"$root"/}"
       case "$rel" in
         internal/proc/*) continue ;;
       esac
@@ -324,7 +324,7 @@ run_lint() {
   a10_bad=0
   if [ -s "$tmp_files" ]; then
     while IFS= read -r f; do
-      rel="${f#$root/}"
+      rel="${f#"$root"/}"
       case "$rel" in
         internal/store/*) pat='(Save|Admit)SlowFastPair\(' ;;
         internal/datarsi/online_curate.go) pat='(Save|Admit)SlowFastPair\(|INSERT[^"`]*(slow_fast_pairs|experience_edges)' ;;
@@ -343,7 +343,6 @@ run_lint() {
   fi
 
   # A8: Frozen package import isolation (prevent new callers of frozen packages).
-  a8_bad=0
   frozen_pkgs=$(json_str_array "$contract" "frozen_packages")
   if [ -n "$frozen_pkgs" ] && [ -s "$tmp_deps" ]; then
     tmp_frozen=$(mktemp "${TMPDIR:-/tmp}/karsi-arch-frozen-XXXXXX")

@@ -125,7 +125,60 @@ func TestLockedArchSpecIgnoresLaterHardwareFacts(t *testing.T) {
 	if err := r.resolveHardwareProfile(context.Background()); err != nil {
 		t.Fatal(err)
 	}
+	if r.cfg.FlushBytes != funnel.RecommendedFlushBytes(opt.ArchSpec) {
+		t.Errorf("flush of %d bytes, want that of the locked spec", r.cfg.FlushBytes)
+	}
 	if l2 := r.cfg.ArchSpec.L2CacheBytes; l2 == nil || *l2 != 6<<20 {
 		t.Errorf("the judge uses another L2 size than at the start: %v", l2)
+	}
+}
+
+// A profile that is recorded during a campaign can be the first one that matches. It must bring no new static rules.
+func TestLockedCampaignKeepsItsLintPolicy(t *testing.T) {
+	for name, early := range map[string]bool{"profile before the start": true, "profile after the start": false} {
+		ms, err := memory.Open(t.TempDir(), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		record := func() {
+			t.Helper()
+			fp := memory.EnvFingerprint{Hardware: memory.HardwareFingerprint{Arch: "gfx1100", DeviceName: "gfx1100"}}
+			if _, err := ms.RecordHardwareFinding("mine", &fp, memory.HardwareFinding{Summary: "a cliff"}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		cfg := OptimizeConfig{ArchSpec: &verify.ArchSpec{Name: "gfx1100"}, HardwareDir: filepath.Join("..", "..", "hardware", "profiles"), MemoryStore: ms}
+		if early {
+			record()
+		}
+		if err := lockArchSpec(context.Background(), &cfg, cfg); err != nil {
+			t.Fatal(err)
+		}
+		if (cfg.LintPolicy != nil) != early {
+			t.Errorf("%s: locked policy %+v", name, cfg.LintPolicy)
+		}
+		if !early {
+			record()
+		}
+		cfg.archSpecLocked = true
+		r := &optimizeRun{cfg: cfg}
+		if err := r.resolveHardwareProfile(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if r.cfg.LintPolicy != cfg.LintPolicy {
+			t.Errorf("%s: the judge uses another policy: %+v", name, r.cfg.LintPolicy)
+		}
+	}
+}
+
+func TestSweepPromotionStepsForEveryState(t *testing.T) {
+	for state, waits := range map[string]bool{
+		store.SubmissionQueued: true, store.SubmissionRunning: true,
+		store.SubmissionDone: false, store.SubmissionVoid: false, store.SubmissionInfra: false,
+	} {
+		got := sweepPromotionNextStep(SubmissionReply{SubmissionView: SubmissionView{ID: "s1", State: state}})
+		if strings.Contains(got, "Call campaign_result") != waits {
+			t.Errorf("%s: %q", state, got)
+		}
 	}
 }

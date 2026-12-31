@@ -1,6 +1,7 @@
 package search
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -720,6 +721,15 @@ func matchHardwareProfile(ctx context.Context, cfg OptimizeConfig, dev int) (mem
 	return prof, found, err
 }
 
+// profileLintPolicy loads the static rules for the chip of prof, or nil when there are none.
+func profileLintPolicy(hardwareDir string, prof memory.HardwareProfile) *verify.PreflightPolicy {
+	pol, _, err := memory.LoadHardwareLintPolicy(memory.DiscoverPublicHardwareDir(hardwareDir), cmp.Or(prof.Fingerprint.Hardware.Backend, prof.Fingerprint.Hardware.Arch))
+	if err != nil {
+		return nil
+	}
+	return pol
+}
+
 // resolveHardwareProfile loads an explicit or auto-matched hardware profile (from MemoryStore
 // and public hardware/profiles/) and merges verified metrics into ArchSpec.
 func (r *optimizeRun) resolveHardwareProfile(ctx context.Context) error {
@@ -736,13 +746,10 @@ func (r *optimizeRun) resolveHardwareProfile(ctx context.Context) error {
 		}
 		return nil
 	}
-	pubDir := memory.DiscoverPublicHardwareDir(r.cfg.HardwareDir)
 	if !r.cfg.archSpecLocked {
 		r.cfg.ArchSpec = prof.MergeArchSpec(r.cfg.ArchSpec)
-	}
-	if r.cfg.LintPolicy == nil && !r.cfg.SkipT0 {
-		if pol, _, perr := memory.LoadHardwareLintPolicy(pubDir, prof.Fingerprint.Hardware.Backend); perr == nil && pol != nil {
-			r.cfg.LintPolicy = pol
+		if r.cfg.LintPolicy == nil && !r.cfg.SkipT0 {
+			r.cfg.LintPolicy = profileLintPolicy(r.cfg.HardwareDir, prof)
 		}
 	}
 	r.hardwareSummary = prof.CompactSummary(1000)

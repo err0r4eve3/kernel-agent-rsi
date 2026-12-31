@@ -289,8 +289,12 @@ func (s *CampaignService) deliverSettlement(ctx context.Context, o *openCampaign
 		if err != nil {
 			return err
 		}
-		for _, id := range evicted {
-			evs = append(evs, store.RSIEvent{Layer: store.RSILayerGate, Kind: "evict", SubjectID: id, Scope: o.ID, Delta: 1})
+		for _, it := range evicted {
+			detail, err := json.Marshal(map[string]any{"rule": it.EvictReason, "trials": it.Trials, "passes": it.Passes, "shadow": it.Shadow})
+			if err != nil {
+				return err
+			}
+			evs = append(evs, store.RSIEvent{Layer: store.RSILayerGate, Kind: "evict", SubjectID: it.ID, Scope: o.ID, Delta: 1, Detail: string(detail)})
 		}
 	}
 	settlementStep("ratchet")
@@ -302,20 +306,20 @@ var settlementStep = func(string) {}
 
 // updateRatchetPool counts one trial per card and returns the cards that this delivery evicted. Every campaign
 // under the root shares the two files. Repeating a delivery changes nothing and returns the same cards.
-func updateRatchetPool(ctx context.Context, rsiDir, delivery string, ids []string, passed bool) ([]string, error) {
+func updateRatchetPool(ctx context.Context, rsiDir, delivery string, ids []string, passed bool) ([]rsi.RatchetItem, error) {
 	if rsiDir == "" || len(ids) == 0 {
 		return nil, nil
 	}
 	if err := os.MkdirAll(rsiDir, 0o755); err != nil {
 		return nil, err
 	}
-	var evictedIDs []string
+	var evicted []rsi.RatchetItem
 	err := withStateLock(ctx, store.RatchetPoolPath(rsiDir), func() error {
 		var uerr error
-		evictedIDs, uerr = updateRatchetFiles(rsiDir, delivery, ids, passed)
+		evicted, uerr = updateRatchetFiles(rsiDir, delivery, ids, passed)
 		return uerr
 	})
-	return evictedIDs, err
+	return evicted, err
 }
 
 func readRatchetFile(path string) ([]rsi.RatchetItem, error) {
@@ -341,7 +345,7 @@ func writeRatchetFile(path string, items []rsi.RatchetItem) error {
 	return proc.WriteFileAtomic(path, append(b, '\n'), 0o644)
 }
 
-func updateRatchetFiles(rsiDir, delivery string, ids []string, passed bool) ([]string, error) {
+func updateRatchetFiles(rsiDir, delivery string, ids []string, passed bool) ([]rsi.RatchetItem, error) {
 	poolPath, evictPath := store.RatchetPoolPath(rsiDir), store.RatchetEvictedPath(rsiDir)
 	pool, err := readRatchetFile(poolPath)
 	if err != nil {
@@ -358,6 +362,13 @@ func updateRatchetFiles(rsiDir, delivery string, ids []string, passed bool) ([]s
 		return g >= 0 && len(appendRefs(slices.Clone(gone[g].Deliveries), it.Deliveries...)) == len(gone[g].Deliveries)
 	})
 	now := time.Now().UTC().Format(time.RFC3339)
+	// The shadow verdict only informs, so a missing verifier leaves the settlement and the rule as they are.
+	vc, verr := verify.NewClient("")
+	if verr != nil {
+		vc = nil
+	} else {
+		defer vc.Close()
+	}
 	for _, id := range ids {
 		byID := func(it rsi.RatchetItem) bool { return it.ID == id }
 		i := slices.IndexFunc(pool, byID)
@@ -373,9 +384,11 @@ func updateRatchetFiles(rsiDir, delivery string, ids []string, passed bool) ([]s
 			continue
 		}
 		it.Deliveries = append(it.Deliveries, delivery)
-		it.Trials++
-		if passed {
-			it.Passes++
+		it.AddOutcome(passed)
+		if vc != nil {
+			it.UpdateShadow(vc)
+		} else {
+			it.Shadow = &rsi.RatchetShadow{Trials: len(it.Outcomes), Unavailable: verify.ClipHead(verr.Error(), 200)}
 		}
 		it.LastUpdated = now
 	}
@@ -403,10 +416,10 @@ func updateRatchetFiles(rsiDir, delivery string, ids []string, passed bool) ([]s
 	if err := writeRatchetFile(poolPath, kept); err != nil {
 		return nil, err
 	}
-	var out []string
+	var out []rsi.RatchetItem
 	for _, it := range gone {
 		if it.EvictedBy == delivery {
-			out = append(out, it.ID)
+			out = append(out, it)
 		}
 	}
 	return out, nil

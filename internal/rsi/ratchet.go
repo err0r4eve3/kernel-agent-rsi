@@ -23,7 +23,10 @@ type RatchetItem struct {
 	// Deliveries names the outcomes that are already counted, and EvictedBy the one that caused the eviction.
 	Deliveries []string `json:"deliveries,omitempty"`
 	EvictedBy  string   `json:"evicted_by,omitempty"`
-	fresh      bool     // written or changed by the gated run
+	// Outcomes holds one character per counted trial in order, "1" for a pass. See RatchetShadow.
+	Outcomes string         `json:"outcomes,omitempty"`
+	Shadow   *RatchetShadow `json:"shadow,omitempty"`
+	fresh    bool           // written or changed by the gated run
 }
 
 // EmpiricalContribution returns \hat{c}(s) = 2*\hat{p}(s) - 1 in [-1, 1], or 0 when untested.

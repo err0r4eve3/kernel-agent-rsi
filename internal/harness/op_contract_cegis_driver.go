@@ -3,8 +3,9 @@ package harness
 const cegisPythonShrinkDriver = `import argparse
 import ast
 import hashlib
-import inspect
 import importlib.util
+import inspect
+import itertools
 import json
 import math
 import pathlib
@@ -311,6 +312,26 @@ def infer_base_arg_specs(has_torch, torch_mod, device, ctrl_mod, style):
             continue
     return None
 
+def apply_host_witness(base_specs, dims, max_elems):
+    """Resize the base inputs to a witness shape. Axes that had the same size as a resized axis follow it."""
+    specs = [dict(sp) for sp in base_specs]
+    for d in dims:
+        if d["arg"] >= len(base_specs) or base_specs[d["arg"]]["kind"] != "tensor":
+            return None
+        base = base_specs[d["arg"]]["shape"]
+        ax = d["axis"] if d["axis"] >= 0 else d["axis"] + len(base)
+        if not 0 <= ax < len(base):
+            return None
+        for sp, orig in zip(specs, base_specs):
+            if sp["kind"] != "tensor":
+                continue
+            at = ax if len(orig["shape"]) == len(base) else (0 if len(orig["shape"]) == 1 and ax == len(base) - 1 else None)
+            if at is not None and orig["shape"][at] == base[ax]:
+                sp["shape"] = sp["shape"][:at] + [d["value"]] + sp["shape"][at + 1:]
+    if any(math.prod(sp["shape"]) > max_elems for sp in specs if sp["kind"] == "tensor"):
+        return None
+    return specs
+
 def render_standalone_probe(case_name, pre_id, style, arg_specs, needs_torch):
     spec_json = json.dumps(arg_specs)
     return f'''import argparse, json, math, random, importlib.util, pathlib, sys
@@ -582,7 +603,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--control", required=True)
     ap.add_argument("--candidate", required=True)
-    ap.add_argument("--existing-script", default="")
+    ap.add_argument("--host-witnesses", default="", help="JSON file with the shapes that enter large-shape host branches")
     args = ap.parse_args()
 
     ctrl_src = pathlib.Path(args.control).read_text(encoding="utf-8")
@@ -625,9 +646,17 @@ def main():
         ("high_mag_scale", "P5", "numerical_stability_and_scale", "Computation must remain numerically stable under large signed magnitudes and custom scale parameters.", {"scale": 24.0, "bias": 16.0, "custom_scalar": 0.173}),
     ]
 
+    # The base shape comes first. The other shapes enter host branches that small shapes never reach.
+    variants = [("", base_specs)]
+    if args.host_witnesses:
+        for w in json.loads(pathlib.Path(args.host_witnesses).read_text(encoding="utf-8")):
+            specs = apply_host_witness(base_specs, w["dims"], 1 << 22 if has_torch else 1 << 16)
+            if specs is not None and all(specs != seen for _, seen in variants):
+                variants.append((f"host_l{w['line']}_", specs))
+
     found = None
-    for rname, pre_id, pre_cat, pre_stmt, flags in regimes:
-        cand_specs = [dict(sp) for sp in base_specs]
+    for (vname, variant_specs), (rname, pre_id, pre_cat, pre_stmt, flags) in itertools.product(variants, regimes):
+        cand_specs = [dict(sp) for sp in variant_specs]
         for idx in tensor_indices:
             if flags.get("outer_gap"):
                 cand_specs[idx]["outer_gap"] = True
@@ -647,7 +676,8 @@ def main():
             eff_pre = "P6" if detected_pre == "P6" else pre_id
             eff_cat = "immutability_and_determinism" if eff_pre == "P6" else pre_cat
             eff_stmt = "Candidate must not mutate input tensors in place." if eff_pre == "P6" else pre_stmt
-            found = (rname, eff_pre, eff_cat, eff_stmt, flags, cand_specs, msg)
+            base_specs = variant_specs
+            found = (vname + rname, eff_pre, eff_cat, eff_stmt, flags, cand_specs, msg)
             break
 
     if found is None:

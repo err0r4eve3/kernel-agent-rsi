@@ -657,6 +657,7 @@ func extractWhiteboxMicroFeedback(sub store.Submission) string {
 	var payload struct {
 		Verdict                string                   `json:"verdict"`
 		Stage                  string                   `json:"stage"`
+		ErrorStage             string                   `json:"error_stage"`
 		FailedMicroCase        string                   `json:"failed_micro_case"`
 		FailedMicroCases       []string                 `json:"failed_micro_cases"`
 		PassedMicroCases       []string                 `json:"passed_micro_cases"`
@@ -667,6 +668,9 @@ func extractWhiteboxMicroFeedback(sub store.Submission) string {
 	}
 	if json.Unmarshal([]byte(sub.ResultJSON), &payload) != nil {
 		return ""
+	}
+	if verify.OutcomeOf(payload.Verdict, payload.ErrorStage) == verify.OutcomeNotBuilt {
+		return "" // no precondition explains a kernel that never ran
 	}
 	if payload.MicroFailure != nil && !payload.MicroFailure.Passed {
 		return payload.MicroFailure.SummaryLine()

@@ -129,6 +129,31 @@ func TestAProbeThatHangsIsNamed(t *testing.T) {
 	}
 }
 
+// A kernel that never ran breaks no precondition, whatever the failure line names. After a probe that passed, it did run.
+func TestAKernelThatDidNotBuildBlamesNoPrecondition(t *testing.T) {
+	dir := t.TempDir()
+	cand := writeFile(t, filepath.Join(dir, "cand.sh"), "")
+	for script, want := range map[string]MicroEvalReport{
+		"echo run a; echo 'a: did not build: x' >&2; echo failed a; echo run b; echo 'b: did not build: x' >&2; echo failed b; exit 70":     {NotBuilt: true, Diagnostic: "did not build: x"},
+		"echo run a; echo 'a: did not build: x' >&2; echo failed a; echo run b; echo 'b: did not build: y (z)' >&2; echo failed b; exit 70": {NotBuilt: true, Diagnostic: "did not build: x | b: did not build: y"},
+		"echo 'P1: failed to load: x' >&2; exit 70":                                                 {NotBuilt: true, Diagnostic: "failed to load: x"},
+		"echo 'P1: no entry' >&2; exit 1":                                                           {ViolatedPreconditionID: "P1", Diagnostic: "no entry"},
+		"echo run a; echo ok a; echo run b; echo 'b: did not build: x' >&2; echo failed b; exit 70": {ViolatedPreconditionID: "P2", Diagnostic: "did not build: x"},
+	} {
+		c := &OperatorContract{Task: "op", RunnerCmd: []string{"sh", "{script}"},
+			Preconditions: []PreconditionSpec{{ID: "P1", Statement: "entry"}, {ID: "P2", Statement: "tail"}},
+			MicroCases: []MicroCounterexampleSpec{{Name: "suite", ScriptBody: script,
+				SubCases: []MicroSubCase{{Name: "a", PreconditionID: "P2"}, {Name: "b", PreconditionID: "P2"}}}}}
+		rep, err := RunMicroCounterexamples(context.Background(), c, cand, cand, dir)
+		if err != nil || rep.Passed || rep.NotBuilt != want.NotBuilt || rep.ViolatedPreconditionID != want.ViolatedPreconditionID || rep.Diagnostic != want.Diagnostic {
+			t.Errorf("%s:\ngot  %+v %v\nwant %+v", script, rep, err, want)
+		}
+		if want.NotBuilt && rep.SummaryLine() != want.Diagnostic {
+			t.Errorf("the summary must only say why it did not build: %q", rep.SummaryLine())
+		}
+	}
+}
+
 // The system python3 often has no torch, and then every probe would be skipped.
 func TestProbesRunWithTheInterpreterOfTheJudge(t *testing.T) {
 	dir := t.TempDir()

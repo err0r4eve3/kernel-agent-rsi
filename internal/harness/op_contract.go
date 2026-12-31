@@ -26,6 +26,7 @@ const (
 	OperatorContractSchemaV1 = "karsi-op-contract/v1"
 	defaultMicroTimeoutMs    = 15000
 	microSkipExitCode        = 77
+	microNotBuiltExitCode    = 70 // KARSI_NOT_BUILT of examples/_shared/karsi_contract_suite.py
 )
 
 // PreconditionSpec states one formal shape, indexing, numerical, or purity contract of an operator.
@@ -97,10 +98,12 @@ type MicroEvalReport struct {
 	ViolatedPreconditionID string `json:"violated_precondition_id,omitempty"` // "" when no single one explains the failure
 	PreconditionStatement  string `json:"precondition_statement,omitempty"`
 	// FailedCases and PassedCases name the probes of a suite. What passes shows what a defect depends on.
-	FailedCases   []string `json:"failed_cases,omitempty"`
-	PassedCases   []string `json:"passed_cases,omitempty"`
-	Diagnostic    string   `json:"diagnostic,omitempty"`
-	ElapsedMillis int64    `json:"elapsed_ms"`
+	FailedCases []string `json:"failed_cases,omitempty"`
+	PassedCases []string `json:"passed_cases,omitempty"`
+	// NotBuilt tells that the kernel never ran, so the report says nothing about its results.
+	NotBuilt      bool   `json:"not_built,omitempty"`
+	Diagnostic    string `json:"diagnostic,omitempty"`
+	ElapsedMillis int64  `json:"elapsed_ms"`
 	// Unverified tells why a report without a failure proves nothing, for example because probes were skipped.
 	Unverified string `json:"unverified,omitempty"`
 }
@@ -116,6 +119,9 @@ func (r MicroEvalReport) SummaryLine() string {
 	}
 	if r.Passed {
 		return fmt.Sprintf("T1-micro passed (%d counterexample probe(s) in %dms)", r.CasesRun, r.ElapsedMillis)
+	}
+	if r.NotBuilt {
+		return r.Diagnostic
 	}
 	var parts []string
 	if r.FailedCase != "" {
@@ -564,9 +570,14 @@ func runMicroCounterexamplesDetailed(ctx context.Context, c *OperatorContract, c
 				diag = cmp.Or(diag, ending)
 			}
 			failed, passed := c.readProbes(mc, string(res.Stdout), string(res.Stderr), ending)
-			preID := mc.blamedPrecondition(failed, passed)
+			notBuilt := res.ExitCode == microNotBuiltExitCode && len(passed) == 0
+			preID := ""
+			if !notBuilt {
+				preID = mc.blamedPrecondition(failed, passed)
+			}
 			rep := MicroEvalReport{
 				Stage:                  "micro",
+				NotBuilt:               notBuilt,
 				CasesRun:               ran,
 				CasesSkipped:           skipped,
 				FailedCase:             mc.Name,
@@ -692,8 +703,8 @@ func (mc MicroCounterexampleSpec) blamedPrecondition(failed []failedProbe, passe
 	return ""
 }
 
-// diagnostic gives the message of the first failed probe and the start of the others. Without a failed probe, it gives
-// the output.
+// diagnostic gives the message of the first failed probe and the start of each other message. Without a failed probe, it
+// gives the output.
 func (mc MicroCounterexampleSpec) diagnostic(failed []failedProbe, output string) string {
 	if len(mc.SubCases) < 2 || len(failed) == 0 {
 		if len(output) > 600 {
@@ -706,6 +717,9 @@ func (mc MicroCounterexampleSpec) diagnostic(failed []failedProbe, output string
 	}
 	parts := []string{verify.ClipHead(failed[0].message, 600)}
 	for _, p := range failed[1:] {
+		if p.message == failed[0].message {
+			continue
+		}
 		what, _, _ := strings.Cut(p.message, " (")
 		parts = append(parts, p.name+": "+verify.ClipHead(what, 120))
 	}

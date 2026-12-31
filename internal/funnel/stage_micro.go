@@ -72,6 +72,9 @@ func (s *screenRun) screenMicroT1() (bool, error) {
 	if !mrep.Passed {
 		rep.StageReached = "T1_MICRO"
 		rep.ErrorStage = "check"
+		if mrep.NotBuilt {
+			rep.ErrorStage = "compile"
+		}
 		rep.MicroFailure = &mrep
 		rep.PromotionStats.T1Incorrect = 1
 		rep.PromotionStats.T1MicroRejected = 1

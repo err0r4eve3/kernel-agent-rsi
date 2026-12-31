@@ -5,7 +5,10 @@ repository. After a change, write the copies with: go test ./internal/harness -r
 
 Before each probe it prints "run <name>" on stdout, and after it "ok <name>" or "failed <name>". A failure also gives
 one line on stderr: "[<precondition>: ]<name>: <what is wrong>". See readProbes in internal/harness/op_contract.go.
+The exit code is 0 when every probe passed, 77 without a GPU, 70 when no probe got a kernel that runs, and 1 otherwise.
 """
+
+KARSI_NOT_BUILT = 70
 
 
 def _karsi_load_mod(tag, path):
@@ -37,6 +40,16 @@ def _karsi_reason(exc):
     lines = [x.strip() for x in str(exc).splitlines() if x.strip()]
     text = f"{lines[-1]} | {lines[0]}" if len(lines) > 1 else "".join(lines)
     return f"{type(exc).__name__}: {text}"
+
+
+def _karsi_ran(exc):
+    """Tells whether the kernel had started. It had not when Triton itself raised the exception."""
+    tb = exc.__traceback__
+    while tb is not None:
+        if str(tb.tb_frame.f_globals.get("__name__")).split(".")[0] == "triton":
+            return False
+        tb = tb.tb_next
+    return True
 
 
 def _unravel(flat_i, shp):
@@ -96,7 +109,8 @@ def _karsi_difference(ref_out, got_out):
 
 
 def _karsi_problem(case, ref_out, candidate, purity_rule):
-    """Runs the candidate on one probe. Returns None, or what is wrong after the precondition that the probe measured."""
+    """Runs the candidate on one probe. Returns None, or the precondition that the probe measured, what is wrong, and
+    whether the kernel had started."""
     import torch
     cargs = case["args"]
     cand_args = [_karsi_copy(t) for t in cargs]
@@ -105,13 +119,14 @@ def _karsi_problem(case, ref_out, candidate, purity_rule):
         got_out = candidate(case.get("init_kwargs") or {}, cand_args)
         torch.cuda.synchronize()
     except BaseException as exc:  # SystemExit too: a candidate must not choose the exit code
-        return "", f"candidate raised {_karsi_reason(exc)}"
+        ran = _karsi_ran(exc)
+        return "", f"candidate {'raised' if ran else 'did not build:'} {_karsi_reason(exc)}", ran
     if case.get("check_input_immutability"):
         for idx, (orig, after) in enumerate(zip(snap_args, cand_args)):
             if orig is not None and not torch.equal(orig, after):
-                return purity_rule, f"mutated input arg[{idx}] in place"
+                return purity_rule, f"mutated input arg[{idx}] in place", True
     difference = _karsi_difference(ref_out, got_out)
-    return None if difference is None else ("", difference)
+    return None if difference is None else ("", difference, True)
 
 
 def _karsi_device_works():
@@ -160,8 +175,8 @@ def _karsi_main(make_cases, check_static, style, load_rule, purity_rule):
         candidate = runner(_karsi_load_mod("karsi_cand", args.candidate))
     except BaseException as exc:  # SystemExit too: a candidate must not choose the skip code 77
         print(f"{load_rule}: candidate failed to load: {_karsi_reason(exc)}", file=sys.stderr)
-        sys.exit(1)
-    failed = False
+        sys.exit(KARSI_NOT_BUILT)
+    failed = ran = False
     # Every probe runs, because one that passes shows what a defect does not depend on.
     for c, ref_out in zip(cases, refs):
         name = c.get("name", "micro_case")
@@ -169,11 +184,14 @@ def _karsi_main(make_cases, check_static, style, load_rule, purity_rule):
         problem = _karsi_problem(c, ref_out, candidate, purity_rule)
         if problem is None:
             print(f"ok {name}", flush=True)
+            ran = True
             continue
         failed = True
-        rule, text = problem
+        rule, text, started = problem
+        ran = ran or started
         print(f"{rule}: {name}: {text}" if rule else f"{name}: {text}", file=sys.stderr, flush=True)
         print(f"failed {name}", flush=True)
         if not _karsi_device_works():
+            ran = True  # only a kernel that runs breaks the device
             break  # the next probes would fail for this reason only
-    sys.exit(1 if failed else 0)
+    sys.exit(0 if not failed else 1 if ran else KARSI_NOT_BUILT)

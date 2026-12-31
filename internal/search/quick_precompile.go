@@ -211,11 +211,15 @@ func (r *optimizeRun) precompileQuickBeforeLock(ctx context.Context, draftPath, 
 }
 
 func microFailureQuickMap(mrep harness.MicroEvalReport) map[string]any {
+	verdict, errorStage := "FAIL_CHECK", "check"
+	if mrep.NotBuilt {
+		verdict, errorStage = "FAIL_COMPILE", "compile"
+	}
 	return map[string]any{
 		"passed":                   false,
-		"verdict":                  "FAIL_CHECK",
+		"verdict":                  verdict,
 		"stage":                    "T1_MICRO",
-		"error_stage":              "check",
+		"error_stage":              errorStage,
 		"failed_micro_case":        mrep.FailedCase,
 		"failed_micro_cases":       mrep.FailedCases,
 		"passed_micro_cases":       mrep.PassedCases,

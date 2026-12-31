@@ -345,7 +345,11 @@ func (r *optimizeRun) measureDraft(lctx context.Context, p, src string, cases []
 		if merr != nil {
 			recordEngineRSIFailure(context.WithoutCancel(lctx), r.ledgerDB, r.campaignID, "contract:micro_eval_error", merr)
 		} else if !mrep.Passed {
-			return microFailureQuickMap(mrep), nil
+			res := microFailureQuickMap(mrep)
+			if mrep.NotBuilt {
+				res["diag_hint"] = r.compileHint(strings.ToLower(mrep.Diagnostic))
+			}
+			return res, nil
 		}
 	}
 	equivKey := func(s string) string {

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/harness"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/search"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 )
@@ -197,8 +198,9 @@ func TestRecallFindsAttemptsOfTheSharedDataset(t *testing.T) {
 	}
 }
 
-// Two campaigns in two run roots fail to compile on the same option. The next one, in a third root, reads that on its
-// first screen, and T0 refuses the option before a compiler runs.
+// Two campaigns in two run roots fail to compile on the same option: the first in the compile step, the second in the
+// probes of an operator contract, which run before it. The next campaign, in a third root, reads that on its first
+// screen, and T0 refuses the option before a compiler runs.
 func TestOptionsThatFailedToCompileReachTheNextCampaign(t *testing.T) {
 	t.Parallel()
 	f := newCampaignFixture(t)
@@ -211,20 +213,39 @@ func TestOptionsThatFailedToCompileReachTheNextCampaign(t *testing.T) {
 		f.run(&next, "start", "--campaign", id, "--baseline", f.write("ring_shift.py", kernel(100, "")), "--adapter-spec", f.spec, "--config", f.cfg)
 		return strings.Join(next.T0Redlines, "\n")
 	}
-	quick := func(src string) string {
+	submit := func(src, purpose string) search.SubmissionReply {
 		var rep search.SubmissionReply
-		f.run(&rep, "submit", "--path", f.write("cand.py", src), "--purpose", "quick", "--parent", "root", "--family", "launch", "--hypothesis", "fewer registers let more waves run", "--wait")
-		return string(rep.Result)
+		f.run(&rep, "submit", "--path", f.write("cand.py", src), "--purpose", purpose, "--parent", "root", "--family", "launch", "--hypothesis", "fewer registers let more waves run", "--wait")
+		return rep
 	}
+	quick := func(src string) string { return string(submit(src, "quick").Result) }
 	var rep search.CampaignReport
 	var datasets []string
 	for _, id := range []string{"one", "two"} {
 		f.root = filepath.Join(f.dir, id)
+		if id == "two" {
+			probe := "grep -v '^#' \"$2\" | grep -q ', maxnreg=' || exit 0\necho \"probe: candidate did not build: KeyError: 'Keyword argument maxnreg was specified but unrecognised'\" >&2\nexit 70\n"
+			if _, err := harness.SaveOperatorContract(store.ContractPath(f.root, "ring_shift"), harness.OperatorContract{
+				Schema: harness.OperatorContractSchemaV1, Task: "ring_shift", RunnerCmd: []string{"/bin/sh", "{script}", "{control}", "{candidate}"},
+				Preconditions: []harness.PreconditionSpec{{ID: "P1", Statement: "The last row wraps around."}},
+				MicroCases:    []harness.MicroCounterexampleSpec{{Name: "probe", PreconditionID: "P1", ScriptBody: probe}},
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
 		if lines := start(id, ""); strings.Contains(lines, "maxnreg") {
 			t.Fatalf("%s knows the option already: %s", id, lines)
 		}
-		if got := quick(kernel(80, ", maxnreg=64")); !strings.Contains(got, "COMPILE") || !strings.Contains(got, "unrecognised") {
-			t.Fatalf("%s: the option must fail to compile: %s", id, got)
+		got := submit(kernel(80, ", maxnreg=64"), "quick")
+		if res := string(got.Result); !strings.Contains(res, `"verdict": "FAIL_COMPILE"`) || !strings.Contains(res, "remove maxnreg from the kernel launch") ||
+			strings.Contains(res, "T1_MICRO") != (id == "two") {
+			t.Fatalf("%s: the option must fail to compile: %s", id, res)
+		}
+		if strings.Contains(got.NextStep, "violated invariant") {
+			t.Errorf("%s: no precondition explains a kernel that never ran: %s", id, got.NextStep)
+		}
+		if res := string(submit(kernel(70, ", maxnreg=64"), "score").Result); !strings.Contains(res, `"COMPILE_ERROR"`) {
+			t.Errorf("%s: a score must name the same failure: %s", id, res)
 		}
 		f.run(&rep, "finish", "--abandon")
 		datasets = append(datasets, filepath.Join(f.root, "dataset"))

@@ -84,10 +84,24 @@ class ContractSuiteTest(unittest.TestCase):
         self.assertEqual(failures[0], "small: candidate raised ValueError: q is not defined | at 3:9:")
 
     def test_a_candidate_cannot_choose_the_exit_code(self):
-        for body in ("import sys\nsys.exit(77)\n", "def run(x):\n    raise SystemExit(77)\n"):
+        for want, body in ((70, "import sys\nsys.exit(77)\n"), (1, "def run(x):\n    raise SystemExit(77)\n")):
             code, _, failures = self.run_suite(body)
-            self.assertEqual(code, 1, body)
+            self.assertEqual(code, want, body)
             self.assertIn("SystemExit", failures[0])
+
+    def test_a_kernel_that_triton_refuses_is_not_a_wrong_result(self):
+        # A module of the package "triton" raises, as the compiler and the launcher do.
+        triton = "import types\nt = types.ModuleType('triton.runtime.jit')\nexec('def launch(o): raise KeyError(o)', t.__dict__)\n"
+        refused = "candidate did not build: KeyError: 'maxnreg'"
+        for name, body, want in (
+            ("every probe", "def run(x):\n    t.launch('maxnreg')\n", 70),
+            ("one probe", "def run(x):\n    return t.launch('maxnreg') if x.value == 1 else x.value + 1\n", 1),
+            ("one probe, and the others are wrong", "def run(x):\n    return t.launch('maxnreg') if x.value == 1 else 0\n", 1),
+        ):
+            code, _, failures = self.run_suite(triton + body)
+            self.assertEqual((code, failures[0]), (want, "small: " + refused), name)
+        code, _, failures = self.run_suite(triton + "def run(x):\n    t.launch('fault')\n", works=lambda: False)
+        self.assertEqual((code, len(failures)), (1, 1), "a kernel that breaks the device has run")
 
     def test_probes_after_a_lost_device_do_not_run(self):
         code, status, failures = self.run_suite("def run(x):\n    raise RuntimeError('fault')\n", works=lambda: False)

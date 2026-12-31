@@ -989,3 +989,69 @@ esac
 		t.Fatalf("expected BuildScreenConfig.OperatorContract nil for rejected contract, got %+v", sc.OperatorContract)
 	}
 }
+
+// Abandoning a start is final, so a start whose running work cannot be collected must stop the selection.
+func TestSettleStage1KeepsEveryStartWhenResultsCannotBeCollected(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	dir := t.TempDir()
+	root := filepath.Join(dir, "campaigns")
+	baseA := filepath.Join(dir, "opA.c")
+	mustWrite(t, baseA, "int opA() { return 1; }\n")
+	specPath := filepath.Join(dir, "spec.json")
+	specBytes, _ := json.Marshal(adapter.CmdAdapterSpec{BenchCmd: []string{"true"}})
+	mustWrite(t, specPath, string(specBytes))
+	maxSubs := int64(4)
+	svc := &CampaignService{
+		Root:      root,
+		WorkerCmd: idleWorkerCmd,
+		Prepare: func(a tools.CampaignStartArgs) (CampaignSpec, []string, error) {
+			cfg := DefaultCampaignOptimizeConfig()
+			cfg.ControlPath = a.Baseline
+			cfg.Cases = []int{1}
+			cfg.ArchSpec = &verify.ArchSpec{Name: "cpu-test"}
+			cfg.MemoryRoot = "none"
+			if a.Campaign == "foo" {
+				cfg.MultiStart = &MultiStartConfig{Starts: 2}
+			}
+			return CampaignSpec{AdapterSpec: specPath, Optimize: cfg}, []string{specPath}, nil
+		},
+		Connect: func(cs CampaignSpec) (OptimizeConfig, func(), error) {
+			cfg := cs.Optimize
+			cfg.Adapter = &adapter.Runner{BridgeCmd: []string{"true"}}
+			return cfg, func() {}, nil
+		},
+	}
+	if _, err := svc.Start(ctx, tools.CampaignStartArgs{Campaign: "foo", Baseline: baseA, MaxSubmissions: &maxSubs}); err != nil {
+		t.Fatal(err)
+	}
+	plan, _, err := svc.PrepareMultiStart(ctx, "foo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	loser := plan.Campaigns[1]
+	db, err := store.Open(store.CampaignsDBPath(root))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, _, err := db.ReserveSubmission(ctx, store.Submission{
+		ID: loser + "-s0001", CampaignID: loser, DedupKey: "d", Attempt: 1, Purpose: campaign.PurposeScore, SourceSHA256: "a", SourceExt: ".c",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	queueDir := filepath.Join(root, loser, "queue")
+	if err := os.RemoveAll(queueDir); err != nil {
+		t.Fatal(err)
+	}
+	mustWrite(t, queueDir, "not a directory")
+
+	if _, err := svc.SettleStage1AndExtendWinner(ctx, plan); err == nil || !strings.Contains(err.Error(), "no start was abandoned") {
+		t.Fatalf("SettleStage1AndExtendWinner() = %v, want a refusal", err)
+	}
+	for _, cid := range plan.Campaigns {
+		if c, err := db.GetCampaign(ctx, cid); err != nil || c.State != "active" {
+			t.Errorf("%s: state %q, err %v; want active", cid, c.State, err)
+		}
+	}
+}

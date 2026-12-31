@@ -4,6 +4,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -81,5 +82,32 @@ func TestGatewayPersistsAuditLogAndClassifiesUpstreamErrors(t *testing.T) {
 	}
 	if evs[3].ErrorKind != "hard_quota_exhausted" {
 		t.Fatalf("expected hard_quota_exhausted, got %+v", evs[3])
+	}
+}
+
+func TestGatewayReportsALostAuditLog(t *testing.T) {
+	t.Parallel()
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, `{}`) }))
+	defer up.Close()
+	blocked := filepath.Join(t.TempDir(), "sessions")
+	if err := os.WriteFile(blocked, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gw, err := Start(Config{
+		Rules:            []EgressRule{{Hostnames: []string{"api.example.com"}, Upstream: up.URL, AllowHTTP: true}},
+		DefaultUpstream:  up.URL,
+		PlaceholderToken: "ph-tok-123",
+		AuditLogPath:     filepath.Join(blocked, "gateway_audit.jsonl"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.Post(gw.URL()+"/v1/ok", "application/json", strings.NewReader(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if err := gw.Close(); err == nil || !strings.Contains(err.Error(), "audit log") {
+		t.Fatalf("Close() = %v, want the lost audit log", err)
 	}
 }

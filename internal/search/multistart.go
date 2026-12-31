@@ -903,13 +903,20 @@ func (s *CampaignService) SettleStage1AndExtendWinner(ctx context.Context, plan 
 	}
 	_ = preDB.Close()
 	drainDeadline := time.Now().Add(maxStage1DrainSeconds * time.Second)
+	drainErrs := make(map[string]error)
 	for _, cid := range plan.Campaigns {
 		o, closeDB, err := s.open(drainCtx, cid)
 		if err != nil {
+			drainErrs[cid] = err
 			continue
 		}
-		_, _, _ = o.awaitConfirm(drainCtx, max(time.Duration(0), time.Until(drainDeadline)))
+		_, waiting, err := o.awaitConfirm(drainCtx, max(time.Duration(0), time.Until(drainDeadline)))
 		closeDB()
+		if err != nil {
+			drainErrs[cid] = err
+		} else if len(waiting) > 0 {
+			fmt.Fprintf(os.Stderr, "warning: multi-start %s is judged without %v, which did not end in %ds\n", cid, waiting, maxStage1DrainSeconds)
+		}
 	}
 
 	db, err := s.openDB()
@@ -921,6 +928,14 @@ func (s *CampaignService) SettleStage1AndExtendWinner(ctx context.Context, plan 
 		structure := ""
 		if i < len(plan.Structures) {
 			structure = plan.Structures[i]
+		}
+		// Abandoning a start is final, so do not judge one whose results could not be collected.
+		if derr := drainErrs[cid]; derr != nil {
+			subs, lerr := db.ListSubmissions(drainCtx, cid, "")
+			if lerr != nil || slices.ContainsFunc(subs, func(sub store.Submission) bool { return !sub.Terminal() }) {
+				_ = db.Close()
+				return plan, fmt.Errorf("multi-start %s has unfinished submissions that could not be collected; no start was abandoned: %w", cid, errors.Join(derr, lerr))
+			}
 		}
 		st, serr := computeMultiStartStanding(drainCtx, db, cid, structure)
 		if serr != nil {

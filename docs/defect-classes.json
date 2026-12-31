@@ -186,6 +186,14 @@
       "findings": 2,
       "complete": true,
       "one_offs": []
+    },
+    {
+      "id": "2026-12-31-goal-r7-review",
+      "date": "2026-12-31",
+      "commit": "fafa98a",
+      "findings": 3,
+      "complete": true,
+      "one_offs": []
     }
   ],
   "classes": [
@@ -248,7 +256,10 @@
         "scripts/defect_class_check.go#scanLostErrors",
         "internal/search/campaign_autonomy_test.go#TestCloseReceiptAcceptsOnlyACompleteClose",
         "internal/search/window_reads_test.go#TestPrunedSourceRecordsReportEachFailure",
-        "internal/search/window_reads_test.go#TestUnsealedWorkloadsAreReported"
+        "internal/search/window_reads_test.go#TestUnsealedWorkloadsAreReported",
+        "internal/search/m2_defects_regression_test.go#TestSettleStage1KeepsEveryStartWhenResultsCannotBeCollected",
+        "internal/gateway/audit_gateway_test.go#TestGatewayReportsALostAuditLog",
+        "internal/search/profile_gate_test.go#TestProfileSaysWhyTheSchedulerRefusedIt"
       ],
       "occurrences": [
         {
@@ -333,6 +344,27 @@
           "finding": "5",
           "what": "the dataset export dropped the error of writing its manifest, and the curation dropped the error of pruning the global playbook",
           "missed_by": "D2 reported both lines, and they were accepted in the baseline without a decision on each one",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-goal-r7-review",
+          "finding": "1",
+          "what": "the selection of the winning start ignored that the results of a start could not be collected, and abandoned the other starts for good",
+          "missed_by": "D2 reported the line, and it was accepted in the baseline without a decision on it",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-goal-r7-review",
+          "finding": "2",
+          "what": "the gateway dropped audit records that it could not write, so traces and token counts were too low without a sign",
+          "missed_by": "D2 reported the line, and it was accepted in the baseline without a decision on it",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-goal-r7-review",
+          "finding": "3",
+          "what": "a profile job that the scheduler refused gave no reason, so the agent read that no profiler works on the device",
+          "missed_by": "D2 reported the line, and it was accepted in the baseline without a decision on it",
           "status": "fixed"
         }
       ]

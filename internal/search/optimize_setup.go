@@ -562,7 +562,7 @@ func (r *optimizeRun) runProfile(ctx context.Context, srcPath string, cases []in
 	if r.sched != nil {
 		r.gpuJobSeq++
 		jobID := fmt.Sprintf("%s-profile-%d", nonEmpty(r.activeSubID, nonEmpty(r.campaignID, "opt")), r.gpuJobSeq)
-		_, _ = r.sched.Submit(ctx, scheduler.WorkItem{
+		_, err := r.sched.Submit(ctx, scheduler.WorkItem{
 			ID:         jobID,
 			CampaignID: r.campaignID,
 			Kind:       scheduler.ResourceProfile,
@@ -570,6 +570,9 @@ func (r *optimizeRun) runProfile(ctx context.Context, srcPath string, cases []in
 			Preflight:  r.preflightIDs,
 			Execute:    runLocked,
 		})
+		if err != nil && usedBackend == "" { // the scheduler refused the job before it ran
+			return "none", "", "profile job did not run: " + err.Error()
+		}
 		return usedBackend, text, reason
 	}
 	_ = runLocked(ctx)

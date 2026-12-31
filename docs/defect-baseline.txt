@@ -3,7 +3,7 @@
 # When you fix a line, run: go run ./scripts --classes --prune-baseline
 # To accept a new D1 or D3 violation, add a block at the end: a comment with the reason, then the line.
 # To accept a lost error (D2), put "// best-effort: <reason>" in the code.
-# legacy: 191
+# legacy: 188
 D1 adapter.MultiMeasureRequest.Timeout
 D1 adapter.Runner.AdapterPath
 D1 bench.SWEKernelImportConfig.SourceType
@@ -98,7 +98,6 @@ D2 funnel.screenRun.compileImpact -> WriteFile
 D2 funnel.screenRun.compileImpact -> WriteFile #2
 D2 funnel.screenRun.storeResult -> atomicLockedWrite
 D2 funnel.screenRun.writeVerdict -> WriteFile
-D2 gateway.Gateway.record -> OpenFile
 D2 main.agentLauncher.runMultiStart -> status
 D2 main.agentLauncher.runMultiStart -> status #2
 D2 main.agentLauncher.runSingleWorker -> WriteFileAtomic
@@ -123,7 +122,6 @@ D2 runner.Start -> WriteFile
 D2 scheduler.Scheduler.saveJob -> RecordFriction
 D2 search.CampaignService.Finish -> RecordFriction
 D2 search.CampaignService.ObserveContextReadWithResult -> OpenFile
-D2 search.CampaignService.SettleStage1AndExtendWinner -> awaitConfirm
 D2 search.CampaignService.Start -> open
 D2 search.CampaignService.captureHotspotIfNeeded -> RecordFriction
 D2 search.CampaignService.checkStuckBreaker -> RecordFriction
@@ -146,7 +144,6 @@ D2 search.optimizeRun.measureDraft -> measureVia
 D2 search.optimizeRun.parentBaselineFor -> measureVia
 D2 search.optimizeRun.parentBaselineFor -> writeToolDraft
 D2 search.optimizeRun.recordRetestEpisode -> AppendEpisode
-D2 search.optimizeRun.runProfile -> Submit
 D2 search.optimizeRun.screen -> RecordFriction
 D2 search.optimizeRun.storeNodeLocked -> RecordFriction
 D2 search.recordEngineRSIFailure -> RecordFriction

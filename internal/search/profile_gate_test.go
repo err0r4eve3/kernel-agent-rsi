@@ -2,13 +2,17 @@ package search
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/probe"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/scheduler"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
@@ -240,5 +244,22 @@ EOF
 	}
 	if !strings.Contains(text, "compute=91.5%") || !strings.Contains(text, "l2_hit=94.2%") || !strings.Contains(text, "vls_wdata") {
 		t.Fatalf("expected parsed official report_dumped_result metrics in summary, got: %s", text)
+	}
+}
+
+func TestProfileSaysWhyTheSchedulerRefusedIt(t *testing.T) {
+	t.Parallel()
+	const dev = 3977
+	_, release, err := proc.LockSlot(context.Background(), fmt.Sprintf("slot-%d", dev))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	r := &optimizeRun{sched: scheduler.New(nil, nil), ext: ".py", defaultDev: dev}
+	backend, text, reason := r.runProfile(ctx, "cand.py", []int{1}, "auto")
+	if backend != "none" || text != "" || !strings.Contains(reason, "did not run") {
+		t.Fatalf("runProfile() = %q, %q, %q; want the reason of the refusal", backend, text, reason)
 	}
 }

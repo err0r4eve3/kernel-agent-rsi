@@ -230,6 +230,7 @@ type Gateway struct {
 	tail                    tailWindow
 	mu                      sync.Mutex
 	lastUsage               map[string]int
+	auditErr                error // the first failure to write the audit log
 }
 
 // InFlight returns the number of active requests currently handled by the gateway.
@@ -335,10 +336,13 @@ func (g *Gateway) Close() error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	if err := g.server.Shutdown(ctx); err != nil {
-		return g.server.Close()
+	err := g.server.Shutdown(ctx)
+	if err != nil {
+		err = g.server.Close()
 	}
-	return nil
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return errors.Join(err, g.auditErr)
 }
 
 func (g *Gateway) record(ev AuditEvent) {
@@ -352,15 +356,28 @@ func (g *Gateway) record(ev AuditEvent) {
 	g.mu.Lock()
 	auditPath := strings.TrimSpace(g.cfg.AuditLogPath)
 	if auditPath != "" {
-		if b, err := json.Marshal(ev); err == nil {
-			_ = os.MkdirAll(filepath.Dir(auditPath), 0o755)
-			if f, ferr := os.OpenFile(auditPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); ferr == nil {
-				_, _ = f.Write(append(b, '\n'))
-				_ = f.Close()
-			}
+		if err := appendAudit(auditPath, ev); err != nil && g.auditErr == nil {
+			g.auditErr = fmt.Errorf("gateway audit log misses requests, so traces and token counts are too low: %w", err)
+			fmt.Fprintf(os.Stderr, "warning: %v\n", g.auditErr)
 		}
 	}
 	g.mu.Unlock()
+}
+
+func appendAudit(path string, ev AuditEvent) error {
+	b, err := json.Marshal(ev)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(append(b, '\n'))
+	return errors.Join(err, f.Close())
 }
 
 // ReadAuditLog loads persisted redacted AuditEvents from an audit JSONL file.

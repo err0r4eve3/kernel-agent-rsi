@@ -8,7 +8,8 @@ import (
 )
 
 // guardScript reads the target pgid first, then kills the group unless a second line arrives before EOF.
-// Pre-spawning the shell before the guarded child starts removes the fork/exec race window under SIGKILL.
+// The shell starts before the guarded child, so only the write of the pgid is left to do after that start;
+// bindToParent covers a parent that is killed before this write.
 const guardScript = `read -r pgid && [ -n "$pgid" ] || exit 0; read -r _ || kill -9 -"$pgid" 2>/dev/null`
 
 func prepareGuard() (arm func(pgid int) func(), abort func()) {

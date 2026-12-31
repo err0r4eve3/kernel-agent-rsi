@@ -158,6 +158,7 @@ func RunIsolated(ctx context.Context, opts RunOptions) (RunResult, error) {
 	var abortGuard func()
 	if opts.GuardOrphans {
 		armGuard, abortGuard = prepareGuard()
+		defer bindToParent(cmd)()
 	}
 	start := time.Now()
 	if err := cmd.Start(); err != nil {

@@ -500,11 +500,15 @@ func TestGatewayRetriesPreHeaderTransientErrorsAnd502WithChunkedBody(t *testing.
 
 func TestGatewayEmitsSSEHeartbeatsAtEventBoundariesWithoutAlteringUsage(t *testing.T) {
 	t.Parallel()
+	keepaliveSeen := make(chan struct{})
 	gw, log := startMeteredGatewayWithConfig(t, Config{SSEHeartbeatInterval: 25 * time.Millisecond}, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
-		// Flush headers immediately, pause between events for keepalive, then split a JSON line mid-event.
+		// Stay silent between events until the client has a keepalive, then split a JSON line mid-event.
 		send("data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":0}}}\n\n")(w, r)
-		time.Sleep(80 * time.Millisecond)
+		select {
+		case <-keepaliveSeen:
+		case <-time.After(20 * time.Second):
+		}
 		send("data: {\"type\":\"message_delta\",")(w, r)
 		time.Sleep(80 * time.Millisecond) // mid-line: heartbeat MUST NOT inject here
 		send("\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"input_tokens\":12,\"output_tokens\":4}}\n\n")(w, r)
@@ -515,13 +519,25 @@ func TestGatewayEmitsSSEHeartbeatsAtEventBoundariesWithoutAlteringUsage(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
-	raw, err := io.ReadAll(resp.Body)
-	_ = resp.Body.Close()
-	if err != nil {
-		t.Fatalf("read SSE body: %v", err)
+	var raw []byte
+	seen := false
+	for buf := make([]byte, 4096); ; {
+		n, rerr := resp.Body.Read(buf)
+		raw = append(raw, buf[:n]...)
+		if !seen && strings.Contains(string(raw), ": keepalive\n\n") {
+			seen = true
+			close(keepaliveSeen)
+		}
+		if rerr == io.EOF {
+			break
+		}
+		if rerr != nil {
+			t.Fatalf("read SSE body: %v", rerr)
+		}
 	}
+	_ = resp.Body.Close()
 	text := string(raw)
-	if !strings.Contains(text, ": keepalive\n\n") {
+	if !seen {
 		t.Fatalf("expected SSE keepalive comment during silent gap, got:\n%s", text)
 	}
 	if !strings.Contains(text, "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"input_tokens\":12,\"output_tokens\":4}}\n\n") {

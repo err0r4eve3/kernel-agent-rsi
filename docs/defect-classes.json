@@ -304,6 +304,16 @@
       "one_offs": [
         "2"
       ]
+    },
+    {
+      "id": "2026-12-31-goal-r20-review",
+      "date": "2026-12-31",
+      "commit": "ed7ffd0",
+      "findings": 1,
+      "complete": true,
+      "one_offs": [
+        "1"
+      ]
     }
   ],
   "classes": [

@@ -463,6 +463,17 @@
         "5"
       ],
       "complete": true
+    },
+    {
+      "id": "2027-01-01-verifier-evidence-loop",
+      "date": "2027-01-01",
+      "commit": "e9214b0",
+      "findings": 16,
+      "one_offs": [
+        "5",
+        "16"
+      ],
+      "complete": true
     }
   ],
   "classes": [
@@ -482,7 +493,9 @@
         "scripts/defect_seam_check.go#testSeams",
         "cmd/kernel-agent-rsi/subcommand_flags_test.go#TestQueueJobCarriesItsFiles",
         "scripts/defect_idle_param_check.go#scanIdleParams",
-        "internal/session/last_message_test.go#TestManagedServerGetsTheSharedDataset"
+        "internal/session/last_message_test.go#TestManagedServerGetsTheSharedDataset",
+        "internal/search/t0_policy_test.go#TestT0PolicyKeepsTheHardwarePolicyBesideOperatorContext",
+        "internal/search/name_rules_test.go#TestStartSealsTheNamesThatFailedElsewhere"
       ],
       "occurrences": [
         {
@@ -567,6 +580,20 @@
           "finding": "4",
           "what": "the MCP server of an installation or of a managed session looked for the shared dataset in its own directory only, so recall never found the attempts of other machines",
           "missed_by": "the tests set KARSI_DATASET_DIR themselves, which no installer or launcher did",
+          "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-verifier-evidence-loop",
+          "finding": "6",
+          "what": "a campaign with a definition.json lost the lint policy of its hardware, and tune filtered its variants with another policy than the screen",
+          "missed_by": "the tests of the hardware policy had no definition.json beside the control",
+          "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-verifier-evidence-loop",
+          "finding": "9",
+          "what": "verifier_rules_dir none still gave a campaign the shared rules",
+          "missed_by": "no test started a campaign with none",
           "status": "fixed"
         }
       ]
@@ -833,7 +860,8 @@
         "internal/search/parent_drift_test.go#TestMachineDriftIsNoRegressionAgainstTheParent",
         "internal/search/parent_drift_test.go#TestLockedArchSpecIgnoresLaterHardwareFacts",
         "cmd/kernel-agent-rsi/cmd_hw_test.go#TestHWProbeSavesNoPublicEntries",
-        "internal/search/parent_drift_test.go#TestOldArchiveGetsTheLatenciesOfTheLedger"
+        "internal/search/parent_drift_test.go#TestOldArchiveGetsTheLatenciesOfTheLedger",
+        "internal/datarsi/failure_reason_test.go#TestASecondHarvestRefreshesTheStepsOfARun"
       ],
       "occurrences": [
         {
@@ -1073,6 +1101,13 @@
           "what": "the population divided latencies on the root baseline by the baseline of the current run",
           "missed_by": "the mock adapters time the baseline the same in every run",
           "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-verifier-evidence-loop",
+          "finding": "12",
+          "what": "a run that was in the dataset kept its old steps when its ledger was read again, because a tie between the two copies went to the old one",
+          "missed_by": "the test of a second harvest used the same program version for both",
+          "status": "fixed"
         }
       ]
     },
@@ -1195,7 +1230,9 @@
         "internal/search/arch_audit_remediation_test.go#TestAuditFlagsCampaignWithoutRealPreflight",
         "internal/search/verdict_vocabulary_test.go#TestEarlyStopIsNoCorrectParent",
         "internal/harness/pr_corpus_gate_test.go#TestCorpusGateNamesTheGateThatCouldNotRun",
-        "internal/verify/guard_test.go#TestOperatorNameDecidesItsClass"
+        "internal/verify/guard_test.go#TestOperatorNameDecidesItsClass",
+        "internal/harness/t0_evidence_test.go#TestNewRuleMustNotRejectAKnownFasterKernel",
+        "internal/datarsi/failure_reason_test.go#TestDatasetKeepsTheReasonOfAFailure"
       ],
       "occurrences": [
         {
@@ -1631,6 +1668,20 @@
           "what": "a kernel whose name does not state its operator got a class from words in its source, and that guess hid the soft-FP8 cards from 142 of the 252 recorded kernels that they are for",
           "missed_by": "the guard tests gave each kernel a name that states its operator",
           "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-verifier-evidence-loop",
+          "finding": "8",
+          "what": "the gate that tries a new rule on known good kernels found them only when the program ran inside the repository, and let the rule pass without them",
+          "missed_by": "the tests of the gate ran inside the repository",
+          "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-verifier-evidence-loop",
+          "finding": "10",
+          "what": "the dataset recorded a submission that T0 refused as DONE, because its result has no verdict of its own",
+          "missed_by": "the harvest tests had no submission that T0 refused",
+          "status": "fixed"
         }
       ]
     },
@@ -1665,7 +1716,8 @@
         "internal/search/optimize_config_test.go#TestConfigPathsStartAtTheConfig",
         "internal/adapter/bench_rounds_test.go#TestBenchRoundsKeepTheHotPathAllocations",
         "scripts/defect_twin_code_check.go#scanPassThrough",
-        "internal/rsi/rsi_test.go#TestEvaluateCandidateCardFourTracksAndAntiFabrication"
+        "internal/rsi/rsi_test.go#TestEvaluateCandidateCardFourTracksAndAntiFabrication",
+        "internal/harness/op_contract_test.go#TestShippedContractsRunEveryProbeWithTheSharedSuite"
       ],
       "occurrences": [
         {
@@ -1968,6 +2020,13 @@
           "what": "campaign_start read hardware profiles without the check for a run that has no memory and no hardware setting, which only the evaluation had, so it locked public limits into such a contract",
           "missed_by": "every test of the lock had a memory store",
           "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-verifier-evidence-loop",
+          "finding": "7",
+          "what": "six operator contracts carried copies of one probe suite that had drifted apart",
+          "missed_by": "D13 reads Go code only, and the suites are Python text inside JSON",
+          "status": "fixed"
         }
       ]
     },
@@ -2067,7 +2126,7 @@
       "id": "half-vocabulary",
       "property": "A decision about an outcome that producers name differently covers every name of it.",
       "layer": "check",
-      "since": "2026-12-31",
+      "since": "2027-01-01",
       "enforcers": [
         "scripts/defect_vocab_check.go#scanHalfVocabulary",
         "internal/search/verdict_vocabulary_test.go#TestQuickAndScoreFailuresAreTreatedAlike",
@@ -2081,7 +2140,10 @@
         "internal/verify/verdict_names_test.go#TestVerdictVocabularyIsClosed",
         "scripts/defect_closed_set_check.go#scanClosedSets",
         "internal/funnel/adapter_stage_test.go#TestT2KeepsTheStageThatTheAdapterNamed",
-        "internal/kb/repo_guard_test.go#TestRepositoryCardGuards"
+        "internal/kb/repo_guard_test.go#TestRepositoryCardGuards",
+        "internal/harness/op_contract_test.go#TestAKernelThatDidNotBuildBlamesNoPrecondition",
+        "cmd/kernel-agent-rsi/agent_memory_reach_test.go#TestOptionsThatFailedToCompileReachTheNextCampaign",
+        "internal/memory/step_test.go#TestIsSourceSlip"
       ],
       "occurrences": [
         {
@@ -2180,6 +2242,20 @@
           "finding": "7",
           "what": "the guards of three soft-FP8 cards allowed the class gemm_moe, and a kernel named after its data type, such as fp8_linear, has the class quant",
           "missed_by": "the library test tried the bare operator names of a card only",
+          "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-verifier-evidence-loop",
+          "finding": "13",
+          "what": "a contract suite had one exit code for a wrong result and for a kernel that never built, so an unknown compiler option was recorded as a wrong result and taught nothing",
+          "missed_by": "the tests of the contract stage gave wrong results only; a live campaign on an RX 7900 XTX showed the gap",
+          "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-verifier-evidence-loop",
+          "finding": "15",
+          "what": "the test for a slip in the source did not know the names that T0 gives to an undefined name, so the slip counted against the advice that the kernel followed",
+          "missed_by": "T0 got new rule names, and the list of slips had no test that follows them",
           "status": "fixed"
         }
       ]
@@ -2313,6 +2389,77 @@
           "finding": "3",
           "what": "D7 did not see s[0:n], a limit declared with var, or a limit that a closure receives",
           "missed_by": "the self-test held only the forms of the known defects",
+          "status": "fixed"
+        }
+      ]
+    },
+    {
+      "id": "guess-as-verdict",
+      "property": "A check that refuses work or names a cause has evidence that excludes the other readings. A guess gives a warning, or the report says that the cause is open.",
+      "layer": "property-test",
+      "enforcers": [
+        "internal/harness/t0_evidence_test.go#TestT0AgreesWithKnownGPUResults",
+        "internal/harness/t0_evidence_test.go#TestNewRuleMustNotRejectAKnownFasterKernel",
+        "internal/harness/name_rules_test.go#TestAKnownGoodKernelRefutesANameRule",
+        "internal/harness/name_rules_test.go#TestNameRulesFollowTheBuilds",
+        "internal/harness/op_contract_test.go#TestMicroFailureBlamesOnlyWhatTheProbesShow"
+      ],
+      "since": "2027-01-01",
+      "occurrences": [
+        {
+          "review": "2027-01-01-verifier-evidence-loop",
+          "finding": "1",
+          "what": "KP41 took a tensor of unknown rank for 2-D, so T0 refused four kernels that ran 7.2x to 10.3x faster on the GPU",
+          "missed_by": "the lint tests used sources written for the rule; no test ran T0 on kernels with a known GPU result",
+          "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-verifier-evidence-loop",
+          "finding": "2",
+          "what": "KP21 and KP38 refused cache_modifier with eviction_policy on every backend, although only ptxas rejects the pair, so T0 refused three ROCm kernels that ran 3.3x to 3.6x faster",
+          "missed_by": "the rule had two copies and no test with a ROCm source; no test ran T0 on kernels with a known GPU result",
+          "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-verifier-evidence-loop",
+          "finding": "3",
+          "what": "KP39 refused every host read of a tensor value, also when the size of the output depends on the values, so T0 refused four kernels that ran 90x to 121x faster",
+          "missed_by": "the policy tests had no operator with an output size that depends on the values",
+          "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-verifier-evidence-loop",
+          "finding": "4",
+          "what": "a contract suite stopped at its first failed probe and the report blamed the precondition of that probe; on 64 defective kernels with a known cause it named a wrong one 25 times",
+          "missed_by": "the tests checked that a failed probe is reported, not whether the named precondition is the cause",
+          "status": "fixed"
+        }
+      ]
+    },
+    {
+      "id": "lost-reason",
+      "property": "Each record and each reply about a failed submission gives the reason that the failing tool gave.",
+      "layer": "property-test",
+      "enforcers": [
+        "internal/datarsi/failure_reason_test.go#TestFailureReasonFindsTheLineThatSaysWhy",
+        "internal/datarsi/failure_reason_test.go#TestDatasetKeepsTheReasonOfAFailure",
+        "internal/search/dataset_attempts_test.go#TestAnAttemptSaysWhyItFailed",
+        "internal/search/attribution_settlement_test.go#TestAdviceIsNotBlamedForAMisspelledName"
+      ],
+      "since": "2027-01-01",
+      "occurrences": [
+        {
+          "review": "2027-01-01-verifier-evidence-loop",
+          "finding": "11",
+          "what": "the dataset did not keep why a submission failed, and a recall hit ended before the exception; the reason was visible for 1 of 29 static rejections and 26 of 60 failed builds",
+          "missed_by": "the tests looked at verdicts, not at the text that a reader gets",
+          "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-verifier-evidence-loop",
+          "finding": "14",
+          "what": "the diagnosis of a submission that T0 refused did not read lint_result, where the errors are",
+          "missed_by": "the tests of the diagnosis used results of later stages",
           "status": "fixed"
         }
       ]

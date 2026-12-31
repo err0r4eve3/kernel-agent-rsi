@@ -3,6 +3,7 @@ id: rdna3-conv-rope-routing-experiments
 title: RDNA3 causal Conv1D stencil caching, uniform QKV-RoPE, and register Top-K
 backend: triton
 arch: [gfx1100]
+when_guard: "backend == 'rocm'"
 wave_mode: wave32
 card_type: technique-card
 status: measured_single

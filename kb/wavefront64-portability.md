@@ -7,6 +7,7 @@ card_type: technique-card
 status: measured
 verified: 2026-12-26
 arch: [maca, c600, gfx942]
+when_guard: "wave_width == 64"
 wave_mode: wave64
 boundary: "Do not force 64-bit ballot masks on Wave32-only CUDA kernels that rely on 32-bit lane indices."
 ---

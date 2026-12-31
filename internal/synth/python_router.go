@@ -3,6 +3,7 @@
 package synth
 
 import (
+	"fmt"
 	"math"
 	"regexp"
 	"slices"
@@ -413,15 +414,7 @@ func fitMonotonicThresholds(
 func workloadTotalNumel(wc adapter.WorkloadCase) int64 {
 	var numel int64
 	for _, t := range wc.Tensors {
-		if t.NumEl > 0 {
-			numel += t.NumEl
-			continue
-		}
-		prod := int64(1)
-		for _, d := range t.Shape {
-			prod *= max(int64(1), d)
-		}
-		numel += prod
+		numel += tensorShapeNumel(t)
 	}
 	return numel
 }
@@ -720,6 +713,9 @@ func SynthesizePythonBucketRouter(
 	ids := make([]string, len(chosen))
 	for i, sp := range chosen {
 		ids[i] = sp.ID
+	}
+	if err := certifyPythonRoute(src, winPlan, orderedCases, wlByCase, caseToID, ids); err != nil {
+		return PythonRouterResult{}, false, fmt.Errorf("python bucket router: %w", err)
 	}
 	return newBucketRouterResult(src, ids, caseToID, chosen[0].ID, expectedGeo, bestSingle.GeomeanSpeedup, bestSingle.ID), true, nil
 }

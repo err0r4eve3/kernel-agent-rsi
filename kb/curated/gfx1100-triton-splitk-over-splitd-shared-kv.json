@@ -42,6 +42,7 @@
     ]
   },
   "when_conditions": {
+    "when_guard": "backend == 'rocm' && op_class in ['attention', 'other']",
     "when_narrow": "Gather-heavy or KV-cache attention decode on gfx1100 (96 CUs) where batch*tokens is too small to saturate CUs and head_dim is wide (e.g. 512)",
     "when_broad": "Any shared-KV attention kernel where QK and PV share the same KV cache tensor and parallelism must be exposed across 96 CUs without multiplying HBM reads",
     "boundary": "Measured on RX 7900 XTX (gfx1100, ROCm 7.2, Triton 3.5.1). Budget partial merge buffers (batch * KSPLIT * H * D * 4B) and always time partial + merge together."

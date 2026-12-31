@@ -36,6 +36,7 @@
     ]
   },
   "when_conditions": {
+    "when_guard": "backend == 'maca'",
     "when_narrow": "MACA C600 containers lacking the mcProfiler CLI where fused Soft-FP8 GEMM stage-count or async prefetch tweaks produce zero speedup, or MCPTI reports tensor_pipe_active_cycles_s0..s3 == 0 and domain_a error 26",
     "when_broad": "Hardware-counter bottleneck attribution on MACA xcore1500 via libmcpti.so when distinguishing DRAM bandwidth limits from on-chip L2/WSM pipeline saturation",
     "boundary": "Never submit __builtin_mxc_get_time() instrumentation or LD_PRELOAD MCPTI hooks inside campaign candidates, and never treat tensor_pipe_active_cycles == 0 on MCPTI domain_b as proof of scalar fallback (verify __builtin_mxc_mma_16x16x16* emission via mxcc --dlink-asm)."

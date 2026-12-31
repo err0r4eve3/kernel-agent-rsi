@@ -3,6 +3,7 @@ id: rdna3-rows-experiments
 title: RDNA3 wide row reductions and stable MoE alignment
 backend: triton
 arch: [gfx1100]
+when_guard: "backend == 'rocm'"
 wave_mode: wave32
 card_type: technique-card
 status: measured_single

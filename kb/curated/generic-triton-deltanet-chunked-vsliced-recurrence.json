@@ -29,6 +29,7 @@
     "portable_scope": "dsl_portable"
   },
   "when_conditions": {
+    "when_guard": "op_class in ['scan_recurrence', 'other']",
     "when_narrow": "Chunked Gated DeltaNet / linear-attention prefill state recurrence (H_{c+1} = exp(g_last)*H_c + K_c^T @ ((U_c - W_c @ H_c) * exp(g_last - g))) and chunked causal output (O_c = exp(g)*(Q_c @ H_c) + causal_mask(Q_c @ K_c^T * exp(g_i - g_j)) @ V_c) with K=128, V=128, chunk_size=64",
     "when_broad": "Chunkwise linear-attention / state-space prefill kernels whose Python reference loops sequentially over num_chunks launching per-chunk bmm kernels"
   },

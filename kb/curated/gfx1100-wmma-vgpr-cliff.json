@@ -30,6 +30,7 @@
     ]
   },
   "when_conditions": {
+    "when_guard": "backend == 'rocm'",
     "when_narrow": "gfx1100 Wave32 holds oversized WMMA accumulator tiles with double-buffered register prefetch",
     "when_broad": "Wave32 architecture with no dedicated AccVGPR pool and 24-VGPR allocation granule",
     "boundary": "Do not widen double-buffered LDS above 32 KiB just to offload registers; exceeding 32 KiB workgroup LDS limits residency to 1 block per HIP MP (64 KiB pool), and exceeding 64 KiB fails launch."

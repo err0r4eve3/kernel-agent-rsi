@@ -3,6 +3,7 @@ id: rdna3-indexed-copy-and-symmetric-gemm
 title: Barrier-free SGPR first-axis gather/scatter with odd-stride guard and packed triangular SYRK on gfx1100
 backend: triton
 arch: [gfx1100]
+when_guard: "backend == 'rocm'"
 wave_mode: wave32
 card_type: technique-card
 status: measured_single

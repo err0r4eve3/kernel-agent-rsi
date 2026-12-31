@@ -3,6 +3,7 @@ id: triton-rocm-rdna3-tuning
 title: Triton GPU Tuning — ROCm RDNA3 (gfx1100) Wave32 & Memory Hierarchy Laws
 backend: triton
 arch: [gfx1100, rdna3]
+when_guard: "backend == 'rocm'"
 wave_mode: wave32
 card_type: technique-card
 stage: q1_draft

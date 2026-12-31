@@ -47,6 +47,7 @@
     ]
   },
   "when_conditions": {
+    "when_guard": "backend == 'maca'",
     "when_narrow": "C600 FlashMLA, DSA sparse attention, or FP8/BF16 MoE optimization deciding between McFlashInfer/FlashMLA library dispatch vs custom kernel levers",
     "when_broad": "Offline-distilled operator library control-plane and high-leverage PR patterns for MetaX-MACA/McFlashInfer, MetaX-MACA/FlashMLA, and DeepSeek MLA/DeepGEMM"
   },

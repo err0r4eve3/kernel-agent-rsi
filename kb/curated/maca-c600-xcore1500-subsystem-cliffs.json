@@ -48,6 +48,7 @@
     ]
   },
   "when_conditions": {
+    "when_guard": "backend == 'maca'",
     "when_narrow": "MetaX C600 (xcore1500) Wave64 kernel design requiring verified CU, WSM, MTreg, L2, and roofline ceilings before choosing tile geometry or pipeline depth",
     "when_broad": "Single-source-of-truth hardware subsystem cliff reference for C600 xcore1500 occupancy and bandwidth planning"
   },

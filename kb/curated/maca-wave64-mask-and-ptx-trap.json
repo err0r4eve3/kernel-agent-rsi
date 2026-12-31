@@ -34,6 +34,7 @@
     ]
   },
   "when_conditions": {
+    "when_guard": "backend == 'maca'",
     "when_narrow": "Porting CUDA kernels containing 0xffffffffu masks, /32 assumptions, or inline PTX asm volatile to MACA C600",
     "when_broad": "Wave64 CUDA-compatible domestic GPU backends (64 KiB default/2-CTA-safe WSM budget; 128 KiB max opt-in on C600-A)",
     "boundary": "Do not import NVIDIA SM90+ wgmma/TMA/mbarrier kernels into MACA scopes; enforce KP11, KP12, KP13, and KP19 at T0."

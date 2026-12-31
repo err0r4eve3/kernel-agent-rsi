@@ -3,6 +3,7 @@ id: rdna3-streaming-quant-experiments
 title: RDNA3 streaming elementwise, multi-row RMSNorm, and SW E4M3FNUZ quantization
 backend: triton
 arch: [gfx1100]
+when_guard: "backend == 'rocm'"
 wave_mode: wave32
 card_type: technique-card
 status: measured_single

@@ -3,6 +3,7 @@ id: rdna3-native-hip-wmma-and-compile
 title: RDNA3 native HIP load_inline arch pinning and packed BF16 WMMA intrinsic
 backend: rocm
 arch: [gfx1100]
+when_guard: "backend == 'rocm'"
 wave_mode: wave32
 card_type: technique-card
 status: measured

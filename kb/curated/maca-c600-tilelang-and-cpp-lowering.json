@@ -47,6 +47,7 @@
     ]
   },
   "when_conditions": {
+    "when_guard": "backend == 'maca'",
     "when_narrow": "C600 Triton/TileLang campaigns plateauing below roofline, or native MACA C++ kernels hitting gvmcnt stalls, WSM round-trips, or compiler canonical no-op edits",
     "when_broad": "Two-stage lowering workflow on MACA xcore1500 from TileLang/Triton DSL down to mxcc --dlink-asm audited MACA C++ pipelines"
   },

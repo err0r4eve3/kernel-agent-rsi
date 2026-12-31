@@ -7,6 +7,7 @@ card_type: symptom-card
 status: measured
 verified: 2026-12-26
 arch: [maca, xcore1500, c600]
+when_guard: "backend == 'maca'"
 wave_mode: wave64
 boundary: "Do not apply xcore occupancy formulas to Wave32 architectures without replacing arch-spec register/shared limits."
 ---

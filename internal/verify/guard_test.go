@@ -235,3 +235,20 @@ func TestProjectGuardStateSeparatesAttentionFromElementwise(t *testing.T) {
 		t.Fatalf("expected refuted on fused_qkv_rope (prevent negative transfer), got %+v err=%v", resRope, err)
 	}
 }
+
+// A name that states the operator wins over words in the source; the source only fills in for a name that does not.
+func TestOperatorNameDecidesItsClass(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct{ task, source, want string }{
+		{"bf16_gemm.py", "# tile layout taken from the attention kernel", "gemm_moe"},
+		{"deltanet_bwd_maca.py", "def linear_attention_step(): pass", "scan_recurrence"},
+		{"b1-new.py", "def run(q_nope, ckv_cache): pass", "attention"},
+		{"b1-new.py", "", "other"},
+		{"", "tl.dot(a, b)", "gemm_moe"},
+		{"", " ", ""},
+	} {
+		if got := ClassifyOperatorClass(c.task, c.source); got != c.want {
+			t.Errorf("ClassifyOperatorClass(%q, %q) = %q, want %q", c.task, c.source, got, c.want)
+		}
+	}
+}

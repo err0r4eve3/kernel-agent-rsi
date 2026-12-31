@@ -7,6 +7,7 @@ card_type: technique-card
 status: measured
 verified: 2026-12-26
 arch: [maca, xcore1500, c600]
+when_guard: "backend == 'maca'"
 wave_mode: wave64
 boundary: "Do not assume identical MTreg/WSM limits across non-MACA chips or untested compiler major versions."
 ---

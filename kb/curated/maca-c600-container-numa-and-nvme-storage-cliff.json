@@ -35,6 +35,7 @@
     ]
   },
   "when_conditions": {
+    "when_guard": "backend == 'maca'",
     "when_narrow": "Dual-socket Hygon C86-4G 7490 + MetaX C600 containers where parallel mxcc compile pools thrash CFS CPU quotas, cross-socket H2D/host-staging bandwidth drops, or SQLite WAL / compile cache I/O stalls on /shared or NFS home mounts",
     "when_broad": "Container host CPU/NUMA thread sizing and runtime storage placement for C600 / xcore1500 autonomous kernel optimization campaigns",
     "boundary": "Do not size compile/worker pools to all 255 visible SMT threads when container CFS enforces a smaller CPU quota (e.g. 30 cores), and do not extrapolate root NVMe overlay IOPS to shared LVM or NFSv3 mounts without checking mountpoint backing."

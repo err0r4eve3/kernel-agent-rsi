@@ -36,6 +36,7 @@
     "portable_scope": "dsl_portable"
   },
   "when_conditions": {
+    "when_guard": "op_class in ['attention', 'other']",
     "when_narrow": "GQA / MQA / sliding-window decode attention where batch x num_kv_heads under-fills GPU CUs/SMs or cache_seqlens vary across batch elements",
     "when_broad": "Memory-bound online-softmax decode reduction with low grid parallelism or heterogeneous sequence lengths"
   },

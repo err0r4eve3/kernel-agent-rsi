@@ -37,6 +37,7 @@
     ]
   },
   "when_conditions": {
+    "when_guard": "backend == 'cuda'",
     "when_narrow": "DeepSeek-V3/R1 MLA Paged/Ragged Decode & Causal Prefill (ckv=512, kpe=64 or qk=192, vo=128), DeepSeek-V3.2 DSA Sparse Attention (topk=2048), or vLLM Paged Attention Decode on Ada sm_89 (58 SMs, 99 KiB max SMEM)",
     "when_broad": "Paged, ragged, or sparse KV-cache attention kernels on NVIDIA Ada sm_89 GPUs with 58 SMs, 48 MiB L2, and 101,376 B per-CTA shared memory limit",
     "boundary": "Never allocate > 101,376 B shared memory per CTA on sm_89, never call .item() or .tolist() on seq_lens/indptr/block_tables, and always guard empty sequences (seq_len == 0 or all-masked sparse rows) so exp2(scores - m_i) produces 0.0 rather than NaN."

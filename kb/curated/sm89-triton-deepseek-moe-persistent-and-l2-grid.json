@@ -38,6 +38,7 @@
     ]
   },
   "when_conditions": {
+    "when_guard": "backend == 'cuda'",
     "when_narrow": "DeepSeek-V3/R1 256-expert (32 local or 128/256 global) biased-sigmoid grouped routing, deterministic block alignment, block-scaled FP8 Grouped GEMM + SwiGLU, and top-k weighted reduction on Ada sm_89 (58 SMs, 48 MiB L2)",
     "when_broad": "End-to-end Mixture-of-Experts routing, token sorting/alignment, grouped expert GEMMs, and top-k reduction on NVIDIA Ada sm_89 GPUs",
     "boundary": "Never use unordered cross-CTA tl.atomic_add to assign sorted_token_ids slots (breaks exact integer parity), keep n_regs <= 40 on bandwidth-bound moe_sum_reduce for 48 warps/SM occupancy, and keep Grouped GEMM shared memory <= 99 KiB."

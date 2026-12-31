@@ -44,6 +44,7 @@
     ]
   },
   "when_conditions": {
+    "when_guard": "backend == 'maca'",
     "when_narrow": "DeepSeek Sparse Attention (DSA) or 64-head Lightning Indexer with top-k gather and -1 sentinel padding on MACA C600 Wave64",
     "when_broad": "Sparse top-k index gather attention and 64-lane ballot/shuffle reductions on Wave64 GPUs"
   },

@@ -3,6 +3,7 @@ id: rdna3-attention-experiments
 title: RDNA3 attention — variable-length splits and masked merges
 backend: triton
 arch: [gfx1100]
+when_guard: "backend == 'rocm'"
 wave_mode: wave32
 card_type: technique-card
 status: measured

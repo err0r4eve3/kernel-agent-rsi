@@ -359,7 +359,7 @@ func renderPythonRouterSource(
 			kw0 := strconv.Quote(tensorKwOrder[0])
 			sb.WriteString(fmt.Sprintf("def select_bucket_slot(args, kwargs) -> int:\n    t0 = args[0] if args else (kwargs.get(%s) if kwargs else None)\n    if t0 is None or not torch.is_tensor(t0):\n        return 0\n    numel = t0.numel()\n", kw0))
 		} else {
-			sb.WriteString("def select_bucket_slot(args, kwargs) -> int:\n    numel = 0\n    for a in args:\n        if torch.is_tensor(a):\n            numel += a.numel()\n    if numel == 0 and kwargs:\n        for a in kwargs.values():\n            if torch.is_tensor(a):\n                numel += a.numel()\n")
+			sb.WriteString("def select_bucket_slot(args, kwargs) -> int:\n    numel = 0\n    for a in args:\n        if torch.is_tensor(a):\n            numel += a.numel()\n    if kwargs:\n        for a in kwargs.values():\n            if torch.is_tensor(a):\n                numel += a.numel()\n")
 		}
 		for _, th := range plan.thresholds {
 			sb.WriteString(fmt.Sprintf("    if numel <= %d:\n        return %d\n", th.limit, eIdxToSlot[th.eIdx]))
@@ -389,8 +389,8 @@ func renderPythonRouterSource(
 		if plan.alignTensor < len(tensorKwOrder) {
 			kw = strconv.Quote(tensorKwOrder[plan.alignTensor])
 		}
-		sb.WriteString(fmt.Sprintf("def select_bucket_slot(args, kwargs) -> int:\n    t = args[%d] if len(args) > %d else (kwargs.get(%s) if kwargs else None)\n    if t is not None and torch.is_tensor(t) and t.ndim > %d:\n        if t.shape[%d] %% %d == 0:\n            return %d\n    return 0\n",
-			plan.alignTensor, plan.alignTensor, kw, plan.alignAxis, plan.alignAxis, plan.alignMod, alignedSlot))
+		sb.WriteString(fmt.Sprintf("def select_bucket_slot(args, kwargs) -> int:\n    t = args[%d] if len(args) > %d else (kwargs.get(%s) if kwargs else None)\n    if t is not None and torch.is_tensor(t) and t.ndim > %d:\n        if t.shape[%d] > 0 and t.shape[%d] %% %d == 0:\n            return %d\n    return 0\n",
+			plan.alignTensor, plan.alignTensor, kw, plan.alignAxis, plan.alignAxis, plan.alignAxis, plan.alignMod, alignedSlot))
 	}
 	sb.WriteByte('\n')
 

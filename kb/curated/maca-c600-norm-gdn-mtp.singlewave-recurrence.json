@@ -44,6 +44,7 @@
     ]
   },
   "when_conditions": {
+    "when_guard": "backend == 'maca'",
     "when_narrow": "Single-wave RMSNorm or k-last Gated DeltaNet decode / MTP speculative verification on MACA C600 Wave64",
     "when_broad": "Small-row reductions and stateful linear-attention recurrences eliminating HBM roundtrips and cross-wave sync overhead"
   },

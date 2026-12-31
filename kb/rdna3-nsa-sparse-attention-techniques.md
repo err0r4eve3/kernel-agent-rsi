@@ -3,6 +3,7 @@ id: rdna3-nsa-sparse-attention-techniques
 title: Fine-grained NSA block-sparse attention primitives and anti-patterns on gfx1100
 backend: triton
 arch: [gfx1100]
+when_guard: "backend == 'rocm'"
 wave_mode: wave32
 card_type: technique-card
 status: measured_single

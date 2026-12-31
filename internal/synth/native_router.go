@@ -490,6 +490,7 @@ func SynthesizeNativeBucketRouter(
 		winRegimes []nativeRegime
 		winRouting map[int]string
 		winGeo     float64
+		winScales  map[int]int64
 	)
 
 	for _, sc := range scaleCands {
@@ -566,6 +567,7 @@ func SynthesizeNativeBucketRouter(
 			winRegimes = regimes
 			winRouting = routing
 			winGeo = compGeo
+			winScales = sc.scales
 		}
 	}
 
@@ -626,6 +628,7 @@ func SynthesizeNativeBucketRouter(
 		sb.WriteString("\n\n")
 	}
 
+	entryStart := sb.Len()
 	if commonEntry.externC {
 		sb.WriteString(`extern "C" `)
 	}
@@ -648,6 +651,10 @@ func SynthesizeNativeBucketRouter(
 		fmt.Fprintf(&sb, "    return %s;\n", callSpec(lastLocal))
 	}
 	sb.WriteString("}\n")
+
+	if err := certifyNativeRoute(sb.String()[entryStart:], len(winRegimes), cases, winScales, winRouting, selectedIDs); err != nil {
+		return PythonRouterResult{}, false, fmt.Errorf("native bucket router: %w", err)
+	}
 
 	defaultID := ""
 	if len(selectedIDs) > 0 {

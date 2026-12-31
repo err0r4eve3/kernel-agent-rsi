@@ -36,6 +36,7 @@
     ]
   },
   "when_conditions": {
+    "when_guard": "backend == 'cuda' && op_class in ['routing_topk', 'other']",
     "when_narrow": "Short-row (E <= 256) iterative top-k + softmax reduction in 1D num_warps=1 on NVIDIA Ampere/Ada/Hopper PTX",
     "when_broad": "Single-warp value+index argmax reduction on NVIDIA CUDA GPUs",
     "boundary": "Always select group-max and top-k on raw pre-exp fp32 logits before exp2 softmax weighting; never select on post-exp probabilities where 1-ULP ex2.approx rounding flips near-ties."

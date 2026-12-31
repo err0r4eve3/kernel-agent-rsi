@@ -7,6 +7,7 @@ card_type: anti-strategy
 status: measured
 verified: 2026-12-26
 arch: [maca, xcore1500, c600]
+when_guard: "backend == 'maca'"
 wave_mode: wave64
 boundary: "Do not apply CUDA warp32 assumptions or PTX intrinsics on Wave64 MACA; re-verify toolchain traps after SDK upgrades."
 ---

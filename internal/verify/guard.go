@@ -150,11 +150,22 @@ func validateGuardSymVal(varName, val string) (string, error) {
 }
 
 // ClassifyOperatorClass maps an operator name/path and optional kernel source into the closed op_class domain.
+// The name decides when it can. Source text only fills in for a name that says nothing, because a comment or a
+// helper in it often names another operator.
 func ClassifyOperatorClass(taskOrPath, source string) string {
-	low := strings.ToLower(taskOrPath + " " + source)
-	if strings.TrimSpace(low) == "" {
+	if strings.TrimSpace(taskOrPath) != "" {
+		if cls := classifyOperatorText(taskOrPath); cls != "other" || strings.TrimSpace(source) == "" {
+			return cls
+		}
+	}
+	if strings.TrimSpace(source) == "" {
 		return ""
 	}
+	return classifyOperatorText(source)
+}
+
+func classifyOperatorText(text string) string {
+	low := strings.ToLower(text)
 	switch {
 	case strings.Contains(low, "mla") || strings.Contains(low, "attn") || strings.Contains(low, "attention") ||
 		strings.Contains(low, "q_nope") || strings.Contains(low, "ckv_cache") || strings.Contains(low, "paged_decode") ||

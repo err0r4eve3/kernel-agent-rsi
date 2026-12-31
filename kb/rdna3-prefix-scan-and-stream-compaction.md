@@ -3,6 +3,7 @@ id: rdna3-prefix-scan-and-stream-compaction
 title: Two-regime row-wise cumsum dispatch and host-free 3-stage order-preserving unpad on gfx1100
 backend: triton
 arch: [gfx1100]
+when_guard: "backend == 'rocm'"
 wave_mode: wave32
 card_type: technique-card
 status: measured_single

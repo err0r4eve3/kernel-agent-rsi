@@ -83,6 +83,8 @@ pub enum BinOp {
 pub enum AssignTarget {
     Name(String),
     SelfAttr(String),
+    /// Element names in source order. `*rest` keeps its star, because a starred target makes the
+    /// number of unpacked values unknown.
     Tuple(Vec<String>),
     Other,
 }
@@ -163,11 +165,12 @@ pub struct PyModule {
     pub classes: Vec<String>,
 }
 
+/// One statement or block header on one line: comments and docstrings removed, brackets joined.
 #[derive(Debug, Clone)]
-struct LogicalLine {
-    lineno: usize,
-    indent: usize,
-    text: String,
+pub(super) struct LogicalLine {
+    pub(super) lineno: usize,
+    pub(super) indent: usize,
+    pub(super) text: String,
 }
 
 pub fn parse_python_module(source: &str) -> PyModule {
@@ -288,7 +291,7 @@ pub fn parse_python_module(source: &str) -> PyModule {
     module
 }
 
-fn build_logical_lines(source: &str) -> Vec<LogicalLine> {
+pub(super) fn build_logical_lines(source: &str) -> Vec<LogicalLine> {
     let mut out = Vec::with_capacity(source.len() / 36 + 8);
     let mut buf = String::new();
     let mut line_clean = String::with_capacity(160);
@@ -296,6 +299,8 @@ fn build_logical_lines(source: &str) -> Vec<LogicalLine> {
     let mut start_indent = 0usize;
     let mut depth: i32 = 0;
     let mut in_triple: Option<&'static str> = None;
+    let mut in_quote: Option<char> = None;
+    let mut escaped = false;
 
     for (raw_idx, raw) in source.lines().enumerate() {
         let lineno = raw_idx + 1;
@@ -328,12 +333,16 @@ fn build_logical_lines(source: &str) -> Vec<LogicalLine> {
 
         line_clean.clear();
         let mut chars = raw.char_indices().peekable();
-        let mut in_quote: Option<char> = None;
-        let mut escaped = false;
+        // A backslash at the end of the line continues a string; without one the string is over.
+        if !std::mem::take(&mut escaped) {
+            in_quote = None;
+        }
 
         while let Some((bi, ch)) = chars.next() {
             if let Some(tq) = in_triple {
-                if raw[bi..].starts_with(tq) {
+                if ch == '\\' {
+                    chars.next();
+                } else if raw[bi..].starts_with(tq) {
                     chars.next();
                     chars.next();
                     in_triple = None;
@@ -976,7 +985,8 @@ fn parse_assign_target(lhs: &str) -> AssignTarget {
     if s.contains(',') {
         let parts: Vec<String> = split_top_level(s, ',')
             .into_iter()
-            .map(|p| p.trim().trim_start_matches('*').trim().to_string())
+            .map(|p| p.split_whitespace().collect::<String>())
+            .filter(|p| !p.is_empty())
             .collect();
         return AssignTarget::Tuple(parts);
     }

@@ -598,14 +598,16 @@ func (s *CampaignService) ActiveScope(ctx context.Context, campaignID string) (t
 	if len(cfg.DeviceIndices) > 0 {
 		devIdx = cfg.DeviceIndices[0]
 	}
-	lintPol := cfg.LintPolicy
-	if ctrlPath := nonEmpty(cfg.originControlPath, nonEmpty(cfg.ControlPath, o.baseline)); ctrlPath != "" {
-		ctrlBytes, _ := os.ReadFile(o.baseline)
-		if len(ctrlBytes) == 0 {
-			ctrlBytes, _ = os.ReadFile(ctrlPath)
-		}
-		lintPol = harness.PolicyWithControlContext(lintPol, ctrlPath, ctrlBytes)
+	ctrlPath := nonEmpty(cfg.originControlPath, nonEmpty(cfg.ControlPath, o.baseline))
+	ctrlBytes, _ := os.ReadFile(o.baseline)
+	if len(ctrlBytes) == 0 && ctrlPath != "" {
+		ctrlBytes, _ = os.ReadFile(ctrlPath)
 	}
+	arch := ""
+	if cfg.ArchSpec != nil {
+		arch = cfg.ArchSpec.Name
+	}
+	lintPol := t0Policy(cfg.LintPolicy, cfg.HardwareDir, arch, ctrlPath, ctrlBytes)
 	var hostMinFree, hostMaxProcs int
 	if cfg.HostGuard != nil {
 		hostMinFree = cfg.HostGuard.MinFreeMemMB

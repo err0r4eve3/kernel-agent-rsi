@@ -55,6 +55,13 @@ fn for_each_ident_span(haystack: &str, ident: &str, mut f: impl FnMut(usize, usi
     }
 }
 
+/// KP39 for an operator whose output size depends on input values.
+fn sized_output_read(tok: &str) -> String {
+    format!(
+        "graph-capture-host-sync: '{tok}()' reads a device value on the host. This operator returns data-dependent shapes, so a read of the output size is part of its contract; keep it to one read"
+    )
+}
+
 pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport {
     let mut diags = Vec::new();
     let banned_imports: BTreeSet<&str> = policy.banned_imports.iter().map(String::as_str).collect();
@@ -1436,7 +1443,9 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
             // Catch ptxas mutual exclusion: non-empty cache_modifier (".cs"/".cg"/".ca"/".cv"/".wb"/".wt")
             // combined with eviction_policy ("evict_first"/"evict_last") in the same tl.load/tl.store call
             // always fails ptxas ("Modifier '.evict_first' cannot be combined with modifier '.cs'").
-            let is_amd_or_maca = policy.language.eq_ignore_ascii_case("maca")
+            // ROCm and MACA kernels never reach ptxas: hardware runs up to 3.6x faster use both arguments there.
+            let is_amd_or_maca = is_non_cuda_backend
+                || policy.language.eq_ignore_ascii_case("maca")
                 || policy.language.eq_ignore_ascii_case("hip")
                 || policy.target_warp_size == Some(64);
             if !is_amd_or_maca {
@@ -2266,7 +2275,8 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
     // in production serving engines (vLLM/SGLang). Runs outside @triton.jit device bodies.
     // `.cpu()` inside explicit `device.type == 'cpu'` fallback branches is exempted; sync calls
     // inside `assert` statements downgrade to Warning so legacy assertion-only candidates still
-    // pass T0 while runtime `--check-graph-capture` remains the hard execution gate.
+    // pass T0 while runtime `--check-graph-capture` remains the hard execution gate. An operator
+    // with data-dependent output shapes must read a size on the host, so its reads only warn.
     if !is_cuda_cpp && (is_triton || is_python_kernel) {
         let re_py_jit = static_re!(r"^\s*@triton\.jit\b");
         let re_py_def = static_re!(r"^(\s*)def\s+[A-Za-z_][A-Za-z0-9_]*\s*\(");
@@ -2372,6 +2382,8 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
                             "graph-capture-assert-sync: '{tok}()' inside assert triggers device-to-host sync and fails CUDA/HIP/MACA Graph Capture"
                         ),
                     )
+                } else if policy.data_dependent_shapes && !tok.ends_with("synchronize") {
+                    (Severity::Warning, sized_output_read(tok))
                 } else {
                     (
                         Severity::Error,
@@ -2395,6 +2407,8 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
                         Severity::Warning,
                         "graph-capture-assert-sync: '.cpu()' inside assert triggers device-to-host sync and fails CUDA/HIP/MACA Graph Capture".into(),
                     )
+                } else if policy.data_dependent_shapes {
+                    (Severity::Warning, sized_output_read(".cpu"))
                 } else {
                     (
                         Severity::Error,
@@ -2645,6 +2659,11 @@ pub fn lint_kernel_source(source: &str, policy: &PreflightPolicy) -> LintReport 
             continue;
         }
         diags.push(sym_d);
+    }
+
+    // KP21: a name that no visible scope binds raises NameError, on the host or in the compiler.
+    if !is_cuda_cpp && (is_triton || is_python_kernel) {
+        super::symbolic::name_scope::check_undefined_names(source, &raw_lines, &mut diags);
     }
 
     // KP35 + recursive embedded C++/CUDA/HIP/MACA lint when allow_native_cpp_extension is opted in.

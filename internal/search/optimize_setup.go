@@ -34,6 +34,7 @@ func newRunState(ctx context.Context, cfg OptimizeConfig) (*optimizeRun, error) 
 	applyOptimizeDefaults(&cfg)
 	r := &optimizeRun{
 		cfg:        cfg,
+		ownPolicy:  cfg.LintPolicy,
 		runStart:   runStart,
 		baselineUs: make(map[int]float64),
 		headroomUs: make(map[int]float64),
@@ -728,15 +729,25 @@ func (r *optimizeRun) resolveHardwareProfile(ctx context.Context) error {
 		return nil
 	}
 	r.cfg.ArchSpec = prof.MergeArchSpec(r.cfg.ArchSpec)
-	if r.cfg.LintPolicy == nil && !r.cfg.SkipT0 {
-		if pol, _, perr := memory.LoadHardwareLintPolicy(pubDir, prof.Fingerprint.Hardware.Backend); perr == nil && pol != nil {
-			r.cfg.LintPolicy = pol
-		}
+	if !r.cfg.SkipT0 {
+		r.cfg.LintPolicy = t0Policy(r.ownPolicy, r.cfg.HardwareDir, prof.Fingerprint.Hardware.Backend, r.cfg.ControlPath, r.ctrlRaw)
 	}
 	r.hardwareSummary = prof.CompactSummary(1000)
 	r.sum.HardwareSummary = r.hardwareSummary
 	r.applyAdaptiveFlushBytes()
 	return nil
+}
+
+// t0Policy builds the lint policy that every T0 check of a campaign uses: the policy the campaign
+// names, else the one of its backend in hardware/policies, plus what the baseline kernel tells about
+// the operator.
+func t0Policy(own *verify.PreflightPolicy, hardwareDir, backendOrArch, controlPath string, control []byte) *verify.PreflightPolicy {
+	if own == nil {
+		if pol, _, err := memory.LoadHardwareLintPolicy(memory.DiscoverPublicHardwareDir(hardwareDir), backendOrArch); err == nil {
+			own = pol
+		}
+	}
+	return harness.PolicyWithControlContext(own, controlPath, control)
 }
 
 func (r *optimizeRun) applyAdaptiveFlushBytes() {

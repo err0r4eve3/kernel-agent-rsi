@@ -169,6 +169,10 @@ func newTuner(cfg TuneConfig) (*tuner, error) {
 	if err != nil {
 		return nil, err
 	}
+	if ctrl, err := os.ReadFile(cfg.ControlPath); err == nil {
+		// The precompile filter and the screen must agree on what T0 rejects.
+		cfg.Policy = harness.PolicyWithControlContext(cfg.Policy, cfg.ControlPath, ctrl)
+	}
 	strat := strings.ToLower(strings.TrimSpace(cfg.Space.Strategy))
 	if strat == "" {
 		strat = "grid"

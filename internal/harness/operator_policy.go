@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
@@ -11,10 +12,26 @@ import (
 
 const maxOperatorContractBytes = 512 * 1024
 
-// PolicyWithControlContext enriches pol with sibling operator schema files (FlashInfer definition.json
-// or Atrex reference.py) adjacent to controlPath when unset, turning heuristic T0.5 warnings into
-// authoritative zero-GPU schema checks without requiring new CLI flags.
+// dataDependentShapeRe matches torch calls whose result has a size that depends on input values.
+var dataDependentShapeRe = regexp.MustCompile(`(?m)^[^#\n]*\.(?:nonzero|argwhere|masked_select|unique|unique_consecutive)\s*\(`)
+
+// PolicyWithControlContext enriches pol with what the control kernel tells about the operator:
+// sibling schema files (FlashInfer definition.json or Atrex reference.py) for authoritative zero-GPU
+// schema checks, and whether output sizes depend on input values.
 func PolicyWithControlContext(pol *verify.PreflightPolicy, controlPath string, controlBytes []byte) *verify.PreflightPolicy {
+	pol = policyWithOperatorSchema(pol, controlPath, controlBytes)
+	if (pol != nil && pol.DataDependentShapes) || !dataDependentShapeRe.Match(controlBytes) {
+		return pol
+	}
+	var cp verify.PreflightPolicy
+	if pol != nil {
+		cp = *pol
+	}
+	cp.DataDependentShapes = true
+	return &cp
+}
+
+func policyWithOperatorSchema(pol *verify.PreflightPolicy, controlPath string, controlBytes []byte) *verify.PreflightPolicy {
 	if pol != nil && (strings.TrimSpace(pol.OperatorDefinitionJSON) != "" || strings.TrimSpace(pol.OperatorReferencePy) != "") {
 		return pol
 	}

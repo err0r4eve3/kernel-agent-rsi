@@ -18,7 +18,7 @@ macro_rules! static_re {
 /// KP36-KP38: deductive contract fuzzing rules for Triton Python candidates.
 /// - KP36 (Error): exact shape-tuple dictionary lookup routing (test-set memorization)
 /// - KP37 (Error): in-place mutation of read-only host entry input tensors
-/// - KP38 (Error/Warning): conflicting ptxas cache_modifier+eviction_policy, or 2D short-row multi-warp reduction
+/// - KP38 (Warning): 2D short-row multi-warp reduction
 pub(super) fn triton_deductive_contract_diags(
     code_lines: &[(usize, String)],
     raw_lines: &[&str],
@@ -26,9 +26,6 @@ pub(super) fn triton_deductive_contract_diags(
     let mut out = Vec::new();
     let re_tuple_dict_key = static_re!(r"(?:^|[{,])\s*\(\s*\d+\s*,\s*\d+(?:\s*,\s*\d+)*\s*\)\s*:");
     let re_shape_lookup = static_re!(r"\.shape\b");
-    let re_ptx_cache = static_re!(r#"\bcache_modifier\s*=\s*["'][^"']+["']"#);
-    let re_ptx_evict = static_re!(r#"\beviction_policy\s*=\s*["'][^"']+["']"#);
-    let re_tl_load_call = static_re!(r"\btl\.load\s*\(");
 
     // KP36: exact-shape dict lookup routing (>=2 literal integer-tuple keys + .shape usage).
     let mut tuple_key_hits = 0usize;
@@ -61,58 +58,6 @@ pub(super) fn triton_deductive_contract_diags(
             ),
             excerpt: excerpt_of(orig),
         });
-    }
-
-    // KP38 (Error): conflicting tl.load cache_modifier + eviction_policy (ptxas compile error).
-    let has_conflicting_cache_kw = code_lines.iter().any(|(_, c)| c.contains("cache_modifier"))
-        && code_lines
-            .iter()
-            .any(|(_, c)| c.contains("eviction_policy"));
-    let mut i = if has_conflicting_cache_kw {
-        0usize
-    } else {
-        raw_lines.len()
-    };
-    while i < raw_lines.len() {
-        let line_no_cmt = raw_lines[i].split('#').next().unwrap_or(raw_lines[i]);
-        if re_tl_load_call.is_match(line_no_cmt) {
-            let mut buf = String::from(line_no_cmt);
-            let mut depth: i32 = buf
-                .chars()
-                .map(|c| match c {
-                    '(' => 1,
-                    ')' => -1,
-                    _ => 0,
-                })
-                .sum();
-            let mut j = i + 1;
-            while depth > 0 && j < raw_lines.len() && j < i + 12 {
-                let next_part = raw_lines[j].split('#').next().unwrap_or(raw_lines[j]);
-                buf.push(' ');
-                buf.push_str(next_part);
-                depth += next_part
-                    .chars()
-                    .map(|c| match c {
-                        '(' => 1,
-                        ')' => -1,
-                        _ => 0,
-                    })
-                    .sum::<i32>();
-                j += 1;
-            }
-            if re_ptx_cache.is_match(&buf) && re_ptx_evict.is_match(&buf) {
-                out.push(LintDiagnostic {
-                    rule_id: "KP38".into(),
-                    severity: Severity::Error,
-                    line: i + 1,
-                    message: "triton-ptxas-conflicting-cache-eviction: tl.load passes both cache_modifier and eviction_policy; ptxas rejects conflicting PTX cache qualifiers. Keep only one".into(),
-                    excerpt: excerpt_of(raw_lines[i]),
-                });
-            }
-            i = j.max(i + 1);
-            continue;
-        }
-        i += 1;
     }
 
     // KP38 (Warning): 2D short-row reduction (tl.sum/max/min axis=1) launched with num_warps >= 2 and small inner block.

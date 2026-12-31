@@ -208,6 +208,33 @@ impl DualInt {
     }
 }
 
+/// How sure the evaluator is of a tensor's number of dimensions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RankFact {
+    /// The source or the operator definition fixes it.
+    Known,
+    /// An `if` with an unknown condition bound two known ranks: this value's, and `other` on the
+    /// other path. `depth` is the nesting of unknown branches where the two paths joined.
+    PerPath { other: usize, depth: usize },
+    /// Taken from use only: a lower bound, or 2 for an annotated tensor.
+    Guess,
+}
+
+impl RankFact {
+    fn known_if(known: bool) -> Self {
+        if known {
+            Self::Known
+        } else {
+            Self::Guess
+        }
+    }
+
+    /// The fact for a view that adds or drops a dimension.
+    fn after_dim_change(self) -> Self {
+        Self::known_if(self == Self::Known)
+    }
+}
+
 #[derive(Debug, Clone)]
 struct SymTensor {
     name: String,
@@ -219,6 +246,7 @@ struct SymTensor {
     is_input: bool,
     is_compact_alloc: bool,
     is_contiguous_normalized: bool,
+    rank: RankFact,
     value_bound: Option<(SymbolicBoundKind, i64)>,
 }
 
@@ -316,10 +344,11 @@ pub fn verify_triton_python_kernel(
     let strict_schema = sig_opt.is_some();
     for (cls_opt, entry_fn) in entries {
         let inferred_sig;
+        let mut guessed_ranks: BTreeSet<String> = BTreeSet::new();
         let active_sig: &OperatorSig = if let Some(s) = sig_opt {
             s
         } else {
-            inferred_sig = infer_sig_from_host_entry(&entry_fn, &module);
+            (inferred_sig, guessed_ranks) = infer_sig_from_host_entry(&entry_fn, &module);
             if inferred_sig.input_names.is_empty() {
                 continue;
             }
@@ -340,11 +369,13 @@ pub fn verify_triton_python_kernel(
                 module: &module,
                 raw_lines,
                 sig: active_sig,
+                guessed_ranks: &guessed_ranks,
                 strict_schema,
                 policy,
                 world,
                 next_tensor_id: 1,
                 call_depth: 0,
+                unknown_branch_depth: 0,
                 indptr_reads: 0,
                 stride_obs: &mut stride_obs,
                 diags: &mut diags,
@@ -460,19 +491,38 @@ fn expr_contains_jit_launch(expr: &PyExpr, jits: &BTreeMap<String, PyFunc>) -> b
     }
 }
 
+/// What the host wrapper's own code says about the rank of one parameter.
+#[derive(Default)]
+struct RankHints {
+    /// Length of the first `a, b = x.shape` unpack.
+    unpacked: BTreeMap<String, usize>,
+    /// Parameters that an unpack on every path fixes: no `*rest` target, and `x` not rebound before.
+    proved: BTreeSet<String>,
+    /// Parameters with two unpacks of different length.
+    conflicting: BTreeSet<String>,
+    /// Lower bounds from `.stride(d)`, `.size(d)`, `.shape[d]`, and similar uses.
+    at_least: BTreeMap<String, usize>,
+    /// Names assigned so far, in source order.
+    rebound: BTreeSet<String>,
+}
+
 /// Schema-free auto-inference of input tensor ranks from `.shape` tuple unpacks, `.stride(d)`,
-/// `.size(d)`, and `empty_like(...)` inside a host wrapper function.
-fn infer_sig_from_host_entry(entry: &PyFunc, _module: &PyModule) -> OperatorSig {
+/// `.size(d)`, and `empty_like(...)` inside a host wrapper function. The second value names the
+/// parameters whose rank is a guess: a lower bound from use, or 2 for an annotated tensor.
+fn infer_sig_from_host_entry(
+    entry: &PyFunc,
+    _module: &PyModule,
+) -> (OperatorSig, BTreeSet<String>) {
     let params: Vec<String> = entry
         .params
         .iter()
         .filter(|p| !matches!(p.as_str(), "self" | "cls" | "ctx"))
         .cloned()
         .collect();
-    let mut exact_ranks: BTreeMap<String, usize> = BTreeMap::new();
-    let mut min_ranks: BTreeMap<String, usize> = BTreeMap::new();
-    scan_host_rank_hints(&entry.body, &mut exact_ranks, &mut min_ranks);
+    let mut hints = RankHints::default();
+    scan_host_rank_hints(&entry.body, &mut hints, true);
 
+    let mut guessed = BTreeSet::new();
     let mut in_names = Vec::new();
     let mut in_shapes = Vec::new();
     let mut in_dtypes = Vec::new();
@@ -484,12 +534,16 @@ fn infer_sig_from_host_entry(entry: &PyFunc, _module: &PyModule) -> OperatorSig 
         ) {
             continue;
         }
-        let rk = exact_ranks
+        let rk = hints
+            .unpacked
             .get(p)
             .copied()
-            .or_else(|| min_ranks.get(p).copied())
+            .or_else(|| hints.at_least.get(p).copied())
             .or_else(|| entry.tensor_params.contains(p).then_some(2));
         if let Some(r) = rk {
+            if !hints.proved.contains(p) || hints.conflicting.contains(p) {
+                guessed.insert(p.clone());
+            }
             in_names.push(p.clone());
             in_shapes.push((0..r).map(|d| DimSpec::Axis(format!("{p}_d{d}"))).collect());
             let low = p.to_ascii_lowercase();
@@ -506,31 +560,49 @@ fn infer_sig_from_host_entry(entry: &PyFunc, _module: &PyModule) -> OperatorSig 
             in_dtypes.push(dt.into());
         }
     }
-    OperatorSig {
+    let sig = OperatorSig {
         name: entry.name.clone(),
         input_names: in_names,
         input_shapes: in_shapes,
         input_dtypes: in_dtypes,
         ..Default::default()
-    }
+    };
+    (sig, guessed)
 }
 
-fn scan_host_rank_hints(
-    stmts: &[PyStmt],
-    exact: &mut BTreeMap<String, usize>,
-    min_rk: &mut BTreeMap<String, usize>,
-) {
+fn scan_host_rank_hints(stmts: &[PyStmt], hints: &mut RankHints, on_every_path: bool) {
     for st in stmts {
         match st {
             PyStmt::Assign { target, value, .. } => {
                 if let (AssignTarget::Tuple(elts), PyExpr::Attr { base, attr }) = (target, value) {
                     if attr == "shape" {
                         if let PyExpr::Name(nm) = base.as_ref() {
-                            exact.entry(nm.clone()).or_insert(elts.len());
+                            let has_rest = elts.iter().any(|e| e.starts_with('*'));
+                            if !has_rest {
+                                let first = *hints.unpacked.entry(nm.clone()).or_insert(elts.len());
+                                if first != elts.len() {
+                                    hints.conflicting.insert(nm.clone());
+                                }
+                                if on_every_path && !hints.rebound.contains(nm) {
+                                    hints.proved.insert(nm.clone());
+                                }
+                            } else {
+                                let e = hints.at_least.entry(nm.clone()).or_insert(0);
+                                *e = (*e).max(elts.len() - 1);
+                            }
                         }
                     }
                 }
-                scan_expr_rank_hints(value, min_rk);
+                scan_expr_rank_hints(value, &mut hints.at_least);
+                match target {
+                    AssignTarget::Name(nm) => {
+                        hints.rebound.insert(nm.clone());
+                    }
+                    AssignTarget::Tuple(elts) => hints
+                        .rebound
+                        .extend(elts.iter().map(|e| e.trim_start_matches('*').to_string())),
+                    _ => {}
+                }
             }
             PyStmt::If {
                 cond,
@@ -538,19 +610,19 @@ fn scan_host_rank_hints(
                 else_body,
                 ..
             } => {
-                scan_expr_rank_hints(cond, min_rk);
-                scan_host_rank_hints(then_body, exact, min_rk);
-                scan_host_rank_hints(else_body, exact, min_rk);
+                scan_expr_rank_hints(cond, &mut hints.at_least);
+                scan_host_rank_hints(then_body, hints, false);
+                scan_host_rank_hints(else_body, hints, false);
             }
             PyStmt::For { body, iter, .. } => {
-                scan_expr_rank_hints(iter, min_rk);
-                scan_host_rank_hints(body, exact, min_rk);
+                scan_expr_rank_hints(iter, &mut hints.at_least);
+                scan_host_rank_hints(body, hints, false);
             }
             PyStmt::Expr { expr, .. }
             | PyStmt::Return {
                 value: Some(expr), ..
             } => {
-                scan_expr_rank_hints(expr, min_rk);
+                scan_expr_rank_hints(expr, &mut hints.at_least);
             }
             _ => {}
         }
@@ -626,6 +698,20 @@ fn scan_expr_rank_hints(expr: &PyExpr, min_rk: &mut BTreeMap<String, usize>) {
         PyExpr::Unary { expr: base, .. } => {
             scan_expr_rank_hints(base, min_rk);
         }
+        PyExpr::Tuple(elts) => {
+            for e in elts {
+                scan_expr_rank_hints(e, min_rk);
+            }
+        }
+        PyExpr::IfExp {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            scan_expr_rank_hints(cond, min_rk);
+            scan_expr_rank_hints(then_expr, min_rk);
+            scan_expr_rank_hints(else_expr, min_rk);
+        }
         _ => {}
     }
 }
@@ -634,11 +720,15 @@ struct EvalCtx<'a> {
     module: &'a PyModule,
     raw_lines: &'a [&'a str],
     sig: &'a OperatorSig,
+    /// Parameters of a schema-free entry whose rank is a guess from their use.
+    guessed_ranks: &'a BTreeSet<String>,
     strict_schema: bool,
     policy: &'a PreflightPolicy,
     world: usize,
     next_tensor_id: u8,
     call_depth: usize,
+    /// How many `if`s with an unknown condition enclose the current statement.
+    unknown_branch_depth: usize,
     indptr_reads: usize,
     stride_obs: &'a mut BTreeMap<(usize, u8, usize), StrideAxisObs>,
     diags: &'a mut Vec<LintDiagnostic>,
@@ -814,6 +904,7 @@ impl<'a> EvalCtx<'a> {
                 is_compact_alloc: false,
                 is_contiguous_normalized: entry.has_input_guard
                     || (!strided_1d_index && (r <= 1 || !track_outer_strides)),
+                rank: RankFact::known_if(!self.guessed_ranks.contains(nm)),
                 value_bound: vb,
             }));
         }
@@ -843,6 +934,7 @@ impl<'a> EvalCtx<'a> {
                     is_input: false,
                     is_compact_alloc: true,
                     is_contiguous_normalized: true,
+                    rank: RankFact::Known,
                     value_bound: None,
                 }));
             }
@@ -1002,14 +1094,24 @@ impl<'a> EvalCtx<'a> {
                                 }
                             } else {
                                 let mut env_else = env.clone();
-                                let _ =
+                                self.unknown_branch_depth += 1;
+                                let then_left =
                                     self.exec_host_block(then_body, env, depth + 1, check_returns);
-                                let _ = self.exec_host_block(
+                                let else_left = self.exec_host_block(
                                     else_body,
                                     &mut env_else,
                                     depth + 1,
                                     check_returns,
                                 );
+                                self.unknown_branch_depth -= 1;
+                                match (then_left, else_left) {
+                                    (true, true) => return true,
+                                    (true, false) => *env = env_else,
+                                    (false, true) => {}
+                                    (false, false) => {
+                                        join_path_ranks(env, &env_else, self.unknown_branch_depth)
+                                    }
+                                }
                             }
                         }
                     }
@@ -1058,7 +1160,7 @@ impl<'a> EvalCtx<'a> {
         }
         for (idx, (it, exp)) in items.iter().zip(self.sig.output_shapes.iter()).enumerate() {
             if let Val::Tensor(t) = it {
-                if !exp.is_empty() && t.shape.len() != exp.len() {
+                if t.rank == RankFact::Known && !exp.is_empty() && t.shape.len() != exp.len() {
                     self.emit(
                         "KP41",
                         Severity::Error,
@@ -1131,6 +1233,7 @@ impl<'a> EvalCtx<'a> {
                                 is_input: t.is_input,
                                 is_compact_alloc: t.is_compact_alloc,
                                 is_contiguous_normalized: false,
+                                rank: t.rank.after_dim_change(),
                                 value_bound: t.value_bound,
                             });
                         }
@@ -1143,17 +1246,16 @@ impl<'a> EvalCtx<'a> {
                 let bv = self.eval_host_expr(base, env, line);
                 if let PyExpr::Slice { lower, upper } = index.as_ref() {
                     if let Val::Tuple(elts) = bv {
+                        let len = elts.len() as i64;
+                        let from_end = |v: i64| if v < 0 { len + v } else { v }.clamp(0, len);
                         let lo = lower
                             .as_ref()
                             .and_then(|e| val_as_i64(&self.eval_host_expr(e, env, line)))
-                            .unwrap_or(0)
-                            .max(0) as usize;
+                            .map_or(0, from_end) as usize;
                         let hi = upper
                             .as_ref()
                             .and_then(|e| val_as_i64(&self.eval_host_expr(e, env, line)))
-                            .map(|v| v.max(0) as usize)
-                            .unwrap_or(elts.len())
-                            .min(elts.len());
+                            .map_or(len, from_end) as usize;
                         if lo <= hi && lo <= elts.len() {
                             return Val::Tuple(elts[lo..hi].to_vec());
                         }
@@ -1230,8 +1332,10 @@ impl<'a> EvalCtx<'a> {
                 Val::Bool(true) | Val::Tensor(_) => self.eval_host_expr(then_expr, env, line),
                 Val::Bool(false) => self.eval_host_expr(else_expr, env, line),
                 _ => {
+                    self.unknown_branch_depth += 1;
                     let tv = self.eval_host_expr(then_expr, env, line);
                     let ev = self.eval_host_expr(else_expr, env, line);
+                    self.unknown_branch_depth -= 1;
                     match (&tv, &ev) {
                         (Val::Tensor(t1), Val::Tensor(t2)) if t1.shape.len() != t2.shape.len() => {
                             Val::Unknown
@@ -1343,7 +1447,21 @@ impl<'a> EvalCtx<'a> {
         if let PyExpr::Attr { base, attr } = func {
             if let PyExpr::Name(mod_nm) = base.as_ref() {
                 if mod_nm == "torch" {
-                    return self.eval_torch_alloc_call(attr, &pos_vals, &kw_vals, line);
+                    let size_kw = kwargs.iter().find(|(k, _)| k.as_deref() == Some("size"));
+                    let rank_known = match size_kw {
+                        Some((_, e)) => {
+                            let v = kw_vals.get("size").cloned().unwrap_or(Val::Unknown);
+                            self.shape_length_known(std::slice::from_ref(e), 0, &[v], env)
+                        }
+                        None if attr == "full" => self.shape_length_known(
+                            args.get(..1).unwrap_or_default(),
+                            starred_mask & 1,
+                            &pos_vals,
+                            env,
+                        ),
+                        None => self.shape_length_known(args, starred_mask, &pos_vals, env),
+                    };
+                    return self.eval_torch_alloc_call(attr, &pos_vals, &kw_vals, rank_known, line);
                 }
                 if mod_nm == "triton" {
                     if attr == "cdiv" && pos_vals.len() == 2 {
@@ -1382,10 +1500,56 @@ impl<'a> EvalCtx<'a> {
                 }
             }
             if let Val::Tensor(t) = recv {
-                return self.eval_tensor_method(t, attr, &pos_vals, line);
+                // `x.view(torch.uint8)` and `x.view(y.dtype)` reinterpret the elements: same rank.
+                if attr == "view" && matches!(args, [a] if is_dtype_expr(a)) {
+                    return Val::Tensor(t);
+                }
+                let rank_known = self.shape_length_known(args, starred_mask, &pos_vals, env);
+                return self.eval_tensor_method(t, attr, &pos_vals, rank_known, line);
             }
         }
         Val::Unknown
+    }
+
+    /// Can the number of dimensions in these shape arguments be read from the source? Yes for
+    /// `empty(n, m)`, `empty((n, m))` and `empty(x.shape)` with a proven `x`; no for a starred
+    /// argument, for a slice, and for a bare name that may hold a whole shape.
+    fn shape_length_known(
+        &self,
+        args: &[PyExpr],
+        starred_mask: u64,
+        pos_vals: &[Val],
+        env: &EnvMap,
+    ) -> bool {
+        if starred_mask != 0 {
+            return false;
+        }
+        let ([arg], Some(val)) = (args, pos_vals.first()) else {
+            return args.len() >= 2;
+        };
+        if let PyExpr::Tuple(elts) = arg {
+            return !elts.iter().any(is_starred_element);
+        }
+        match val {
+            Val::Int(_) => true,
+            Val::Tuple(_) if self.strict_schema => true,
+            Val::Tuple(_) => {
+                let shape_of = match arg {
+                    PyExpr::Attr { base, attr } if attr == "shape" => Some(base),
+                    PyExpr::Call { func, args, .. } if args.is_empty() => match func.as_ref() {
+                        PyExpr::Attr { base, attr } if attr == "size" => Some(base),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                matches!(
+                    shape_of.map(|b| b.as_ref()),
+                    Some(PyExpr::Name(nm))
+                        if matches!(env.get(nm), Some(Val::Tensor(t)) if t.rank == RankFact::Known)
+                )
+            }
+            _ => false,
+        }
     }
 
     fn eval_tensor_method(
@@ -1393,6 +1557,7 @@ impl<'a> EvalCtx<'a> {
         t: SymTensor,
         attr: &str,
         pos_vals: &[Val],
+        rank_known: bool,
         line: usize,
     ) -> Val {
         match attr {
@@ -1418,20 +1583,34 @@ impl<'a> EvalCtx<'a> {
                 }
                 if let Some(d) = val_as_i64(&pos_vals[0]) {
                     let rk = t.shape.len() as i64;
-                    let idx = if d < 0 { rk + d } else { d };
-                    if idx < 0 || idx >= rk {
+                    let out_of_range = |rank: i64| d >= rank || d < -rank;
+                    let failing_rank = match t.rank {
+                        RankFact::Guess => None,
+                        RankFact::Known => Some(rk).filter(|&r| out_of_range(r)),
+                        // Under a further unknown condition the read may be guarded by the same
+                        // test that chose the rank, so only an unguarded read is a defect.
+                        RankFact::PerPath { depth, .. } if self.unknown_branch_depth > depth => None,
+                        RankFact::PerPath { other, .. } => {
+                            [rk, other as i64].into_iter().find(|&r| out_of_range(r))
+                        }
+                    };
+                    if let Some(bad) = failing_rank {
                         self.emit(
                             "KP41",
                             Severity::Error,
                             line,
                             format!("stride_oob:{}:{d}", t.name),
                             format!(
-                                "host-stride-dim-oob: `{}.stride({d})` out of range for {rk}D tensor on reachable host branch",
+                                "host-stride-dim-oob: `{}.stride({d})` out of range for {bad}D tensor on reachable host branch",
                                 t.name
                             ),
                         );
                         return Val::Int(DualInt::constant(1));
                     }
+                    if out_of_range(rk) {
+                        return Val::Unknown;
+                    }
+                    let idx = if d < 0 { rk + d } else { d };
                     return Val::Int(t.strides[idx as usize]);
                 }
                 Val::Unknown
@@ -1462,6 +1641,7 @@ impl<'a> EvalCtx<'a> {
                     is_input: t.is_input,
                     is_compact_alloc: true,
                     is_contiguous_normalized: true,
+                    rank: t.rank,
                     value_bound: t.value_bound,
                 })
             }
@@ -1497,6 +1677,7 @@ impl<'a> EvalCtx<'a> {
                             is_input: t.is_input,
                             is_compact_alloc: t.is_compact_alloc,
                             is_contiguous_normalized: t.is_contiguous_normalized,
+                            rank: t.rank.after_dim_change(),
                             value_bound: t.value_bound,
                         });
                     }
@@ -1529,6 +1710,7 @@ impl<'a> EvalCtx<'a> {
                             is_input: t.is_input,
                             is_compact_alloc: t.is_compact_alloc,
                             is_contiguous_normalized: t.is_contiguous_normalized,
+                            rank: t.rank.after_dim_change(),
                             value_bound: t.value_bound,
                         });
                     }
@@ -1554,13 +1736,17 @@ impl<'a> EvalCtx<'a> {
                     is_input: false,
                     is_compact_alloc: true,
                     is_contiguous_normalized: true,
+                    rank: t.rank,
                     value_bound: None,
                 })
             }
             "reshape" | "view" => {
                 // `tensor.view(torch.uint8)` / `tensor.view(dtype)` is a bit-cast preserving rank & strides!
                 if attr == "view" && pos_vals.len() == 1 && matches!(pos_vals[0], Val::Unknown) {
-                    return Val::Tensor(t);
+                    return Val::Tensor(SymTensor {
+                        rank: RankFact::Guess,
+                        ..t
+                    });
                 }
                 if attr == "view" && !t.is_contiguous_normalized && t.shape.len() >= 2 {
                     let sev = if self.strict_schema || self.policy.strict_portability {
@@ -1622,6 +1808,7 @@ impl<'a> EvalCtx<'a> {
                     is_input: t.is_input,
                     is_compact_alloc: true,
                     is_contiguous_normalized: true,
+                    rank: RankFact::known_if(rank_known),
                     value_bound: t.value_bound,
                 })
             }
@@ -1634,6 +1821,7 @@ impl<'a> EvalCtx<'a> {
         attr: &str,
         pos_vals: &[Val],
         kw_vals: &EnvMap,
+        rank_known: bool,
         line: usize,
     ) -> Val {
         if matches!(
@@ -1655,6 +1843,7 @@ impl<'a> EvalCtx<'a> {
                     is_input: false,
                     is_compact_alloc: true,
                     is_contiguous_normalized: true,
+                    rank: src.rank,
                     value_bound: None,
                 });
             }
@@ -1707,6 +1896,7 @@ impl<'a> EvalCtx<'a> {
                     is_input: false,
                     is_compact_alloc: true,
                     is_contiguous_normalized: true,
+                    rank: RankFact::known_if(rank_known),
                     value_bound: None,
                 });
             }
@@ -2855,6 +3045,46 @@ fn bind_params(
     }
 }
 
+/// After an `if` whose condition is unknown, note on each tensor the rank it has on the other path.
+fn join_path_ranks(env: &mut EnvMap, other: &EnvMap, depth: usize) {
+    for (name, val) in env.iter_mut() {
+        let (Val::Tensor(a), Some(Val::Tensor(b))) = (val, other.get(name)) else {
+            continue;
+        };
+        if a.rank == RankFact::Known && b.rank == RankFact::Known {
+            if a.shape.len() != b.shape.len() {
+                a.rank = RankFact::PerPath {
+                    other: b.shape.len(),
+                    depth,
+                };
+            }
+        } else if a.rank != b.rank || a.shape.len() != b.shape.len() {
+            a.rank = RankFact::Guess;
+        }
+    }
+}
+
+/// `torch.uint8`, `x.dtype`: an argument that names an element type, not a shape.
+fn is_dtype_expr(expr: &PyExpr) -> bool {
+    match expr {
+        PyExpr::Attr { base, attr } => {
+            attr == "dtype" || matches!(base.as_ref(), PyExpr::Name(n) if n == "torch")
+        }
+        _ => false,
+    }
+}
+
+/// The parser keeps the star of `(*x.shape[:-1], n)` on the leftmost name of the element.
+fn is_starred_element(expr: &PyExpr) -> bool {
+    match expr {
+        PyExpr::Name(nm) => nm.starts_with('*'),
+        PyExpr::Attr { base, .. } | PyExpr::Subscript { base, .. } => is_starred_element(base),
+        PyExpr::Call { func, .. } => is_starred_element(func),
+        PyExpr::BinOp { left, .. } => is_starred_element(left),
+        _ => false,
+    }
+}
+
 fn apply_assign(target: &AssignTarget, val: Val, env: &mut EnvMap) {
     match target {
         AssignTarget::Name(nm) => {
@@ -2864,8 +3094,21 @@ fn apply_assign(target: &AssignTarget, val: Val, env: &mut EnvMap) {
             env.insert(format!("self.{attr}"), val);
         }
         AssignTarget::Tuple(names) => {
-            if let Val::Tuple(elts) = val {
-                for (nm, v) in names.iter().zip(elts) {
+            if let Val::Tuple(mut elts) = val {
+                // `a, *rest, z = t`: names before the star count from the front, names after it
+                // from the back, and the starred name takes what is left.
+                if let Some(star) = names.iter().position(|n| n.starts_with('*')) {
+                    let after = names.len() - star - 1;
+                    if elts.len() < star + after {
+                        return;
+                    }
+                    let tail = elts.split_off(elts.len() - after);
+                    let rest = elts.split_off(star);
+                    env.insert(names[star][1..].to_string(), Val::Tuple(rest));
+                    elts.extend(tail);
+                }
+                let plain = names.iter().filter(|n| !n.starts_with('*'));
+                for (nm, v) in plain.zip(elts) {
                     if !nm.is_empty() && nm != "_" {
                         env.insert(nm.clone(), v);
                     }

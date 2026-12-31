@@ -1,6 +1,7 @@
 package harness
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -108,5 +109,57 @@ def run(k, v):
 	}
 	if !okRep.Passed || okRep.ErrorCount != 0 {
 		t.Fatalf("expected clean candidate to pass strict T0, got %+v", okRep)
+	}
+}
+
+// TestPolicyWithControlContextKnowsDataDependentShapes replays moe_align_block_size-wave4b: the
+// baseline sizes its output with torch.nonzero, so the 97.5x kernel that reads the total on the host
+// is legal. mla_paged_decode has a baseline that syncs too, but its output shape is fixed.
+func TestPolicyWithControlContextKnowsDataDependentShapes(t *testing.T) {
+	c, err := verify.NewClient("")
+	if err != nil {
+		t.Skipf("karsi-verify binary unavailable: %v", err)
+	}
+	defer c.Close()
+	const cand = `import torch
+import triton
+import triton.language as tl
+
+@triton.jit
+def _count(ids_ptr, out_ptr):
+    tl.store(out_ptr, tl.load(ids_ptr))
+
+def run(ids):
+    padded = torch.empty((8,), dtype=torch.int32, device=ids.device)
+    _count[(1,)](ids, padded)
+    total = int(padded.sum().item())
+    return torch.empty((total,), dtype=torch.int32, device=ids.device)
+`
+	for name, tc := range map[string]struct {
+		control string
+		passes  bool
+	}{
+		"nonzero":           {"def run(ids):\n    return torch.nonzero(ids == 3, as_tuple=False).flatten()\n", true},
+		"mask method":       {"def run(ids, m):\n    return ids.masked_select(m)\n", true},
+		"loop bound":        {"def run(ids, ptr):\n    return ids[int(ptr[0].item()):int(ptr[1].item())].sum()\n", false},
+		"nonzero commented": {"def run(ids):\n    return ids  # not torch.nonzero(ids)\n", false},
+	} {
+		pol := PolicyWithControlContext(nil, filepath.Join(t.TempDir(), "control.py"), []byte(tc.control))
+		rep, err := LintKernelWithRules(c, cand, pol, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rep.Passed != tc.passes {
+			t.Errorf("%s: passed=%v, want %v: %+v", name, rep.Passed, tc.passes, rep.Diagnostics)
+		}
+		if !strings.Contains(fmt.Sprint(rep.Diagnostics), "graph-capture-host-sync") {
+			t.Errorf("%s: the host read must stay visible: %+v", name, rep.Diagnostics)
+		}
+	}
+
+	own := &verify.PreflightPolicy{TargetBackend: "rocm"}
+	got := PolicyWithControlContext(own, "control.py", []byte("x = torch.nonzero(y)\n"))
+	if !got.DataDependentShapes || got.TargetBackend != "rocm" || own.DataDependentShapes {
+		t.Fatalf("the caller's policy must be copied, not changed: got %+v, own %+v", got, own)
 	}
 }

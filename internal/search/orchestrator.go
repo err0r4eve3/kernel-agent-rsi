@@ -16,6 +16,7 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/probe"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/scheduler"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
 // optimizeRun holds the deterministic evaluation and archive state of one campaign evaluation run.
@@ -29,6 +30,7 @@ type optimizeRun struct {
 	ext         string
 	archPath    string
 	banditPath  string
+	ownPolicy   *verify.PreflightPolicy // the lint policy the campaign names, before defaults
 	ctrlRaw     []byte
 	defaultDev  int
 

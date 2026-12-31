@@ -12,6 +12,7 @@
 
 pub mod abstract_domains;
 pub mod cpp_verify;
+pub(super) mod name_scope;
 pub mod py_ast;
 mod recurring_defects;
 pub mod triton_eval;
@@ -530,7 +531,7 @@ fn scan_reference_forward_hints(
             if let (py_ast::AssignTarget::Tuple(names), py_ast::PyExpr::Attr { base, attr }) =
                 (target, value)
             {
-                if attr == "shape" {
+                if attr == "shape" && !names.iter().any(|n| n.starts_with('*')) {
                     if let py_ast::PyExpr::Name(tname) = base.as_ref() {
                         shape_unpacks.insert(tname.clone(), names.clone());
                     }

@@ -1752,11 +1752,24 @@ def run(x, out):
     k[(1,)](x, out)
     return out
 "#;
-    let r38e = lint_kernel_source(conflict_cache, &pol);
-    assert!(r38e
-        .diagnostics
-        .iter()
-        .any(|d| d.rule_id == "KP38" && d.severity == Severity::Error));
+    let cache_errors = |p: &PreflightPolicy| {
+        lint_kernel_source(conflict_cache, p)
+            .diagnostics
+            .into_iter()
+            .filter(|d| {
+                d.severity == Severity::Error && d.message.contains("conflicting-cache-eviction")
+            })
+            .count()
+    };
+    assert_eq!(cache_errors(&pol), 1, "one defect, one report");
+    // Only ptxas rejects the pair. `silu_and_mul` runs with it at 3.61x on gfx1100.
+    for backend in ["rocm", "gfx1100", "maca"] {
+        let other = PreflightPolicy {
+            target_backend: Some(backend.into()),
+            ..pol.clone()
+        };
+        assert_eq!(cache_errors(&other), 0, "{backend}");
+    }
 
     let short_2d = r#"
 import triton
@@ -1852,6 +1865,22 @@ fn test_kp39_blocks_graph_capture_host_sync_and_allows_triton_device_and_cpu_gua
                 "KP32 is reserved for MACA Wave64 short-row reduction, must not fire on Python host sync:\n{bad}\ngot: {:?}",
                 rep.diagnostics
             );
+    }
+
+    // An operator with data-dependent output shapes must read a size on the host: a warning, except
+    // for `synchronize` and for a branch on a tensor, which read no size.
+    let sized = PreflightPolicy {
+        data_dependent_shapes: true,
+        ..pol.clone()
+    };
+    for (i, src) in cases.iter().enumerate() {
+        let still_error = src.contains("synchronize") || src.contains(".any()") || src.contains(".all(");
+        let rep = lint_kernel_source(src, &sized);
+        assert_eq!(!rep.passed, still_error, "case {i}: {:?}", rep.diagnostics);
+        assert!(
+            rep.diagnostics.iter().any(|d| d.rule_id == "KP39"),
+            "case {i} must stay visible"
+        );
     }
 
     // Single KP39 diagnostic per line (no duplicate emission from deductive fuzz pass).

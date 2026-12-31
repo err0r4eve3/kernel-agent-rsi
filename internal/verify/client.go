@@ -389,6 +389,9 @@ type PreflightPolicy struct {
 	OperatorReferencePy string `json:"operator_reference_py,omitempty"`
 	// DestinationPassingStyle marks run(inputs..., outputs...) signatures for FlashInfer T0 symbolic checks.
 	DestinationPassingStyle bool `json:"destination_passing_style,omitempty"`
+	// DataDependentShapes marks an operator whose output sizes depend on input values (torch.nonzero).
+	// Its candidates must read a size on the host, so KP39 only warns about that read.
+	DataDependentShapes bool `json:"data_dependent_shapes,omitempty"`
 }
 
 type MemoryLintConfig struct {

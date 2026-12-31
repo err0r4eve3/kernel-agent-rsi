@@ -190,6 +190,10 @@ pub struct PreflightPolicy {
     /// Whether the operator entrypoint appends destination output buffers after inputs (`run(in..., out...)`).
     #[serde(default)]
     pub destination_passing_style: bool,
+    /// The operator returns tensors whose size depends on input values, as `torch.nonzero` does.
+    /// Its candidates must read that size on the host, so KP39 only warns about such a read.
+    #[serde(default)]
+    pub data_dependent_shapes: bool,
 }
 
 fn default_banned_imports() -> Vec<String> {
@@ -241,6 +245,7 @@ impl Default for PreflightPolicy {
             operator_definition_json: None,
             operator_reference_py: None,
             destination_passing_style: false,
+            data_dependent_shapes: false,
         }
     }
 }
@@ -251,6 +256,8 @@ mod guard_lint;
 mod kb;
 mod kernel;
 mod kernel_ext;
+#[cfg(test)]
+mod host_rank_test;
 #[cfg(test)]
 mod kp06_case_test;
 mod lexer;

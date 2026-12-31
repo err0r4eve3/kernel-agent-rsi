@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -1217,6 +1218,37 @@ func (c *corpusCollector) extractCampaignFromOpenDB(ctx context.Context, db *sto
 	return nil
 }
 
+// publicID replaces the host aliases in a run, step or measurement ID.
+func publicID(id string) string {
+	return rePxAlias.ReplaceAllString(reWinHomeAlias.ReplaceAllString(id, "amd-rx7900xtx"), "metax-n260")
+}
+
+// usePublicIDs renames everything to its public ID and merges what then has the same ID. A source file
+// whose name holds a host alias is otherwise a second run next to its own copy in the dataset.
+func (c *corpusCollector) usePublicIDs() {
+	for _, id := range slices.Sorted(maps.Keys(c.runs)) {
+		b := c.runs[id]
+		for i := range b.steps {
+			b.steps[i].RunID, b.steps[i].StepID = publicID(b.steps[i].RunID), publicID(b.steps[i].StepID)
+		}
+		if clean := publicID(id); clean != id {
+			delete(c.runs, id)
+			b.run.RunID = clean
+			c.upsertRunBundle(b)
+		}
+	}
+	for _, id := range slices.Sorted(maps.Keys(c.meas)) {
+		m := c.meas[id]
+		clean, run := publicID(id), publicID(m.RunID)
+		if clean == id && run == m.RunID {
+			continue
+		}
+		delete(c.meas, id)
+		m.MeasID, m.RunID = clean, run
+		c.meas[clean] = m // the fresh reading replaces the copy in the dataset
+	}
+}
+
 func bundleRichness(b *runBundle) int {
 	score := len(b.steps)*10 + b.run.FullSourceSteps*100 + b.run.MeasurementCount
 	if b.fromSQLite {
@@ -1316,6 +1348,8 @@ func (c *corpusCollector) finalizeAndWrite(scannedRoots []string) (CorpusCatalog
 		return cat.ExternalReferences[i].Name < cat.ExternalReferences[j].Name
 	})
 
+	c.usePublicIDs()
+
 	// Count measurements per run & propagate private visibility between runs and measurements.
 	runMeasCount := make(map[string]int)
 	for _, m := range c.meas {
@@ -1340,7 +1374,7 @@ func (c *corpusCollector) finalizeAndWrite(scannedRoots []string) (CorpusCatalog
 		b := c.runs[id]
 		r := b.run
 		r.Schema = CorpusSchemaV1
-		if mc := runMeasCount[id]; mc > 0 && r.MeasurementCount == 0 {
+		if mc := runMeasCount[id]; mc > 0 {
 			r.MeasurementCount = mc
 		}
 		// Final visibility check over all steps and referenced blobs.
@@ -1388,8 +1422,6 @@ func (c *corpusCollector) finalizeAndWrite(scannedRoots []string) (CorpusCatalog
 				}
 			}
 			if vis == VisibilityPublic {
-				st.RunID = rePxAlias.ReplaceAllString(reWinHomeAlias.ReplaceAllString(st.RunID, "amd-rx7900xtx"), "metax-n260")
-				st.StepID = rePxAlias.ReplaceAllString(reWinHomeAlias.ReplaceAllString(st.StepID, "amd-rx7900xtx"), "metax-n260")
 				st.OperatorID = sanitizePublicText(st.OperatorID)
 				st.Hypothesis = sanitizePublicText(st.Hypothesis)
 				st.DiffHunk = sanitizePublicText(st.DiffHunk)
@@ -1417,7 +1449,6 @@ func (c *corpusCollector) finalizeAndWrite(scannedRoots []string) (CorpusCatalog
 
 		sort.Strings(r.ProvenanceSources)
 		if vis == VisibilityPublic {
-			r.RunID = rePxAlias.ReplaceAllString(reWinHomeAlias.ReplaceAllString(r.RunID, "amd-rx7900xtx"), "metax-n260")
 			r.OperatorID = sanitizePublicText(r.OperatorID)
 			cleanProvs := make([]string, 0, len(r.ProvenanceSources))
 			for _, p := range r.ProvenanceSources {
@@ -1465,8 +1496,6 @@ func (c *corpusCollector) finalizeAndWrite(scannedRoots []string) (CorpusCatalog
 		}
 		m.Visibility = vis
 		if vis == VisibilityPublic {
-			m.RunID = rePxAlias.ReplaceAllString(reWinHomeAlias.ReplaceAllString(m.RunID, "amd-rx7900xtx"), "metax-n260")
-			m.MeasID = rePxAlias.ReplaceAllString(reWinHomeAlias.ReplaceAllString(m.MeasID, "amd-rx7900xtx"), "metax-n260")
 			m.OperatorID = sanitizePublicText(m.OperatorID)
 			m.Protocol = sanitizePublicText(m.Protocol)
 			m.SourceFile = sanitizePublicPath(c.wsRoot, m.SourceFile)

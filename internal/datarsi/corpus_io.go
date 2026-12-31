@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -288,6 +289,23 @@ func VerifyCorpusIntegrity(datasetDir string) error {
 	if len(pubMeas) != cat.PublicMeasurements || len(privMeas) != cat.PrivateMeasurements || len(pubMeas)+len(privMeas) != cat.TotalMeasurements {
 		return fmt.Errorf("measurement count mismatch: pub=%d/%d priv=%d/%d total=%d",
 			len(pubMeas), cat.PublicMeasurements, len(privMeas), cat.PrivateMeasurements, cat.TotalMeasurements)
+	}
+	return errors.Join(
+		uniqueIDs("run", func(r CorpusRun) string { return r.RunID }, pubRuns, privRuns),
+		uniqueIDs("step", func(st CorpusStep) string { return st.StepID }, pubSteps, privSteps),
+		uniqueIDs("measurement", func(m CorpusMeasurement) string { return m.MeasID }, pubMeas, privMeas),
+	)
+}
+
+func uniqueIDs[T any](kind string, id func(T) string, parts ...[]T) error {
+	seen := map[string]bool{}
+	for _, part := range parts {
+		for _, row := range part {
+			if seen[id(row)] {
+				return fmt.Errorf("two %s rows have the ID %q", kind, id(row))
+			}
+			seen[id(row)] = true
+		}
 	}
 	return nil
 }

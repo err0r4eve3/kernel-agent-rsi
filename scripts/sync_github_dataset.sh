@@ -113,6 +113,20 @@ if grep -r -i -E '\b(nda-private|restricted-private|px-ts|px-wan|px-mxfae|artex|
   exit 1
 fi
 
+# A local dataset that is behind the public one would delete the runs that it does not hold.
+run_ids() { grep -o '"run_id": *"[^"]*"' | tr -d ' ' | sort -u; }
+if git -C "$STAGE" cat-file -e HEAD:public/runs.jsonl 2>/dev/null; then
+  git -C "$STAGE" show HEAD:public/runs.jsonl | run_ids > "$TMP_DIR/public-runs"
+  run_ids < "$STAGE/public/runs.jsonl" > "$TMP_DIR/local-runs"
+  LOST=$(comm -23 "$TMP_DIR/public-runs" "$TMP_DIR/local-runs")
+  if [ -n "$LOST" ]; then
+    echo "ABORT: the local dataset lacks $(echo "$LOST" | wc -l | tr -d ' ') public run(s), so this sync would delete them:" >&2
+    echo "$LOST" | head -n 10 >&2
+    echo "Copy public/ and benchmarks/ of the public repo into .karsi/dataset first, then run this script again." >&2
+    exit 1
+  fi
+fi
+
 git -C "$STAGE" add -A
 if git -C "$STAGE" diff --cached --quiet; then
   echo "karsi-dataset is already up to date."

@@ -284,6 +284,16 @@
       "findings": 3,
       "complete": true,
       "one_offs": []
+    },
+    {
+      "id": "2026-12-31-goal-r18-review",
+      "date": "2026-12-31",
+      "commit": "f335069",
+      "findings": 2,
+      "complete": true,
+      "one_offs": [
+        "2"
+      ]
     }
   ],
   "classes": [
@@ -496,7 +506,8 @@
         "internal/adapter/interpreter_test.go#TestJudgePythonDoesNotDependOnTheDirectory",
         "internal/store/promotion_test.go#TestAPairWithASplitCharacterIsFoundAgain",
         "internal/datarsi/complete_reads_test.go#TestPublicMapKeepsEveryEntry",
-        "internal/patch/lock_and_identity_test.go#TestPythonWithEmbeddedCKeepsItsIdentity"
+        "internal/patch/lock_and_identity_test.go#TestPythonWithEmbeddedCKeepsItsIdentity",
+        "internal/datarsi/public_id_test.go#TestSecondHarvestDoesNotDuplicateAnAliasedRun"
       ],
       "occurrences": [
         {
@@ -616,6 +627,13 @@
           "finding": "1",
           "what": "a Python file with C source in a string was taken for C, so its // divisions were dropped from the code identity and two different candidates could look the same",
           "missed_by": "the tests used Python files without an #include line",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-goal-r18-review",
+          "finding": "1",
+          "what": "a run whose source file name holds a host alias had one ID during the harvest and another in the dataset, so each sync added a second copy and the next one summed the row counts",
+          "missed_by": "no test harvested the same source twice, and the integrity check did not look for equal IDs",
           "status": "fixed"
         }
       ]

@@ -321,7 +321,7 @@ func runDefectClassGate(rt *repoTypes, prune bool) int {
 	}
 
 	scan := runClassScan(rt)
-	for _, d := range []string{"D1", "D2", "D3", "D4", "D5", "D6", "D7", "D8", "D9", "D10", "D11"} {
+	for _, d := range []string{"D1", "D2", "D3", "D4", "D5", "D6", "D7", "D8", "D9", "D10", "D11", "D12"} {
 		if scan.checked[d] == 0 {
 			failf("class-scan] %s checked nothing; the check no longer matches the code", d)
 		}
@@ -367,8 +367,8 @@ func runDefectClassGate(rt *repoTypes, prune bool) int {
 		}
 	}
 	if fails == 0 {
-		fmt.Printf("PASS [C20 defect-classes] (%d classes; checked D1=%d fields D2=%d calls D3=%d inputs D4=%d builders D5=%d decisions D6=%d lists D7=%d cuts D8=%d loops D9=%d results D10=%d outcomes D11=%d names; %d known violations)\n",
-			len(ledger.Classes), scan.checked["D1"], scan.checked["D2"], scan.checked["D3"], scan.checked["D4"], scan.checked["D5"], scan.checked["D6"], scan.checked["D7"], scan.checked["D8"], scan.checked["D9"], scan.checked["D10"], scan.checked["D11"], len(scan.hits)-fresh)
+		fmt.Printf("PASS [C20 defect-classes] (%d classes; checked D1=%d fields D2=%d calls D3=%d inputs D4=%d builders D5=%d decisions D6=%d lists D7=%d cuts D8=%d loops D9=%d results D10=%d outcomes D11=%d names D12=%d logs; %d known violations)\n",
+			len(ledger.Classes), scan.checked["D1"], scan.checked["D2"], scan.checked["D3"], scan.checked["D4"], scan.checked["D5"], scan.checked["D6"], scan.checked["D7"], scan.checked["D8"], scan.checked["D9"], scan.checked["D10"], scan.checked["D11"], scan.checked["D12"], len(scan.hits)-fresh)
 	}
 	return fails
 }
@@ -385,6 +385,7 @@ var classNames = map[string]string{
 	"D9":  "D9 unread-error",
 	"D10": "D10 half-outcome",
 	"D11": "D11 unknown-name",
+	"D12": "D12 own-log-writer",
 }
 
 var classAdvice = map[string]string{
@@ -398,7 +399,8 @@ var classAdvice = map[string]string{
 	"D8":  "After the loop, read x.Err() and report it; for lines in memory use bytes.Lines, which has no line limit and no error",
 	"D9":  "Return or report the error; if the empty result is correct, put \"" + waiverPrefix + "<reason>\" on the line above",
 	"D10": "Ask verify.OutcomeOf or a function that uses it, or name every verdict of the outcome",
-	"D11": "Add the name to its table in internal/verify/verdict_names.go; if it is no verdict of a candidate, add the line to " + defectBaselinePath + " in a new block under a comment with the reason",
+	"D12": "Call proc.AppendLine",
+	"D11": "Use a name of the set, or add the name to its table (verdicts: internal/verify/verdict_names.go); if it is no verdict of a candidate, add the line to " + defectBaselinePath + " in a new block under a comment with the reason",
 }
 
 // runClassSelftest checks C20 on small copies of past defects and on their fixed forms.
@@ -436,8 +438,11 @@ func runClassSelftest() int {
 	want := []string{
 		"D1 lib.ScreenConfig.CaseSpecs",
 		"D10 lib.isLoss -> v oneSlow",
+		"D11 JobRow.State lost",
+		"D11 JobRow.State parked",
 		"D11 stage link",
 		"D11 verdict LOST_BADLY",
+		"D12 lib.logLine",
 		"D2 lib.PersistReview -> InsertReview",
 		"D2 lib.leaveGPU -> Run",
 		"D2 lib.leaveGPU -> RunHook",
@@ -547,7 +552,7 @@ func runClassSelftest() int {
 	expect("an unknown ledger key fails", decodeLedger([]byte(`{"compelte":true}`), &defectLedger{}) != nil, "passed")
 	_ = os.MkdirAll(filepath.Join(tmp, "empty", "internal", "lib"), fs.ModePerm)
 	_ = os.WriteFile(filepath.Join(tmp, "empty", "internal", "lib", "lib.go"), []byte("package lib\n\nfunc InsertReview() {}\n"), 0o644)
-	expect("a scan that checks nothing fails", gate("empty", list()) == 11, "passed")
+	expect("a scan that checks nothing fails", gate("empty", list()) == 12, "passed")
 	if bad == 0 {
 		fmt.Println("selftest OK (C20)")
 	}
@@ -637,9 +642,43 @@ func countReviews() int {
 `) + `}
 
 // JobRow is a stored record: the caller may ignore it.
-type JobRow struct{ ExitCode int }
+type JobRow struct {
+	ExitCode int
+	State    string
+}
 
-func Enqueue() (JobRow, error) { return JobRow{}, nil }
+var JobRowStates = []string{"queued", "done"}
+
+func Enqueue() (JobRow, error) {
+	j := JobRow{State: "` + pick("parked", "queued") + `"}
+	if len(os.Args) == 0 {
+		j.State = "` + pick("lost", "done") + `"
+	}
+	return j, nil
+}
+
+func openChildLog() error { // the output of a child is no copy
+	f, err := os.OpenFile("log", os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		return err
+	}
+	if _, err := f.WriteString("start"); err != nil {
+		return err
+	}
+	cmd := exec.Command("true")
+	cmd.Stdout = f
+	return cmd.Run()
+}
+
+func logLine(b []byte) error {
+` + pick(`	f, err := os.OpenFile("log", os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(b)
+	return err
+`, `	return os.WriteFile("log", b, 0o644)
+`) + `}
 
 type RunResult struct {
 	ExitCode int
@@ -817,7 +856,7 @@ func isWrong(v string) bool {
 	return n == "WRONG" || v == "FAIL_A" || v == "FAIL_B" || v == "WRONG" || v == "OTHER"
 `) + `}
 
-func Screen(c ScreenConfig) int { if judge(c.Path).Verdict == judge("").ErrorStage || isWrong(c.Path) || isLowered(c.Path) || clip(c.Path, 9, box{max: 9}) == "" || clipHead(c.Path, 1) == "" || countLines(c.Path) < 0 || countReviews() < 0 { return 1 }; saveState(); _, _ = readCounts(nil); if leaveGPU() != nil { return 0 }; return len(c.CaseSpecs) + len(c.EvolvedRules) + len(c.Path) }
+func Screen(c ScreenConfig) int { if judge(c.Path).Verdict == judge("").ErrorStage || isWrong(c.Path) || isLowered(c.Path) || clip(c.Path, 9, box{max: 9}) == "" || clipHead(c.Path, 1) == "" || countLines(c.Path) < 0 || countReviews() < 0 { return 1 }; saveState(); if openChildLog() != nil || logLine(nil) != nil { return 2 }; _, _ = readCounts(nil); if leaveGPU() != nil { return 0 }; return len(c.CaseSpecs) + len(c.EvolvedRules) + len(c.Path) }
 `,
 		"cmd/app/main.go": `package main
 

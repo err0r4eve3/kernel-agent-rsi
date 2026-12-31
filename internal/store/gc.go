@@ -96,12 +96,14 @@ func (d *DB) VacuumAndPruneTelemetry(ctx context.Context, retentionDays int, dry
 	}
 
 	if d.path != "" && d.path != ":memory:" {
+		// best-effort: the report measures the files, and SQLite checkpoints again on its own
 		_, _ = d.sql.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE);`)
 	}
 	if _, err := d.sql.ExecContext(ctx, `VACUUM;`); err != nil {
 		return rep, fmt.Errorf("vacuum sqlite: %w", err)
 	}
 	if d.path != "" && d.path != ":memory:" {
+		// best-effort: the report measures the files, and SQLite checkpoints again on its own
 		_, _ = d.sql.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE);`)
 	}
 	rep.BytesAfter = sqliteFilesBytes(d.path)

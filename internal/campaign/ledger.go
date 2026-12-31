@@ -385,11 +385,15 @@ func (l *Ledger) queue() (*queue.Queue, error) {
 // Pump settles submissions whose worker died and starts a worker when work is waiting. Every ledger call
 // from a client runs it, because no daemon does.
 func (l *Ledger) Pump(ctx context.Context) error {
-	if err := os.MkdirAll(l.Dir, 0o755); err == nil {
-		if unlock, lerr := proc.LockFile(ctx, filepath.Join(l.Dir, "pump.lock")); lerr == nil {
-			defer unlock()
-		}
+	if err := os.MkdirAll(l.Dir, 0o755); err != nil {
+		return err
 	}
+	// Without the lock, two clients can settle the same dead worker and start two workers.
+	unlock, err := proc.LockFile(ctx, filepath.Join(l.Dir, "pump.lock"))
+	if err != nil {
+		return fmt.Errorf("lock the campaign pump: %w", err)
+	}
+	defer unlock()
 	q, err := l.queue()
 	if err != nil {
 		return err
@@ -424,7 +428,15 @@ func (l *Ledger) Pump(ctx context.Context) error {
 		}
 	}
 	if settledDeadWorker {
-		_, _ = l.DB.CloseStaleSchedulerJobs(context.WithoutCancel(ctx), l.ID, "worker exited before job completion")
+		if _, err := l.DB.CloseStaleSchedulerJobs(context.WithoutCancel(ctx), l.ID, "worker exited before job completion"); err != nil {
+			l.DB.NoteFriction(ctx, store.Friction{
+				CampaignID: l.ID,
+				Kind:       "tool-failure",
+				Signature:  "scheduler:close_stale_failed",
+				Tool:       "scheduler",
+				Text:       "the jobs of a dead worker stay open: " + err.Error(),
+			})
+		}
 	}
 	waiting, err := l.DB.ListQueuedByPriority(ctx, l.ID)
 	if err != nil || st.RunningCount+st.QueuedCount > 0 {
@@ -480,6 +492,7 @@ func (l *Ledger) heartbeatPath() string { return filepath.Join(l.Dir, "worker.al
 
 // beat shows until stop is called that the worker lives.
 func (l *Ledger) beat() (stop func()) {
+	// best-effort: the next beat writes it again, and a missing file makes the GPU time estimate start at zero
 	touch := func() { _ = os.WriteFile(l.heartbeatPath(), nil, 0o644) }
 	touch()
 	done := make(chan struct{})
@@ -547,15 +560,19 @@ func (l *Ledger) isSettling(id string) bool {
 		return false
 	}
 	jobID := strings.TrimSpace(string(b))
-	if q, qerr := l.queue(); qerr == nil {
-		if st, serr := q.Status(); serr == nil {
-			if !slices.ContainsFunc(st.Jobs, func(j queue.Job) bool { return j.ID == jobID && j.State == queue.StateRunning }) {
-				_ = os.Remove(p)
-				return false
-			}
-		}
+	q, err := l.queue()
+	if err != nil {
+		return true // the marker stands until the queue shows that its worker ended
 	}
-	return true
+	st, err := q.Status()
+	if err != nil {
+		return true
+	}
+	if slices.ContainsFunc(st.Jobs, func(j queue.Job) bool { return j.ID == jobID && j.State == queue.StateRunning }) {
+		return true
+	}
+	_ = os.Remove(p)
+	return false
 }
 
 // A wait reads the submission often, which costs one indexed query. It pumps rarely while the submission runs:

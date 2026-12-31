@@ -533,7 +533,9 @@ func (s *CampaignService) Start(ctx context.Context, a tools.CampaignStartArgs) 
 	}
 	if !store.IsDisabledPath(spec.Optimize.MemoryRoot) {
 		warmStartCampaignExperience(ctx, db, a.Campaign, campaignArchName(spec.Optimize), l.Dir)
-		if oWarm, closeWarm, werr := s.open(ctx, a.Campaign); werr == nil {
+		oWarm, closeWarm, werr := s.open(ctx, a.Campaign)
+		recordEngineRSIFailure(ctx, db, a.Campaign, "rsi:warmstart_open_failed", werr)
+		if werr == nil {
 			s.tryWarmStartVerifiedChampion(ctx, oWarm, campaignArchName(spec.Optimize), spec.Optimize.ControlPath)
 			closeWarm()
 		}

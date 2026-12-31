@@ -120,6 +120,7 @@ func (s *screenRun) storeResult() {
 		PhysicsCheckStatus: rep.PhysicsCheckStatus, ByteFloorReports: rep.ByteFloorReports, RooflineReports: rep.RooflineReports,
 	}
 	if b, err := json.Marshal(entries); err == nil {
+		// best-effort: the next screen of this source measures again
 		_ = atomicLockedWrite(cfg.ResultCacheFile, b)
 	}
 }

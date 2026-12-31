@@ -130,7 +130,7 @@ func (s *CampaignService) Finish(ctx context.Context, a tools.CampaignFinishArgs
 			}
 			if len(subs) == 0 {
 				closeReason = "empty_no_submissions"
-				_, _, _ = o.DB.RecordFriction(ctx, store.Friction{
+				o.DB.NoteFriction(ctx, store.Friction{
 					CampaignID: o.ID,
 					Source:     store.FrictionEngine,
 					Kind:       "wasted-effort",
@@ -230,7 +230,9 @@ func (s *CampaignService) close(ctx context.Context, o *openCampaign, reason str
 	for _, sub := range subs {
 		s.settleSubmissionAttribution(settleCtx, o, sub)
 	}
-	_, _ = o.DB.CloseStaleSchedulerJobs(settleCtx, o.ID, "campaign closed: "+reason)
+	if _, err := o.DB.CloseStaleSchedulerJobs(settleCtx, o.ID, "campaign closed: "+reason); err != nil {
+		recordEngineRSIFailure(settleCtx, o.DB, o.ID, "scheduler:close_stale_failed", err)
+	}
 	rep, err := o.rawReport(settleCtx, store.Campaign{State: "closed", CloseReason: &reason})
 	if err != nil {
 		return nil, err

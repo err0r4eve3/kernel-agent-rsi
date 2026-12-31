@@ -261,7 +261,7 @@ func (s *Scheduler) saveJob(ctx context.Context, rec Receipt) {
 		ErrorText:       rec.Error,
 		DurationMs:      rec.DurationMs,
 	}); err != nil {
-		_, _, _ = s.Store.RecordFriction(ctx, store.Friction{
+		s.Store.NoteFriction(ctx, store.Friction{
 			CampaignID: rec.CampaignID,
 			Source:     "engine",
 			Kind:       "tool-failure",
@@ -282,7 +282,7 @@ func (s *Scheduler) persistLockWaitSpans(ctx context.Context, campaignID, prefix
 	}
 	if err := s.Store.RecordGPULockWaitSpans(cleanCtx, campaignID, prefix, "", spans); err != nil {
 		// best-effort: record friction without aborting an already-settled or acquired scheduler job
-		_, _, _ = s.Store.RecordFriction(cleanCtx, store.Friction{
+		s.Store.NoteFriction(cleanCtx, store.Friction{
 			CampaignID: campaignID,
 			Source:     "engine",
 			Kind:       "tool-failure",

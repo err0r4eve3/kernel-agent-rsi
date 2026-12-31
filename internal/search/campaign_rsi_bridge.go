@@ -16,6 +16,7 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/kb"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/patch"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/tools"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
@@ -97,10 +98,8 @@ func (s *CampaignService) ObserveContextReadWithResult(ctx context.Context, tool
 				"format":    args.Format,
 				"report":    trimMax(resultText, 2048),
 			})
-			if f, ferr := os.OpenFile(filepath.Join(dir, "diag_ir_events.jsonl"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644); ferr == nil {
-				_, _ = f.Write(append(ev, '\n'))
-				_ = f.Close()
-			}
+			// best-effort: the agent already has the report, and the event only feeds later statistics
+			_ = proc.AppendLine(filepath.Join(dir, "diag_ir_events.jsonl"), ev, 0o644)
 		}
 	}
 	o, closeDB, err := s.open(ctx, args.Campaign)
@@ -177,7 +176,7 @@ func recordEngineRSIFailure(ctx context.Context, db *store.DB, campaignID, sig s
 	if db == nil || err == nil {
 		return
 	}
-	_, _, _ = db.RecordFriction(context.WithoutCancel(ctx), store.Friction{
+	db.NoteFriction(ctx, store.Friction{
 		CampaignID: campaignID,
 		Source:     store.FrictionEngine,
 		Kind:       "tool-failure",
@@ -396,7 +395,7 @@ func (s *CampaignService) checkStuckBreaker(
 		return nil, false
 	}
 
-	_, _, _ = o.DB.RecordFriction(ctx, store.Friction{
+	o.DB.NoteFriction(ctx, store.Friction{
 		CampaignID:  o.ID,
 		Source:      store.FrictionEngine,
 		Kind:        "wasted-effort",

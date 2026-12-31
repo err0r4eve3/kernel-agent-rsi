@@ -234,7 +234,7 @@ func (lh *longHorizonEngine) Observe(
 			if !cand.Valid && cand.Verdict != "REGRESSION_VS_PARENT" {
 				outcome = "fail"
 			}
-			_, _ = lh.storeDB.AddExperienceEdge(ctx, store.ExperienceEdge{
+			_, err := lh.storeDB.AddExperienceEdge(ctx, store.ExperienceEdge{
 				CampaignID:     lh.campaignID,
 				BottleneckTag:  memory.InferBottleneckTag(cand.Family, "", failClass),
 				Strategy:       cand.Family,
@@ -243,6 +243,7 @@ func (lh *longHorizonEngine) Observe(
 				SOLDelta:       marginalPct / 100.0,
 				EvidenceNodeID: cand.ID,
 			})
+			recordEngineRSIFailure(ctx, lh.storeDB, lh.campaignID, "experience:add_edge_failed", err)
 			isHardFault := failClass == "compile" || failClass == "sanitizer" || failClass == "t0_lint"
 			isClearReg := cand.SpeedupPct <= -8.0
 			if isHardFault || isClearReg {
@@ -255,12 +256,14 @@ func (lh *longHorizonEngine) Observe(
 					tag = cand.Verdict
 				}
 				anti := "Avoid [" + archLabel + "] " + cand.Family + " (" + tag + ", node " + cand.ID + ")"
-				if err := lh.storeDB.ApplyPlaybookDeltas(ctx, []store.PlaybookDelta{{
+				err := lh.storeDB.ApplyPlaybookDeltas(ctx, []store.PlaybookDelta{{
 					Action:  "add",
 					Scope:   lh.campaignID,
 					Section: "anti-strategy",
 					Content: anti,
-				}}); err == nil {
+				}})
+				recordEngineRSIFailure(ctx, lh.storeDB, lh.campaignID, "playbook:add_anti_strategy_failed", err)
+				if err == nil {
 					sum.Telemetry.PlaybookBulletsApplied++
 				}
 			}

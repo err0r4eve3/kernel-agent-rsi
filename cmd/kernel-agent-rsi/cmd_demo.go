@@ -125,8 +125,12 @@ func demoFunnel(c *verify.Client, store *memory.Store, tmp string) error {
 	fmt.Println("\n=== 4. Tiered Funnel (Pure-Go adapter-synthetic, zero Python) ===")
 	ctrlFile := filepath.Join(tmp, "ctrl.json")
 	fastFile := filepath.Join(tmp, "fast.json")
-	_ = os.WriteFile(ctrlFile, []byte(`{"latency_us": 50.0, "jitter_pct": 0.3, "correct": true}`), 0o644)
-	_ = os.WriteFile(fastFile, []byte(`{"latency_us": 44.0, "jitter_pct": 0.3, "correct": true}`), 0o644)
+	if err := os.WriteFile(ctrlFile, []byte(`{"latency_us": 50.0, "jitter_pct": 0.3, "correct": true}`), 0o644); err != nil {
+		return err
+	}
+	if err := os.WriteFile(fastFile, []byte(`{"latency_us": 44.0, "jitter_pct": 0.3, "correct": true}`), 0o644); err != nil {
+		return err
+	}
 	ar, err := resolveAdapterRunner("", "")
 	if err != nil {
 		return err
@@ -159,9 +163,13 @@ func demoFunnel(c *verify.Client, store *memory.Store, tmp string) error {
 func demoProfiler(c *verify.Client, tmp string) error {
 	fmt.Println("\n=== 5. Offline Profiler Diagnosis (Zero GPU, 3-Limit Occupancy + mcProfiler Trap Guard) ===")
 	demoProf := filepath.Join(tmp, "mcprof.json")
-	_ = os.WriteFile(demoProf, []byte(`{"kernels":[{"name":"demo_attn","device_time_us":6.4,"grid_ctas":256,"threads_per_block":128,"registers_per_thread":96,"shared_mem_bytes":16384,"total_cycles":8210}]}`), 0o644)
+	if err := os.WriteFile(demoProf, []byte(`{"kernels":[{"name":"demo_attn","device_time_us":6.4,"grid_ctas":256,"threads_per_block":128,"registers_per_thread":96,"shared_mem_bytes":16384,"total_cycles":8210}]}`), 0o644); err != nil {
+		return err
+	}
 	demoArch := filepath.Join(tmp, "arch.json")
-	_ = os.WriteFile(demoArch, []byte(`{"name":"generic-demo-gpu","num_cus":100,"max_threads_per_cu":2048,"max_regs_per_cu":131072,"max_shared_mem_per_cu_bytes":65536,"max_blocks_per_cu":16}`), 0o644)
+	if err := os.WriteFile(demoArch, []byte(`{"name":"generic-demo-gpu","num_cus":100,"max_threads_per_cu":2048,"max_regs_per_cu":131072,"max_shared_mem_per_cu_bytes":65536,"max_blocks_per_cu":16}`), 0o644); err != nil {
+		return err
+	}
 	prep, err := profiler.Run(profiler.RunConfig{
 		Ctx:          context.Background(),
 		Backend:      profiler.BackendMcProfiler,

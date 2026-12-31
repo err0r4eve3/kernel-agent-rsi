@@ -618,15 +618,7 @@ func applyLocked(live *memory.Store, runID string) error {
 	if err != nil {
 		return err
 	}
-	f, err := os.OpenFile(ledgerPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
-	if err != nil {
-		return err
-	}
-	if _, err := f.Write(append(row, '\n')); err != nil {
-		_ = f.Close()
-		return err
-	}
-	return f.Close()
+	return proc.AppendLine(ledgerPath, row, 0o644)
 }
 
 // Rollback restores live L1 notes to their exact pre-Apply state for runID.

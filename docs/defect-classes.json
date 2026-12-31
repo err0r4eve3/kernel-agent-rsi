@@ -340,6 +340,14 @@
       "findings": 8,
       "complete": true,
       "one_offs": []
+    },
+    {
+      "id": "2026-12-31-lost-writes-r2",
+      "date": "2026-12-31",
+      "commit": "7d4a401",
+      "findings": 7,
+      "complete": true,
+      "one_offs": []
     }
   ],
   "classes": [
@@ -424,7 +432,9 @@
         "internal/search/profile_gate_test.go#TestProfileSaysWhyTheSchedulerRefusedIt",
         "internal/adapter/resident_test.go#TestResidentWorkerCrashNamesItsReason",
         "internal/queue/queue_test.go#TestQueueKeepsTheReasonOfAFailedStart",
-        "internal/profiler/capture_loss_test.go#TestProfileArchiveFailureIsReported"
+        "internal/profiler/capture_loss_test.go#TestProfileArchiveFailureIsReported",
+        "internal/store/friction_store_test.go#TestNoteFrictionOutlivesItsWorkAndReportsARefusal",
+        "internal/campaign/ledger_test.go#TestPumpStopsWithoutItsLock"
       ],
       "occurrences": [
         {
@@ -558,6 +568,41 @@
           "finding": "4",
           "what": "a profile episode that could not be archived left no message",
           "missed_by": "no test made the archive write fail",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-lost-writes-r2",
+          "finding": "2",
+          "what": "fourteen call sites wrote a friction and threw its error away, so nobody could see that the ledger refused it",
+          "missed_by": "the lines were in the baseline of D2",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-lost-writes-r2",
+          "finding": "3",
+          "what": "a pump that could not take its lock went on without it, and two clients could settle one dead worker twice",
+          "missed_by": "the line was in the baseline of D2",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-lost-writes-r2",
+          "finding": "4",
+          "what": "a wait that failed because no worker could start, a stale job that stayed open, a retest episode, an experience edge, and an attribution line were lost without a trace",
+          "missed_by": "the lines were in the baseline of D2",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-lost-writes-r2",
+          "finding": "5",
+          "what": "a quick check that looked doubtful against a cached baseline kept its verdict when the second baseline measurement failed, and the reply did not say so",
+          "missed_by": "the line was in the baseline of D2",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-lost-writes-r2",
+          "finding": "7",
+          "what": "a local job without job.cmd ran on, and the probe could then take a reused PID for that job",
+          "missed_by": "the line was in the baseline of D2",
           "status": "fixed"
         }
       ]
@@ -1283,7 +1328,9 @@
         "scripts/ast_boundary_check.go#cliToolBypasses",
         "cmd/kernel-agent-rsi/cli_mcp_parity_test.go#TestCLIAndMCPReturnSameResult",
         "scripts/defect_outcome_check.go#scanHalfOutcome",
-        "internal/verify/verdict_names_test.go#TestWorstVerdictPrefersAWrongResult"
+        "internal/verify/verdict_names_test.go#TestWorstVerdictPrefersAWrongResult",
+        "scripts/defect_closed_set_check.go#scanOwnLogWriters",
+        "internal/proc/atomicfile_test.go#TestAppendLineKeepsEveryLineWhole"
       ],
       "occurrences": [
         {
@@ -1488,6 +1535,13 @@
           "what": "three rules said which submission gives a router a branch, and only one looked at the verdicts of the cases, so the reported headroom counted submissions that synthesis rejects",
           "missed_by": "D6 compares lists of string literals, and these were chains of comparisons",
           "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-lost-writes-r2",
+          "finding": "6",
+          "what": "eight functions appended a line to a log with their own steps; only one of them kept a cut-off last line apart, and two ignored the error of Write",
+          "missed_by": "D6 compares lists of names, not steps",
+          "status": "fixed"
         }
       ]
     },
@@ -1590,7 +1644,8 @@
         "internal/search/arch_audit_remediation_test.go#TestInspectOnceDefersOnPreflightFailure",
         "scripts/defect_outcome_check.go#scanHalfOutcome",
         "scripts/defect_outcome_check.go#scanUnknownNames",
-        "internal/verify/verdict_names_test.go#TestVerdictVocabularyIsClosed"
+        "internal/verify/verdict_names_test.go#TestVerdictVocabularyIsClosed",
+        "scripts/defect_closed_set_check.go#scanClosedSets"
       ],
       "occurrences": [
         {
@@ -1661,6 +1716,13 @@
           "finding": "7",
           "what": "readers of quick and score results listed only REGRESSION, or only the two parent names: PASS_SLOWER was no failure in the attribution of hints, and a kernel slower than its parent was not correct for the distiller",
           "missed_by": "no check asked whether a decision covers every name of an outcome",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-lost-writes-r2",
+          "finding": "1",
+          "what": "two engine frictions had the kinds infra-error and tool-error, which the ledger refuses, so a probe that could not store its events and a session without telemetry left no friction",
+          "missed_by": "D11 read verdict and stage names only, and D2 listed the lost error of the write as known",
           "status": "fixed"
         }
       ]

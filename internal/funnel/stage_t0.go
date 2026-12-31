@@ -143,9 +143,13 @@ func (s *screenRun) compileImpact() (bool, error) {
 			caseID, status, pre[0].Correct, pre[1].Correct, shortSig(pre[0].NativeSignature), shortSig(pre[1].NativeSignature)))
 	}
 	impactJSON, _ := json.MarshalIndent(rep.CompileImpact, "", "  ")
-	_ = os.WriteFile(filepath.Join(cfg.OutputDir, "compile_impact.json"), append(impactJSON, '\n'), 0o644)
+	if err := os.WriteFile(filepath.Join(cfg.OutputDir, "compile_impact.json"), append(impactJSON, '\n'), 0o644); err != nil {
+		return false, err
+	}
 	mdPath := filepath.Join(cfg.OutputDir, "COMPILE_IMPACT.md")
-	_ = os.WriteFile(mdPath, []byte(strings.Join(mdLines, "\n")+"\n"), 0o644)
+	if err := os.WriteFile(mdPath, []byte(strings.Join(mdLines, "\n")+"\n"), 0o644); err != nil {
+		return false, err
+	}
 	rep.StageReached = "COMPILE_ONLY"
 	rep.Passed = allOK
 	rep.VerdictMarkdownPath = mdPath

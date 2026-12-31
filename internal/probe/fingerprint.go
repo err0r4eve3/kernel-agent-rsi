@@ -252,15 +252,12 @@ func CollectEnvSnapshot(ctx context.Context, cfg EnvProbeConfig) (EnvSnapshot, e
 func probeGPUIdentity(ctx context.Context, backend string, deviceIdx int, timeout time.Duration) (EnvSnapshot, bool, error) {
 	switch backend {
 	case "nvidia-smi":
-		res, err := proc.RunIsolated(ctx, proc.RunOptions{
-			Command: []string{
-				"nvidia-smi",
-				"--id=" + strconv.Itoa(deviceIdx),
-				"--query-gpu=name,driver_version,memory.total,compute_cap,count",
-				"--format=csv,noheader,nounits",
-			},
-			Timeout: timeout,
-		})
+		res, err := runTool(ctx, timeout,
+			"nvidia-smi",
+			"--id="+strconv.Itoa(deviceIdx),
+			"--query-gpu=name,driver_version,memory.total,compute_cap,count",
+			"--format=csv,noheader,nounits",
+		)
 		if err != nil {
 			return EnvSnapshot{}, false, fmt.Errorf("nvidia-smi identity failed: %w", err)
 		}
@@ -271,10 +268,7 @@ func probeGPUIdentity(ctx context.Context, backend string, deviceIdx int, timeou
 		return s, true, nil
 
 	case "rocm-smi":
-		res, err := proc.RunIsolated(ctx, proc.RunOptions{
-			Command: []string{"rocm-smi", "-d", strconv.Itoa(deviceIdx), "--showproductname", "--showdriverversion", "--showmeminfo", "vram"},
-			Timeout: timeout,
-		})
+		res, err := runTool(ctx, timeout, "rocm-smi", "-d", strconv.Itoa(deviceIdx), "--showproductname", "--showdriverversion", "--showmeminfo", "vram")
 		if err != nil {
 			return EnvSnapshot{}, false, fmt.Errorf("rocm-smi identity failed: %w", err)
 		}
@@ -285,10 +279,7 @@ func probeGPUIdentity(ctx context.Context, backend string, deviceIdx int, timeou
 		return s, true, nil
 
 	case "mx-smi":
-		res, err := proc.RunIsolated(ctx, proc.RunOptions{
-			Command: []string{"mx-smi", "-i", strconv.Itoa(deviceIdx)},
-			Timeout: timeout,
-		})
+		res, err := runTool(ctx, timeout, "mx-smi", "-i", strconv.Itoa(deviceIdx))
 		if err != nil {
 			return EnvSnapshot{}, false, fmt.Errorf("mx-smi identity failed: %w", err)
 		}
@@ -331,7 +322,7 @@ func probeCompilerVersion(ctx context.Context, backend string, timeout time.Dura
 		candidates = [][]string{{"mxcc", "--version"}, {"/opt/maca/mxgpu_llvm/bin/mxcc", "--version"}, {"nvcc", "--version"}, {"hipcc", "--version"}}
 	}
 	for _, cmd := range candidates {
-		res, err := proc.RunIsolated(ctx, proc.RunOptions{Command: cmd, Timeout: timeout})
+		res, err := runTool(ctx, timeout, cmd...)
 		if err != nil {
 			continue
 		}

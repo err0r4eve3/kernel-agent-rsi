@@ -119,6 +119,7 @@ func stampArtifact(artifact, stampPath, cKey string) (string, error) {
 	if serr != nil {
 		return "", fmt.Errorf("compile_cmd did not produce artifact %q: %w", artifact, serr)
 	}
+	// best-effort: an artifact without a valid stamp is compiled again
 	_ = os.WriteFile(stampPath, []byte(cKey+"\n"+sig+"\n"), 0o644)
 	return sig, nil
 }
@@ -137,6 +138,7 @@ func checkStampPaths(dir, stampKey string) (stamp, oracle string) {
 }
 
 func writeCheckStamp(path string) {
+	// best-effort: a case without a stamp is checked again
 	_ = os.WriteFile(path, []byte(time.Now().UTC().Format(time.RFC3339)+"\n"), 0o644)
 }
 

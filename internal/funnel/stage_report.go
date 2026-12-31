@@ -270,6 +270,7 @@ func (s *screenRun) writeVerdict() error {
 	}
 	if vres.Markdown != "" {
 		mdPath := filepath.Join(cfg.OutputDir, "VERDICT.md")
+		// best-effort: the report has the verdict, and its path to the page stays empty
 		if err := os.WriteFile(mdPath, []byte(vres.Markdown), 0o644); err == nil {
 			rep.VerdictMarkdownPath = mdPath
 		}

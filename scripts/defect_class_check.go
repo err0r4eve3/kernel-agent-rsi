@@ -10,7 +10,9 @@
 //   - D8: a loop that reads to the end asks whether an error ended it
 //   - D9: a result that this module's code returns with an error is not used after the error goes to _
 //   - D10: a decision that names some verdicts of an outcome names all of them, or asks for the outcome
-//   - D11: every verdict and error stage that a producer writes is in the vocabulary
+//   - D11: every verdict and error stage that a producer writes is in the vocabulary, and a constant in a field with
+//     a closed set of values is in the set
+//   - D12: only package proc opens a file for append and writes to it
 //
 // docs/defect-classes.json records the classes, their occurrences, and the known violations.
 package main
@@ -109,6 +111,8 @@ func runClassScan(rt *repoTypes) *classScan {
 	s.scanReadEnds()
 	s.scanHalfOutcome()
 	s.scanUnknownNames()
+	s.scanClosedSets()
+	s.scanOwnLogWriters()
 	sort.SliceStable(s.hits, func(i, j int) bool {
 		a, b := s.hits[i], s.hits[j]
 		if a.Check != b.Check {

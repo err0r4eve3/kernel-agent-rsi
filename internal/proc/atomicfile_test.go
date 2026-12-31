@@ -101,3 +101,33 @@ func TestTryLockFileReportsAHolder(t *testing.T) {
 	}
 	again()
 }
+
+func TestAppendLineKeepsEveryLineWhole(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "sub", "log.jsonl")
+	if err := AppendLine(path, []byte(`{"n":1}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(`{"n":2,"cut`); err != nil { // a crash in the middle of a line
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := AppendLine(path, []byte(`{"n":3}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "{\"n\":1}\n{\"n\":2,\"cut\n{\"n\":3}\n"; string(got) != want {
+		t.Fatalf("log = %q, want %q", got, want)
+	}
+	if st, err := os.Stat(path); err != nil || st.Mode().Perm() != 0o600 {
+		t.Fatalf("mode = %v, %v", st.Mode(), err)
+	}
+}

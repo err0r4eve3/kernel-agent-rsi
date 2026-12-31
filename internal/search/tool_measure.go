@@ -329,10 +329,15 @@ func (r *optimizeRun) parentBaselineFor(ctx context.Context, route measureRoute,
 		missing = cases
 	}
 	if len(missing) > 0 {
-		if pPath, err := r.writeToolDraft(parentSrc); err == nil {
-			if pm, merr := r.measureVia(ctx, route, pPath, missing, false); merr == nil {
+		pPath, err := r.writeToolDraft(parentSrc)
+		if err == nil {
+			var pm caseMeasurements
+			if pm, err = r.measureVia(ctx, route, pPath, missing, false); err == nil {
 				r.storeSourceTimings(parentSrc, pm)
 			}
+		}
+		if err != nil && ctx.Err() == nil {
+			recordEngineRSIFailure(ctx, r.cfg.Store, r.campaignID, "measure:parent_baseline_failed", err)
 		}
 		out, _ = known()
 	}

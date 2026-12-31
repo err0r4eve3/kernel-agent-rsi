@@ -133,13 +133,5 @@ func appendRecord(path string, rec ScreenRecord) error {
 		return err
 	}
 	defer unlock()
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
-	if err != nil {
-		return err
-	}
-	if _, err := f.Write(append(line, '\n')); err != nil {
-		_ = f.Close()
-		return err
-	}
-	return f.Close()
+	return proc.AppendLine(path, line, 0o644)
 }

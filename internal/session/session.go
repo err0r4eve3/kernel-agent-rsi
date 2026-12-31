@@ -324,10 +324,10 @@ func (l *Launcher) SessionWithExtraEnv(ctx context.Context, command []string, li
 		// best-effort: open campaign DB to record malformed tool JSON friction
 		if db, derr := store.Open(store.CampaignsDBPath(l.Service.Root)); derr == nil {
 			// best-effort: friction logging does not alter session exit status
-			_, _, _ = db.RecordFriction(context.WithoutCancel(ctx), store.Friction{
+			db.NoteFriction(ctx, store.Friction{
 				CampaignID: l.Campaign,
 				Source:     store.FrictionEngine,
-				Kind:       "tool-error",
+				Kind:       "tool-failure",
 				PatternKey: "gateway.malformed_tool_json",
 				Signature:  fmt.Sprintf("gateway:malformed_tool_json:session-%03d", rec.Session),
 				Tool:       "agent_launcher",
@@ -527,10 +527,5 @@ func appendJSONLine(path string, v any) error {
 	if err != nil {
 		return err
 	}
-	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
-	if err != nil {
-		return err
-	}
-	_, err = f.Write(append(b, '\n'))
-	return errors.Join(err, f.Close())
+	return proc.AppendLine(path, b, 0o644)
 }

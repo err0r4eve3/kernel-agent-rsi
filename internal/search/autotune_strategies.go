@@ -69,6 +69,7 @@ func (t *tuner) sweepEagle() error {
 		opt.Update(trialID, parentFlyID, dna, tr.SpeedupPct, tr.Passed && !tr.Pruned)
 	}
 	if t.cfg.Store != nil {
+		// best-effort: the next sweep of this study starts without these trials
 		_ = opt.SaveToStore(t.cfg.Ctx, t.cfg.Store, studyID)
 	}
 	return nil

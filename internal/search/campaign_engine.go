@@ -282,6 +282,7 @@ func (r *optimizeRun) loadBaselineProfile(ctx context.Context, measure bool) {
 	r.cfg.ProfileSummary = ""
 	r.profileBaseline(ctx)
 	if measured := r.cfg.ProfileSummary; measured != "" {
+		// best-effort: the next start profiles the baseline again
 		_ = os.WriteFile(r.baselineProfilePath(), []byte(measured), 0o644)
 		if priorSummary != "" && !strings.Contains(measured, priorSummary) {
 			r.cfg.ProfileSummary = measured + "\n" + priorSummary
@@ -289,6 +290,7 @@ func (r *optimizeRun) loadBaselineProfile(ctx context.Context, measure bool) {
 	} else {
 		r.cfg.ProfileSummary = priorSummary
 		if ctx.Err() == nil {
+			// best-effort: the count only limits how often a start tries again
 			_ = os.WriteFile(failures, append(tried, 'x'), 0o644)
 		}
 	}

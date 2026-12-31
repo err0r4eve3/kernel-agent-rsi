@@ -300,7 +300,7 @@ func (s *CampaignService) tryPreFinishBestQuickPromote(ctx context.Context, o *o
 		return false
 	}
 	if rep, ok := raw.(SubmissionReply); ok && remaining > 0 {
-		_, _ = o.Wait(ctx, rep.ID, remaining)
+		o.waitOrNote(ctx, rep.ID, remaining)
 	}
 	return true
 }
@@ -370,7 +370,7 @@ func (s *CampaignService) tryPreFinishAutoSynthesize(ctx context.Context, o *ope
 		return false
 	}
 	if remaining > 0 {
-		_, _ = o.Wait(ctx, rep.PromotedSubmission.ID, remaining)
+		o.waitOrNote(ctx, rep.PromotedSubmission.ID, remaining)
 	}
 	return true
 }

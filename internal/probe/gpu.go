@@ -10,8 +10,6 @@ import (
 	"strings"
 	"syscall"
 	"time"
-
-	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 )
 
 // GPUConfig configures a GPU utilization and exclusive-use probe.
@@ -149,15 +147,12 @@ func (g *GPUProbe) ReadUsage(ctx context.Context) (int, error) {
 		}
 		return v, nil
 	case "nvidia-smi":
-		res, err := proc.RunIsolated(ctx, proc.RunOptions{
-			Command: []string{
-				"nvidia-smi",
-				"--id=" + strconv.Itoa(g.Config.DeviceIndex),
-				"--query-gpu=utilization.gpu",
-				"--format=csv,noheader,nounits",
-			},
-			Timeout: g.timeout(),
-		})
+		res, err := runTool(ctx, g.timeout(),
+			"nvidia-smi",
+			"--id="+strconv.Itoa(g.Config.DeviceIndex),
+			"--query-gpu=utilization.gpu",
+			"--format=csv,noheader,nounits",
+		)
 		if err != nil {
 			return 0, fmt.Errorf("nvidia-smi failed: %w (stderr=%s)", err, strings.TrimSpace(string(res.Stderr)))
 		}
@@ -174,19 +169,13 @@ func (g *GPUProbe) ReadUsage(ctx context.Context) (int, error) {
 		}
 		return v, nil
 	case "rocm-smi":
-		res, err := proc.RunIsolated(ctx, proc.RunOptions{
-			Command: []string{"rocm-smi", "-d", strconv.Itoa(g.Config.DeviceIndex), "--showuse", "--csv"},
-			Timeout: g.timeout(),
-		})
+		res, err := runTool(ctx, g.timeout(), "rocm-smi", "-d", strconv.Itoa(g.Config.DeviceIndex), "--showuse", "--csv")
 		if err != nil {
 			return 0, fmt.Errorf("rocm-smi failed: %w (stderr=%s)", err, strings.TrimSpace(string(res.Stderr)))
 		}
 		return parseRocmUseOutput(string(res.Stdout), g.Config.DeviceIndex)
 	case "mx-smi":
-		res, err := proc.RunIsolated(ctx, proc.RunOptions{
-			Command: []string{"mx-smi", "-i", strconv.Itoa(g.Config.DeviceIndex), "--show-usage"},
-			Timeout: g.timeout(),
-		})
+		res, err := runTool(ctx, g.timeout(), "mx-smi", "-i", strconv.Itoa(g.Config.DeviceIndex), "--show-usage")
 		if err != nil {
 			return 0, fmt.Errorf("mx-smi failed: %w (stderr=%s)", err, strings.TrimSpace(string(res.Stderr)))
 		}
@@ -367,10 +356,7 @@ func (g *GPUProbe) ReadTelemetryBestEffort(ctx context.Context) (GPUTelemetry, e
 	case "rocm-smi":
 		u, err := g.ReadUsage(ctx)
 		tel := GPUTelemetry{UtilPercent: u}
-		if res, cerr := proc.RunIsolated(ctx, proc.RunOptions{
-			Command: []string{"rocm-smi", "-d", strconv.Itoa(g.Config.DeviceIndex), "--showsclk"},
-			Timeout: g.timeout(),
-		}); cerr == nil {
+		if res, cerr := runTool(ctx, g.timeout(), "rocm-smi", "-d", strconv.Itoa(g.Config.DeviceIndex), "--showsclk"); cerr == nil {
 			if clk := parseClockMHz(string(res.Stdout)); clk > 0 {
 				tel.SMClockMHz = &clk
 			}
@@ -379,10 +365,7 @@ func (g *GPUProbe) ReadTelemetryBestEffort(ctx context.Context) (GPUTelemetry, e
 	case "mx-smi":
 		u, err := g.ReadUsage(ctx)
 		tel := GPUTelemetry{UtilPercent: u}
-		if res, cerr := proc.RunIsolated(ctx, proc.RunOptions{
-			Command: []string{"mx-smi", "-i", strconv.Itoa(g.Config.DeviceIndex), "--show-clock"},
-			Timeout: g.timeout(),
-		}); cerr == nil {
+		if res, cerr := runTool(ctx, g.timeout(), "mx-smi", "-i", strconv.Itoa(g.Config.DeviceIndex), "--show-clock"); cerr == nil {
 			if clk := ParseMxSmiCoreClockMHz(string(res.Stdout), g.Config.DeviceIndex); clk > 0 {
 				tel.SMClockMHz = &clk
 			}
@@ -393,15 +376,12 @@ func (g *GPUProbe) ReadTelemetryBestEffort(ctx context.Context) (GPUTelemetry, e
 		u, err := g.ReadUsage(ctx)
 		return GPUTelemetry{UtilPercent: u}, err
 	}
-	res, err := proc.RunIsolated(ctx, proc.RunOptions{
-		Command: []string{
-			"nvidia-smi",
-			"--id=" + strconv.Itoa(g.Config.DeviceIndex),
-			"--query-gpu=utilization.gpu,clocks.sm,temperature.gpu,clocks_throttle_reasons.active",
-			"--format=csv,noheader,nounits",
-		},
-		Timeout: g.timeout(),
-	})
+	res, err := runTool(ctx, g.timeout(),
+		"nvidia-smi",
+		"--id="+strconv.Itoa(g.Config.DeviceIndex),
+		"--query-gpu=utilization.gpu,clocks.sm,temperature.gpu,clocks_throttle_reasons.active",
+		"--format=csv,noheader,nounits",
+	)
 	if err != nil {
 		u, uerr := g.ReadUsage(ctx)
 		return GPUTelemetry{UtilPercent: u}, uerr
@@ -531,7 +511,7 @@ func (g *GPUProbe) ForeignComputeProcs(ctx context.Context) (int, error) {
 	default:
 		return 0, fmt.Errorf("%s does not support process listing", g.Config.Backend)
 	}
-	res, err := proc.RunIsolated(ctx, proc.RunOptions{Command: cmd, Timeout: g.timeout()})
+	res, err := runTool(ctx, g.timeout(), cmd...)
 	if err != nil {
 		return 0, fmt.Errorf("%s process query failed: %w (stderr=%s)", g.Config.Backend, err, strings.TrimSpace(string(res.Stderr)))
 	}
@@ -874,7 +854,7 @@ func (g *GPUProbe) CheckMxSmiExclusive(ctx context.Context) MxSmiExclusiveStatus
 	var st MxSmiExclusiveStatus
 	dev := strconv.Itoa(g.Config.DeviceIndex)
 	run := func(name string, args ...string) (string, bool) {
-		res, err := proc.RunIsolated(ctx, proc.RunOptions{Command: append([]string{"mx-smi"}, args...), Timeout: g.timeout()})
+		res, err := runTool(ctx, g.timeout(), append([]string{"mx-smi"}, args...)...)
 		out := string(res.Stdout)
 		combined := strings.ToLower(out + "\n" + string(res.Stderr))
 		if err != nil {

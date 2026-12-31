@@ -3,7 +3,10 @@ package store
 import (
 	"context"
 	"fmt"
+	"io"
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -227,5 +230,34 @@ func TestNormalizeKindPatternAssistAndSchema8ReadOnly(t *testing.T) {
 	rows, err := ro.ListFrictions(ctx, "c1")
 	if err != nil || len(rows) != 1 || rows[0].PatternKey == "" {
 		t.Fatalf("schema 8 read-only ListFrictions: err=%v rows=%+v", err, rows)
+	}
+}
+
+func TestNoteFrictionOutlivesItsWorkAndReportsARefusal(t *testing.T) {
+	db, err := Open(filepath.Join(t.TempDir(), "c.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	db.NoteFriction(ctx, Friction{CampaignID: "c1", Kind: "tool-failure", Signature: "a:b", Text: "the disk is full"})
+	fs, err := db.ListFrictions(context.Background(), "c1")
+	if err != nil || len(fs) != 1 || fs[0].Source != FrictionEngine {
+		t.Fatalf("frictions = %+v, %v", fs, err)
+	}
+
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := os.Stderr
+	os.Stderr = w
+	db.NoteFriction(context.Background(), Friction{CampaignID: "c1", Kind: "no-such-kind", Signature: "x:y", Text: "t"})
+	os.Stderr = old
+	_ = w.Close()
+	out, err := io.ReadAll(r)
+	if err != nil || !strings.Contains(string(out), "x:y") {
+		t.Fatalf("a refused friction said %q, %v", out, err)
 	}
 }

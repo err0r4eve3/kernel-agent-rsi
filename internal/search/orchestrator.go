@@ -145,10 +145,10 @@ func (r *optimizeRun) screen(ctx context.Context, cfg funnel.ScreenConfig) (funn
 	})
 	if r.probeReg != nil && r.cfg.Store != nil {
 		if perr := r.probeReg.LastPersistError(); perr != nil {
-			_, _, _ = r.cfg.Store.RecordFriction(context.WithoutCancel(ctx), store.Friction{
+			r.cfg.Store.NoteFriction(ctx, store.Friction{
 				CampaignID: r.campaignID,
 				Source:     store.FrictionEngine,
-				Kind:       "infra-error",
+				Kind:       "tool-failure",
 				PatternKey: "probe.persist_error",
 				Signature:  "probe:persist_error:" + r.campaignID,
 				Tool:       "probe",

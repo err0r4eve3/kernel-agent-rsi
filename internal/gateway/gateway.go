@@ -15,13 +15,13 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 )
 
@@ -369,23 +369,7 @@ func appendAudit(path string, ev AuditEvent) error {
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return err
-	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_RDWR, 0o600)
-	if err != nil {
-		return err
-	}
-	b = append(b, '\n')
-	// A cut-off last line must not swallow this record too.
-	if st, serr := f.Stat(); serr == nil && st.Size() > 0 {
-		var last [1]byte
-		if _, rerr := f.ReadAt(last[:], st.Size()-1); rerr == nil && last[0] != '\n' {
-			b = append([]byte{'\n'}, b...)
-		}
-	}
-	_, err = f.Write(b)
-	return errors.Join(err, f.Close())
+	return proc.AppendLine(path, b, 0o600)
 }
 
 // ReadAuditLog loads persisted redacted AuditEvents from an audit JSONL file. When lines are

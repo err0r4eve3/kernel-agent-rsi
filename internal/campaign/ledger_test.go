@@ -494,6 +494,18 @@ func TestStopKillsTheWorker(t *testing.T) {
 	}
 }
 
+// Without its lock, a pump can settle a worker twice, so a lock that cannot be taken stops the pump.
+func TestPumpStopsWithoutItsLock(t *testing.T) {
+	t.Parallel()
+	l, _ := newLedger(t, Budget{})
+	if err := os.MkdirAll(filepath.Join(l.Dir, "pump.lock"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Pump(context.Background()); err == nil || !strings.Contains(err.Error(), "lock the campaign pump") {
+		t.Fatalf("Pump without a lock = %v", err)
+	}
+}
+
 func TestPumpNamesWorkerAfterHighestPrioritySubmission(t *testing.T) {
 	t.Parallel()
 	t.Run("quick-and-score", func(t *testing.T) {

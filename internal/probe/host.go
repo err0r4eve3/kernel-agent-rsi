@@ -8,8 +8,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-
-	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 )
 
 // HostConfig defines optional host RAM and runnable-process thresholds
@@ -79,10 +77,7 @@ func ReadFreeMemMB() (int, error) {
 		}
 		return 0, fmt.Errorf("MemAvailable/MemFree not found in /proc/meminfo")
 	case "darwin":
-		psRes, err := proc.RunIsolated(context.Background(), proc.RunOptions{
-			Command: []string{"sysctl", "-n", "hw.pagesize"},
-			Timeout: 3 * time.Second,
-		})
+		psRes, err := runTool(context.Background(), 3*time.Second, "sysctl", "-n", "hw.pagesize")
 		if err != nil {
 			return 0, err
 		}
@@ -90,10 +85,7 @@ func ReadFreeMemMB() (int, error) {
 		if err != nil || pageSize <= 0 {
 			return 0, fmt.Errorf("invalid hw.pagesize: %q", string(psRes.Stdout))
 		}
-		vmRes, err := proc.RunIsolated(context.Background(), proc.RunOptions{
-			Command: []string{"vm_stat"},
-			Timeout: 3 * time.Second,
-		})
+		vmRes, err := runTool(context.Background(), 3*time.Second, "vm_stat")
 		if err != nil {
 			return 0, err
 		}

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/campaign"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
@@ -101,13 +102,13 @@ func (r *optimizeRun) appendAttribution(ctx context.Context, rec AttributionReco
 	}
 	r.mu.Lock()
 	path := r.attributionFile()
-	if f, ferr := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644); ferr == nil {
-		_, _ = f.Write(append(b, '\n'))
-		_ = f.Close()
+	err = proc.AppendLine(path, b, 0o644)
+	if err == nil {
 		r.sum.AttributionPath = path
 		r.sum.Telemetry.AttributionSteps++
 	}
 	r.mu.Unlock()
+	recordEngineRSIFailure(ctx, r.cfg.Store, r.campaignID, "attribution:append_failed", err)
 }
 
 // ComputeBucketPerf partitions cases into up to 4 physical scale buckets (B0_TINY..B3_LARGE),

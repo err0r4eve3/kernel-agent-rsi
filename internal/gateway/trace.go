@@ -2,9 +2,10 @@ package gateway
 
 import (
 	"encoding/json"
-	"os"
 	"sync"
 	"time"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 )
 
 // TraceRecord is one HTTP attempt as the model saw and answered it. Headers and keys are never recorded.
@@ -38,10 +39,6 @@ func appendTrace(path string, rec TraceRecord) {
 	}
 	traceMu.Lock()
 	defer traceMu.Unlock()
-	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
-	if err != nil {
-		return
-	}
-	defer f.Close()
-	_, _ = f.Write(append(line, '\n'))
+	// best-effort: a trace never fails an LLM call
+	_ = proc.AppendLine(path, line, 0o600)
 }

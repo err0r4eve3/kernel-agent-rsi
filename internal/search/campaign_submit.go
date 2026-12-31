@@ -622,7 +622,7 @@ func (s *CampaignService) submitWithOpts(ctx context.Context, a tools.CampaignSu
 				ev := wsEvents[idx]
 				if ev.TargetPath == absTarget || ev.TargetPath == submitPath {
 					if ev.RestoredParentID != "" && ev.RestoredParentID != parentID && !isAncestorInArchive(arch, ev.RestoredParentID, parentID) {
-						_, _, _ = o.DB.RecordFriction(ctx, store.Friction{
+						o.DB.NoteFriction(ctx, store.Friction{
 							CampaignID: o.ID,
 							Source:     store.FrictionEngine,
 							Kind:       "ambiguous-instruction",
@@ -672,7 +672,7 @@ func (s *CampaignService) submitWithOpts(ctx context.Context, a tools.CampaignSu
 	}
 	if stuckRep, blocked := s.checkStuckBreaker(ctx, o, a.Purpose, submitPath, candBytes, parentID, parentSHA, string(parentSrc), a.Family, a.Cases, hasUserFriction, internalQuotaExempt); blocked {
 		if strings.TrimSpace(a.Friction) != "" {
-			_, _, _ = o.DB.RecordFriction(ctx, agentFriction(o.ID, tools.CampaignFrictionArgs{
+			o.DB.NoteFriction(ctx, agentFriction(o.ID, tools.CampaignFrictionArgs{
 				Kind: "other", Text: a.Friction, Submission: stuckRep.ID, Evidence: "reported with campaign_submit of " + filepath.Base(submitPath),
 			}))
 		}
@@ -763,7 +763,7 @@ func (s *CampaignService) submitWithOpts(ctx context.Context, a tools.CampaignSu
 	}
 	if wantsProfile {
 		if werr := writePendingProfileRequest(o.Dir, sub.ID, a.ProfileCases, a.ProfilerBackend); werr != nil && o.DB != nil {
-			_, _, _ = o.DB.RecordFriction(ctx, store.Friction{
+			o.DB.NoteFriction(ctx, store.Friction{
 				CampaignID: o.ID,
 				Source:     store.FrictionEngine,
 				Kind:       "tool-failure",
@@ -806,7 +806,7 @@ func (s *CampaignService) submitWithOpts(ctx context.Context, a tools.CampaignSu
 			}
 		}
 		if waitDur > 0 {
-			if waited, werr := o.Wait(ctx, sub.ID, waitDur); werr == nil {
+			if waited, ok := o.waitOrNote(ctx, sub.ID, waitDur); ok {
 				sub = waited
 			}
 		}
@@ -818,6 +818,16 @@ func (s *CampaignService) submitWithOpts(ctx context.Context, a tools.CampaignSu
 		economyHint: economyHint,
 		candPath:    wsPath,
 	})
+}
+
+// waitOrNote waits for a submission that is already stored. The caller must still answer when the wait fails, so the
+// reason becomes a friction. A caller that went away is no failure.
+func (o *openCampaign) waitOrNote(ctx context.Context, id string, wait time.Duration) (store.Submission, bool) {
+	sub, err := o.Wait(ctx, id, wait)
+	if err != nil && ctx.Err() == nil {
+		recordEngineRSIFailure(ctx, o.DB, o.ID, "campaign:wait_failed", fmt.Errorf("wait for %s: %w", id, err))
+	}
+	return sub, err == nil
 }
 
 // captureHotspotIfNeeded executes Point-3 profiling (explicit on-demand profile=true or automatic
@@ -915,7 +925,7 @@ func (s *CampaignService) captureHotspotIfNeeded(ctx context.Context, o *openCam
 		formatted = "[" + usedBackend + "] " + prof
 	}
 	if werr := writeCachedSourceProfile(o.Dir, sub.SourceSHA256, formatted); werr != nil && o.DB != nil {
-		_, _, _ = o.DB.RecordFriction(ctx, store.Friction{
+		o.DB.NoteFriction(ctx, store.Friction{
 			CampaignID: o.ID,
 			Source:     store.FrictionEngine,
 			Kind:       "tool-failure",

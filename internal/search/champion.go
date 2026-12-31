@@ -161,12 +161,12 @@ func (r *optimizeRun) confirmChampion(ctx context.Context) error {
 				GainVsRootPct: cg,
 				SpeedupVsRoot: spRatio,
 			})
-			r.recordRetestEpisode(best, rep, cfg.OutputDir, true)
+			r.recordRetestEpisode(ctx, best, rep, cfg.OutputDir, true)
 			return nil
 		}
 		best.ConfirmReason = confirmFailure(rep, err)
 		if err == nil { // a re-test that did not run refutes nothing
-			r.recordRetestEpisode(best, rep, cfg.OutputDir, false)
+			r.recordRetestEpisode(ctx, best, rep, cfg.OutputDir, false)
 		}
 		if !isFallback {
 			r.demote(ctx, best)
@@ -221,7 +221,7 @@ func (r *optimizeRun) demote(ctx context.Context, c *Candidate) {
 // recordRetestEpisode records the outcome of a fresh-seed confirmation re-test. The ledger is append-only,
 // so the new episode names the one that it replaces, and memory.EffectiveEpisodes resolves the pair.
 // Only a passing confirmation sets confirmed="true" so mid-campaign provisional gains never enter Verified Gains.
-func (r *optimizeRun) recordRetestEpisode(c *Candidate, rep funnel.ScreenReport, outDir string, confirmed bool) {
+func (r *optimizeRun) recordRetestEpisode(ctx context.Context, c *Candidate, rep funnel.ScreenReport, outDir string, confirmed bool) {
 	if r.cfg.MemoryStore == nil || c.EpisodeID == "" {
 		return
 	}
@@ -277,7 +277,7 @@ func (r *optimizeRun) recordRetestEpisode(c *Candidate, rep funnel.ScreenReport,
 	} else {
 		meta[memory.MetaConfirmed] = "false"
 	}
-	_, _ = r.cfg.MemoryStore.AppendEpisode(memory.EpisodeInput{
+	_, err = r.cfg.MemoryStore.AppendEpisode(memory.EpisodeInput{
 		ID:            orig.ID + "-retest",
 		Kind:          orig.Kind,
 		Parent:        orig.Parent,
@@ -293,6 +293,7 @@ func (r *optimizeRun) recordRetestEpisode(c *Candidate, rep funnel.ScreenReport,
 		PairedJSON:    paired,
 		Metadata:      meta,
 	})
+	recordEngineRSIFailure(ctx, r.cfg.Store, r.campaignID, "memory:retest_episode_failed", err)
 }
 
 // selectProfileCases picks up to two representative cases so profiling never sees only the

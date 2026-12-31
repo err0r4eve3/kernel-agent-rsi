@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"regexp"
 	"slices"
 	"strings"
@@ -222,6 +223,17 @@ func scanFriction(row interface{ Scan(dest ...any) error }) (Friction, error) {
 		f.PatternKey = DerivePatternKey(f.Kind, f.Tool, f.Signature, f.Text, "")
 	}
 	return f, json.Unmarshal([]byte(subs), &f.Submissions)
+}
+
+// NoteFriction keeps a friction beside work that must go on. It outlives the context of that work, and a friction
+// that the ledger refuses goes to stderr, because nobody else reads the error.
+func (d *DB) NoteFriction(ctx context.Context, f Friction) {
+	if f.Source == "" {
+		f.Source = FrictionEngine
+	}
+	if _, _, err := d.RecordFriction(context.WithoutCancel(ctx), f); err != nil {
+		fmt.Fprintf(os.Stderr, "friction %s was not kept: %v\n", f.Signature, err)
+	}
 }
 
 // RecordFriction stores f, or counts it on the row with the same signature. A submission counts once per

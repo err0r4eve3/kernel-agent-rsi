@@ -283,10 +283,14 @@ func Start(attemptDir string) (StatusResult, error) {
 		}
 		_ = logFile.Close()
 		pid := cmd.Process.Pid
+		// The probe compares job.cmd with the process, so a reused PID does not look like this job.
 		if len(spec.Command) > 0 {
-			_ = os.WriteFile(filepath.Join(abs, "job.cmd"), []byte(filepath.Base(spec.Command[0])+"\n"), 0o644)
+			err = os.WriteFile(filepath.Join(abs, "job.cmd"), []byte(filepath.Base(spec.Command[0])+"\n"), 0o644)
 		}
-		if err := os.WriteFile(pidPath, []byte(strconv.Itoa(pid)+"\n"), 0o644); err != nil {
+		if err == nil {
+			err = os.WriteFile(pidPath, []byte(strconv.Itoa(pid)+"\n"), 0o644)
+		}
+		if err != nil {
 			_ = proc.KillGroup(pid)
 			_ = cmd.Wait()
 			return StatusResult{}, err

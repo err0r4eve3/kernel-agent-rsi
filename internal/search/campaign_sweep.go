@@ -642,7 +642,7 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 						opt.Update(trialID, parentFlyID, dna, obj, ok)
 					}
 					if o.DB != nil {
-						_ = opt.SaveToStore(ctx, o.DB, studyID)
+						recordEngineRSIFailure(ctx, o.DB, o.ID, "sweep:save_study_failed", opt.SaveToStore(ctx, o.DB, studyID))
 					}
 				} else {
 					combos := expandSweepAssignments(baseSrc, paramGrid, maxTrials)

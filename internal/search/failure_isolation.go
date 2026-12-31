@@ -34,6 +34,7 @@ func (r *optimizeRun) isolateFailure(ctx context.Context, c *candidateEval) {
 		return
 	}
 	c.isolated = true
+	// best-effort: isolation only adds a hint to a failure that is already recorded
 	_ = r.withDevice(ctx, func(lctx context.Context) error {
 		check := func(keep []int) (checkOutcome, error) {
 			if r.repairWallBudgetReached() {

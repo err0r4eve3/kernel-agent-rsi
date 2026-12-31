@@ -52,7 +52,7 @@ func newRunState(ctx context.Context, cfg OptimizeConfig) (*optimizeRun, error) 
 		if rerr == nil {
 			r.evolvedRules = rules
 		} else if !errors.Is(rerr, os.ErrNotExist) && r.cfg.Store != nil {
-			_, _, _ = r.cfg.Store.RecordFriction(ctx, store.Friction{
+			r.cfg.Store.NoteFriction(ctx, store.Friction{
 				CampaignID: r.cfg.CampaignID,
 				Source:     store.FrictionEngine,
 				Kind:       "tool-failure",
@@ -393,7 +393,11 @@ func (r *optimizeRun) measureDraft(lctx context.Context, p, src string, cases []
 	}
 	rep := r.quickEvalReport(p, cases, m, rootBase, parentID, parentBase)
 	if rootCached && m.route != routeResident && quickNeedsPairedRootRecheck(rep) {
-		if freshRoot, ferr := r.measureVia(lctx, m.route, r.cfg.ControlPath, cases, false); ferr == nil && hasMeasuredCorrectCases(freshRoot, cases) {
+		freshRoot, ferr := r.measureVia(lctx, m.route, r.cfg.ControlPath, cases, false)
+		if ferr != nil {
+			// The comparison stands on a cached baseline that looked doubtful, so the reader must know.
+			rep["paired_control_recheck_error"] = ferr.Error()
+		} else if hasMeasuredCorrectCases(freshRoot, cases) {
 			r.storeBaseline(freshRoot)
 			rootBase, _ = r.baselineForWithCacheHit(lctx, m.route, cases)
 			rep = r.quickEvalReport(p, cases, m, rootBase, parentID, parentBase)

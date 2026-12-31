@@ -498,18 +498,7 @@ func (s *Store) appendEpisodeLocked(in EpisodeInput) (Episode, error) {
 	}
 
 	s.epMu.Lock()
-	f, err := os.OpenFile(s.episodesPath(), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
-	if err != nil {
-		s.epMu.Unlock()
-		return Episode{}, err
-	}
-	if _, err := f.Write(append(line, '\n')); err != nil {
-		_ = f.Close()
-		s.epCacheValid = false
-		s.epMu.Unlock()
-		return Episode{}, err
-	}
-	if err := f.Close(); err != nil {
+	if err := proc.AppendLine(s.episodesPath(), line, 0o644); err != nil {
 		s.epCacheValid = false
 		s.epMu.Unlock()
 		return Episode{}, err

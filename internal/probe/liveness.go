@@ -49,10 +49,7 @@ func (p LivenessProbe) heartbeatExpired(ctx context.Context, pid int) bool {
 		if expBytes, err := os.ReadFile(filepath.Join(p.Config.LocalDir, "job.cmd")); err == nil {
 			exp := strings.TrimSpace(string(expBytes))
 			if exp != "" {
-				res, perr := proc.RunIsolated(ctx, proc.RunOptions{
-					Command: []string{"ps", "-p", strconv.Itoa(pid), "-o", "command="},
-					Timeout: 2 * time.Second,
-				})
+				res, perr := runTool(ctx, 2*time.Second, "ps", "-p", strconv.Itoa(pid), "-o", "command=")
 				if perr == nil {
 					cmdline := strings.TrimSpace(string(res.Stdout))
 					if cmdline != "" && !strings.Contains(cmdline, "/sh") && !strings.Contains(cmdline, "sh ") && !strings.Contains(cmdline, exp) && !strings.Contains(cmdline, "kernel-agent-rsi") {
@@ -115,10 +112,7 @@ func (p LivenessProbe) Inspect(ctx context.Context) (LivenessStatus, error) {
 		timeout = 10 * time.Second
 	}
 	script := fmt.Sprintf("cd %s && if [ -f exit_code ]; then echo DONE:$(cat exit_code); elif [ -f job.pid ] && kill -0 $(cat job.pid) 2>/dev/null; then echo RUNNING:$(cat job.pid); elif [ -f exit_code ]; then echo DONE:$(cat exit_code); elif [ -f job.pid ]; then echo LOST:$(cat job.pid); else echo PREPARED; fi", proc.ShellQuote(p.Config.RemoteDir))
-	res, err := proc.RunIsolated(ctx, proc.RunOptions{
-		Command: []string{"ssh", "--", p.Config.SSHHost, script},
-		Timeout: timeout,
-	})
+	res, err := runTool(ctx, timeout, "ssh", "--", p.Config.SSHHost, script)
 	if err != nil {
 		return LivenessStatus{}, err
 	}

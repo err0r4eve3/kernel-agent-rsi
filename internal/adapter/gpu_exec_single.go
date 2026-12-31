@@ -267,6 +267,7 @@ func (r *singleRun) compile() (done bool, err error) {
 			r.ptxasRaw = r.compileStderr
 		}
 		if err == nil && r.compileStderr != "" {
+			// best-effort: a later reuse of this artifact then reports no compiler diagnostics
 			_ = os.WriteFile(diagPath, []byte(r.compileStderr), 0o644)
 		}
 		if err != nil {

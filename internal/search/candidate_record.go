@@ -227,7 +227,7 @@ func (r *optimizeRun) storeNodeLocked(ctx context.Context, cand Candidate, codeL
 		SpeedupPct: cand.SpeedupPct,
 		Valid:      cand.Valid,
 	}); err != nil {
-		_, _, _ = r.cfg.Store.RecordFriction(context.WithoutCancel(ctx), store.Friction{
+		r.cfg.Store.NoteFriction(ctx, store.Friction{
 			CampaignID: r.campaignID,
 			Source:     store.FrictionEngine,
 			Kind:       "tool-failure",

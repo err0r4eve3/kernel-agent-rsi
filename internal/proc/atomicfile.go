@@ -17,6 +17,27 @@ func WriteFileDurable(path string, data []byte, perm os.FileMode) error {
 	return writeFileAtomic(path, data, perm, true)
 }
 
+// AppendLine adds one line to the log at path and creates the directory first. O_APPEND keeps the lines of parallel
+// writers apart. A last line that a crash cut off gets its own end, so it cannot swallow the new line.
+func AppendLine(path string, line []byte, perm os.FileMode) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_RDWR, perm)
+	if err != nil {
+		return err
+	}
+	buf := make([]byte, 0, len(line)+2)
+	if st, serr := f.Stat(); serr == nil && st.Size() > 0 {
+		var last [1]byte
+		if _, rerr := f.ReadAt(last[:], st.Size()-1); rerr == nil && last[0] != '\n' {
+			buf = append(buf, '\n')
+		}
+	}
+	_, err = f.Write(append(append(buf, line...), '\n'))
+	return errors.Join(err, f.Close())
+}
+
 func writeFileAtomic(path string, data []byte, perm os.FileMode, sync bool) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o755); err != nil {

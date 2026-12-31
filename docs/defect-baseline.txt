@@ -3,7 +3,7 @@
 # When you fix a line, run: go run ./scripts --classes --prune-baseline
 # To accept a new D1 or D3 violation, add a block at the end: a comment with the reason, then the line.
 # To accept a lost error (D2), put "// best-effort: <reason>" in the code.
-# legacy: 166
+# legacy: 102
 D1 adapter.MultiMeasureRequest.Timeout
 D1 adapter.Runner.AdapterPath
 D1 bench.SWEKernelImportConfig.SourceType
@@ -82,55 +82,7 @@ D1 store.ActiveContextRequest.MaxImportedBullets
 D1 store.Protocol.MaxCellRegressionPct
 D1 tools.BuiltinConfig.DefaultAutoFix
 D1 verify.Client.CallTimeout
-D2 adapter.multiRun.compile -> WriteFile
-D2 adapter.singleRun.compile -> WriteFile
-D2 adapter.stampArtifact -> WriteFile
-D2 adapter.writeCheckStamp -> WriteFile
-D2 campaign.Ledger.Pump -> CloseStaleSchedulerJobs
-D2 campaign.Ledger.Pump -> LockFile
-D2 campaign.Ledger.beat -> WriteFile
-D2 campaign.Ledger.isSettling -> Status
 D2 funnel.saveUQState -> atomicLockedWrite
-D2 funnel.screenRun.compileImpact -> WriteFile
-D2 funnel.screenRun.compileImpact -> WriteFile #2
-D2 funnel.screenRun.storeResult -> atomicLockedWrite
-D2 funnel.screenRun.writeVerdict -> WriteFile
-D2 main.demoFunnel -> WriteFile
-D2 main.demoFunnel -> WriteFile #2
-D2 main.demoProfiler -> WriteFile
-D2 main.demoProfiler -> WriteFile #2
-D2 runner.Start -> WriteFile
-D2 scheduler.Scheduler.saveJob -> RecordFriction
-D2 search.CampaignService.Finish -> RecordFriction
-D2 search.CampaignService.ObserveContextReadWithResult -> OpenFile
-D2 search.CampaignService.Start -> open
-D2 search.CampaignService.captureHotspotIfNeeded -> RecordFriction
-D2 search.CampaignService.checkStuckBreaker -> RecordFriction
-D2 search.CampaignService.close -> CloseStaleSchedulerJobs
-D2 search.CampaignService.submitWithOpts -> RecordFriction
-D2 search.CampaignService.submitWithOpts -> RecordFriction #2
-D2 search.CampaignService.submitWithOpts -> RecordFriction #3
-D2 search.CampaignService.submitWithOpts -> Wait
-D2 search.CampaignService.sweepWithOpts -> SaveToStore
-D2 search.CampaignService.tryPreFinishAutoSynthesize -> Wait
-D2 search.CampaignService.tryPreFinishBestQuickPromote -> Wait
-D2 search.longHorizonEngine.Observe -> AddExperienceEdge
-D2 search.longHorizonEngine.Observe -> ApplyPlaybookDeltas
-D2 search.newRunState -> RecordFriction
-D2 search.optimizeRun.appendAttribution -> OpenFile
-D2 search.optimizeRun.isolateFailure -> withDevice
-D2 search.optimizeRun.loadBaselineProfile -> WriteFile
-D2 search.optimizeRun.loadBaselineProfile -> WriteFile #2
-D2 search.optimizeRun.measureDraft -> measureVia
-D2 search.optimizeRun.parentBaselineFor -> measureVia
-D2 search.optimizeRun.parentBaselineFor -> writeToolDraft
-D2 search.optimizeRun.recordRetestEpisode -> AppendEpisode
-D2 search.optimizeRun.screen -> RecordFriction
-D2 search.optimizeRun.storeNodeLocked -> RecordFriction
-D2 search.recordEngineRSIFailure -> RecordFriction
-D2 search.tuner.sweepEagle -> SaveToStore
-D2 store.DB.VacuumAndPruneTelemetry -> ExecContext
-D2 store.DB.VacuumAndPruneTelemetry -> ExecContext #2
 D3 adapter.residentRequest.Cases @ adapter.ResidentWorker.Measure
 D3 kb.SearchOptions.ActiveSignals @ kb.Store.Search
 D3 kb.SearchOptions.ActiveSignals @ search.firstScreenKBIndex
@@ -143,22 +95,6 @@ D3 proc.RunOptions.Env @ funnel.runDisasm
 D3 proc.RunOptions.Env @ harness.NewCommandArmEvaluator
 D3 proc.RunOptions.Env @ main.cmdDoctor
 D3 proc.RunOptions.Env @ probe.CheckAgentCLIReadiness
-D3 proc.RunOptions.Env @ probe.GPUProbe.CheckMxSmiExclusive
-D3 proc.RunOptions.Env @ probe.GPUProbe.ForeignComputeProcs
-D3 proc.RunOptions.Env @ probe.GPUProbe.ReadTelemetryBestEffort
-D3 proc.RunOptions.Env @ probe.GPUProbe.ReadTelemetryBestEffort #2
-D3 proc.RunOptions.Env @ probe.GPUProbe.ReadTelemetryBestEffort #3
-D3 proc.RunOptions.Env @ probe.GPUProbe.ReadUsage
-D3 proc.RunOptions.Env @ probe.GPUProbe.ReadUsage #2
-D3 proc.RunOptions.Env @ probe.GPUProbe.ReadUsage #3
-D3 proc.RunOptions.Env @ probe.LivenessProbe.Inspect
-D3 proc.RunOptions.Env @ probe.LivenessProbe.heartbeatExpired
-D3 proc.RunOptions.Env @ probe.ReadFreeMemMB
-D3 proc.RunOptions.Env @ probe.ReadFreeMemMB #2
-D3 proc.RunOptions.Env @ probe.probeCompilerVersion
-D3 proc.RunOptions.Env @ probe.probeGPUIdentity
-D3 proc.RunOptions.Env @ probe.probeGPUIdentity #2
-D3 proc.RunOptions.Env @ probe.probeGPUIdentity #3
 D3 profiler.RunConfig.ArchSpec @ main.demoProfiler
 D3 profiler.RunConfig.Cases @ main.cmdProfile
 D3 profiler.RunConfig.Cases @ main.demoProfiler
@@ -267,6 +203,7 @@ D11 verdict REJECT_PROXY
 D11 verdict UNCONFIRMED
 
 # D11. These describe a row of the corpus or a note, not a candidate that the funnel judged.
+# runTool only reads the state of a machine, and such a command needs nothing but the inherited environment.
 D11 verdict ABBA_FAIL
 D11 verdict ABBA_MEASURED
 D11 verdict ABBA_PASS
@@ -283,3 +220,4 @@ D11 verdict RECORDED_CORPUS
 D11 verdict TIMELINE_INDEXED
 D11 verdict VERIFIED
 D11 verdict WORKLOAD_SUITE
+D3 proc.RunOptions.Env @ probe.runTool

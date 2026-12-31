@@ -867,10 +867,10 @@ func runHintToolReachabilityCheck(root string) int {
 	}
 
 	hintGlobs := []string{
-		filepath.Join(root, "internal", "search", "campaign_hints*.go"),
-		filepath.Join(root, "internal", "search", "tool_measure.go"),
-		filepath.Join(root, "internal", "harness", "live_surface.go"),
-		filepath.Join(root, "cmd", "kernel-agent-rsi", "cmd_campaign_run.go"),
+		filepath.Join(root, "internal", "search", "campaign_hints*.go"), filepath.Join(root, "internal", "search", "campaign_submit*.go"),
+		filepath.Join(root, "internal", "search", "campaign_next*.go"), filepath.Join(root, "internal", "search", "campaign_service*.go"),
+		filepath.Join(root, "internal", "search", "tool_measure.go"), filepath.Join(root, "internal", "harness", "live_surface.go"),
+		filepath.Join(root, "internal", "harness", "claude_prompt.go"), filepath.Join(root, "cmd", "kernel-agent-rsi", "cmd_campaign*.go"),
 	}
 	bad := 0
 	checkedCalls := 0

@@ -99,11 +99,19 @@ func (p *ArchivePivotSuggestion) agentView(nextStep string) *ArchivePivotSuggest
 func agentResult(raw json.RawMessage) json.RawMessage {
 	raw = plainJSON(raw)
 	var doc map[string]json.RawMessage
-	if len(raw) == 0 || json.Unmarshal(raw, &doc) != nil || doc["case_us"] == nil {
+	if len(raw) == 0 || json.Unmarshal(raw, &doc) != nil {
 		return raw
 	}
-	same := func(a, b string) bool { return doc[a] != nil && bytes.Equal(doc[a], doc[b]) }
-	if same("geomean_speedup", "objective_speedup") {
+	// full_report_path points inside .karsi/, which workspace sandbox hooks block; errors and worst_cases are inline.
+	hadFullReport := doc["full_report_path"] != nil
+	delete(doc, "full_report_path")
+	if doc["case_us"] == nil {
+		if !hadFullReport {
+			return raw
+		}
+		return mustRaw(doc, raw)
+	}
+	if bytes.Equal(doc["geomean_speedup"], doc["objective_speedup"]) {
 		delete(doc, "geomean_speedup")
 	}
 	if doc["weighted_sol_pct"] != nil {

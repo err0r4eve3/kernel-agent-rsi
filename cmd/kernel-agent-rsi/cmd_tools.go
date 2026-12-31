@@ -60,14 +60,15 @@ func cmdProfile(args []string) error {
 		}
 		defer st.Close()
 	}
-	var campArch *verify.ArchSpec
-	if *archSpec == "" && hasCamp {
-		campArch = cctx.scope.ArchSpec
+	campArch, resolvedParseFile, perr := resolveCLIProfileInputs(cctx, hasCamp, *archSpec, *parseFile)
+	if perr != nil {
+		observeCLIError(cctx, hasCamp, "profile_analyze", perr)
+		return perr
 	}
 	runCfg := profiler.RunConfig{
 		Backend:     *backend,
 		ProfilerBin: *profilerBin,
-		ParseFile:   *parseFile,
+		ParseFile:   resolvedParseFile,
 		ArchSpec:    campArch,
 		Command:     fs.Args(),
 		CustomCmd:   customCmd,

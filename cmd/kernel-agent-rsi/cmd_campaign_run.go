@@ -6,8 +6,6 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"net"
-	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -17,7 +15,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/gateway"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/harness"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/probe"
@@ -75,12 +72,13 @@ type agentLauncher struct {
 	prefixLeadDone       chan struct{}
 	prefixLeadOnce       *sync.Once
 
-	gateway          *gateway.Gateway // set while the launcher runs its own model proxy
-	activeGatewaysMu *sync.Mutex
-	activeGateways   *[]*gateway.Gateway
-	wallDeadlineNano *atomic.Int64
-	rolloverCheck    *atomic.Pointer[func(context.Context) bool]
-	snapshot         string // optional compact turn-1 snapshot rendered right before launching a session
+	gateway           *gateway.Gateway // set while the launcher runs its own model proxy
+	activeGatewaysMu  *sync.Mutex
+	activeGateways    *[]*gateway.Gateway
+	wallDeadlineNano  *atomic.Int64
+	rolloverCheck     *atomic.Pointer[func(context.Context) bool]
+	snapshot          string // optional compact turn-1 snapshot rendered right before launching a session
+	oversizedSnapshot bool   // true when turn-1 snapshot downgraded >6 KiB parent source to a symbol outline
 }
 
 func (l *agentLauncher) currentWallDeadline(ctx context.Context) (time.Time, bool) {
@@ -129,39 +127,15 @@ func (l *agentLauncher) prompt() string {
 		}
 		root = l.service.Root
 	}
-	base := harness.RenderCampaignPrompt(l.liveSurface(), l.campaign, workerBin, root)
-	if strings.EqualFold(strings.TrimSpace(l.toolPolicy), "forced") {
-		base = strings.Replace(base,
-			"submit Turn 1 directly without calling Read on the pre-staged kernel first, do NOT call campaign_next at startup",
-			"follow the Tool & Verifier Policy (FORCED) below before your first kernel rewrite (using the inline Campaign Snapshot instead of calling Read on the pre-staged kernel or campaign_next)", 1)
-		base = strings.Replace(base,
-			"4. On-demand toolchain (use only when signaled; never burn turns on speculative calls):",
-			"4. Toolchain (execute the mandatory steps in Tool & Verifier Policy (FORCED) below):", 1)
-	}
-	if pol := toolPolicyGuidance(l.toolPolicy, l.allowShell); pol != "" {
-		base = strings.TrimRight(base, "\n") + "\n\n" + pol
-	}
+	base := harness.RenderCampaignPrompt(l.liveSurface(), harness.PromptRenderOptions{
+		CampaignID:        l.campaign,
+		WorkerBin:         workerBin,
+		Root:              root,
+		ToolPolicy:        l.toolPolicy,
+		AllowShell:        l.allowShell,
+		OversizedSnapshot: l.oversizedSnapshot,
+	})
 	return assembleWorkerPrompt(base, l.snapshot)
-}
-
-func toolPolicyGuidance(policy string, allowShell bool) string {
-	switch strings.ToLower(strings.TrimSpace(policy)) {
-	case "", "on_demand":
-		return ""
-	case "forced":
-		profHint := "`campaign_submit(..., profile=true)` / CLI `profile --backend auto`"
-		if !allowShell {
-			profHint = "`campaign_submit(..., profile=true)`"
-		}
-		return strings.Join([]string{
-			"## Tool & Verifier Policy (FORCED)",
-			"- Before your first kernel rewrite, inspect `baseline_profile` (or capture hardware PMU via " + profHint + "), run `diag_ir` on `baseline_ir_path` when available, and query `kb_search`/`kb_get` or `recall` for target-arch rules (citing every applied ID in `evidence_refs`).",
-			"- Run `lint(domain=\"kernel\", path=...)` (or `lint_and_check_patch`) before risky rewrites, inspect every `t0_warnings` diagnostic (`KP44`–`KP59`) and `hints` item returned by `campaign_submit` / `campaign_next` (or the snapshot), and resolve real pointer-width, barrier, precision, or wave64-lane warnings before scoring.",
-			"- Before multi-stage structural rewrites, run one ablation (`campaign_submit(..., purpose=\"ablate\")`) to measure the stage ceiling; after finding a winning kernel family, run `campaign_sweep(mode=\"knobs\", promote=true)` to tune launch parameters and `campaign_sweep(mode=\"synthesize\", promote=true)` whenever complementary specialists or `regressed_cases` exist.",
-		}, "\n")
-	default:
-		return ""
-	}
 }
 
 func (l *agentLauncher) mcpArgs() []string {
@@ -300,21 +274,19 @@ func (l *agentLauncher) command(mcpConfig string) ([]string, error) {
 		}
 		cmd := []string{"claude", "-p", "--output-format", "stream-json", "--verbose", "--permission-mode", "acceptEdits",
 			"--strict-mcp-config", "--mcp-config=" + mcpConfig, "--settings=" + string(settings)}
+		sysPrompt := harness.RenderClaudeSystemPrompt(l.toolPolicy, l.allowShell, l.oversizedSnapshot)
 		if l.allowShell {
-			cmd = append(cmd, "--allowedTools=mcp__"+mcpServerName+",Read,Edit,Write,Glob,Grep,Bash(cp:*),Bash(diff:*)")
+			cmd = append(cmd,
+				"--append-system-prompt="+sysPrompt,
+				"--allowedTools=mcp__"+mcpServerName+",Read,Edit,Write,Glob,Grep,Bash(cp:*),Bash(diff:*)",
+			)
 		} else {
 			// Physically unload 20+ unused built-in tool schemas (Bash/Task/WebFetch/Cron/etc.) and global skills
 			// so Turn-1 prefix shrinks ~9x, MCP tools load eagerly without ToolSearch, and agents never stall on blocked ad-hoc python runs.
-			turn1Rule := "The pre-staged kernel file in the working directory is already synced to the current parent and shown verbatim in the prompt snapshot — call campaign_submit directly on Turn 1 without calling Read first."
-			toolRule := "Call MCP tools on demand when signaled:"
-			if strings.EqualFold(strings.TrimSpace(l.toolPolicy), "forced") {
-				turn1Rule = "The pre-staged kernel file in the working directory is already synced to the current parent and shown verbatim in the prompt snapshot — execute the mandatory pre-rewrite checks in Tool & Verifier Policy (FORCED) before your first kernel rewrite without calling Read on the pre-staged kernel."
-				toolRule = "Follow Tool & Verifier Policy (FORCED) with MCP tools:"
-			}
 			cmd = append(cmd,
 				"--disable-slash-commands",
 				"--tools=Read,Edit,Write",
-				"--system-prompt=You are an expert GPU kernel optimization engineer. "+turn1Rule+" PRIMARY 1-turn Action Fusion path: call campaign_submit(path=<kernel>, parent=<id>, edits=[{search, replace}], purpose=\"quick\", auto_promote=true, wait_seconds=240) (or compact SEARCH/REPLACE patch) directly — send only changed lines + <=2 context lines. Avoid separate Read+Edit turns and prefer surgical SEARCH/REPLACE hunks over echoing unchanged lines (mismatches return nearest_snippet). Use Edit only if inline edits cannot apply. Avoid drafting full verbatim kernel files inside thinking so output tokens stay available for tool calls — reason through bottlenecks and tile/index math as needed, then emit code directly in the tool call. Read inline case_us, t0_warnings (KP44-KP59), hints, and next_state (including team_delta). "+toolRule+" lint/lint_and_check_patch, diag_compiler/diag_resource_diff/diag_ptxas/diag_ir, campaign_submit(profile=true), profile_analyze, ablate, campaign_sweep(knobs/synthesize), campaign_restore_parent, kb_search/kb_get, hw_get/hw_record, and recall (cite applied IDs in evidence_refs). Shell execution is disabled; campaign_submit compiles, checks correctness, and benchmarks on the GPU.",
+				"--system-prompt="+sysPrompt,
 				"--allowedTools=mcp__"+mcpServerName+",Read,Edit,Write",
 			)
 		}
@@ -342,193 +314,6 @@ func (l *agentLauncher) status(ctx context.Context) (search.CampaignNextView, er
 		return search.CampaignNextView{}, err
 	}
 	return out.(search.CampaignNextView), nil
-}
-
-func (l *agentLauncher) gatewayAuditPath() string {
-	return store.GatewayAuditPath(filepath.Join(l.service.Root, l.campaign), l.workerID)
-}
-
-func (l *agentLauncher) gatewayRouteStatePath() string {
-	widStr := ""
-	if l.workerID > 0 {
-		widStr = strconv.Itoa(l.workerID)
-	}
-	return search.WorkerRouteStatePath(filepath.Join(l.service.Root, l.campaign), widStr)
-}
-
-func (l *agentLauncher) startModelSwitchProxy(ctx context.Context) (*gateway.Gateway, []string, error) {
-	rawUp := strings.TrimSpace(l.proxyUpstream)
-	if rawUp == "" || l.service == nil || l.campaign == "" {
-		return nil, nil, nil
-	}
-	u, err := url.Parse(rawUp)
-	if err != nil || u.Host == "" {
-		return nil, nil, fmt.Errorf("invalid --proxy-upstream %q", rawUp)
-	}
-	host := u.Hostname()
-	logicalHost := host
-	if net.ParseIP(host) != nil || strings.EqualFold(host, "localhost") {
-		logicalHost = "model-switch.karsi.internal"
-	}
-	var injs []gateway.HeaderInjection
-	switch l.agent {
-	case "claude":
-		if k := strings.TrimSpace(os.Getenv("ANTHROPIC_API_KEY")); k != "" {
-			injs = append(injs, gateway.HeaderInjection{Header: "x-api-key", SecretValue: k})
-		}
-		if k := strings.TrimSpace(os.Getenv("ANTHROPIC_AUTH_TOKEN")); k != "" {
-			injs = append(injs, gateway.HeaderInjection{Header: "Authorization", Prefix: "Bearer ", SecretValue: k})
-		}
-	case "codex":
-		if k := strings.TrimSpace(os.Getenv("OPENAI_API_KEY")); k != "" {
-			injs = append(injs, gateway.HeaderInjection{Header: "Authorization", Prefix: "Bearer ", SecretValue: k})
-		}
-	}
-	rolloverCheck := new(atomic.Pointer[func(context.Context) bool])
-	l.rolloverCheck = rolloverCheck
-	deadline, _ := l.currentWallDeadline(ctx)
-	gw, err := gateway.Start(gateway.Config{
-		Deadline: deadline,
-		ShouldHandoverOnGeneration: func(hctx context.Context) bool {
-			if fn := rolloverCheck.Load(); fn != nil {
-				return (*fn)(hctx)
-			}
-			return false
-		},
-		Rules: []gateway.EgressRule{{
-			Hostnames:      []string{logicalHost},
-			Upstream:       rawUp,
-			AllowHTTP:      u.Scheme == "http",
-			ReplaceHeaders: injs,
-		}},
-		DefaultUpstream: rawUp,
-		AuditLogPath:    l.gatewayAuditPath(),
-		CampaignID:      l.campaign,
-		ModelSwitch: func() gateway.ModelSwitchConfig {
-			// Only enable gateway-level model rewriting when a two-tier fast model is configured;
-			// single-model runs must preserve the agent CLI's resolved model ID (e.g. sonnet -> claude-sonnet-*).
-			if strings.TrimSpace(l.fastModel) == "" {
-				return gateway.ModelSwitchConfig{RouteStatePath: l.gatewayRouteStatePath()}
-			}
-			return gateway.ModelSwitchConfig{
-				StrongModel:    l.model,
-				FastModel:      l.fastModel,
-				RouteStatePath: l.gatewayRouteStatePath(),
-			}
-		}(),
-	})
-	if err != nil {
-		return nil, nil, err
-	}
-	if l.activeGatewaysMu != nil && l.activeGateways != nil {
-		l.activeGatewaysMu.Lock()
-		*l.activeGateways = append(*l.activeGateways, gw)
-		l.activeGatewaysMu.Unlock()
-	}
-	var env []string
-	if l.agent == "claude" {
-		env = append(env, "ANTHROPIC_BASE_URL="+gw.URL())
-		if strings.TrimSpace(os.Getenv("ANTHROPIC_API_KEY")) != "" {
-			env = append(env, "ANTHROPIC_API_KEY="+gw.PlaceholderToken())
-		}
-		if strings.TrimSpace(os.Getenv("ANTHROPIC_AUTH_TOKEN")) != "" {
-			env = append(env, "ANTHROPIC_AUTH_TOKEN="+gw.PlaceholderToken())
-		}
-	} else if l.agent == "codex" {
-		env = append(env, "OPENAI_BASE_URL="+gw.URL()+"/v1")
-		if strings.TrimSpace(os.Getenv("OPENAI_API_KEY")) != "" {
-			env = append(env, "OPENAI_API_KEY="+gw.PlaceholderToken())
-		}
-	}
-	return gw, env, nil
-}
-
-func (l *agentLauncher) runParallelWorkers(ctx context.Context) error {
-	requested := min(maxParallelCampaignWorkers, max(1, l.workers))
-	if l.service != nil {
-		l.service.WarmBaselineProfile(ctx, l.campaign)
-	}
-	st, err := l.status(ctx)
-	if err != nil {
-		return err
-	}
-	campDir := filepath.Join(l.service.Root, l.campaign)
-	var wlRep adapter.WorkloadReport
-	if wb, werr := os.ReadFile(filepath.Join(campDir, "workloads.json")); werr == nil {
-		_ = json.Unmarshal(wb, &wlRep)
-	}
-	manifest := search.BuildBucketShards(st.Cases, wlRep.Cases, requested)
-	if err := search.SaveBucketShards(campDir, manifest); err != nil {
-		return err
-	}
-	if manifest.SingleChainCapped && requested > 1 {
-		fmt.Fprintf(os.Stderr, "capping --workers %d -> %d (single-chain/few-shape operator; parallel workers on one shape chain waste tokens)\n", requested, manifest.TotalWorkers)
-	}
-	total := manifest.TotalWorkers
-	if total <= 1 {
-		l.workers = 1
-		single := *l
-		single.workerID = 0
-		return single.runSingleWorker(ctx, 1)
-	}
-	sessDir := filepath.Join(campDir, "sessions")
-	_ = os.MkdirAll(sessDir, 0o755)
-	var seq atomic.Int64
-	seq.Store(int64(nextSessionIndex(sessDir, filepath.Join(sessDir, "sessions.jsonl")) - 1))
-
-	var jmu sync.Mutex
-	var wg sync.WaitGroup
-	var earlyWinHit atomic.Bool
-	leadDone := make(chan struct{})
-	var leadOnce sync.Once
-	pCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	errs := make([]error, total)
-	for i := 0; i < total; i++ {
-		shard := manifest.Shards[i]
-		child := *l
-		child.workers = 1
-		child.workerID = i + 1
-		child.earlyWinCancel = cancel
-		child.earlyWinHit = &earlyWinHit
-		child.prefixLead = i == 0
-		child.prefixLeadDone = leadDone
-		child.prefixLeadOnce = &leadOnce
-		service := *l.service // what the launcher shows this agent counts as read by it
-		service.WorkerID = strconv.Itoa(child.workerID)
-		child.service = &service
-		child.workspace = filepath.Join(l.workspace, fmt.Sprintf("worker-%d", i+1))
-		child.bucketFocusCases = shard.Cases
-		child.ownedBucketLabel = shard.Label
-		child.journalMu = &jmu
-		child.nextSessionSeq = &seq
-		if err := os.MkdirAll(child.workspace, 0o755); err != nil {
-			return err
-		}
-		prestageSrc := st.Parent.SourcePath
-		if shard.BestSHA != "" {
-			ext := filepath.Ext(st.Parent.SourcePath)
-			if ext == "" {
-				ext = ".py"
-			}
-			candShardPath := filepath.Join(campDir, "sources", shard.BestSHA+ext)
-			if _, serr := os.Stat(candShardPath); serr == nil {
-				prestageSrc = candShardPath
-			}
-		}
-		prestageWorkspaceBaseline(child.workspace, prestageSrc)
-		idx := i
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			if child.workerID == 1 {
-				defer leadOnce.Do(func() { close(leadDone) })
-			}
-			errs[idx] = child.runSingleWorker(pCtx, total)
-		}()
-	}
-	wg.Wait()
-	return errors.Join(errs...)
 }
 
 var errCampaignWallBudget = errors.New("campaign wall-clock budget exhausted")
@@ -715,7 +500,7 @@ func (l *agentLauncher) runSingleWorker(ctx context.Context, totalWorkers int) e
 				return serr
 			}
 		}
-		l.snapshot = buildWorkerSessionSnapshot(l.workspace, st, staged, l.workerID, totalWorkers, l.bucketFocusCases, l.ownedBucketLabel, l.structureSeed)
+		l.snapshot, l.oversizedSnapshot = buildWorkerSessionSnapshot(l.workspace, st, staged, l.workerID, totalWorkers, l.bucketFocusCases, l.ownedBucketLabel, l.structureSeed)
 		command, err := l.command(mcpConfig)
 		if err != nil {
 			return err
@@ -980,130 +765,4 @@ func (l *agentLauncher) finishUnattended(ctx context.Context, campaignID string,
 		}
 		return errors.Join(runErr, err, rep.Autonomy.Err(), printJSON(rep))
 	}
-}
-
-func (l *agentLauncher) runMultiStart(ctx context.Context, plan search.MultiStartPlan) (retErr error) {
-	if len(plan.Campaigns) < 2 {
-		return errors.New("multi-start plan needs at least 2 campaigns")
-	}
-	if l.maxSessions == 0 && plan.Stage1WallSeconds == 0 && plan.Stage1MaxSubmissions == nil && plan.Stage1MaxGPUSeconds == nil {
-		return errors.New("this campaign has no budget, so the launcher would never stop; pass --max-sessions")
-	}
-	release, _, prepErr := l.service.PrepareAutonomousRun(ctx, plan.Campaigns[0], l.proxyUpstream, l.model)
-	if prepErr != nil {
-		return prepErr
-	}
-	defer func() { retErr = errors.Join(retErr, release()) }()
-	children := make([]*agentLauncher, len(plan.Campaigns))
-	for i, cid := range plan.Campaigns {
-		child := *l
-		child.campaign = cid
-		child.workers = 1
-		child.workerID = 0
-		child.workspace = filepath.Join(l.workspace, fmt.Sprintf("start-%d", i+1))
-		if i < len(plan.Structures) {
-			child.structureSeed = plan.Structures[i]
-		}
-		if err := os.MkdirAll(child.workspace, 0o755); err != nil {
-			return err
-		}
-		if st, serr := child.status(ctx); serr == nil {
-			prestageWorkspaceBaseline(child.workspace, st.Parent.SourcePath)
-		}
-		children[i] = &child
-	}
-
-	var runErr error
-	if plan.WinnerCampaign == "" {
-		fmt.Fprintf(os.Stderr, "multi-start stage 1: launching %d parallel structure starts (stage1_wall=%ds, stage2_wall=%ds)\n",
-			len(children), plan.Stage1WallSeconds, plan.Stage2WallSeconds)
-		leadDone := make(chan struct{})
-		var leadOnce sync.Once
-		for i, ch := range children {
-			ch.prefixLead = i == 0
-			ch.prefixLeadDone = leadDone
-			ch.prefixLeadOnce = &leadOnce
-		}
-		var wg sync.WaitGroup
-		errs := make([]error, len(children))
-		for i, ch := range children {
-			idx := i
-			c := ch
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				if c.prefixLead {
-					defer leadOnce.Do(func() { close(leadDone) })
-				}
-				errs[idx] = c.run(ctx)
-			}()
-		}
-		wg.Wait()
-		if ctx.Err() != nil {
-			return fmt.Errorf("interrupted during multi-start stage 1; campaigns %v remain active", plan.Campaigns)
-		}
-		stage1Err := errors.Join(errs...)
-		allFailed := true
-		for _, e := range errs {
-			if e == nil {
-				allFailed = false
-				break
-			}
-		}
-		if allFailed {
-			var totalProgress int64
-			for _, ch := range children {
-				if st, serr := ch.status(ctx); serr == nil {
-					totalProgress += st.Budget.Progress()
-				}
-			}
-			if totalProgress == 0 {
-				return fmt.Errorf("multi-start stage 1 aborted: all starts failed with zero evaluations: %w", stage1Err)
-			}
-		}
-		var serr error
-		plan, serr = l.service.SettleStage1AndExtendWinner(ctx, plan)
-		if serr != nil {
-			return errors.Join(stage1Err, serr)
-		}
-		for _, st := range plan.Standings {
-			tag := "ABANDONED"
-			if st.Winner {
-				tag = "WINNER->STAGE2"
-			}
-			fmt.Fprintf(os.Stderr, "multi-start stage 1 [%s] %s: eff=%.3fx score=%.3fx quick=%.3fx spills=%d evals=%d\n",
-				tag, st.Campaign, st.EffectiveSpeedup, st.BestScoreSpeedup, st.BestQuickSpeedup, st.BestSpills, st.Evaluations)
-		}
-		runErr = stage1Err
-	}
-
-	var winner *agentLauncher
-	for _, ch := range children {
-		if ch.campaign == plan.WinnerCampaign {
-			winner = ch
-			break
-		}
-	}
-	if winner == nil {
-		return fmt.Errorf("multi-start winner %q not found in plan %v", plan.WinnerCampaign, plan.Campaigns)
-	}
-	winner.prefixLead = false
-	winner.prefixLeadDone = nil
-	winner.prefixLeadOnce = nil
-	winner.structureSeed = strings.TrimSpace(winner.structureSeed + " [Stage 2 Concentrate] Keep the winning parallel layout, eliminate any remaining register spills (n_spills -> 0 via dynamic K/reduction tiling; never tl.static_range), optimize lagging shapes, and synthesize complementary specialists.")
-	fmt.Fprintf(os.Stderr, "multi-start stage 2: continuing winner %s in %s (+%ds wall)\n", winner.campaign, winner.workspace, plan.Stage2WallSeconds)
-	stage2Err := winner.run(ctx)
-	runErr = errors.Join(runErr, stage2Err)
-	if ctx.Err() != nil {
-		return fmt.Errorf("interrupted during multi-start stage 2; winner %s is still active", winner.campaign)
-	}
-	st, err := winner.status(ctx)
-	if err != nil {
-		return errors.Join(runErr, err)
-	}
-	if st.State == "active" && !st.Budget.Spent() {
-		fmt.Fprintf(os.Stderr, "multi-start winner %s is still active: run again to continue or campaign finish to close\n", winner.campaign)
-		return runErr
-	}
-	return l.finishUnattended(ctx, winner.campaign, runErr, release)
 }

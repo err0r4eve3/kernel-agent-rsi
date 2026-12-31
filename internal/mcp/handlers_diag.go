@@ -2,82 +2,10 @@ package mcp
 
 import (
 	"encoding/json"
-	"os"
 	"strings"
 
-	"github.com/err0r4eve3/kernel-agent-rsi/internal/harness"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
-
-func (s *Server) toolLint(argsRaw json.RawMessage) map[string]any {
-	if s.Verifier == nil {
-		return wrapToolResult(map[string]any{"error": "verifier not configured"}, true)
-	}
-	var args struct {
-		Domain   string `json:"domain"`
-		Content  string `json:"content"`
-		Path     string `json:"path"`
-		Campaign string `json:"campaign"`
-	}
-	if err := json.Unmarshal(argsRaw, &args); err != nil {
-		return wrapToolResult(map[string]any{"error": err.Error()}, true)
-	}
-	content := args.Content
-	if content == "" && args.Path != "" {
-		resolved, err := s.resolveReadPath(args.Path)
-		if err != nil {
-			return wrapToolResult(map[string]any{"error": err.Error()}, true)
-		}
-		b, err := os.ReadFile(resolved)
-		if err != nil {
-			return wrapToolResult(map[string]any{"error": err.Error()}, true)
-		}
-		content = string(b)
-	}
-	if strings.TrimSpace(content) == "" {
-		return wrapToolResult(map[string]any{"error": "content or path is required"}, true)
-	}
-	var (
-		rep verify.LintReport
-		err error
-	)
-	switch args.Domain {
-	case "kernel":
-		sc, scErr := s.scope(args.Campaign)
-		if scErr != nil {
-			return wrapToolResult(map[string]any{"error": scErr.Error()}, true)
-		}
-		rep, err = harness.LintKernelWithRules(s.Verifier, content, sc.LintPolicy, sc.ArchSpec, sc.EvolvedRules)
-	case "memory":
-		cfg := verify.MemoryLintConfig{}
-		sc, scErr := s.scope(args.Campaign)
-		if scErr != nil {
-			return wrapToolResult(map[string]any{"error": scErr.Error()}, true)
-		}
-		mem, closeMem, merr := s.memoryFor(sc)
-		if merr != nil {
-			return wrapToolResult(map[string]any{"error": merr.Error()}, true)
-		}
-		defer closeMem()
-		if mem != nil {
-			ids, err := mem.KnownEpisodeIDs()
-			if err != nil {
-				return wrapToolResult(map[string]any{"error": err.Error()}, true)
-			}
-			cfg.CheckKnownEpisodes = true
-			cfg.KnownEpisodeIDs = ids
-		}
-		rep, err = s.Verifier.LintMemory(content, cfg)
-	case "ledger":
-		rep, err = s.Verifier.LintLedger(content, 40, 64)
-	default:
-		return wrapToolResult(map[string]any{"error": "unknown lint domain: " + args.Domain}, true)
-	}
-	if err != nil {
-		return wrapToolResult(map[string]any{"error": err.Error()}, true)
-	}
-	return wrapToolResult(rep, !rep.Passed)
-}
 
 func (s *Server) toolDiagPtxas(argsRaw json.RawMessage) map[string]any {
 	if s.Verifier == nil {
@@ -85,15 +13,25 @@ func (s *Server) toolDiagPtxas(argsRaw json.RawMessage) map[string]any {
 	}
 	var args struct {
 		Stderr   string `json:"stderr"`
+		Path     string `json:"path"`
 		Campaign string `json:"campaign"`
 	}
 	if err := json.Unmarshal(argsRaw, &args); err != nil {
 		return wrapToolResult(map[string]any{"error": err.Error()}, true)
 	}
-	if _, err := s.scope(args.Campaign); err != nil {
+	sc, err := s.scope(args.Campaign)
+	if err != nil {
 		return wrapToolResult(map[string]any{"error": err.Error()}, true)
 	}
-	rep, err := s.Verifier.ParsePtxas(args.Stderr)
+	campID := cmpNonEmpty(args.Campaign, sc.CampaignID)
+	stderr, err := s.resolveCompileLogInput(campID, args.Stderr, args.Path, true)
+	if err != nil {
+		return wrapToolResult(map[string]any{"error": err.Error()}, true)
+	}
+	if strings.TrimSpace(stderr) == "" {
+		return wrapToolResult(map[string]any{"error": "stderr or path is required"}, true)
+	}
+	rep, err := s.Verifier.ParsePtxas(stderr)
 	if err != nil {
 		return wrapToolResult(map[string]any{"error": err.Error()}, true)
 	}
@@ -106,16 +44,26 @@ func (s *Server) toolDiagCompiler(argsRaw json.RawMessage) map[string]any {
 	}
 	var args struct {
 		Stderr    string `json:"stderr"`
+		Path      string `json:"path"`
 		MaxErrors int    `json:"max_errors"`
 		Campaign  string `json:"campaign"`
 	}
 	if err := json.Unmarshal(argsRaw, &args); err != nil {
 		return wrapToolResult(map[string]any{"error": err.Error()}, true)
 	}
-	if _, err := s.scope(args.Campaign); err != nil {
+	sc, err := s.scope(args.Campaign)
+	if err != nil {
 		return wrapToolResult(map[string]any{"error": err.Error()}, true)
 	}
-	rep, err := s.Verifier.ParseCompilerDiag(args.Stderr, args.MaxErrors)
+	campID := cmpNonEmpty(args.Campaign, sc.CampaignID)
+	stderr, err := s.resolveCompileLogInput(campID, args.Stderr, args.Path, true)
+	if err != nil {
+		return wrapToolResult(map[string]any{"error": err.Error()}, true)
+	}
+	if strings.TrimSpace(stderr) == "" {
+		return wrapToolResult(map[string]any{"error": "stderr or path is required"}, true)
+	}
+	rep, err := s.Verifier.ParseCompilerDiag(stderr, args.MaxErrors)
 	if err != nil {
 		return wrapToolResult(map[string]any{"error": err.Error()}, true)
 	}
@@ -128,7 +76,9 @@ func (s *Server) toolDiagResourceDiff(argsRaw json.RawMessage) map[string]any {
 	}
 	var args struct {
 		ControlStderr   string           `json:"control_stderr"`
+		ControlPath     string           `json:"control_path"`
 		CandidateStderr string           `json:"candidate_stderr"`
+		CandidatePath   string           `json:"candidate_path"`
 		ArchSpec        *verify.ArchSpec `json:"arch_spec"`
 		ThreadsPerBlock *uint64          `json:"threads_per_block"`
 		GridCTAs        *uint64          `json:"grid_ctas"`
@@ -137,14 +87,30 @@ func (s *Server) toolDiagResourceDiff(argsRaw json.RawMessage) map[string]any {
 	if err := json.Unmarshal(argsRaw, &args); err != nil {
 		return wrapToolResult(map[string]any{"error": err.Error()}, true)
 	}
-	if args.ArchSpec == nil {
-		sc, err := s.scope(args.Campaign)
-		if err != nil {
-			return wrapToolResult(map[string]any{"error": err.Error()}, true)
-		}
-		args.ArchSpec = sc.ArchSpec
+	sc, err := s.resourceDiffScope(args.Campaign, args.ControlPath, args.CandidatePath, args.ControlStderr, &args.ArchSpec)
+	if err != nil {
+		return wrapToolResult(map[string]any{"error": err.Error()}, true)
 	}
-	rep, err := s.Verifier.DiffCompilerResources(args.ControlStderr, args.CandidateStderr, args.ArchSpec, args.ThreadsPerBlock, args.GridCTAs)
+	campID := cmpNonEmpty(args.Campaign, sc.CampaignID)
+	candStderr, err := s.resolveCompileLogInput(campID, args.CandidateStderr, args.CandidatePath, false)
+	if err != nil {
+		return wrapToolResult(map[string]any{"error": err.Error()}, true)
+	}
+	if strings.TrimSpace(candStderr) == "" {
+		return wrapToolResult(map[string]any{"error": "candidate_stderr or candidate_path is required"}, true)
+	}
+	ctrlPath := args.ControlPath
+	if strings.TrimSpace(args.ControlStderr) == "" && strings.TrimSpace(ctrlPath) == "" && campID != "" {
+		ctrlPath = "root"
+	}
+	ctrlStderr, err := s.resolveCompileLogInput(campID, args.ControlStderr, ctrlPath, false)
+	if err != nil {
+		return wrapToolResult(map[string]any{"error": err.Error()}, true)
+	}
+	if strings.TrimSpace(ctrlStderr) == "" {
+		return wrapToolResult(map[string]any{"error": "control_stderr or control_path is required"}, true)
+	}
+	rep, err := s.Verifier.DiffCompilerResources(ctrlStderr, candStderr, args.ArchSpec, args.ThreadsPerBlock, args.GridCTAs)
 	if err != nil {
 		return wrapToolResult(map[string]any{"error": err.Error()}, true)
 	}
@@ -167,14 +133,20 @@ func (s *Server) toolDiagIR(argsRaw json.RawMessage) map[string]any {
 	if err := json.Unmarshal(argsRaw, &args); err != nil {
 		return wrapToolResult(map[string]any{"error": err.Error()}, true)
 	}
-	if _, err := s.scope(args.Campaign); err != nil {
+	sc, err := s.scope(args.Campaign)
+	if err != nil {
 		return wrapToolResult(map[string]any{"error": err.Error()}, true)
 	}
+	campID := cmpNonEmpty(args.Campaign, sc.CampaignID)
+	candPath := strings.TrimSpace(args.Path)
+	if args.IRText == "" && candPath == "" && campID != "" {
+		candPath = "parent"
+	}
 	candIR := args.IRText
-	if candIR == "" && args.Path != "" {
-		text, err := s.readConfinedIRFile(args.Campaign, args.Path)
-		if err != nil {
-			return wrapToolResult(map[string]any{"error": err.Error()}, true)
+	if candIR == "" && candPath != "" {
+		text, rerr := s.readConfinedIRFile(campID, candPath)
+		if rerr != nil {
+			return wrapToolResult(map[string]any{"error": rerr.Error()}, true)
 		}
 		candIR = text
 	}
@@ -182,23 +154,23 @@ func (s *Server) toolDiagIR(argsRaw json.RawMessage) map[string]any {
 		return wrapToolResult(map[string]any{"error": "ir_text or path is required"}, true)
 	}
 	ctrlIR := args.ControlIR
-	if ctrlIR == "" && args.ControlPath != "" {
-		text, err := s.readConfinedIRFile(args.Campaign, args.ControlPath)
-		if err != nil {
-			return wrapToolResult(map[string]any{"error": err.Error()}, true)
+	if ctrlIR == "" && strings.TrimSpace(args.ControlPath) != "" {
+		text, rerr := s.readConfinedIRFile(campID, args.ControlPath)
+		if rerr != nil {
+			return wrapToolResult(map[string]any{"error": rerr.Error()}, true)
 		}
 		ctrlIR = text
 	}
 	if strings.TrimSpace(ctrlIR) != "" {
-		rep, err := s.Verifier.DiffLoweredIR(ctrlIR, candIR, args.Format, args.IntendedFamily)
-		if err != nil {
-			return wrapToolResult(map[string]any{"error": err.Error()}, true)
+		rep, derr := s.Verifier.DiffLoweredIR(ctrlIR, candIR, args.Format, args.IntendedFamily)
+		if derr != nil {
+			return wrapToolResult(map[string]any{"error": derr.Error()}, true)
 		}
 		return wrapToolResult(rep, false)
 	}
-	rep, err := s.Verifier.DiagnoseIR(candIR, args.Format)
-	if err != nil {
-		return wrapToolResult(map[string]any{"error": err.Error()}, true)
+	rep, derr := s.Verifier.DiagnoseIR(candIR, args.Format)
+	if derr != nil {
+		return wrapToolResult(map[string]any{"error": derr.Error()}, true)
 	}
 	return wrapToolResult(rep, false)
 }

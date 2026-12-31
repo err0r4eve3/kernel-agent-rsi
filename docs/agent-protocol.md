@@ -28,7 +28,8 @@ stateDiagram-v2
 ```
 
 - The evaluation does not depend on the agent or the MCP process. Both may exit.
-- Server-directed timing: `quick` and `ablate` wait up to 5 seconds inside `campaign_submit` so fast checks return a verdict in one call; `score` returns an ID immediately for background execution (`wait_seconds` overrides either).
+- Server-directed timing: standalone `quick` and `ablate` wait up to 5 seconds inside `campaign_submit` so fast checks return a verdict in one call, whereas `auto_promote=true` or `profile=true` waits up to the server's synchronous cap (90 seconds by default, 240 seconds in managed `campaign run` sessions); standalone `score` returns an ID immediately for background execution (`wait_seconds` overrides any default up to the cap).
+- Focused campaign MCP mode exposes all 19 active-session tools (including read-only `read_hashlines` and `lint_and_check_patch` with `hashline_edits`), and all source, compiler/resource, lowered-IR, and offline-profiler diagnostics accept candidate refs (`"root"`, `"best"`, `"parent"`, or `<submission_id>`) without requiring raw shell `stderr`.
 - MCP tool responses keep `content[0]` pure JSON and emit watermark-throttled Just-in-Time `<hint>` guidance in `content[1]`; every listed MCP tool declares `annotations.readOnlyHint`.
 - The same source with the same purpose, parent and cases is evaluated once. `NOISY` results may be submitted again.
 - A result counts only if the adapter, its scripts, the baseline and the source copy have the same hashes before and after the evaluation.

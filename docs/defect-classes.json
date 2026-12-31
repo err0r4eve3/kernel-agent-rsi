@@ -314,6 +314,14 @@
       "one_offs": [
         "1"
       ]
+    },
+    {
+      "id": "2026-12-31-toolchain-reachability-r4",
+      "date": "2026-12-31",
+      "commit": "8aa870f",
+      "findings": 4,
+      "complete": true,
+      "one_offs": []
     }
   ],
   "classes": [
@@ -363,6 +371,13 @@
           "finding": "1",
           "what": "campaign run left gateway.Config.Deadline zero and omitted stream_options on proxied /chat/completions, while explicit profile_cmd left {artifact} unexpanded",
           "missed_by": "D1 saw gateway.Config.Deadline set in unit tests, and profile_cmd tests used synthesized bench_cmd templates",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-toolchain-reachability-r4",
+          "finding": "3",
+          "what": "ObserveContextReadWithResult omitted read_hashlines, diag_sanitizer, diag_numerical, and profile_analyze, CLI diag sanitizer/numerical recorded no read attribution, and claude --allow-shell=true skipped system prompt guidance",
+          "missed_by": "attribution tests covered kb_get and recall only, and launcher tests checked allowShell=false",
           "status": "fixed"
         }
       ]
@@ -1150,6 +1165,13 @@
           "what": "rocprofv3 without a kernel dispatch had its agent_info.csv read as kernel statistics, so host CPUs and GPUs were listed as kernels",
           "missed_by": "no test ran the live rocprofv3 path without a dispatch",
           "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-toolchain-reachability-r4",
+          "finding": "4",
+          "what": "pure eager baselines without parent IR suppressed single-target diag_ir hints on regressed candidates, and zero-spill structural GAINs with tunable knobs emitted no campaign_sweep(mode=knobs) signal",
+          "missed_by": "IR hint tests always populated both parent and candidate IR caches, and sweep tests invoked campaign_sweep directly rather than checking post-GAIN hint emission",
+          "status": "fixed"
         }
       ]
     },
@@ -1334,6 +1356,13 @@
           "what": "knob discovery accepted marker spellings that the lock check ignored, so a region marked with START was not locked",
           "missed_by": "each test used the spelling of its own copy of the patterns",
           "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-toolchain-reachability-r4",
+          "finding": "2",
+          "what": "system prompt, launcher prompt, snapshot, and tool descriptions duplicated rules across four files via fragile strings.Replace, while MCP and CLI maintained separate recall exposure accounting, hardware episode archiving, and candidate artifact resolvers",
+          "missed_by": "prompt tests checked individual strings rather than rendering from one harness source, and D6 compares literal string lists rather than parallel CLI/MCP wrappers",
+          "status": "fixed"
         }
       ]
     },
@@ -1497,7 +1526,10 @@
       "enforcers": [
         "cmd/kernel-agent-rsi/agent_breaks_test.go#TestHintsNameCallsThatWork",
         "cmd/kernel-agent-rsi/round1_forced_policy_test.go#TestForcedToolPolicyReconcilesPromptAndSystemPrompt",
-        "internal/mcp/round1_breaks_test.go#TestInlineSourceWinsOverUncreatedPathAndOutlinesPython"
+        "internal/mcp/round1_breaks_test.go#TestInlineSourceWinsOverUncreatedPathAndOutlinesPython",
+        "cmd/kernel-agent-rsi/toolchain_reachability_e2e_test.go#TestFocusedNoFinishSubprocessExposesAll19ToolsAndCandidateRefsWithoutRawStderr",
+        "cmd/kernel-agent-rsi/toolchain_reachability_e2e_test.go#TestOversizedParentSnapshotEmitsSymbolOutlineAndReconcilesPrompts",
+        "internal/search/toolchain_hints_and_redaction_test.go#TestAgentResultStripsSealedFullReportPathAndEmitsToolchainHints"
       ],
       "occurrences": [
         {
@@ -1540,6 +1572,13 @@
           "finding": "7",
           "what": "tool schemas and engine hints capped wait_seconds at 90 while managed sessions allowed 240, and MCP lint/read_hashlines rejected inline content when path was uncreated",
           "missed_by": "schema tests checked that wait_seconds existed, not its upper bound or inline-over-path precedence",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-toolchain-reachability-r4",
+          "finding": "1",
+          "what": "focused campaign MCP blocked read_hashlines and hashline_edits, diag_compiler/diag_ptxas/diag_resource_diff rejected candidate refs without raw stderr, agent_view exposed sealed .karsi full_report_path, and >4 KiB snapshots omitted source while system prompt commanded skipping Read",
+          "missed_by": "C10 checked hint tool names against focusedTools, not whether no-shell sessions possessed raw stderr inputs or whether oversized snapshots contradicted skip-Read instructions",
           "status": "fixed"
         }
       ]

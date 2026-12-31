@@ -233,6 +233,16 @@ type CampaignIRResolver interface {
 	ResolveCandidateIRPath(ctx context.Context, campaignID, ref string) (string, bool, error)
 }
 
+// CampaignArtifactResolver extends CampaignIRResolver so MCP and CLI lint, patch, compiler/resource
+// diagnostic, and offline profiler tools resolve virtual candidate refs ("root", "baseline", "best",
+// "parent", or submission IDs) without requiring shell access or raw stderr logs.
+type CampaignArtifactResolver interface {
+	CampaignIRResolver
+	ResolveCandidateSource(ctx context.Context, campaignID, ref string) (sourcePath, sourceText string, matched bool, err error)
+	ResolveCandidateCompileLog(ctx context.Context, campaignID, ref string) (compileLog string, matched bool, err error)
+	ResolveCandidateProfilePath(ctx context.Context, campaignID, ref string) (profilePath string, matched bool, err error)
+}
+
 // CampaignScope is what the judge of one campaign works with. Tools that check a draft or explain a device
 // use the same values, so that their answer agrees with the judge.
 type CampaignScope struct {
@@ -360,7 +370,7 @@ func RegisterCampaignTools(reg *Registry, ops CampaignOps, confine func(paths ..
 
 	reg.Register(ToolDef{
 		Name:        "campaign_submit",
-		Description: "PRIMARY single-turn edit+eval call (Action Fusion): pass edits or patch to change the file atomically and evaluate it, with no separate Edit/Write turn. A mismatch (returns nearest_snippet) or a whole-file rewrite of a non-root parent is refused at 0 quota. quick and ablate wait up to 5s. Read next_state (including team_delta) instead of calling campaign_next every turn.",
+		Description: "PRIMARY single-turn edit+eval call (Action Fusion): pass edits or patch to modify path atomically and evaluate on GPU without a separate Edit/Write turn. Refuses mismatched hunks (returns nearest_snippet) or whole-file rewrites of non-root parents at 0 quota. Standalone quick/ablate wait 5s; auto_promote=true, profile=true, or wait_seconds wait up to the server max (90s standalone, 240s managed). Read inline next_state (including team_delta) instead of calling campaign_next every turn.",
 		Annotations: StateToolAnnotations(true),
 		Parameters: object(map[string]any{
 			"path":          str("Working kernel source path; edits or patch are written to it."),

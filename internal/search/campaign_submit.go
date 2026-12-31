@@ -306,6 +306,7 @@ func (o *openCampaign) reply(ctx context.Context, s store.Submission) (Submissio
 			)
 			out.hints = tools.ClampHints(append([]string{synthHint}, out.hints...))
 		}
+		out.hints = tools.ClampHints(append(out.hints, throttleKnobSweepHint(o, s, hasSpill, budget)))
 		dedupSubmissionWireProfile(&out, false)
 	}
 	if s.Terminal() {
@@ -448,39 +449,6 @@ func ClassifySubmissionBottleneck(resultJSON string) (bound string, roofPct floa
 		bound = "LOW_OCCUPANCY_UNDERUTILIZED"
 	}
 	return bound, roofPct, saturated
-}
-
-func extractProfileTierBadge(prof string) string {
-	if idx := strings.Index(prof, "tier="); idx >= 0 {
-		rest := prof[idx+len("tier="):]
-		for i, r := range rest {
-			if r == ' ' || r == ']' || r == '\n' || r == ';' {
-				return rest[:i]
-			}
-		}
-		return rest
-	}
-	firstLine := prof
-	if nl := strings.IndexByte(prof, '\n'); nl >= 0 {
-		firstLine = prof[:nl]
-	}
-	if lb := strings.IndexByte(firstLine, '['); lb >= 0 {
-		if rb := strings.IndexByte(firstLine[lb:], ']'); rb > 1 {
-			b := strings.ToLower(firstLine[lb+1 : lb+rb])
-			switch {
-			case strings.Contains(b, "ncu") || strings.Contains(b, "mcprofiler"):
-				return "hardware_pmu"
-			case strings.Contains(b, "nsys") || strings.Contains(b, "mctracer") || strings.Contains(b, "rocprofv3"):
-				if strings.Contains(b, "+") {
-					return "timeline_tracer+compiler_static"
-				}
-				return "timeline_tracer"
-			default:
-				return "compiler_static"
-			}
-		}
-	}
-	return ""
 }
 
 func (o *openCampaign) resolveActiveHotspotProfile(allSubs []store.Submission, current store.Submission, best *Candidate) (string, string) {

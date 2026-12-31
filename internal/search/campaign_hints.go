@@ -12,7 +12,6 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/campaign"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
-	"github.com/err0r4eve3/kernel-agent-rsi/internal/profiler"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/rsi"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/tools"
@@ -409,14 +408,21 @@ func buildSubmissionHintsWithContext(o *openCampaign, s store.Submission, budget
 		// The diagnostic names the line. History and the knowledge base have nothing to add to a typo.
 		return append(hints, fmt.Sprintf("Submission %s did not build for a typo; fix the line that the diagnostic names and keep the strategy.", s.ID))
 	case failure == "COMPILE_ERROR" || failure == "REJECTED_T0" || stage == "T0" || stage == "compile":
-		q := s.Family
-		if q == "" {
-			q = verdict
+		if s.ZeroGPUT0 && hadImmediatePriorT0Reject(s, allSubs) {
+			hints = append(hints, fmt.Sprintf(
+				"Repeated T0 static rejection on %s (%s). Dry-run multi-hunk edits and mechanical repairs at 0 quota before submitting: lint_and_check_patch(path=%s, edits=[...], autofix=true)",
+				s.ID, verdict, file,
+			))
+		} else {
+			q := s.Family
+			if q == "" {
+				q = verdict
+			}
+			hints = append(hints, fmt.Sprintf(
+				"Submission %s failed at %s (%s). Before spending another GPU evaluation, check hardware/toolchain constraints in the knowledge base: kb_search(query=%q, index_only=true)",
+				s.ID, nonEmpty(stage, "compile"), verdict, q,
+			))
 		}
-		hints = append(hints, fmt.Sprintf(
-			"Submission %s failed at %s (%s). Before spending another GPU evaluation, check hardware/toolchain constraints in the knowledge base: kb_search(query=%q, index_only=true)",
-			s.ID, nonEmpty(stage, "compile"), verdict, q,
-		))
 	case failure == "INCORRECT" || stage == "post_bench_replay" || stage == "check":
 		firstCase := 1
 		if len(o.spec.Optimize.Cases) > 0 {
@@ -435,11 +441,25 @@ func buildSubmissionHintsWithContext(o *openCampaign, s store.Submission, budget
 	isSlower := verify.IsSlowerVerdict(verdict) && verdict != "PASS_SLOWER_ON_TAIL"
 	if isSlower && len(hints) < 3 {
 		parentSHA := lookupParentSHA(o, parent, allSubs)
-		candIR, parentIR := findCompiledIRPair(o.Dir, s.SourceSHA256, parentSHA)
+		candIR := findCachedIRForSHA(o.Dir, s.SourceSHA256)
+		parentIR := ""
+		if parentSHA != "" && parentSHA != s.SourceSHA256 {
+			parentIR = findCachedIRForSHA(o.Dir, parentSHA)
+		}
 		if candIR != "" && parentIR != "" && (isScheduleFam || trailingBarren >= 2) {
 			hints = append(hints, fmt.Sprintf(
 				"Submission %s yielded %s. Before abandoning this direction, inspect lowered IR differences for compiler ir_noop or register reuse stalls: diag_ir(path=%q, control_path=%q, intended_family=%q)",
 				s.ID, verdict, candIR, parentIR, s.Family,
+			))
+		} else if candIR != "" && parentIR == "" && (isScheduleFam || trailingBarren >= 2) {
+			hints = append(hints, fmt.Sprintf(
+				"Submission %s yielded %s. Inspect lowered IR for barrier, vectorization, or register reuse stalls: diag_ir(path=%q, intended_family=%q)",
+				s.ID, verdict, candIR, s.Family,
+			))
+		} else if !hasSpill && hasSubmissionOccupancyCliff(s) {
+			hints = append(hints, fmt.Sprintf(
+				"Submission %s hit an occupancy cliff (%s). Quantify register/shared-memory occupancy deltas against parent %s: diag_resource_diff(candidate_path=%q, control_path=%q)",
+				s.ID, verdict, parent, s.ID, parent,
 			))
 		} else if verdict != "NO_GAIN" {
 			prof := submissionProfileWithDir(o.Dir, s)
@@ -563,70 +583,6 @@ func lookupParentSHA(o *openCampaign, parentID string, allSubs []store.Submissio
 		}
 	}
 	return o.contract.BaselineSHA256
-}
-
-func findCachedIRForSHA(campaignDir, sha string) string {
-	if campaignDir == "" || sha == "" {
-		return ""
-	}
-	shared := filepath.Join(campaignDir, "eval", "shared-caches")
-	short := sha
-	if len(short) > 16 {
-		short = short[:16]
-	}
-	if p := profiler.BestIRFile(filepath.Join(shared, "cache-"+short)); p != "" {
-		return p
-	}
-	if len(sha) > 16 {
-		return profiler.BestIRFile(filepath.Join(shared, "cache-"+sha))
-	}
-	return ""
-}
-
-func findCompiledIRPair(campaignDir, candSHA, parentSHA string) (candIR, parentIR string) {
-	if campaignDir == "" || candSHA == "" || parentSHA == "" || candSHA == parentSHA {
-		return "", ""
-	}
-	c := findCachedIRForSHA(campaignDir, candSHA)
-	p := findCachedIRForSHA(campaignDir, parentSHA)
-	if c == "" || p == "" {
-		return "", ""
-	}
-	return c, p
-}
-
-// stageTraceHeader finds the tracing header next to the running program, or gives "" where only the program is
-// installed. A hint must not name a file that the agent cannot open.
-func stageTraceHeader() string {
-	exe, err := os.Executable()
-	if err != nil {
-		return ""
-	}
-	if r, rerr := filepath.EvalSymlinks(exe); rerr == nil {
-		exe = r
-	}
-	hdr := filepath.Join(filepath.Dir(exe), "..", "examples", "profilers", "karsi_stage_trace.h")
-	if _, err := os.Stat(hdr); err != nil {
-		return ""
-	}
-	return hdr
-}
-
-func hasStageTraceArtifact(campaignDir, candSHA string) bool {
-	if campaignDir == "" || candSHA == "" {
-		return false
-	}
-	short := candSHA
-	if len(short) > 16 {
-		short = short[:16]
-	}
-	cacheDir := filepath.Join(campaignDir, "eval", "shared-caches", "cache-"+short)
-	for _, name := range []string{"stage_trace.json", "phase_cycles.json"} {
-		if _, err := os.Stat(filepath.Join(cacheDir, name)); err == nil {
-			return true
-		}
-	}
-	return false
 }
 
 func parseSubmissionDiag(s store.Submission) (verdict, stage, diag string) {

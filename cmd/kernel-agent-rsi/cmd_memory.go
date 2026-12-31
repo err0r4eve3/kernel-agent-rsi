@@ -291,65 +291,34 @@ func memoryEpisodeCmd(st *memory.Store, sub string, o *memoryOptions, cctx cliCa
 		}
 		return printJSON(note)
 	case "recall":
-		opts := memory.RecallOptions{
-			Limit: o.limit,
-			Arch:  o.archTag,
-		}
+		arch := o.archTag
+		allowCamp, holdout := "", ""
+		var excluded map[string]bool
 		if hasCamp && cctx.svc != nil {
-			opts.AllowCampaignID = cctx.campaignID
-			if opts.Arch == "" && cctx.scope.ArchSpec != nil {
-				opts.Arch = cctx.scope.ArchSpec.Name
+			allowCamp = cctx.campaignID
+			if arch == "" && cctx.scope.ArchSpec != nil {
+				arch = cctx.scope.ArchSpec.Name
 			}
 			if kbScope, kerr := cctx.svc.ActiveKBScope(context.Background(), cctx.campaignID); kerr == nil {
-				opts.HoldoutTask = kbScope.HoldoutTask
-				if len(kbScope.ExcludeCardIDs) > 0 {
-					opts.ExcludedIDs = make(map[string]bool, len(kbScope.ExcludeCardIDs))
-					for k, v := range kbScope.ExcludeCardIDs {
-						if v {
-							opts.ExcludedIDs[k] = true
-						}
-					}
-				}
+				holdout = kbScope.HoldoutTask
+				excluded = kbScope.ExcludeCardIDs
 			}
 		} else {
-			if evicted, _ := kb.LoadRatchetFilter(store.RSIDir(defaultCampaignRoot())); len(evicted) > 0 {
-				opts.ExcludedIDs = evicted
-			}
+			excluded, _ = kb.LoadRatchetFilter(store.RSIDir(defaultCampaignRoot()))
 		}
-		if o.id != "" {
-			maxLines := o.limit
-			if !limitSet {
-				maxLines = 80
-			}
-			item, err := st.ReadItem(o.id, 1, maxLines, opts)
-			if err != nil {
-				observeCLIError(cctx, hasCamp, "recall", err)
-				return err
-			}
-			if item.Layer == "note" {
-				_ = st.RecordLookup("note:" + item.ID)
-			} else if item.Layer == "episode" {
-				_ = st.RecordLookup("ep:" + item.ID)
-			}
-			observeCLIRead(cctx, hasCamp, "recall", map[string]any{"id": o.id}, item)
-			return printJSON(item)
+		opts := memory.BuildRecallOptions(o.limit, arch, allowCamp, holdout, excluded)
+		maxLines := o.limit
+		if !limitSet {
+			maxLines = 80
 		}
-		hits, err := st.RecallWithOptions(o.query, opts)
+		item, hits, err := st.ExecuteScopedRecall(o.id, o.query, 1, maxLines, opts)
 		if err != nil {
 			observeCLIError(cctx, hasCamp, "recall", err)
 			return err
 		}
-		var exposed []string
-		for _, h := range hits {
-			if h.Layer == "note" {
-				exposed = append(exposed, "note:"+h.ID)
-			} else if h.Layer == "episode" {
-				exposed = append(exposed, "ep:"+h.ID)
-			}
-		}
-		if len(exposed) > 0 {
-			// best-effort: a lost search-hit count changes no rank, and the caller still needs its hits
-			_ = st.RecordExposure(exposed...)
+		if item != nil {
+			observeCLIRead(cctx, hasCamp, "recall", map[string]any{"id": o.id}, *item)
+			return printJSON(*item)
 		}
 		observeCLIRead(cctx, hasCamp, "recall", map[string]any{"query": o.query}, hits)
 		return printJSON(hits)

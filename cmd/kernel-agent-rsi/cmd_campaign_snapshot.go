@@ -1,18 +1,20 @@
 package main
 
 import (
-	"bytes"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/search"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/tools"
 )
 
-const cliFallbackMarker = "\nIf campaign_ MCP tools are missing, use CLI:"
+const (
+	cliFallbackMarker            = "\nIf campaign_ MCP tools are missing, use CLI:"
+	maxInlineSnapshotSourceBytes = 6144
+	maxSnapshotReadBytes         = 1024 * 1024
+)
 
 // assembleWorkerPrompt keeps the campaign-specific CLI fallback line after the shared snapshot
 // so multi-start campaigns share >92% of the full Turn-1 prompt prefix in upstream KV caches.
@@ -27,15 +29,29 @@ func assembleWorkerPrompt(base, snapshot string) string {
 	return strings.TrimRight(base, "\n") + "\n\n" + snap + "\n"
 }
 
-// buildWorkerSessionSnapshot places all shared campaign facts and the parent source first,
-// appending per-worker shard ownership or multi-start structure assignments at the tail
-// so parallel workers share an identical Turn-1 KV-cache prefix.
-func buildWorkerSessionSnapshot(workspace string, st search.CampaignNextView, stagedPath string, workerID, totalWorkers int, focusCases []int, bucketLabel string, structureSeed ...string) string {
+// buildWorkerSessionSnapshot places all shared campaign facts and the parent source (or symbol outline when >6 KiB)
+// first, appending per-worker shard ownership or multi-start structure assignments at the tail so parallel workers
+// share an identical Turn-1 KV-cache prefix. The boolean reports whether the source exceeded maxInlineSnapshotSourceBytes.
+func buildWorkerSessionSnapshot(workspace string, st search.CampaignNextView, stagedPath string, workerID, totalWorkers int, focusCases []int, bucketLabel string, structureSeed ...string) (string, bool) {
+	rawSrc := strings.TrimSpace(st.Parent.Source)
+	if rawSrc == "" && st.Parent.SourcePath != "" {
+		if info, err := os.Stat(st.Parent.SourcePath); err == nil && !info.IsDir() && info.Size() <= maxSnapshotReadBytes {
+			if b, rerr := os.ReadFile(st.Parent.SourcePath); rerr == nil {
+				rawSrc = strings.TrimSpace(string(b))
+			}
+		}
+	}
+	oversized := len(rawSrc) > maxInlineSnapshotSourceBytes
+
 	var sb strings.Builder
 	sb.WriteString("## Campaign Snapshot (Ready-to-Edit — Skip Startup campaign_next / workloads.json Reads)\n")
 	if stagedPath != "" {
 		rel := filepath.Base(stagedPath)
-		fmt.Fprintf(&sb, "- PRIMARY 1-turn Action Fusion: ./%s is synced to parent %s. Prefer campaign_submit(path=%q, parent=%q, purpose=\"quick\", auto_promote=true, wait_seconds=240, edits=[{search, replace}]) (or compact SEARCH/REPLACE patch) in a single turn — do NOT split Read+Edit+submit or emit full-file Write echoes on non-root parents (0-quota rejected; mismatches return nearest_snippet; runtime int tensors have no static values in workloads.json).\n", rel, st.Parent.ID, "./"+rel, st.Parent.ID)
+		if oversized {
+			fmt.Fprintf(&sb, "- PRIMARY Action Fusion (oversized parent >6 KiB): ./%s is synced to parent %s (%d bytes; symbol outline below). Inspect the symbol outline below, read only the target editable symbol span via read_hashlines(path=%q, start_line=..., end_line=...) (or Read with offset/limit), then call campaign_submit(path=%q, parent=%q, purpose=\"quick\", auto_promote=true, wait_seconds=240, edits=[{search, replace}]) (or hashline_edits / compact SEARCH/REPLACE patch; never full-file rewrites on non-root parents).\n", rel, st.Parent.ID, len(rawSrc), "./"+rel, "./"+rel, st.Parent.ID)
+		} else {
+			fmt.Fprintf(&sb, "- PRIMARY 1-turn Action Fusion: ./%s is synced to parent %s. Prefer campaign_submit(path=%q, parent=%q, purpose=\"quick\", auto_promote=true, wait_seconds=240, edits=[{search, replace}]) (or compact SEARCH/REPLACE patch) in a single turn — do NOT split Read+Edit+submit or emit full-file Write echoes on non-root parents (0-quota rejected; mismatches return nearest_snippet; runtime int tensors have no static values in workloads.json).\n", rel, st.Parent.ID, "./"+rel, st.Parent.ID)
+		}
 	} else {
 		fmt.Fprintf(&sb, "- Current parent: %s (source_path=%s, gain=%.1f%%)\n", st.Parent.ID, st.Parent.SourcePath, st.Parent.GainPct)
 	}
@@ -133,18 +149,23 @@ func buildWorkerSessionSnapshot(workspace string, st search.CampaignNextView, st
 			sb.WriteString("- Workspace NOTES.md exists: read it if resuming prior session notes.\n")
 		}
 	}
-	src := strings.TrimSpace(st.Parent.Source)
-	if src == "" && st.Parent.SourcePath != "" {
-		if b, err := os.ReadFile(st.Parent.SourcePath); err == nil && len(b) <= 4096 {
-			src = strings.TrimSpace(string(b))
-		}
-	}
-	if src != "" && len(src) <= 4096 {
+	if rawSrc != "" {
 		ext := strings.TrimPrefix(filepath.Ext(st.Parent.SourcePath), ".")
 		if ext == "" {
 			ext = "python"
 		}
-		fmt.Fprintf(&sb, "\nCurrent parent source (`%s`):\n```%s\n%s\n```\n", st.Parent.ID, ext, src)
+		if !oversized {
+			fmt.Fprintf(&sb, "\nCurrent parent source (`%s`):\n```%s\n%s\n```\n", st.Parent.ID, ext, rawSrc)
+		} else {
+			fileName := filepath.Base(stagedPath)
+			if fileName == "" || fileName == "." {
+				fileName = filepath.Base(st.Parent.SourcePath)
+			}
+			if fileName == "" || fileName == "." {
+				fileName = "kernel.py"
+			}
+			renderOversizedSnapshotOutline(&sb, st.Parent.ID, fileName, ext, rawSrc)
+		}
 	}
 	// Worker-specific shard or multi-start assignment goes last to preserve cross-worker prefix cache hits.
 	if totalWorkers > 1 && workerID > 0 {
@@ -158,64 +179,5 @@ func buildWorkerSessionSnapshot(workspace string, st search.CampaignNextView, st
 	if len(structureSeed) > 0 && strings.TrimSpace(structureSeed[0]) != "" {
 		fmt.Fprintf(&sb, "\n- Assigned Parallel Structure (explore this architecture first rather than defaulting to the baseline layout): %s\n", strings.TrimSpace(structureSeed[0]))
 	}
-	return sb.String()
-}
-
-var modelResponseStreamMarkers = [][]byte{
-	[]byte(`"type":"assistant"`),
-	[]byte(`"type": "assistant"`),
-	[]byte(`"message_start"`),
-	[]byte(`"content_block_start"`),
-	[]byte(`"item.started"`),
-	[]byte(`"item.completed"`),
-	[]byte(`"turn.completed"`),
-	[]byte(`"type":"result"`),
-}
-
-type prefixLeadWriter struct {
-	dst             *os.File
-	once            *sync.Once
-	done            chan struct{}
-	threshold       int
-	written         int
-	awaitModelEvent bool
-	streamChecked   bool
-	isJSONStream    bool
-	tail            []byte
-}
-
-func (w *prefixLeadWriter) Write(p []byte) (int, error) {
-	n, err := w.dst.Write(p)
-	w.written += n
-	if !w.awaitModelEvent {
-		if w.written >= w.threshold {
-			w.once.Do(func() { close(w.done) })
-		}
-		return n, err
-	}
-	trimmed := bytes.TrimLeft(p, " \t\r\n")
-	if !w.streamChecked && len(trimmed) > 0 {
-		w.streamChecked = true
-		w.isJSONStream = trimmed[0] == '{'
-	}
-	if !w.isJSONStream {
-		if w.streamChecked && w.written >= w.threshold {
-			w.once.Do(func() { close(w.done) })
-		}
-		return n, err
-	}
-	buf := append(append([]byte(nil), w.tail...), p...)
-	for _, marker := range modelResponseStreamMarkers {
-		if bytes.Contains(buf, marker) {
-			w.once.Do(func() { close(w.done) })
-			w.tail = nil
-			return n, err
-		}
-	}
-	if len(buf) > 48 {
-		w.tail = append(w.tail[:0], buf[len(buf)-48:]...)
-	} else {
-		w.tail = append(w.tail[:0], buf...)
-	}
-	return n, err
+	return sb.String(), oversized
 }

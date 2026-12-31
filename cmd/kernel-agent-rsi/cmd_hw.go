@@ -192,23 +192,15 @@ func cmdHW(args []string) error {
 				return rerr
 			}
 			rawEvidence = string(b)
-			if epID == "" {
-				autoID := fmt.Sprintf("hw-%d", time.Now().UTC().UnixNano())
-				sum := *finding
-				if sum == "" {
-					sum = fmt.Sprintf("hardware record %s=%g %s", *key, *value, *unit)
-				}
-				ep, aerr := st.AppendEpisode(memory.EpisodeInput{
-					ID:      autoID,
-					Kind:    "benchmark",
-					Summary: sum,
-					Content: rawEvidence,
-				})
-				if aerr != nil {
-					return aerr
-				}
-				epID = ep.ID
+			sum := strings.TrimSpace(*finding)
+			if sum == "" {
+				sum = fmt.Sprintf("hardware record %s=%g %s", *key, *value, *unit)
 			}
+			archivedID, aerr := st.ArchiveHardwareEvidence(epID, rawEvidence, sum)
+			if aerr != nil {
+				return aerr
+			}
+			epID = archivedID
 		}
 		if strings.TrimSpace(*finding) != "" {
 			saved, err := st.RecordHardwareFinding(*profileID, nil, memory.HardwareFinding{

@@ -327,9 +327,14 @@ func TestEvaluationSurvivesTheAgentSession(t *testing.T) {
 	for _, d := range listed.Tools {
 		names = append(names, d.Name)
 	}
-	joined := strings.Join(names, " ")
-	if len(names) != 20 || names[0] != "campaign_start" || !strings.Contains(joined, "campaign_restore_parent") || !strings.Contains(joined, "hw_record") || !strings.Contains(joined, "recall") || !strings.Contains(joined, "diag_resource_diff") || !strings.Contains(joined, "diag_ptxas") || !strings.Contains(joined, "diag_compiler") || !strings.Contains(joined, "diag_ir") || !strings.Contains(joined, "lint_and_check_patch") || !strings.Contains(joined, " lint ") || strings.Contains(joined, "screen") {
+	joined := " " + strings.Join(names, " ") + " "
+	if len(names) != 21 || names[0] != "campaign_start" || strings.Contains(joined, " screen ") {
 		t.Fatalf("default tools: %v", names)
+	}
+	for _, want := range []string{"campaign_restore_parent", "read_hashlines", "hw_record", "recall", "diag_resource_diff", "diag_ptxas", "diag_compiler", "diag_ir", "lint_and_check_patch", "lint"} {
+		if !strings.Contains(joined, " "+want+" ") {
+			t.Fatalf("default tools missing %s: %v", want, names)
+		}
 	}
 	if msg := c.call("screen", map[string]any{"candidate_path": cand}, nil); !strings.Contains(msg, "campaign_submit") {
 		t.Fatalf("screen bypasses the campaign: %q", msg)

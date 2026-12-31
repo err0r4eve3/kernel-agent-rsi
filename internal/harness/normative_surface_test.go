@@ -49,7 +49,11 @@ func TestLiveSurfacePromptPolicyAndCommandEvaluator(t *testing.T) {
 	if pol.MaxFailedRepairs != 2 || pol.MicroCardMaxBytes != 256 || pol.SynthHeadroomPct != 2.0 {
 		t.Fatalf("unexpected loaded HintPolicy: %+v", pol)
 	}
-	rendered := RenderCampaignPrompt(loadedTree, "camp-42", "/bin/karsi", "/tmp/karsi")
+	rendered := RenderCampaignPrompt(loadedTree, PromptRenderOptions{
+		CampaignID: "camp-42",
+		WorkerBin:  "/bin/karsi",
+		Root:       "/tmp/karsi",
+	})
 	for _, want := range []string{
 		"Custom launcher for camp-42 via /bin/karsi at /tmp/karsi.",
 		"Prioritize Wave32 single-row locality.",

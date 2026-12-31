@@ -42,6 +42,7 @@ func (s *CampaignService) ObserveContextReadWithResult(ctx context.Context, tool
 		Backend   string `json:"backend"`
 		Query     string `json:"query"`
 		Path      string `json:"path"`
+		ParseFile string `json:"parse_file"`
 		Format    string `json:"format"`
 	}
 	_ = json.Unmarshal(rawArgs, &args)
@@ -80,8 +81,9 @@ func (s *CampaignService) ObserveContextReadWithResult(ctx context.Context, tool
 	case "hw_get", "hw_record":
 		refs = append(refs, tool+":"+nonEmpty(strings.TrimSpace(args.ProfileID), nonEmpty(strings.TrimSpace(args.Arch), "list")))
 	case "profile_analyze":
-		refs = append(refs, "profile:"+nonEmpty(strings.TrimSpace(args.Backend), "auto"))
-	case "diag_resource_diff", "diag_ptxas", "diag_compiler", "lint", "lint_and_check_patch":
+		target := nonEmpty(strings.TrimSpace(args.Backend), strings.Trim(filepath.Base(strings.TrimSpace(args.ParseFile)), "."))
+		refs = append(refs, "profile:"+nonEmpty(target, "auto"))
+	case "diag_resource_diff", "diag_ptxas", "diag_compiler", "diag_sanitizer", "diag_numerical", "lint", "lint_and_check_patch", "read_hashlines":
 		refs = append(refs, "diag:"+tool)
 	}
 	recordToDir := func(dir string) {

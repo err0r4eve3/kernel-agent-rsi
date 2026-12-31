@@ -26,32 +26,19 @@ func (s *Server) toolShared(name string, argsRaw json.RawMessage) map[string]any
 		Campaign string `json:"campaign"`
 	}
 	_ = json.Unmarshal(argsRaw, &meta)
-	parent := meta.Source
-	filePath := ""
-	if meta.Path != "" {
-		if parent == "" {
-			resolved, err := s.resolveReadPath(meta.Path)
-			if err != nil {
-				return wrapToolResult(map[string]any{"error": err.Error()}, true)
-			}
-			b, err := os.ReadFile(resolved)
-			if err != nil {
-				return wrapToolResult(map[string]any{"error": err.Error()}, true)
-			}
-			parent = string(b)
-			filePath = resolved
-		} else if resolved, err := s.resolveReadPath(meta.Path); err == nil {
-			filePath = resolved
-		} else {
-			filePath = filepath.Base(meta.Path)
-		}
-	}
 	var sc tools.CampaignScope
 	switch name {
 	case "lint_and_check_patch", "hw_record":
 		var err error
 		if sc, err = s.scope(meta.Campaign); err != nil {
 			return wrapToolResult(map[string]any{"error": err.Error()}, true)
+		}
+	case "read_hashlines":
+		if s.shouldLoadReadHashlinesScope(meta.Campaign, meta.Source, meta.Path) {
+			var err error
+			if sc, err = s.scope(meta.Campaign); err != nil {
+				return wrapToolResult(map[string]any{"error": err.Error()}, true)
+			}
 		}
 	case "hw_get":
 		var err error
@@ -63,6 +50,10 @@ func (s *Server) toolShared(name string, argsRaw json.RawMessage) map[string]any
 			}
 			sc = tools.CampaignScope{}
 		}
+	}
+	parent, filePath, rerr := s.resolveSharedSource(name, cmp.Or(meta.Campaign, sc.CampaignID), meta.Source, meta.Path, sc.CampaignID != "")
+	if rerr != nil {
+		return wrapToolResult(map[string]any{"error": rerr.Error()}, true)
 	}
 	mem, closeMem, err := s.memoryFor(sc)
 	if err != nil {
@@ -188,14 +179,16 @@ func (s *Server) toolProfileAnalyze(argsRaw json.RawMessage) map[string]any {
 	if err := json.Unmarshal(argsRaw, &args); err != nil {
 		return wrapToolResult(map[string]any{"error": err.Error()}, true)
 	}
-	if args.ParseFile == "" {
-		return wrapToolResult(map[string]any{"error": "parse_file is required"}, true)
-	}
-	if err := s.confine(&args.ParseFile, &args.ArchSpecPath); err != nil {
-		return wrapToolResult(map[string]any{"error": err.Error()}, true)
-	}
 	sc, err := s.scope(args.Campaign)
 	if err != nil {
+		return wrapToolResult(map[string]any{"error": err.Error()}, true)
+	}
+	resolvedParse, rerr := s.resolveProfileFileInput(cmp.Or(args.Campaign, sc.CampaignID), args.ParseFile)
+	if rerr != nil {
+		return wrapToolResult(map[string]any{"error": rerr.Error()}, true)
+	}
+	args.ParseFile = resolvedParse
+	if err := s.confine(&args.ArchSpecPath); err != nil {
 		return wrapToolResult(map[string]any{"error": err.Error()}, true)
 	}
 	var arch *verify.ArchSpec

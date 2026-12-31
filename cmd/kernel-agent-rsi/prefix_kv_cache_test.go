@@ -44,15 +44,17 @@ func TestMultiStartAndParallelWorkersShareStaticKVCachePrefix(t *testing.T) {
 		Parent:          search.CampaignParent{ID: "root", SourcePath: refPath},
 	}
 
+	snap1, _ := buildWorkerSessionSnapshot(ws1, view, st1, 0, 1, nil, "", "Split-KV two-stage reduction")
+	snap2, _ := buildWorkerSessionSnapshot(ws2, view, st2, 0, 1, nil, "", "Persistent tile work-stealing")
 	l1 := &agentLauncher{
 		service:  &search.CampaignService{Root: "/tmp/karsi", WorkerCmd: []string{"/bin/karsi"}},
 		campaign: "mla-start-1",
-		snapshot: buildWorkerSessionSnapshot(ws1, view, st1, 0, 1, nil, "", "Split-KV two-stage reduction"),
+		snapshot: snap1,
 	}
 	l2 := &agentLauncher{
 		service:  &search.CampaignService{Root: "/tmp/karsi", WorkerCmd: []string{"/bin/karsi"}},
 		campaign: "mla-start-2",
-		snapshot: buildWorkerSessionSnapshot(ws2, view, st2, 0, 1, nil, "", "Persistent tile work-stealing"),
+		snapshot: snap2,
 	}
 	p1 := l1.prompt()
 	p2 := l2.prompt()
@@ -66,14 +68,15 @@ func TestMultiStartAndParallelWorkersShareStaticKVCachePrefix(t *testing.T) {
 
 	// Same-campaign parallel bucket specialists share >=92% of full Turn-1 prompt!
 	tree := harness.Tree{"campaign_prompt.md": harness.DefaultCampaignPromptTemplate}
-	b1 := assembleWorkerPrompt(
-		harness.RenderCampaignPrompt(tree, "mla-sharded", "/bin/karsi", "/tmp/karsi"),
-		buildWorkerSessionSnapshot(ws1, view, st1, 1, 2, []int{1, 2, 3}, "short-kv"),
-	)
-	b2 := assembleWorkerPrompt(
-		harness.RenderCampaignPrompt(tree, "mla-sharded", "/bin/karsi", "/tmp/karsi"),
-		buildWorkerSessionSnapshot(ws2, view, st2, 2, 2, []int{4, 5, 6}, "long-kv"),
-	)
+	shSnap1, _ := buildWorkerSessionSnapshot(ws1, view, st1, 1, 2, []int{1, 2, 3}, "short-kv")
+	shSnap2, _ := buildWorkerSessionSnapshot(ws2, view, st2, 2, 2, []int{4, 5, 6}, "long-kv")
+	basePrompt := harness.RenderCampaignPrompt(tree, harness.PromptRenderOptions{
+		CampaignID: "mla-sharded",
+		WorkerBin:  "/bin/karsi",
+		Root:       "/tmp/karsi",
+	})
+	b1 := assembleWorkerPrompt(basePrompt, shSnap1)
+	b2 := assembleWorkerPrompt(basePrompt, shSnap2)
 	bRatio := float64(commonPrefixLen(b1, b2)) / float64(min(len(b1), len(b2)))
 	if bRatio < 0.92 {
 		t.Fatalf("expected sharded workers to share >=92%% full Turn-1 prompt prefix, got %.1f%%", bRatio*100)

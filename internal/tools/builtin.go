@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
-	"time"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/harness"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
@@ -52,7 +51,7 @@ func NewBuiltinRegistry(cfg BuiltinConfig) *Registry {
 
 	reg.Register(ToolDef{
 		Name:        "lint_and_check_patch",
-		Description: "Apply SEARCH/REPLACE edits, hashline_edits, param_overrides, or full-file candidate_source (when allowed) in memory, verify protected regions and delimiter balance, and run karsi-verify lint kernel.",
+		Description: "Zero-GPU preflight: apply SEARCH/REPLACE edits, hashline_edits, param_overrides, or full-file candidate_source in memory, verify protected regions and delimiter balance, and run karsi-verify T0 kernel lint (KP01-KP59 + campaign rules). Use before risky multi-hunk rewrites or to test autofix=true at 0 quota.",
 		Annotations: ReadOnlyToolAnnotations(),
 		Parameters: map[string]any{
 			"type": "object",
@@ -155,7 +154,7 @@ func NewBuiltinRegistry(cfg BuiltinConfig) *Registry {
 	const maxReadHashlines = 120
 	reg.Register(ToolDef{
 		Name:        "read_hashlines",
-		Description: "Return source lines prefixed with `<line>#<hash>| ` anchors for exact hashline_edits (max 120 lines per call; oversized files without explicit bounds auto-downgrade to symbol outline plus head/tail preview).",
+		Description: "Return <=120 source lines prefixed with `<line>#<hash>| ` anchors for exact hashline_edits. Omitting start_line/end_line on >120-line files returns a symbol outline (names + line spans) plus head/tail preview.",
 		Annotations: ReadOnlyToolAnnotations(),
 		Parameters: map[string]any{
 			"type": "object",
@@ -319,23 +318,13 @@ func NewBuiltinRegistry(cfg BuiltinConfig) *Registry {
 		if err := json.Unmarshal(raw, &args); err != nil {
 			return nil, err
 		}
-		epID := strings.TrimSpace(args.EpisodeID)
-		if epID == "" && strings.TrimSpace(args.RawEvidence) != "" {
-			autoID := fmt.Sprintf("hw-%d", time.Now().UTC().UnixNano())
-			sum := args.Summary
-			if sum == "" {
-				sum = fmt.Sprintf("hardware %s %s", args.Kind, args.Key)
-			}
-			ep, err := cfg.Memory.AppendEpisode(memory.EpisodeInput{
-				ID:      autoID,
-				Kind:    "benchmark",
-				Summary: sum,
-				Content: args.RawEvidence,
-			})
-			if err != nil {
-				return nil, err
-			}
-			epID = ep.ID
+		sum := args.Summary
+		if sum == "" {
+			sum = fmt.Sprintf("hardware %s %s", args.Kind, args.Key)
+		}
+		epID, err := cfg.Memory.ArchiveHardwareEvidence(args.EpisodeID, args.RawEvidence, sum)
+		if err != nil {
+			return nil, err
 		}
 		switch strings.ToLower(strings.TrimSpace(args.Kind)) {
 		case "metric":

@@ -51,7 +51,7 @@ type Server struct {
 var focusedTools = []string{
 	"kb_search", "kb_get", "hw_get", "hw_record",
 	"profile_analyze", "diag_resource_diff", "diag_ptxas", "diag_compiler", "diag_ir",
-	"lint", "lint_and_check_patch", "recall",
+	"lint", "lint_and_check_patch", "read_hashlines", "recall",
 }
 
 func (s *Server) offers(name string) bool {

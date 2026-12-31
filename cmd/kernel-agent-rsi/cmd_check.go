@@ -74,7 +74,12 @@ func cmdLeakCheck(args []string) error {
 }
 
 func isHelpArg(s string) bool {
-	return s == "-h" || s == "--help" || s == "help"
+	switch s {
+	case "-h", "--help", "help":
+		return true
+	default:
+		return false
+	}
 }
 
 func cmdLint(args []string) error {
@@ -173,18 +178,19 @@ func cmdLint(args []string) error {
 		return nil
 	}
 
-	b, err := os.ReadFile(target)
-	if err != nil {
-		return err
-	}
-	var rep verify.LintReport
 	cctx, hasCamp, err := resolveCLIActiveCampaign()
 	if err != nil {
 		return err
 	}
+	content, err := readCLILintTarget(cctx, sub, target)
+	if err != nil {
+		observeCLIError(cctx, hasCamp, "lint", err)
+		return err
+	}
+	var rep verify.LintReport
 	switch sub {
 	case "kernel":
-		rep, err = harness.LintKernelWithRules(c, string(b), cctx.scope.LintPolicy, cctx.scope.ArchSpec, activeCLIVerifierRules(cctx, hasCamp))
+		rep, err = harness.LintKernelWithRules(c, content, cctx.scope.LintPolicy, cctx.scope.ArchSpec, activeCLIVerifierRules(cctx, hasCamp))
 	case "memory":
 		cfg := verify.MemoryLintConfig{}
 		if hasCamp && cctx.scope.MemoryRoot != "" && !store.IsDisabledPath(cctx.scope.MemoryRoot) {
@@ -200,13 +206,13 @@ func cmdLint(args []string) error {
 			cfg.KnownEpisodeIDs = ids
 			cfg.CheckKnownEpisodes = true
 		}
-		rep, err = c.LintMemory(string(b), cfg)
+		rep, err = c.LintMemory(content, cfg)
 	case "ledger":
-		rep, err = c.LintLedger(string(b), 40, 64)
+		rep, err = c.LintLedger(content, 40, 64)
 	case "kb":
-		rep, err = c.LintKB(string(b), verify.KbLintConfig{})
+		rep, err = c.LintKB(content, verify.KbLintConfig{})
 	case "retro":
-		rep, err = c.LintRetro(string(b), verify.RetroLintConfig{})
+		rep, err = c.LintRetro(content, verify.RetroLintConfig{})
 	default:
 		return fmt.Errorf("unknown lint domain %q", sub)
 	}
@@ -257,15 +263,17 @@ func cmdDiag(args []string) error {
 	}
 
 	if sub == "resource-diff" {
-		if *ctrlLog == "" || *candLog == "" {
+		ctrlTarget, candTarget := strings.TrimSpace(*ctrlLog), strings.TrimSpace(*candLog)
+		if ctrlTarget == "" && hasCamp {
+			ctrlTarget = "root"
+		}
+		if ctrlTarget == "" || candTarget == "" {
 			return fmt.Errorf("--control-log and --candidate-log are required for diag resource-diff")
 		}
-		cb, err := os.ReadFile(*ctrlLog)
-		if err != nil {
-			return err
-		}
-		nb, err := os.ReadFile(*candLog)
-		if err != nil {
+		cb, cerr := readCLICompileLogInput(cctx, ctrlTarget)
+		nb, nerr := readCLICompileLogInput(cctx, candTarget)
+		if err := firstNonNilErr(cerr, nerr); err != nil {
+			observeCLIError(cctx, hasCamp, "diag_resource_diff", err)
 			return err
 		}
 		var arch *verify.ArchSpec
@@ -320,6 +328,7 @@ func cmdDiag(args []string) error {
 			observeCLIError(cctx, hasCamp, "diag_sanitizer", err)
 			return err
 		}
+		observeCLIRead(cctx, hasCamp, "diag_sanitizer", map[string]any{"path": *file}, rep)
 		return printJSON(rep)
 	case "compiler":
 		rep, err := c.ParseCompilerDiag(string(raw), 8)
@@ -345,6 +354,7 @@ func cmdDiag(args []string) error {
 			observeCLIError(cctx, hasCamp, "diag_numerical", err)
 			return err
 		}
+		observeCLIRead(cctx, hasCamp, "diag_numerical", map[string]any{"path": *file}, rep)
 		return printJSON(rep)
 	case "ir":
 		rep, err := c.DiagnoseIR(string(raw), *irFormat)

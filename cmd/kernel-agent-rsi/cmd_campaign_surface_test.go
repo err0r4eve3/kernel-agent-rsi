@@ -71,7 +71,7 @@ func TestCampaignLauncherConsumesPromotedLiveHarnessSurface(t *testing.T) {
 		t.Fatal(err)
 	}
 	staged := prestageWorkspaceBaseline(ws, refFile)
-	snap := buildWorkerSessionSnapshot(ws, search.CampaignNextView{
+	snap, _ := buildWorkerSessionSnapshot(ws, search.CampaignNextView{
 		Campaign:      "mla-decode",
 		Arch:          "rx7900xtx-gfx1100",
 		ObjectiveMode: "geomean",
@@ -334,7 +334,7 @@ func TestSoLPiEconomicRolloverModelSwitchAndParallelBucketSnapshots(t *testing.T
 	ref := filepath.Join(ws, "ref.py")
 	_ = os.WriteFile(ref, []byte("def f(x): return x\n"), 0o644)
 	staged := prestageWorkspaceBaseline(ws, ref)
-	wsnap := buildWorkerSessionSnapshot(ws, search.CampaignNextView{
+	wsnap, _ := buildWorkerSessionSnapshot(ws, search.CampaignNextView{
 		Campaign:        campID,
 		Parent:          search.CampaignParent{ID: "root", SourcePath: ref},
 		BaselineProfile: "baseline (root) [tier=timeline_tracer+compiler_static backend=rocprofv3+profile_cmd+ir]:\nprofile: hotspots: _decode_stage1=74.2% (41.2us)",

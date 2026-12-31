@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"cmp"
 	"encoding/json"
 	"strings"
 
@@ -19,6 +20,9 @@ func (s *Server) toolRecall(argsRaw json.RawMessage) map[string]any {
 	if err := json.Unmarshal(argsRaw, &args); err != nil {
 		return wrapToolResult(map[string]any{"error": err.Error()}, true)
 	}
+	if strings.TrimSpace(args.ID) == "" && strings.TrimSpace(args.Query) == "" {
+		return wrapToolResult(map[string]any{"error": "recall requires query or id"}, true)
+	}
 	sc, err := s.scope(args.Campaign)
 	if err != nil {
 		return wrapToolResult(map[string]any{"error": err.Error()}, true)
@@ -35,60 +39,25 @@ func (s *Server) toolRecall(argsRaw json.RawMessage) map[string]any {
 	if sc.ArchSpec != nil {
 		archName = sc.ArchSpec.Name
 	}
-	opts := memory.RecallOptions{
-		Limit:           args.Limit,
-		Arch:            archName,
-		AllowCampaignID: strings.TrimSpace(args.Campaign),
-	}
-	if opts.AllowCampaignID == "" {
-		opts.AllowCampaignID = strings.TrimSpace(sc.CampaignID)
-	}
+	holdout := ""
+	var excluded map[string]bool
 	if kbScope, kerr := s.kbScope(args.Campaign); kerr == nil {
-		opts.HoldoutTask = kbScope.HoldoutTask
-		if len(kbScope.ExcludeCardIDs) > 0 {
-			opts.ExcludedIDs = make(map[string]bool, len(kbScope.ExcludeCardIDs))
-			for k, v := range kbScope.ExcludeCardIDs {
-				if v {
-					opts.ExcludedIDs[k] = true
-				}
-			}
-		}
+		holdout = kbScope.HoldoutTask
+		excluded = kbScope.ExcludeCardIDs
 	}
-
-	if id := strings.TrimSpace(args.ID); id != "" {
-		item, err := mem.ReadItem(id, args.LineOffset, args.MaxLines, opts)
-		if err != nil {
-			return wrapToolResult(map[string]any{"error": err.Error()}, true)
-		}
-		if item.Layer == "note" {
-			_ = mem.RecordLookup("note:" + item.ID)
-		} else if item.Layer == "episode" {
-			_ = mem.RecordLookup("ep:" + item.ID)
-		}
-		return wrapToolResult(map[string]any{"item": item}, false)
-	}
-	if strings.TrimSpace(args.Query) == "" {
-		return wrapToolResult(map[string]any{"error": "recall requires query or id"}, true)
-	}
-	hits, err := mem.RecallWithOptions(args.Query, opts)
+	opts := memory.BuildRecallOptions(
+		args.Limit,
+		archName,
+		cmp.Or(strings.TrimSpace(args.Campaign), strings.TrimSpace(sc.CampaignID)),
+		holdout,
+		excluded,
+	)
+	item, hits, err := mem.ExecuteScopedRecall(args.ID, args.Query, args.LineOffset, args.MaxLines, opts)
 	if err != nil {
 		return wrapToolResult(map[string]any{"error": err.Error()}, true)
 	}
-	if hits == nil {
-		hits = []memory.RecallHit{}
-	}
-	var exposed []string
-	for _, h := range hits {
-		switch h.Layer {
-		case "note":
-			exposed = append(exposed, "note:"+h.ID)
-		case "episode":
-			exposed = append(exposed, "ep:"+h.ID)
-		}
-	}
-	if len(exposed) > 0 {
-		// best-effort: a lost search-hit count changes no rank, and the caller still needs its hits
-		_ = mem.RecordExposure(exposed...)
+	if item != nil {
+		return wrapToolResult(map[string]any{"item": item}, false)
 	}
 	return wrapToolResult(map[string]any{"hits": hits}, false)
 }

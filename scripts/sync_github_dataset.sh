@@ -3,7 +3,9 @@
 # Never stages .karsi/dataset/private/ and leaves zero extra clone directory on the local disk.
 #
 # Usage:
-#   ./scripts/sync_github_dataset.sh [--repo err0r4eve3/karsi-dataset] [--dry-run]
+#   ./scripts/sync_github_dataset.sh [--repo err0r4eve3/karsi-dataset] [--dry-run] [--remove-runs FILE]
+#
+# --remove-runs names the public run IDs, one per line, that this sync may delete.
 
 set -eu
 
@@ -11,6 +13,7 @@ SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 REPO_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
 DATASET_REPO="err0r4eve3/karsi-dataset"
 DRY_RUN=0
+REMOVE_RUNS=/dev/null
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -22,8 +25,13 @@ while [ $# -gt 0 ]; do
       DRY_RUN=1
       shift
       ;;
+    --remove-runs)
+      REMOVE_RUNS="$2"
+      [ -f "$REMOVE_RUNS" ] || { echo "no such file: $REMOVE_RUNS" >&2; exit 2; }
+      shift 2
+      ;;
     *)
-      echo "usage: $0 [--repo owner/name] [--dry-run]" >&2
+      echo "usage: $0 [--repo owner/name] [--dry-run] [--remove-runs FILE]" >&2
       exit 2
       ;;
   esac
@@ -118,7 +126,8 @@ run_ids() { grep -o '"run_id": *"[^"]*"' | tr -d ' ' | sort -u; }
 if git -C "$STAGE" cat-file -e HEAD:public/runs.jsonl 2>/dev/null; then
   git -C "$STAGE" show HEAD:public/runs.jsonl | run_ids > "$TMP_DIR/public-runs"
   run_ids < "$STAGE/public/runs.jsonl" > "$TMP_DIR/local-runs"
-  LOST=$(comm -23 "$TMP_DIR/public-runs" "$TMP_DIR/local-runs")
+  sed 's/.*/"run_id":"&"/' "$REMOVE_RUNS" | sort -u > "$TMP_DIR/removable-runs"
+  LOST=$(comm -23 "$TMP_DIR/public-runs" "$TMP_DIR/local-runs" | comm -23 - "$TMP_DIR/removable-runs")
   if [ -n "$LOST" ]; then
     echo "ABORT: the local dataset lacks $(echo "$LOST" | wc -l | tr -d ' ') public run(s), so this sync would delete them:" >&2
     echo "$LOST" | head -n 10 >&2

@@ -166,7 +166,7 @@ func (s *CampaignService) Worker(ctx context.Context, id, jobID string) error {
 	if err := inspectOnce(ctx, o.DB, o.ID, cfg, o.Dir); err != nil {
 		return err
 	}
-	cfg = campaignRunConfig(cfg, o.Ledger, o.contract.BaselineSHA256)
+	cfg = o.runConfig(cfg)
 	return o.RunWorker(ctx, jobID, func(ctx context.Context, sub store.Submission, path string) (campaign.Evaluation, error) {
 		ev, err := evalSubmission(ctx, cfg, sub, path)
 		if learn := ev.OnAccepted; learn != nil {

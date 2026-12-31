@@ -84,7 +84,8 @@ type OptimizeConfig struct {
 	dropoutHarmfulOnly bool
 	// taskName preserves the canonical operator task name before campaignRunConfig replaces ControlPath
 	// with the content-addressed sealed copy under <campaignDir>/sources/<sha256>.<ext>.
-	taskName string
+	taskName       string
+	archSpecLocked bool // CampaignSpec.ArchSpecLocked
 	// originControlPath preserves the original baseline file path before campaignRunConfig points
 	// ControlPath at the sealed content-addressed copy, so colocated contracts and source maps resolve.
 	originControlPath string

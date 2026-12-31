@@ -219,7 +219,7 @@ func (p HardwareProfile) CompactSummary(maxBytes int) string {
 		key, text string
 	}
 	var facts []factLine
-	staleCount := 0
+	staleCount, tentativeCount := 0, 0
 	for k, m := range p.Metrics {
 		switch m.Status {
 		case HardwareStatusVerified:
@@ -240,6 +240,8 @@ func (p HardwareProfile) CompactSummary(maxBytes int) string {
 			facts = append(facts, factLine{rank, k, line + "\n"})
 		case HardwareStatusStale:
 			staleCount++
+		case HardwareStatusTentative:
+			tentativeCount++
 		}
 	}
 	for _, f := range p.Findings {
@@ -256,6 +258,8 @@ func (p HardwareProfile) CompactSummary(maxBytes int) string {
 				fmt.Sprintf("- [%s] %s\n", f.Category, strings.Join(strings.Fields(f.Summary), " "))})
 		case HardwareStatusStale:
 			staleCount++
+		case HardwareStatusTentative:
+			tentativeCount++
 		}
 	}
 	sort.Slice(facts, func(i, j int) bool {
@@ -268,6 +272,9 @@ func (p HardwareProfile) CompactSummary(maxBytes int) string {
 		out := ""
 		if staleCount > 0 {
 			out = fmt.Sprintf("- stale_toolchain_entries: %d (re-run microbench/probe after toolchain change)\n", staleCount)
+		}
+		if tentativeCount > 0 {
+			out += fmt.Sprintf("- tentative_entries: %d (not verified; the full profile lists them)\n", tentativeCount)
 		}
 		if left > 0 {
 			out += fmt.Sprintf("- %d more verified entries: raise max_bytes\n", left)

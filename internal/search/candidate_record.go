@@ -79,6 +79,10 @@ func (r *optimizeRun) recordCandidate(ctx context.Context, c *candidateEval) {
 	if candSmem == 0 && c.rep.SharedBytes != nil && *c.rep.SharedBytes > 0 {
 		candSmem = int(*c.rep.SharedBytes)
 	}
+	caseLats := c.caseLats
+	if root := r.arch.byID["root"]; root != nil {
+		caseLats = rescaleLatencies(c.caseLats, c.caseBases, root.CaseLatenciesUs)
+	}
 	candRec := Candidate{
 		ID:              c.id,
 		ParentID:        c.snap.parentID,
@@ -89,7 +93,7 @@ func (r *optimizeRun) recordCandidate(ctx context.Context, c *candidateEval) {
 		Verdict:         c.verdict,
 		SpeedupPct:      c.gainPct,
 		ParentDeltaPct:  c.parentDeltaPct,
-		CaseLatenciesUs: c.caseLats,
+		CaseLatenciesUs: caseLats,
 		CaseVerdicts:    c.caseVerds,
 		FeatureX:        c.featX,
 		FeatureY:        c.featY,
@@ -124,23 +128,26 @@ func (r *optimizeRun) recordCandidate(ctx context.Context, c *candidateEval) {
 	r.recordScreenAttribution(ctx, c, candRec, speedupRatio)
 }
 
+// parentLatenciesLocked returns the latencies of a parent on the baseline base. The caller holds r.mu.
+func (r *optimizeRun) parentLatenciesLocked(parentID string, base map[int]float64) map[int]float64 {
+	p, root := r.arch.byID[parentID], r.arch.byID["root"]
+	if p == nil || root == nil {
+		return nil
+	}
+	return rescaleLatencies(p.CaseLatenciesUs, root.CaseLatenciesUs, base)
+}
+
 func (r *optimizeRun) recordScreenAttribution(ctx context.Context, c *candidateEval, candRec Candidate, speedupRatio float64) {
 	hunks, added, removed := countSourceDiffStats(c.snap.parentSource, c.src)
-	var parentLats map[int]float64
 	r.mu.Lock()
-	if p := r.arch.byID[c.snap.parentID]; p != nil && len(p.CaseLatenciesUs) > 0 {
-		parentLats = make(map[int]float64, len(p.CaseLatenciesUs))
-		for k, v := range p.CaseLatenciesUs {
-			parentLats[k] = v
-		}
-	}
+	parentLats := r.parentLatenciesLocked(c.snap.parentID, c.caseBases)
 	rootLats := make(map[int]float64, len(r.baselineUs))
 	for k, v := range r.baselineUs {
 		rootLats[k] = v
 	}
 	r.mu.Unlock()
 	for k, v := range c.caseBases {
-		if rootLats[k] <= 0 && v > 0 {
+		if v > 0 { // the baseline of this run, not of the run that timed it first
 			rootLats[k] = v
 		}
 	}

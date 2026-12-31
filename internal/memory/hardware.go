@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -79,6 +80,9 @@ type HardwareMetric struct {
 	Confidence string  `json:"confidence,omitempty"`
 	MeasuredAt string  `json:"measured_at,omitempty"`
 	Notes      string  `json:"notes,omitempty"`
+
+	local bool            // read from the runtime directory of this machine, not from a public profile
+	under *HardwareMetric // the verified public entry that this one replaced
 }
 
 // HardwareFinding stores one qualitative hardware or compiler behavior finding.
@@ -91,6 +95,9 @@ type HardwareFinding struct {
 	EpisodeID  string `json:"episode_id,omitempty"`
 	Evidence   string `json:"evidence,omitempty"`
 	MeasuredAt string `json:"measured_at,omitempty"`
+
+	local bool             // read from the runtime directory of this machine, not from a public profile
+	under *HardwareFinding // the verified public entry that this one replaced
 }
 
 // HardwareProfile is the file-backed knowledge record for a GPU/host environment.
@@ -103,6 +110,8 @@ type HardwareProfile struct {
 	Metrics     map[string]HardwareMetric `json:"metrics,omitempty"`
 	Findings    []HardwareFinding         `json:"findings,omitempty"`
 	UpdatedAt   string                    `json:"updated_at"`
+
+	hasPublicBase bool // the public profile with the same ID lies under the local entries
 }
 
 func isDirPath(path string) bool {
@@ -350,6 +359,7 @@ func loadHardwareProfileFile(path string, fromPublic bool) (HardwareProfile, err
 			if m.Status == "" {
 				m.Status = HardwareStatusVerified
 			}
+			m.local = !fromPublic
 			p.Metrics[k] = m
 		}
 	}
@@ -358,6 +368,7 @@ func loadHardwareProfileFile(path string, fromPublic bool) (HardwareProfile, err
 		if p.Findings[i].Status == "" {
 			p.Findings[i].Status = HardwareStatusVerified
 		}
+		p.Findings[i].local = !fromPublic
 	}
 	return p, nil
 }
@@ -434,17 +445,20 @@ func isValidVerifiedMetric(m HardwareMetric) bool {
 	return m.Status == HardwareStatusVerified && !math.IsNaN(m.Value) && !math.IsInf(m.Value, 0) && m.Value > 0
 }
 
+// metricAllowsSpecFallback tells whether the value in the arch spec still counts. A tentative metric says nothing
+// about it; a stale or refuted one takes it away.
 func metricAllowsSpecFallback(metrics map[string]HardwareMetric, key string) bool {
 	m, ok := metrics[key]
-	if !ok {
-		return true
-	}
-	return isValidVerifiedMetric(m)
+	return !ok || isTentativeMetric(m) || isValidVerifiedMetric(m)
+}
+
+func isTentativeMetric(m HardwareMetric) bool {
+	return m.Status == "" || m.Status == HardwareStatusTentative
 }
 
 // syncArchSpecFromMetrics updates p.ArchSpec from verified (non-stale, non-refuted)
 // canonical topology.* and ceiling.* metrics, clearing fields whose recorded metric
-// is stale, refuted, or otherwise unverified.
+// is stale or refuted. A tentative metric leaves the field as it is.
 func syncArchSpecFromMetrics(p *HardwareProfile) {
 	if p == nil {
 		return
@@ -457,7 +471,7 @@ func syncArchSpecFromMetrics(p *HardwareProfile) {
 	changed := p.ArchSpec != nil
 	clearOrSetUint := func(key string, dst **uint64) {
 		m, ok := p.Metrics[key]
-		if !ok {
+		if !ok || isTentativeMetric(m) {
 			return
 		}
 		if isValidVerifiedMetric(m) {
@@ -469,7 +483,7 @@ func syncArchSpecFromMetrics(p *HardwareProfile) {
 	}
 	clearOrSetFloat := func(key string, dst **float64) {
 		m, ok := p.Metrics[key]
-		if !ok {
+		if !ok || isTentativeMetric(m) {
 			return
 		}
 		if isValidVerifiedMetric(m) {
@@ -779,14 +793,7 @@ func walkPublicHardwareProfiles(publicDirs []string, visit func(entName string, 
 	}
 }
 
-// GetHardwareProfile looks up a profile by ID in local memory first, then publicDirs.
-func (s *Store) GetHardwareProfile(id string, publicDirs ...string) (HardwareProfile, bool, error) {
-	if strings.TrimSpace(id) == "" {
-		return HardwareProfile{}, false, nil
-	}
-	if p, ok, err := s.loadLocalHardwareProfile(id); err != nil || ok {
-		return p, ok, err
-	}
+func findPublicHardwareProfile(id string, publicDirs []string) (HardwareProfile, bool) {
 	want := SafeID(id)
 	var found HardwareProfile
 	var ok bool
@@ -798,7 +805,118 @@ func (s *Store) GetHardwareProfile(id string, publicDirs ...string) (HardwarePro
 		}
 		return true
 	})
-	return found, ok, nil
+	return found, ok
+}
+
+// GetHardwareProfile looks up a profile by ID. Local entries lie on top of the public profile with that ID.
+func (s *Store) GetHardwareProfile(id string, publicDirs ...string) (HardwareProfile, bool, error) {
+	if strings.TrimSpace(id) == "" {
+		return HardwareProfile{}, false, nil
+	}
+	local, haveLocal, err := s.loadLocalHardwareProfile(id)
+	if err != nil {
+		return HardwareProfile{}, false, err
+	}
+	public, havePublic := findPublicHardwareProfile(id, publicDirs)
+	switch {
+	case haveLocal && havePublic:
+		return overlayHardwareProfile(public, local), true, nil
+	case haveLocal:
+		return local, true, nil
+	}
+	return public, havePublic, nil
+}
+
+// namesHardware tells whether the fingerprint says which chip it is about.
+func (hw HardwareFingerprint) namesHardware() bool {
+	return strings.TrimSpace(hw.Arch) != "" || strings.TrimSpace(hw.DeviceName) != ""
+}
+
+// overlayHardwareProfile puts the entries of local on top of those of base. A local file often holds only what one
+// machine recorded, so the limits that it lacks must still come from base. A tentative entry never hides a verified
+// one, and toolchain entries of base are stale when local names another toolchain.
+func overlayHardwareProfile(base, local HardwareProfile) HardwareProfile {
+	out := cloneHardwareProfile(local)
+	out.Public, out.hasPublicBase = false, true
+	if hasToolchainData(local.Fingerprint.Toolchain) &&
+		local.Fingerprint.Toolchain.ToolchainID != base.Fingerprint.Toolchain.ToolchainID {
+		base = markToolchainStale(base, false)
+	}
+	if !local.Fingerprint.Hardware.namesHardware() {
+		out.Fingerprint = cloneHardwareProfile(base).Fingerprint
+	}
+	if out.Metrics == nil {
+		out.Metrics = make(map[string]HardwareMetric, len(base.Metrics))
+	}
+	for k, m := range base.Metrics {
+		cur, ok := out.Metrics[k]
+		if !ok || (m.Status == HardwareStatusVerified && !cur.usable()) {
+			out.Metrics[k] = m
+		} else if m.Status == HardwareStatusVerified {
+			cur.under = &m
+			out.Metrics[k] = cur
+		}
+	}
+	findings := append([]HardwareFinding(nil), base.Findings...)
+	for _, f := range out.Findings {
+		i := slices.IndexFunc(findings, f.sameAs)
+		switch {
+		case i < 0:
+			findings = append(findings, f)
+		case findings[i].Status != HardwareStatusVerified:
+			findings[i] = f
+		case f.usable():
+			under := findings[i]
+			f.under = &under
+			findings[i] = f
+		}
+	}
+	out.Findings = findings
+	if base.ArchSpec != nil {
+		out.ArchSpec = out.MergeArchSpec(base.ArchSpec)
+	}
+	return out
+}
+
+// usable tells whether the entry may replace a verified one: it is verified itself, or it refutes the other.
+func (m HardwareMetric) usable() bool {
+	return m.Status == HardwareStatusVerified || m.Status == HardwareStatusRefuted
+}
+
+func (f HardwareFinding) usable() bool {
+	return f.Status == HardwareStatusVerified || f.Status == HardwareStatusRefuted
+}
+
+// sameAs tells whether both entries state the same fact. Older profiles have findings without an ID.
+func (f HardwareFinding) sameAs(o HardwareFinding) bool {
+	return (f.ID != "" && f.ID == o.ID) || (strings.EqualFold(strings.TrimSpace(f.Category), strings.TrimSpace(o.Category)) &&
+		strings.EqualFold(strings.TrimSpace(f.Summary), strings.TrimSpace(o.Summary)))
+}
+
+// withPublicFacts completes a local profile from the public profile of the same chip that has another ID, such as
+// the profile that hw probe writes under the ID of this machine.
+func withPublicFacts(p HardwareProfile, profiles []HardwareProfile) HardwareProfile {
+	if p.Public || p.hasPublicBase {
+		return p
+	}
+	dev := strings.TrimSpace(p.Fingerprint.Hardware.DeviceName)
+	best := -1
+	for i, q := range profiles {
+		if !(q.Public || q.hasPublicBase) || !verify.SameArch(p.Fingerprint.Hardware.Arch, q.Fingerprint.Hardware.Arch) {
+			continue
+		}
+		if dev != "" && strings.EqualFold(dev, strings.TrimSpace(q.Fingerprint.Hardware.DeviceName)) {
+			best = i
+			break
+		}
+		if best < 0 && dev == "" {
+			best = i // no device is named, so the chip decides
+		}
+	}
+	if best < 0 {
+		return p
+	}
+	return overlayHardwareProfile(profiles[best], p)
 }
 
 // ListHardwareProfiles returns all profiles from publicDirs overlaid by local .karsi/hardware/.
@@ -824,6 +942,9 @@ func (s *Store) ListHardwareProfiles(publicDirs ...string) ([]HardwareProfile, e
 			if err != nil {
 				return nil, err
 			}
+			if public, ok := byID[p.ID]; ok {
+				p = overlayHardwareProfile(public, p)
+			}
 			byID[p.ID] = p
 		}
 	}
@@ -840,18 +961,27 @@ func (s *Store) ListHardwareProfiles(publicDirs ...string) ([]HardwareProfile, e
 	return out, nil
 }
 
-func markToolchainStale(p HardwareProfile) HardwareProfile {
+// markToolchainStale marks the entries that hold for another toolchain only. keepLocal keeps those of this machine:
+// a caller that names no toolchain gives no reason to doubt what was measured here. A stale entry gives way to the
+// public hardware fact that it replaced, because that one holds for every toolchain.
+func markToolchainStale(p HardwareProfile, keepLocal bool) HardwareProfile {
 	cp := cloneHardwareProfile(p)
 	for k, m := range cp.Metrics {
-		if normalizeScope(m.Scope, k) == HardwareScopeToolchain && m.Status == HardwareStatusVerified {
+		if !(keepLocal && m.local) && normalizeScope(m.Scope, k) == HardwareScopeToolchain && m.Status == HardwareStatusVerified {
 			m.Status = HardwareStatusStale
+			if m.under != nil && normalizeScope(m.under.Scope, k) == HardwareScopeHardware {
+				m = *m.under
+			}
 			cp.Metrics[k] = m
 		}
 	}
 	for i := range cp.Findings {
 		f := &cp.Findings[i]
-		if normalizeScope(f.Scope, f.Category) == HardwareScopeToolchain && f.Status == HardwareStatusVerified {
+		if !(keepLocal && f.local) && normalizeScope(f.Scope, f.Category) == HardwareScopeToolchain && f.Status == HardwareStatusVerified {
 			f.Status = HardwareStatusStale
+			if f.under != nil && normalizeScope(f.under.Scope, f.Category) == HardwareScopeHardware {
+				*f = *f.under
+			}
 		}
 	}
 	syncArchSpecFromMetrics(&cp)
@@ -871,17 +1001,19 @@ func (s *Store) MatchHardwareProfile(fp EnvFingerprint, publicDirs ...string) (H
 	if len(profiles) == 0 {
 		return HardwareProfile{}, false, nil
 	}
+	// A profile that names no chip has the hardware ID of every other such profile, so it never matches.
+	profiles = slices.DeleteFunc(profiles, func(p HardwareProfile) bool { return !p.Fingerprint.Hardware.namesHardware() })
 	// Tier 1: exact hardware + toolchain match.
 	for _, p := range profiles {
 		if p.Fingerprint.Hardware.HardwareID == fp.Hardware.HardwareID &&
 			p.Fingerprint.Toolchain.ToolchainID == fp.Toolchain.ToolchainID {
-			return p, true, nil
+			return withPublicFacts(p, profiles), true, nil
 		}
 	}
 	// Tier 2: same hardware, drifted toolchain.
 	for _, p := range profiles {
 		if p.Fingerprint.Hardware.HardwareID == fp.Hardware.HardwareID {
-			return markToolchainStale(p), true, nil
+			return markToolchainStale(withPublicFacts(p, profiles), !hasToolchainData(fp.Toolchain)), true, nil
 		}
 	}
 	// Tier 3: normalized arch or device name match.
@@ -890,10 +1022,10 @@ func (s *Store) MatchHardwareProfile(fp EnvFingerprint, publicDirs ...string) (H
 	for _, p := range profiles {
 		pDev := strings.ToLower(strings.TrimSpace(p.Fingerprint.Hardware.DeviceName))
 		if verify.SameArch(wantArch, p.Fingerprint.Hardware.Arch) {
-			return markToolchainStale(p), true, nil
+			return markToolchainStale(withPublicFacts(p, profiles), !hasToolchainData(fp.Toolchain)), true, nil
 		}
 		if wantDev != "" && pDev != "" && (wantDev == pDev || strings.Contains(wantDev, pDev) || strings.Contains(pDev, wantDev)) {
-			return markToolchainStale(p), true, nil
+			return markToolchainStale(withPublicFacts(p, profiles), !hasToolchainData(fp.Toolchain)), true, nil
 		}
 	}
 	return HardwareProfile{}, false, nil
@@ -921,12 +1053,12 @@ func (s *Store) MatchHardwareProfileExact(fp EnvFingerprint, publicDirs ...strin
 		for _, p := range profiles {
 			if p.Fingerprint.Hardware.HardwareID == fp.Hardware.HardwareID &&
 				p.Fingerprint.Toolchain.ToolchainID == fp.Toolchain.ToolchainID {
-				return p, nil
+				return withPublicFacts(p, profiles), nil
 			}
 		}
 		for _, p := range profiles {
 			if p.Fingerprint.Hardware.HardwareID == fp.Hardware.HardwareID {
-				return markToolchainStale(p), nil
+				return markToolchainStale(withPublicFacts(p, profiles), !hasToolchainData(fp.Toolchain)), nil
 			}
 		}
 	}
@@ -934,7 +1066,7 @@ func (s *Store) MatchHardwareProfileExact(fp EnvFingerprint, publicDirs ...strin
 		for _, p := range profiles {
 			pDev := strings.ToLower(strings.TrimSpace(p.Fingerprint.Hardware.DeviceName))
 			if verify.SameArch(wantArch, p.Fingerprint.Hardware.Arch) && (wantDev == "" || pDev == wantDev) {
-				return markToolchainStale(p), nil
+				return markToolchainStale(withPublicFacts(p, profiles), !hasToolchainData(fp.Toolchain)), nil
 			}
 		}
 	}
@@ -942,7 +1074,7 @@ func (s *Store) MatchHardwareProfileExact(fp EnvFingerprint, publicDirs ...strin
 		for _, p := range profiles {
 			pDev := strings.ToLower(strings.TrimSpace(p.Fingerprint.Hardware.DeviceName))
 			if pDev == wantDev {
-				return markToolchainStale(p), nil
+				return markToolchainStale(withPublicFacts(p, profiles), !hasToolchainData(fp.Toolchain)), nil
 			}
 		}
 	}
@@ -1007,8 +1139,8 @@ func (s *Store) loadOrInitProfileLocked(profileID string, fp *EnvFingerprint) (H
 }
 
 // RecordHardwareMetric writes a single metric into the profile with L2 provenance gating.
-// Tentative writes cannot overwrite an existing verified metric.
-func (s *Store) RecordHardwareMetric(profileID string, fp *EnvFingerprint, m HardwareMetric) (HardwareProfile, error) {
+// Tentative writes cannot overwrite an existing verified metric, also not one of the public profile with that ID.
+func (s *Store) RecordHardwareMetric(profileID string, fp *EnvFingerprint, m HardwareMetric, publicDirs ...string) (HardwareProfile, error) {
 	if s == nil {
 		return HardwareProfile{}, errors.New("memory store is nil")
 	}
@@ -1055,7 +1187,11 @@ func (s *Store) RecordHardwareMetric(profileID string, fp *EnvFingerprint, m Har
 	if p.Metrics == nil {
 		p.Metrics = make(map[string]HardwareMetric)
 	}
-	if prev, ok := p.Metrics[m.Key]; ok && prev.Status == HardwareStatusVerified && m.Status == HardwareStatusTentative {
+	prev, ok := p.Metrics[m.Key]
+	if public, found := findPublicHardwareProfile(p.ID, publicDirs); found && !ok {
+		prev, ok = public.Metrics[m.Key]
+	}
+	if ok && prev.Status == HardwareStatusVerified && m.Status == HardwareStatusTentative {
 		return p, fmt.Errorf("refusing to overwrite verified metric %q with tentative entry", m.Key)
 	}
 	p.Metrics[m.Key] = m
@@ -1063,7 +1199,7 @@ func (s *Store) RecordHardwareMetric(profileID string, fp *EnvFingerprint, m Har
 }
 
 // RecordHardwareFinding appends or updates a qualitative hardware/compiler finding with provenance gating.
-func (s *Store) RecordHardwareFinding(profileID string, fp *EnvFingerprint, f HardwareFinding) (HardwareProfile, error) {
+func (s *Store) RecordHardwareFinding(profileID string, fp *EnvFingerprint, f HardwareFinding, publicDirs ...string) (HardwareProfile, error) {
 	if s == nil {
 		return HardwareProfile{}, errors.New("memory store is nil")
 	}
@@ -1103,12 +1239,15 @@ func (s *Store) RecordHardwareFinding(profileID string, fp *EnvFingerprint, f Ha
 	if err != nil {
 		return HardwareProfile{}, err
 	}
-	normKey := strings.ToLower(strings.TrimSpace(f.Category) + "|" + strings.TrimSpace(f.Summary))
+	if public, ok := findPublicHardwareProfile(p.ID, publicDirs); ok && f.Status == HardwareStatusTentative {
+		if i := slices.IndexFunc(public.Findings, f.sameAs); i >= 0 && public.Findings[i].Status == HardwareStatusVerified {
+			return p, fmt.Errorf("refusing to overwrite verified finding %q with tentative entry", public.Findings[i].ID)
+		}
+	}
 	replaced := false
 	for i := range p.Findings {
 		cur := p.Findings[i]
-		curKey := strings.ToLower(strings.TrimSpace(cur.Category) + "|" + strings.TrimSpace(cur.Summary))
-		if cur.ID == f.ID || curKey == normKey {
+		if cur.sameAs(f) {
 			if cur.Status == HardwareStatusVerified && f.Status == HardwareStatusTentative {
 				return p, fmt.Errorf("refusing to overwrite verified finding %q with tentative entry", cur.ID)
 			}

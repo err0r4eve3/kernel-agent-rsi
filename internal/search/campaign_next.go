@@ -293,32 +293,42 @@ func (s *CampaignService) Next(ctx context.Context, a tools.CampaignNextArgs) (a
 		if len(firstRefs) > 0 {
 			s.recordSessionRefs(ctx, o.Dir, firstRefs...)
 		}
-		if r.cfg.MemoryStore != nil {
-			evicted, _, merr := kb.LoadRatchetFilter(store.RSIDir(s.Root))
+		evicted, _, merr := kb.LoadRatchetFilter(store.RSIDir(s.Root))
+		if merr != nil {
+			recordEngineRSIFailure(ctx, o.DB, o.ID, "rsi:memory_routes_failed", merr)
+		} else {
+			taskOrPath := nonEmpty(o.spec.Optimize.taskName, nonEmpty(o.spec.Optimize.originControlPath, o.spec.Optimize.ControlPath))
 			routeState := verify.ProjectGuardState(verify.GuardProjectionInput{
 				Arch:         out.Arch,
-				TaskOrPath:   nonEmpty(o.spec.Optimize.taskName, nonEmpty(o.spec.Optimize.originControlPath, o.spec.Optimize.ControlPath)),
+				TaskOrPath:   taskOrPath,
 				Source:       snap.parentSource,
 				WorkloadTags: adapter.LoadWorkloadTags(filepath.Join(o.Dir, "workloads.json")),
 				Constants:    memory.ExtractKernelScopeConstants(snap.parentSource),
 			})
-			var routes, auditRefs []string
-			if merr == nil {
-				routes, auditRefs, merr = r.cfg.MemoryStore.RoutesForScope(memory.RecallOptions{
-					Arch:            out.Arch,
-					HoldoutTask:     holdoutTask(o.spec.Optimize),
-					AllowCampaignID: o.ID,
-					ExcludedIDs:     evicted,
-					GuardState:      &routeState,
-				}, 900)
+			scope := memory.RecallOptions{
+				Arch:            out.Arch,
+				HoldoutTask:     holdoutTask(o.spec.Optimize),
+				AllowCampaignID: o.ID,
+				ExcludedIDs:     evicted,
+				GuardState:      &routeState,
 			}
-			if merr != nil {
-				recordEngineRSIFailure(ctx, o.DB, o.ID, "rsi:memory_routes_failed", merr)
-			} else if len(routes) > 0 {
-				out.MemoryRoutes = routes
-				if len(auditRefs) > 0 {
-					s.recordSessionRefs(ctx, o.Dir, auditRefs...)
+			if r.cfg.MemoryStore != nil {
+				routes, auditRefs, rerr := r.cfg.MemoryStore.RoutesForScope(scope, 900)
+				if rerr != nil {
+					recordEngineRSIFailure(ctx, o.DB, o.ID, "rsi:memory_routes_failed", rerr)
+				} else if len(routes) > 0 {
+					out.MemoryRoutes = routes
+					if len(auditRefs) > 0 {
+						s.recordSessionRefs(ctx, o.Dir, auditRefs...)
+					}
 				}
+			}
+			line, aerr := s.pastAttemptsRoute(ctx, o.ID, verify.CanonicalTaskName(taskOrPath), scope)
+			if aerr != nil {
+				recordEngineRSIFailure(ctx, o.DB, o.ID, "recall:attempts_unreadable", aerr)
+			}
+			if line != "" {
+				out.MemoryRoutes = append(out.MemoryRoutes, line)
 			}
 		}
 		if len(snap.parentSource) > 0 && len(snap.parentSource) <= 6144 {

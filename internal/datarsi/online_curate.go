@@ -1,8 +1,10 @@
 package datarsi
 
 import (
+	"cmp"
 	"context"
 	"fmt"
+	"maps"
 	"math"
 	"slices"
 	"strings"
@@ -296,9 +298,13 @@ func CurateOnline(ctx context.Context, db *store.DB, cfg OnlineCurateConfig) (On
 		if cl.FailClass == "measurement_invalid" && !slices.ContainsFunc(cl.EpisodeIDs, func(id string) bool { return !quick[id] }) {
 			continue
 		}
-		pitContent := fmt.Sprintf("Avoid %s (%s, seen %dx)", cl.FailClass, cl.Signature, cl.Count)
+		tried := clusterFamilies(cl, trajs)
+		if tried == "" && cl.FailClass == "regression" {
+			continue // "avoid slower candidates" tells the next agent nothing
+		}
+		pitContent := fmt.Sprintf("Avoid %s (%s, seen %dx%s)", cl.FailClass, cl.Signature, cl.Count, tried)
 		if verify.IsConcreteArchTag(inferredArch) {
-			pitContent = fmt.Sprintf("Avoid [%s] %s (%s, seen %dx)", inferredArch, cl.FailClass, cl.Signature, cl.Count)
+			pitContent = fmt.Sprintf("Avoid [%s] %s (%s, seen %dx%s)", inferredArch, cl.FailClass, cl.Signature, cl.Count, tried)
 		}
 		delta := store.PlaybookDelta{
 			Action:     "add",
@@ -333,6 +339,30 @@ func CurateOnline(ctx context.Context, db *store.DB, cfg OnlineCurateConfig) (On
 	}
 	rep.BulletsPruned = pruned
 	return rep, nil
+}
+
+// clusterFamilies names the change families behind a failure cluster, the most frequent first, so that the next agent
+// knows what was tried. It returns "" when no attempt named a family.
+func clusterFamilies(cl FailureCluster, trajs []Trajectory) string {
+	const maxNamed = 4
+	count := make(map[string]int)
+	for _, t := range trajs {
+		if f := strings.TrimSpace(t.Family); f != "" && (slices.Contains(cl.EpisodeIDs, t.EpisodeID) || slices.Contains(cl.EpisodeIDs, t.SubmissionID)) {
+			count[f]++
+		}
+	}
+	names := slices.SortedFunc(maps.Keys(count), func(a, b string) int {
+		return cmp.Or(cmp.Compare(count[b], count[a]), cmp.Compare(a, b))
+	})
+	if len(names) == 0 {
+		return ""
+	}
+	more := ""
+	if len(names) > maxNamed {
+		more = fmt.Sprintf(" and %d more", len(names)-maxNamed)
+		names = names[:maxNamed]
+	}
+	return "; tried: " + strings.Join(names, ", ") + more
 }
 
 // NewActiveContextRequest builds the canonical active context query with ratchet-evicted IDs

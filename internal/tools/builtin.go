@@ -99,6 +99,16 @@ func (cfg BuiltinConfig) openMemory(sc CampaignScope) (*memory.Store, func(), er
 	return cfg.Memory, func() {}, nil
 }
 
+func (cfg BuiltinConfig) publicHardwareDirs(sc CampaignScope) []string {
+	if sc.HardwareDir != "" {
+		return []string{memory.DiscoverPublicHardwareDir(sc.HardwareDir)}
+	}
+	if len(cfg.PublicHardwareDirs) > 0 {
+		return cfg.PublicHardwareDirs
+	}
+	return []string{memory.DiscoverPublicHardwareDir("")}
+}
+
 func (cfg BuiltinConfig) confinePaths(paths ...*string) error {
 	if cfg.Confine != nil {
 		return cfg.Confine(paths...)
@@ -370,12 +380,7 @@ func NewBuiltinRegistry(cfg BuiltinConfig) *Registry {
 			return nil, merr
 		}
 		defer closeMem()
-		pubDirs := cfg.PublicHardwareDirs
-		if sc.HardwareDir != "" {
-			pubDirs = []string{memory.DiscoverPublicHardwareDir(sc.HardwareDir)}
-		} else if len(pubDirs) == 0 {
-			pubDirs = []string{memory.DiscoverPublicHardwareDir("")}
-		}
+		pubDirs := cfg.publicHardwareDirs(sc)
 		if args.MaxBytes <= 0 {
 			args.MaxBytes = hwGetDefaultBytes
 		}
@@ -426,7 +431,8 @@ func NewBuiltinRegistry(cfg BuiltinConfig) *Registry {
 	})
 
 	hwRecProps := map[string]any{
-		"profile_id":   map[string]any{"type": "string"},
+		"profile_id":   map[string]any{"type": "string", "description": "Default: the profile of the active campaign's chip. A public profile keeps its entries; yours are added."},
+		"arch":         map[string]any{"type": "string", "description": "Chip of a new profile (default: the active campaign's arch)."},
 		"kind":         map[string]any{"type": "string", "enum": []string{"metric", "finding"}},
 		"key":          map[string]any{"type": "string"},
 		"value":        map[string]any{"type": "number"},
@@ -450,11 +456,12 @@ func NewBuiltinRegistry(cfg BuiltinConfig) *Registry {
 		Parameters: map[string]any{
 			"type":       "object",
 			"properties": hwRecProps,
-			"required":   []string{"profile_id", "kind"},
+			"required":   []string{"kind"},
 		},
 	}, func(_ context.Context, raw json.RawMessage) (any, error) {
 		var args struct {
 			ProfileID   string  `json:"profile_id"`
+			Arch        string  `json:"arch"`
 			Kind        string  `json:"kind"`
 			Key         string  `json:"key"`
 			Value       float64 `json:"value"`
@@ -487,6 +494,14 @@ func NewBuiltinRegistry(cfg BuiltinConfig) *Registry {
 		if mem == nil {
 			return nil, fmt.Errorf("memory store not configured")
 		}
+		pubDirs := cfg.publicHardwareDirs(sc)
+		if strings.TrimSpace(args.Arch) == "" && sc.ArchSpec != nil {
+			args.Arch = sc.ArchSpec.Name
+		}
+		profileID, fp, err := hardwareRecordTarget(mem, args.ProfileID, args.Arch, pubDirs)
+		if err != nil {
+			return nil, err
+		}
 		sum := args.Summary
 		if sum == "" {
 			sum = fmt.Sprintf("hardware %s %s", args.Kind, args.Key)
@@ -497,7 +512,7 @@ func NewBuiltinRegistry(cfg BuiltinConfig) *Registry {
 		}
 		switch strings.ToLower(strings.TrimSpace(args.Kind)) {
 		case "metric":
-			p, err := mem.RecordHardwareMetric(args.ProfileID, nil, memory.HardwareMetric{
+			p, err := mem.RecordHardwareMetric(profileID, fp, memory.HardwareMetric{
 				Key:       args.Key,
 				Value:     args.Value,
 				Unit:      args.Unit,
@@ -506,24 +521,24 @@ func NewBuiltinRegistry(cfg BuiltinConfig) *Registry {
 				Status:    args.Status,
 				EpisodeID: epID,
 				Notes:     args.Notes,
-			})
+			}, pubDirs...)
 			if err != nil {
 				return nil, err
 			}
-			return map[string]any{"saved": true, "profile_id": p.ID, "episode_id": epID, "summary": p.CompactSummary(800)}, nil
+			return hardwareRecordReply(mem, p, epID, args.Status, pubDirs)
 		case "finding":
-			p, err := mem.RecordHardwareFinding(args.ProfileID, nil, memory.HardwareFinding{
+			p, err := mem.RecordHardwareFinding(profileID, fp, memory.HardwareFinding{
 				Category:  args.Category,
 				Summary:   args.Summary,
 				Scope:     args.Scope,
 				Status:    args.Status,
 				EpisodeID: epID,
 				Evidence:  args.RawEvidence,
-			})
+			}, pubDirs...)
 			if err != nil {
 				return nil, err
 			}
-			return map[string]any{"saved": true, "profile_id": p.ID, "episode_id": epID, "summary": p.CompactSummary(800)}, nil
+			return hardwareRecordReply(mem, p, epID, args.Status, pubDirs)
 		default:
 			return nil, fmt.Errorf("unsupported hw_record kind %q (expected metric or finding)", args.Kind)
 		}

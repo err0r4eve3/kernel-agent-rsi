@@ -203,7 +203,13 @@ func (r *optimizeRun) initLongHorizon(ctx context.Context) {
 		r.lh = newLongHorizonEngine(ctx, r.cfg.Store, r.campaignID, lhArchTag, r.cfg.NumIslands)
 		r.lh.waveWidth = r.cfg.WaveWidth
 		r.lh.holdoutTask = holdoutTask(r.cfg)
-		r.lh.baselineUs = r.baselineUs
+		if r.arch != nil && r.arch.byID["root"] != nil { // archived latencies are on the baseline of the root
+			root := r.arch.byID["root"]
+			if root.CaseLatenciesUs == nil {
+				root.CaseLatenciesUs = make(map[int]float64)
+			}
+			r.lh.baselineUs = root.CaseLatenciesUs
+		}
 		if r.cfg.StateFile != "" {
 			r.lh.rsiDir = store.RSIDir(filepath.Dir(filepath.Dir(r.cfg.StateFile)))
 		} else if r.cfg.Store != nil && r.cfg.Store.Path() != "" {

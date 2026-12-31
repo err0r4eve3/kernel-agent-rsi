@@ -30,16 +30,17 @@ const (
 
 // Candidate represents one node in the search lineage / evolutionary archive.
 type Candidate struct {
-	ID              string          `json:"id"`
-	ParentID        string          `json:"parent_id,omitempty"`
-	Family          string          `json:"family,omitempty"`
-	Bottleneck      string          `json:"bottleneck,omitempty"`
-	EpisodeID       string          `json:"episode_id,omitempty"`
-	SourcePath      string          `json:"source_path"`
-	SourceHash      string          `json:"source_hash"`
-	Verdict         string          `json:"verdict"`
-	SpeedupPct      float64         `json:"speedup_pct"` // mean latency reduction % vs root (higher is better)
-	ParentDeltaPct  float64         `json:"parent_delta_pct,omitempty"`
+	ID             string  `json:"id"`
+	ParentID       string  `json:"parent_id,omitempty"`
+	Family         string  `json:"family,omitempty"`
+	Bottleneck     string  `json:"bottleneck,omitempty"`
+	EpisodeID      string  `json:"episode_id,omitempty"`
+	SourcePath     string  `json:"source_path"`
+	SourceHash     string  `json:"source_hash"`
+	Verdict        string  `json:"verdict"`
+	SpeedupPct     float64 `json:"speedup_pct"` // mean latency reduction % vs root (higher is better)
+	ParentDeltaPct float64 `json:"parent_delta_pct,omitempty"`
+	// CaseLatenciesUs is on the baseline of the root candidate, so that candidates of different runs compare.
 	CaseLatenciesUs map[int]float64 `json:"case_latencies_us,omitempty"`
 	CaseVerdicts    map[int]string  `json:"case_verdicts,omitempty"`
 	FeatureX        int             `json:"feature_x"` // e.g. code-size / register bin

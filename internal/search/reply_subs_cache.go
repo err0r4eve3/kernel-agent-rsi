@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
@@ -52,6 +53,7 @@ func loadLedgerSanitizedArchiveWithSubs(ctx context.Context, o *openCampaign, pr
 	if err != nil {
 		return nil, err
 	}
+	rebaseArchive(arch, done, o.spec.Optimize.Cases)
 	applyLedgerRetests(o, arch, vouched, retests)
 	reconcileArchiveCandidates(arch, vouched, retests)
 	arch.rebuildDerived()
@@ -130,6 +132,31 @@ func applyLedgerRetests(o *openCampaign, arch *Archive, vouched map[string]bool,
 	}
 }
 
+// rebaseArchive takes the latencies of scored candidates from the ledger, which holds the baseline of each run. An
+// archive that an older version wrote has raw latencies.
+func rebaseArchive(arch *Archive, done []store.Submission, cases []int) {
+	root := arch.byID["root"]
+	if root == nil || !hasCompleteLatencies(root.CaseLatenciesUs, cases) {
+		return
+	}
+	for _, sub := range done {
+		c := arch.byID[sub.ID]
+		if c == nil || c == root || sub.Purpose != campaign.PurposeScore || len(c.CaseLatenciesUs) == 0 ||
+			extractScoreBaselineUs(sub.ResultJSON, cases) == nil {
+			continue
+		}
+		if lats := submissionLatenciesOn(sub.ResultJSON, cases, root.CaseLatenciesUs); lats != nil {
+			c.CaseLatenciesUs = lats
+		}
+	}
+	// The ledger has no submission for a pruned variant, which carries the latencies of its original.
+	for _, c := range arch.All {
+		if orig := arch.byID[prunedFrom(c.ID)]; orig != nil && len(c.CaseLatenciesUs) > 0 {
+			c.CaseLatenciesUs = maps.Clone(orig.CaseLatenciesUs)
+		}
+	}
+}
+
 func reconcileArchiveCandidates(arch *Archive, vouched map[string]bool, retests map[string]RetestedCandidate) {
 	for _, c := range arch.All {
 		if c.ID != "root" && !vouched[c.ID] {
@@ -181,8 +208,8 @@ func (o *openCampaign) computeInlineNextState(ctx context.Context, current store
 	cases := o.spec.Optimize.Cases
 	ns.LaggingCases = laggingCasesVsRoot(cases, root, best)
 	if len(cases) >= 2 && root != nil && best != nil && len(best.CaseLatenciesUs) > 0 {
-		ns.ComplementaryWinCases = complementaryWinCases(current, cases, best.CaseLatenciesUs)
-		oracleBest := oracleBestLatencies(allSubs, cases, best.CaseLatenciesUs)
+		ns.ComplementaryWinCases = complementaryWinCases(current, cases, root.CaseLatenciesUs, best.CaseLatenciesUs)
+		oracleBest := oracleBestLatencies(allSubs, cases, root.CaseLatenciesUs, best.CaseLatenciesUs)
 		ns.SynthesisHeadroomPct = synthesisHeadroomPct(cases, root.CaseLatenciesUs, best.CaseLatenciesUs, oracleBest)
 	}
 	ns.ArchivePivot = selectHeterogeneousArchivePivot(arch, cases, trailingBarren, minPivotTurns)
@@ -229,7 +256,7 @@ func laggingCasesVsRoot(cases []int, root, best *Candidate) []int {
 	return out
 }
 
-func complementaryWinCases(current store.Submission, cases []int, bestLats map[int]float64) []int {
+func complementaryWinCases(current store.Submission, cases []int, rootLats, bestLats map[int]float64) []int {
 	if current.Purpose != campaign.PurposeScore {
 		return nil
 	}
@@ -237,7 +264,7 @@ func complementaryWinCases(current store.Submission, cases []int, bestLats map[i
 	if !verify.IsSlowerVerdict(v) || !isCorrectMixedScoreResult(current.ResultJSON, len(cases)) {
 		return nil
 	}
-	curLats := extractSubmissionCaseLatencies(current.ResultJSON, cases)
+	curLats := submissionLatenciesOn(current.ResultJSON, cases, rootLats)
 	if len(curLats) != len(cases) {
 		return nil
 	}
@@ -255,7 +282,7 @@ func eligibleSynthesisScoreSub(sub store.Submission, numCases int) bool {
 	return sub.Purpose == campaign.PurposeScore && !sub.ZeroGPUT0 && isSynthesizableSubmissionVerdict(sub, numCases)
 }
 
-func oracleBestLatencies(allSubs []store.Submission, cases []int, bestLats map[int]float64) map[int]float64 {
+func oracleBestLatencies(allSubs []store.Submission, cases []int, rootLats, bestLats map[int]float64) map[int]float64 {
 	oracleBest := make(map[int]float64, len(cases))
 	for _, cid := range cases {
 		if u := bestLats[cid]; u > 0 {
@@ -266,7 +293,7 @@ func oracleBestLatencies(allSubs []store.Submission, cases []int, bestLats map[i
 		if !eligibleSynthesisScoreSub(sub, len(cases)) {
 			continue
 		}
-		cl := extractSubmissionCaseLatencies(sub.ResultJSON, cases)
+		cl := submissionLatenciesOn(sub.ResultJSON, cases, rootLats)
 		if len(cl) != len(cases) {
 			continue
 		}

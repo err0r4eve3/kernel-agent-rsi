@@ -69,7 +69,7 @@ D3 memory.RecallOptions.AllowCampaignID @ search.matchRelatedEpisodes
 # The probe builds a default ID from the device or the host when ID is empty.
 D3 probe.EnvProbeConfig.ID @ main.cmdHW
 D3 probe.EnvProbeConfig.ID @ main.cmdHW #2
-D3 probe.EnvProbeConfig.ID @ search.optimizeRun.resolveHardwareProfile
+D3 probe.EnvProbeConfig.ID @ search.matchHardwareProfile
 D3 probe.EnvProbeConfig.ID @ search.resolveCampaignArch
 D3 probe.GPUConfig.ID @ adapter.GetMonitorExcludingPGID
 D3 probe.HostConfig.ID @ adapter.CheckHostGuard

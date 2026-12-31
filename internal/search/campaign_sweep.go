@@ -730,7 +730,7 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 							// Single-shot warm quick latencies belong to routeResident and must NOT be divided
 							// against cold paired-T2 rootBase (which previously caused warm quick latencies to look
 							// artificially faster than paired-T2 champions during bucket router synthesis).
-							if cl2 := extractSubmissionCaseLatencies(sub.ResultJSON, cases); len(cl2) == len(cases) {
+							if cl2 := submissionLatenciesOn(sub.ResultJSON, cases, pairedRootBase); len(cl2) == len(cases) {
 								cl = cl2
 							}
 						}
@@ -753,7 +753,7 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 					id:         sib.ID,
 					src:        sib.Source,
 					path:       sibPath,
-					cachedLats: copyCaseLatencies(sib.CaseLatenciesUs, cases),
+					cachedLats: rescaleLatencies(sib.CaseLatenciesUs, sib.CaseBaselineUs, pairedRootBase),
 					fromScore:  true,
 				})
 			}
@@ -999,15 +999,7 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 		subRep := subRaw.(SubmissionReply)
 		reply.PromotedSubmission = &subRep
 		reply.Budget = subRep.Budget
-		if subRep.State == store.SubmissionDone {
-			var vr struct {
-				Verdict string `json:"verdict"`
-			}
-			_ = json.Unmarshal(subRep.Result, &vr)
-			reply.NextStep = partialPrefix + fmt.Sprintf("Promoted submission %s finished with verdict=%s (no campaign_result call needed).", subRep.ID, vr.Verdict)
-		} else {
-			reply.NextStep = partialPrefix + "Call campaign_result with submission=" + subRep.ID + " to await official paired T2 confirmation."
-		}
+		reply.NextStep = partialPrefix + sweepPromotionNextStep(subRep)
 		return reply, nil
 	}
 	if a.Promote && equivKey(bestSrc) != equivKey(parentSrc) && !shouldPromote {
@@ -1021,4 +1013,25 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 
 	reply.NextStep = partialPrefix + fmt.Sprintf("Submit %s with campaign_submit(path=%q, parent=%q, purpose=\"score\") to lock in official paired T2 promotion.", bestLabel, bestPath, parentID)
 	return reply, nil
+}
+
+// sweepPromotionNextStep says what became of the score submission that a sweep made.
+func sweepPromotionNextStep(sub SubmissionReply) string {
+	switch sub.State {
+	case store.SubmissionDone:
+		var vr struct {
+			Verdict string `json:"verdict"`
+		}
+		_ = json.Unmarshal(sub.Result, &vr)
+		return fmt.Sprintf("Promoted submission %s finished with verdict=%s (no campaign_result call needed).", sub.ID, vr.Verdict)
+	case store.SubmissionVoid:
+		msg := fmt.Sprintf("Submission %s was not judged and not charged: %s. There is no result to wait for.", sub.ID, nonEmpty(sub.Reason, "no reason was recorded"))
+		if strings.HasPrefix(sub.Reason, sameCodeReason) {
+			msg += " Build on the scored candidate, or change more than comments and spacing."
+		}
+		return msg
+	case store.SubmissionInfra:
+		return fmt.Sprintf("Submission %s was not charged because the environment failed: %s. Submit the same file again.", sub.ID, nonEmpty(sub.Reason, "no reason was recorded"))
+	}
+	return "Call campaign_result with submission=" + sub.ID + " to await official paired T2 confirmation."
 }

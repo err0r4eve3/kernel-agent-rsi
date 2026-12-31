@@ -419,6 +419,50 @@
         "1"
       ],
       "complete": true
+    },
+    {
+      "id": "2027-01-01-agent-view-r2",
+      "date": "2027-01-01",
+      "commit": "acc7cab",
+      "findings": 13,
+      "one_offs": [
+        "1",
+        "2",
+        "3",
+        "5",
+        "7",
+        "9",
+        "11",
+        "12",
+        "13"
+      ],
+      "complete": true
+    },
+    {
+      "id": "2027-01-01-agent-view-r2-diff",
+      "date": "2027-01-01",
+      "commit": "acc7cab",
+      "findings": 10,
+      "one_offs": [
+        "1",
+        "4",
+        "8",
+        "10"
+      ],
+      "complete": true
+    },
+    {
+      "id": "2027-01-01-agent-view-r2-second-diff",
+      "date": "2027-01-01",
+      "commit": "52eb167",
+      "findings": 5,
+      "one_offs": [
+        "1",
+        "3",
+        "4",
+        "5"
+      ],
+      "complete": true
     }
   ],
   "classes": [
@@ -437,7 +481,8 @@
         "internal/tools/arch_audit_tools_test.go#TestScopeTiesAdHocScreenToItsCampaign",
         "scripts/defect_seam_check.go#testSeams",
         "cmd/kernel-agent-rsi/subcommand_flags_test.go#TestQueueJobCarriesItsFiles",
-        "scripts/defect_idle_param_check.go#scanIdleParams"
+        "scripts/defect_idle_param_check.go#scanIdleParams",
+        "internal/session/last_message_test.go#TestManagedServerGetsTheSharedDataset"
       ],
       "occurrences": [
         {
@@ -516,6 +561,13 @@
           "what": "the memory index had an interface, a backend name and nil guards for a second implementation that does not exist",
           "missed_by": "no check read an option that nothing selects",
           "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-agent-view-r2",
+          "finding": "4",
+          "what": "the MCP server of an installation or of a managed session looked for the shared dataset in its own directory only, so recall never found the attempts of other machines",
+          "missed_by": "the tests set KARSI_DATASET_DIR themselves, which no installer or launcher did",
+          "status": "fixed"
         }
       ]
     },
@@ -538,7 +590,9 @@
         "internal/store/friction_store_test.go#TestNoteFrictionOutlivesItsWorkAndReportsARefusal",
         "internal/campaign/ledger_test.go#TestPumpStopsWithoutItsLock",
         "internal/proc/json_test.go#TestWriteJSONKeepsTheOldDocumentWhenItCannotEncode",
-        "internal/memory/index_sync_test.go#TestSyncNotesRetriesANoteThatDidNotReachTheIndex"
+        "internal/memory/index_sync_test.go#TestSyncNotesRetriesANoteThatDidNotReachTheIndex",
+        "internal/session/last_message_test.go#TestLastAgentMessageSaysWhyASessionFailed",
+        "internal/session/last_message_test.go#TestLastMessageSkipsTheCutEvent"
       ],
       "occurrences": [
         {
@@ -736,6 +790,20 @@
           "what": "a failure to synthesize the shape router was dropped, so a campaign showed no router and no reason",
           "missed_by": "D2 follows calls that change stored state, and the synthesizer returns its result only",
           "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-agent-view-r2",
+          "finding": "6",
+          "what": "a managed agent session that ended without a submission, for example because the agent was not logged in, ended without its reason on the terminal",
+          "missed_by": "the tests used agents that always submit",
+          "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-agent-view-r2-diff",
+          "finding": "7",
+          "what": "the reason of a failed agent session could be a piece of a tool result, because the read started inside an event",
+          "missed_by": "the test logs were shorter than the tail",
+          "status": "fixed"
         }
       ]
     },
@@ -761,7 +829,11 @@
         "internal/synth/route_proof_test.go#TestPythonRouterCountsEveryTensorAndEmptyAxes",
         "internal/kb/layered_ecosystem_test.go#TestSelectLayeredEcosystemCardsPrefersTheChip",
         "internal/tools/hardware_reply_test.go#TestHWGetKeepsItsLimitAndNamesTheRest",
-        "cmd/kernel-agent-rsi/agent_memory_reach_test.go#TestHardwareFactsComeFromTheCampaignChip"
+        "cmd/kernel-agent-rsi/agent_memory_reach_test.go#TestHardwareFactsComeFromTheCampaignChip",
+        "internal/search/parent_drift_test.go#TestMachineDriftIsNoRegressionAgainstTheParent",
+        "internal/search/parent_drift_test.go#TestLockedArchSpecIgnoresLaterHardwareFacts",
+        "cmd/kernel-agent-rsi/cmd_hw_test.go#TestHWProbeSavesNoPublicEntries",
+        "internal/search/parent_drift_test.go#TestOldArchiveGetsTheLatenciesOfTheLedger"
       ],
       "occurrences": [
         {
@@ -965,6 +1037,41 @@
           "finding": "9",
           "what": "the hardware facts of the first reply looked up the profile by device name only, although the campaign knows the chip",
           "missed_by": "tests started campaigns with a complete arch_spec",
+          "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-agent-view-r2",
+          "finding": "8",
+          "what": "the archive, the bucket table, the synthesis headroom and the shard winners compared raw latencies of different runs, so machine drift read as a regression against the parent",
+          "missed_by": "the mock adapters time the baseline the same in every run",
+          "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-agent-view-r2-diff",
+          "finding": "2",
+          "what": "a hardware fact recorded during a campaign changed the limits and the flush size that judge its later candidates",
+          "missed_by": "no test recorded a fact between two evaluations",
+          "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-agent-view-r2-diff",
+          "finding": "3",
+          "what": "hw probe with a public profile ID saved the public entries as measurements of this machine",
+          "missed_by": "the probe was tested with new IDs only",
+          "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-agent-view-r2-diff",
+          "finding": "5",
+          "what": "the archive of an older version was rescaled as if its latencies were on the root baseline",
+          "missed_by": "the tests started with an empty archive",
+          "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-agent-view-r2-diff",
+          "finding": "6",
+          "what": "the population divided latencies on the root baseline by the baseline of the current run",
+          "missed_by": "the mock adapters time the baseline the same in every run",
           "status": "fixed"
         }
       ]
@@ -1854,6 +1961,13 @@
           "what": "the merge of two operator lists made the generic names rms_norm and mrope forbidden in portable cards, rules and surfaces",
           "missed_by": "D6 asks for one list, and nobody checked that the two readers want the same names; a test now rejects a banned ID that is a part of another ID",
           "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-agent-view-r2-second-diff",
+          "finding": "2",
+          "what": "campaign_start read hardware profiles without the check for a run that has no memory and no hardware setting, which only the evaluation had, so it locked public limits into such a contract",
+          "missed_by": "every test of the lock had a memory store",
+          "status": "fixed"
         }
       ]
     },
@@ -2092,14 +2206,16 @@
       "id": "dead-advice",
       "property": "Every call, path and option that a hint names works for the agent that reads it.",
       "layer": "property-test",
-      "since": "2026-12-31",
+      "since": "2027-01-01",
       "enforcers": [
         "cmd/kernel-agent-rsi/agent_breaks_test.go#TestHintsNameCallsThatWork",
         "cmd/kernel-agent-rsi/round1_forced_policy_test.go#TestForcedToolPolicyReconcilesPromptAndSystemPrompt",
         "internal/mcp/round1_breaks_test.go#TestInlineSourceWinsOverUncreatedPathAndOutlinesPython",
         "cmd/kernel-agent-rsi/toolchain_reachability_e2e_test.go#TestFocusedNoFinishSubprocessExposesAll19ToolsAndCandidateRefsWithoutRawStderr",
         "cmd/kernel-agent-rsi/toolchain_reachability_e2e_test.go#TestOversizedParentSnapshotEmitsSymbolOutlineAndReconcilesPrompts",
-        "internal/search/toolchain_hints_and_redaction_test.go#TestAgentResultStripsSealedFullReportPathAndEmitsToolchainHints"
+        "internal/search/toolchain_hints_and_redaction_test.go#TestAgentResultStripsSealedFullReportPathAndEmitsToolchainHints",
+        "internal/search/parent_drift_test.go#TestSweepDoesNotSendTheAgentToWaitForAVoidPromotion",
+        "internal/search/parent_drift_test.go#TestOtherVoidReasonsGetNoAdviceAboutComments"
       ],
       "occurrences": [
         {
@@ -2149,6 +2265,20 @@
           "finding": "1",
           "what": "focused campaign MCP blocked read_hashlines and hashline_edits, diag_compiler/diag_ptxas/diag_resource_diff rejected candidate refs without raw stderr, agent_view exposed sealed .karsi full_report_path, and >4 KiB snapshots omitted source while system prompt commanded skipping Read",
           "missed_by": "C10 checked hint tool names against focusedTools, not whether no-shell sessions possessed raw stderr inputs or whether oversized snapshots contradicted skip-Read instructions",
+          "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-agent-view-r2",
+          "finding": "10",
+          "what": "campaign_sweep told the agent to await a promotion that was void because the source repeats a scored candidate",
+          "missed_by": "no test promoted a repeated source",
+          "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-agent-view-r2-diff",
+          "finding": "9",
+          "what": "a sweep promotion that was void for a spent time budget told the agent to change more than comments",
+          "missed_by": "the test had the duplicate source only",
           "status": "fixed"
         }
       ]

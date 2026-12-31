@@ -117,6 +117,7 @@ type salvagedSiblingSpecialist struct {
 	SourceSHA256    string
 	Path            string
 	CaseLatenciesUs map[int]float64
+	CaseBaselineUs  map[int]float64 // the baseline timed next to CaseLatenciesUs
 	geomean         float64
 }
 
@@ -282,6 +283,7 @@ func (s *CampaignService) collectMultiStartSiblingSpecialists(ctx context.Contex
 				SourceSHA256:    sub.SourceSHA256,
 				Path:            srcPath,
 				CaseLatenciesUs: lats,
+				CaseBaselineUs:  baseMap,
 				geomean:         geo,
 			}
 			if prev, exists := byCanon[canon]; !exists || cand.geomean > prev.geomean {

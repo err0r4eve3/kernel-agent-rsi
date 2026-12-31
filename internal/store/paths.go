@@ -13,8 +13,10 @@ const (
 	DefaultRuntimeDir = ".karsi"
 	// RuntimeRootEnv overrides the runtime root directory across all control-plane commands.
 	RuntimeRootEnv = "KARSI_ROOT"
-	// SharedDatasetEnv names a dataset that recall searches next to the one of the run root.
+	// SharedDatasetEnv names the datasets (a path list) that recall searches next to the one of the run root.
 	SharedDatasetEnv = "KARSI_DATASET_DIR"
+	// HomeEnv names the directory of the installation that the client configuration starts.
+	HomeEnv = "KARSI_HOME"
 	// CampaignsDBFile is the canonical SQLite ledger file name.
 	CampaignsDBFile = "campaigns.db"
 	// EnforcersFile is the canonical rule->enforcer registry JSON file name.
@@ -140,18 +142,58 @@ func DatasetDir(root string) string {
 	return filepath.Join(ResolveRoot(root), "dataset")
 }
 
-// DatasetDirs returns the datasets that recall searches: the one of root, and the shared one that
-// KARSI_DATASET_DIR names, by default that of the workspace. "none" leaves only the one of root.
+// SharedDatasetDirs returns the datasets of past campaigns outside a run root. KARSI_DATASET_DIR names them, and
+// "none" turns them off. By default they are the dataset of the working directory and that of the installation: a
+// project gets a dataset of its own with its first finished campaign, and that one must not hide the installed one.
+func SharedDatasetDirs() []string {
+	if named := strings.TrimSpace(os.Getenv(SharedDatasetEnv)); named != "" {
+		if IsDisabledPath(named) {
+			return nil
+		}
+		return filepath.SplitList(named)
+	}
+	bases := []string{"."}
+	if home := strings.TrimSpace(os.Getenv(HomeEnv)); home != "" && !IsDisabledPath(home) {
+		bases = append(bases, home)
+	}
+	if exe, err := os.Executable(); err == nil { // <installation>/bin/kernel-agent-rsi, often behind a link
+		if real, rerr := filepath.EvalSymlinks(exe); rerr == nil {
+			bases = append(bases, filepath.Dir(filepath.Dir(real)))
+		}
+	}
+	var dirs []string
+	for _, base := range bases {
+		dir := filepath.Join(base, DefaultRuntimeDir, "dataset")
+		if fi, err := os.Stat(dir); err == nil && fi.IsDir() {
+			dirs = append(dirs, dir)
+		}
+	}
+	return uniqueDirs(dirs)
+}
+
+// uniqueDirs drops the paths that lead to a directory that an earlier path already names.
+func uniqueDirs(dirs []string) []string {
+	seen := make(map[string]bool, len(dirs))
+	var out []string
+	for _, dir := range dirs {
+		key := dir
+		if abs, err := filepath.Abs(dir); err == nil {
+			key = abs
+		}
+		if real, err := filepath.EvalSymlinks(key); err == nil {
+			key = real
+		}
+		if !seen[key] {
+			seen[key] = true
+			out = append(out, dir)
+		}
+	}
+	return out
+}
+
+// DatasetDirs returns the datasets that recall searches: the one of root, then the shared ones.
 func DatasetDirs(root string) []string {
-	own := DatasetDir(root)
-	shared := strings.TrimSpace(os.Getenv(SharedDatasetEnv))
-	if shared == "" {
-		shared = filepath.Join(DefaultRuntimeDir, "dataset")
-	}
-	if IsDisabledPath(shared) {
-		return []string{own}
-	}
-	return []string{own, shared} // the same directory twice gives no attempt twice
+	return uniqueDirs(append([]string{DatasetDir(root)}, SharedDatasetDirs()...))
 }
 
 // MemoryDir returns the canonical L2/L1/L0 memory directory under root.

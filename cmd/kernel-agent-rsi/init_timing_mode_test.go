@@ -136,3 +136,31 @@ void launch_kernel(const float *a, const float *b, float *out, size_t n, cudaStr
 		})
 	}
 }
+
+// A wrong result must come with the numbers, or the agent cannot tell a wrong formula from a rounding error.
+func TestInitScaffoldNamesTheWrongElement(t *testing.T) {
+	t.Parallel()
+	if _, err := exec.LookPath("cc"); err != nil {
+		t.Skip("cc not available")
+	}
+	dir := t.TempDir()
+	if err := cmdInit([]string{"--dir", dir, "--backend", "c"}); err != nil {
+		t.Fatal(err)
+	}
+	src, ref := filepath.Join(dir, "wrong.c"), filepath.Join(dir, "ref.bin")
+	body := "#include <stddef.h>\nvoid kernel_run(const float *a, const float *b, float *out, size_t n) { for (size_t i = 0; i < n; i++) out[i] = 7.0f; }\n"
+	if err := os.WriteFile(src, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(ref, make([]byte, 1<<20), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	bin := filepath.Join(dir, "k")
+	if out, err := exec.Command("cc", "-O1", filepath.Join(dir, "harness.c"), src, "-lm", "-o", bin).CombinedOutput(); err != nil {
+		t.Fatalf("build: %v\n%s", err, out)
+	}
+	out, err := exec.Command(bin, "--mode", "check", "--case", "1", "--seed", "7", "--ref", ref).CombinedOutput()
+	if err == nil || !strings.Contains(string(out), "idx=0 got=7 want=0") {
+		t.Fatalf("err=%v output=%q", err, out)
+	}
+}

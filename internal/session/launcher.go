@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -256,8 +257,11 @@ func (l *Launcher) Command(mcpConfig string) ([]string, error) {
 			"-c", prefix + "args=[" + strings.Join(args, ",") + "]",
 			"-c", prefix + "env_vars=[" + strings.Join(names, ",") + "]",
 			"-c", prefix + fmt.Sprintf("tool_timeout_sec=%d", managedMCPToolTimeoutSec),
-			"-c", prefix + "env." + managedMCPMaxWaitEnv + "=" + q(strconv.Itoa(managedMCPMaxWaitSec)),
 			"-c", prefix + `default_tools_approval_mode="approve"`}
+		mcpEnv := managedMCPEnv()
+		for _, k := range slices.Sorted(maps.Keys(mcpEnv)) {
+			cmd = append(cmd, "-c", prefix+"env."+k+"="+q(mcpEnv[k]))
+		}
 		if l.IsolateAgentGPU {
 			for _, k := range gpuVisibleEnvKeys {
 				if v, ok := os.LookupEnv(k); ok && strings.TrimSpace(v) != "" {
@@ -607,6 +611,11 @@ func (l *Launcher) RunSingleWorker(ctx context.Context, totalWorkers int) error 
 			return jerr
 		}
 		fmt.Fprintf(os.Stderr, "session %d ended after %.0f s: exit %d, %d submissions\n", rec.Session, rec.Seconds, rec.ExitCode, rec.Submissions)
+		if runErr != nil && rec.Submissions == 0 {
+			if msg := lastAgentMessage(rec.Log); msg != "" {
+				fmt.Fprintf(os.Stderr, "session %d last said: %s\n", rec.Session, msg)
+			}
+		}
 		if totalWorkers > 1 && l.EarlyWinRooflinePct > 0 && l.Service != nil {
 			if ew, ewErr := l.Service.CheckEarlyWin(ctx, l.Campaign, l.EarlyWinRooflinePct); ewErr == nil && ew.Reached {
 				fmt.Fprintf(os.Stderr, "early-win reached (%s); converging parallel workers\n", ew.Reason)

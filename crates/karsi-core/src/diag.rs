@@ -306,6 +306,8 @@ pub fn parse_compiler_diag(stderr: &str, max_errors: usize) -> CompilerDiagRepor
 
     let re_diag =
         static_re!(r"^(?:([^:\s][^:]*):(\d+):(?:(\d+):)?\s*)?(fatal error|error):\s*(.+)$");
+    // The ledger puts the case IDs in front of the compiler's own line.
+    let re_cases = static_re!(r"^\s*cases? \[[^\]]*\]:\s*");
     let re_fn_props =
         static_re!(r"(?i)function\s+properties\s+for\s+['`]?([A-Za-z0-9_:$<>]+)['`]?");
     let re_fn_hdr =
@@ -618,7 +620,7 @@ pub fn parse_compiler_diag(stderr: &str, max_errors: usize) -> CompilerDiagRepor
                 }
             }
         }
-        if let Some(caps) = re_diag.captures(line) {
+        if let Some(caps) = re_diag.captures(re_cases.replace(line, "").as_ref()) {
             let file = caps
                 .get(1)
                 .map(|m| m.as_str().to_string())
@@ -2943,6 +2945,18 @@ VGPR: 144, SGPR: 48, LDS: 32768 bytes, Scratch: 64
         assert!(rep.compressed_digest.lines().count() <= 15);
         assert!(rep.compressed_digest.contains("smem_tile"));
         assert!(rep.compressed_digest.contains("resource_warning"));
+    }
+
+    #[test]
+    fn test_parse_compiler_diag_reads_an_error_behind_the_case_ids_of_the_ledger() {
+        let rep = parse_compiler_diag(
+            "cases [1 2]: /w/draft-1.c:5:7: error: use of undeclared identifier 'x'\n1 error generated.",
+            8,
+        );
+        assert_eq!(rep.total_errors, 1);
+        assert_eq!(rep.errors[0].file, "/w/draft-1.c");
+        assert_eq!((rep.errors[0].line, rep.errors[0].col), (5, 7));
+        assert!(rep.compressed_digest.contains("undeclared identifier"));
     }
 
     #[test]

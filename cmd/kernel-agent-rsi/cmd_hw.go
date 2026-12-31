@@ -92,7 +92,8 @@ func cmdHW(args []string) error {
 		if id == "" {
 			id = memory.CanonicalProfileID(fp)
 		}
-		existing, ok, err := st.GetHardwareProfile(id, pubDir)
+		// Only the file of this machine: public entries must not be saved as if they were measured here.
+		existing, ok, err := st.GetHardwareProfile(id)
 		if err != nil {
 			return err // saving now would replace the metrics of a profile that is there but cannot be read
 		}

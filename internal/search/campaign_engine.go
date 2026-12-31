@@ -142,6 +142,12 @@ func campaignRunConfig(cfg OptimizeConfig, l *campaign.Ledger, baselineSHA strin
 	return cfg
 }
 
+func (o *openCampaign) runConfig(cfg OptimizeConfig) OptimizeConfig {
+	cfg = campaignRunConfig(cfg, o.Ledger, o.contract.BaselineSHA256)
+	cfg.archSpecLocked = o.spec.ArchSpecLocked
+	return cfg
+}
+
 // openCampaignRun loads the state of a campaign. It measures nothing.
 func openCampaignRun(ctx context.Context, cfg OptimizeConfig) (*optimizeRun, error) {
 	if err := commitPendingState(ctx, cfg.Store, cfg.StateFile); err != nil {
@@ -183,6 +189,7 @@ func (r *optimizeRun) applyLedger(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	rebaseArchive(r.arch, done, r.cfg.Cases)
 	for _, t := range retests {
 		if t.PrunedFrom == "" || !t.Confirmed || !vouched[t.PrunedFrom] {
 			continue
@@ -370,6 +377,9 @@ func doneOutcome(retryable bool, start time.Time, v any) (store.SubmissionOutcom
 	return store.SubmissionOutcome{State: store.SubmissionDone, Retryable: retryable, GPUMillis: time.Since(start).Milliseconds(), ResultJSON: string(b)}, err
 }
 
+// sameCodeReason starts the reason of a submission that repeats a scored source.
+const sameCodeReason = "same code as an earlier candidate apart from comments and spacing: "
+
 func (r *optimizeRun) evalScore(ctx context.Context, s store.Submission, path, src, parentID, parentSrc string) (store.SubmissionOutcome, error) {
 	start := time.Now()
 	same, err := r.scoredTwin(ctx, path, src)
@@ -378,7 +388,7 @@ func (r *optimizeRun) evalScore(ctx context.Context, s store.Submission, path, s
 	}
 	if same != "" {
 		return store.SubmissionOutcome{State: store.SubmissionVoid, GPUMillis: 1,
-			Reason: "same code as an earlier candidate apart from comments and spacing: " + same}, nil
+			Reason: sameCodeReason + same}, nil
 	}
 	fam := strings.TrimSpace(s.Family)
 	if fam == "" {
@@ -458,10 +468,9 @@ func (r *optimizeRun) evalScore(ctx context.Context, s store.Submission, path, s
 	}
 	var logSpSum, logCandSum float64
 	var spCnt, candCnt int
-	var parentLats map[int]float64
-	if p := r.arch.byID[parentID]; p != nil {
-		parentLats = p.CaseLatenciesUs
-	}
+	r.mu.Lock()
+	parentLats := r.parentLatenciesLocked(parentID, c.caseBases)
+	r.mu.Unlock()
 	for _, cid := range r.cfg.Cases {
 		v, ok := c.caseVerds[cid]
 		if !ok {
@@ -486,15 +495,7 @@ func (r *optimizeRun) evalScore(ctx context.Context, s store.Submission, path, s
 		out.Cases = append(out.Cases, co)
 	}
 	if strings.TrimSpace(s.Hypothesis) != "" && len(out.Cases) > 0 {
-		var wins, regs int
-		for _, co := range out.Cases {
-			switch co.Verdict {
-			case "GAIN":
-				wins++
-			case "REGRESSION":
-				regs++
-			}
-		}
+		wins, regs := caseChangesVsParent(out.Cases, parentID, parentLats, c.caseLats)
 		tag := "refuted"
 		if out.Accepted {
 			tag = "confirmed"
@@ -524,6 +525,27 @@ func (r *optimizeRun) evalScore(ctx context.Context, s store.Submission, path, s
 	so, err := doneOutcome(retryable, start, out)
 	finalizeScoreGPUMillis(&so, isZeroGPUT0, c.rep.PreLockCPUMillis)
 	return so, err
+}
+
+// caseChangesVsParent counts the cases that are faster and slower than the parent by more than 1 percent. The case
+// verdicts compare with the baseline, so they count only when the parent is the baseline or has no case times.
+func caseChangesVsParent(cases []CaseOutcome, parentID string, parentLats, candLats map[int]float64) (wins, regs int) {
+	for _, co := range cases {
+		pu, cu := parentLats[co.Case], candLats[co.Case]
+		switch {
+		case parentID != "root" && pu > 0 && cu > 0:
+			if cu*1.01 < pu {
+				wins++
+			} else if cu > pu*1.01 {
+				regs++
+			}
+		case co.Verdict == "GAIN":
+			wins++
+		case co.Verdict == "REGRESSION":
+			regs++
+		}
+	}
+	return wins, regs
 }
 
 // launchBound returns the mean physical roofline share of the timed cases, and whether the time is mostly launch

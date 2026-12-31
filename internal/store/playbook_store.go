@@ -578,7 +578,14 @@ func (d *DB) AssembleActiveContext(ctx context.Context, req ActiveContextRequest
 		bullets = append(bullets, imp.bullet)
 	}
 
+	seenContent := make(map[string]bool, len(bullets))
 	for _, bl := range bullets {
+		// A provisional copy of a bullet that is already shown would only cost room.
+		if h := normalizeContentHash(bl.Content); seenContent[h] {
+			continue
+		} else {
+			seenContent[h] = true
+		}
 		chunk := fmt.Sprintf("[PLAYBOOK %s %s +%d/-%d] %s\n", bl.ID, bl.Section, bl.HelpfulCount, bl.HarmfulCount, bl.Content)
 		if tryAppend(chunk) {
 			out.BulletsUsed++

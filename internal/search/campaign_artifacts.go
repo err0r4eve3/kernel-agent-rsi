@@ -152,7 +152,7 @@ func (s *CampaignService) ResolveCandidateIRPath(ctx context.Context, campaignID
 		return "", true, fmt.Errorf("candidate %q has no cached lowered IR artifact (pure eager baseline or not yet compiled)", ref)
 	}
 	if target.sub != nil {
-		return "", true, fmt.Errorf("submission %q has no cached lowered IR artifact (compile failed, pure eager source, or shared-caches cleaned after campaign close)", ref)
+		return "", true, fmt.Errorf("submission %q has no cached lowered IR artifact (the compile failed, the adapter of this campaign writes no IR, or the campaign is closed); compare the sources and timings instead", ref)
 	}
 	return "", true, fmt.Errorf("best candidate %q has no cached lowered IR artifact yet", target.label)
 }
@@ -181,7 +181,7 @@ func (s *CampaignService) ResolveCandidateCompileLog(ctx context.Context, campai
 			}
 		}
 	}
-	return "", true, fmt.Errorf("candidate %q has no cached compiler or resource log (pure eager source or not yet compiled)", ref)
+	return "", true, fmt.Errorf("candidate %q has no cached compiler or resource log (not compiled yet, or the compiler of this campaign prints none); use campaign_result for its errors", ref)
 }
 
 func findCachedCompileLog(campaignDir, sha string) string {

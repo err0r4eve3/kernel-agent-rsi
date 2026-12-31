@@ -46,6 +46,7 @@ type BucketShard struct {
 	BestGeomean float64         `json:"best_geomean,omitempty"`
 	BestGainPct float64         `json:"best_gain_pct,omitempty"`
 	BestCasesUs map[int]float64 `json:"best_cases_us,omitempty"`
+	BestBaseUs  map[int]float64 `json:"best_base_us,omitempty"` // the baseline timed next to BestCasesUs
 }
 
 // BucketShardManifest persists disjoint worker shape ownership and auto-synthesis deduplication state.
@@ -263,6 +264,7 @@ func SaveBucketShards(campaignDir string, m BucketShardManifest) error {
 					m.Shards[i].BestGeomean = prev.Shards[i].BestGeomean
 					m.Shards[i].BestGainPct = prev.Shards[i].BestGainPct
 					m.Shards[i].BestCasesUs = prev.Shards[i].BestCasesUs
+					m.Shards[i].BestBaseUs = prev.Shards[i].BestBaseUs
 				}
 			}
 			if m.LastAutoSynthKey == "" {
@@ -378,9 +380,10 @@ func recordShardBestAndCheckSynthReady(
 		sub.Purpose == campaign.PurposeScore && sub.Family != "bucket_router_synthesis" &&
 		submissionPassedCorrectness(sub) {
 		candLats := extractSubmissionCaseLatencies(sub.ResultJSON, cases)
-		baseMap := rootBase
+		ownBase := extractScoreBaselineUs(sub.ResultJSON, cases)
+		baseMap := ownBase
 		if len(baseMap) < len(cases) {
-			baseMap = extractScoreBaselineUs(sub.ResultJSON, cases)
+			baseMap = rootBase
 		}
 		if len(baseMap) < len(cases) && len(m.Shards[idx].BaselineUs) > 0 {
 			baseMap = m.Shards[idx].BaselineUs
@@ -397,6 +400,7 @@ func recordShardBestAndCheckSynthReady(
 					m.Shards[idx].BestGeomean = round3(sGeo)
 					m.Shards[idx].BestGainPct = round3(memory.ReductionPctFromSpeedup(sGeo))
 					m.Shards[idx].BestCasesUs = copyCaseLatencies(candLats, cases)
+					m.Shards[idx].BestBaseUs = ownBase
 					updated = true
 				}
 			}
@@ -418,12 +422,13 @@ func recordShardBestAndCheckSynthReady(
 		workerID string
 		sha      string
 		lats     map[int]float64
+		base     map[int]float64
 	}
 	var winners []winnerRef
 	uniqueSHAs := make(map[string]bool)
 	for _, sh := range m.Shards {
 		if sh.BestSHA != "" && len(sh.BestCasesUs) == len(cases) {
-			winners = append(winners, winnerRef{workerID: sh.WorkerID, sha: sh.BestSHA, lats: sh.BestCasesUs})
+			winners = append(winners, winnerRef{workerID: sh.WorkerID, sha: sh.BestSHA, lats: sh.BestCasesUs, base: sh.BestBaseUs})
 			uniqueSHAs[sh.BestSHA] = true
 		}
 	}
@@ -446,6 +451,9 @@ func recordShardBestAndCheckSynthReady(
 	}
 	if len(baseMap) < len(cases) {
 		return ownedShard, updated, false, "", nil
+	}
+	for i, w := range winners {
+		winners[i].lats = rescaleLatencies(w.lats, w.base, baseMap)
 	}
 	bestSingle := 1.0
 	for _, w := range winners {

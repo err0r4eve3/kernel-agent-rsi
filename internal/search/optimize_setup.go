@@ -1,6 +1,7 @@
 package search
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -693,44 +694,82 @@ func (r *optimizeRun) profileSearchRoots(srcPath string) []string {
 	return roots
 }
 
-// resolveHardwareProfile loads an explicit or auto-matched hardware profile (from MemoryStore
-// and public hardware/profiles/) and merges verified metrics into ArchSpec.
-func (r *optimizeRun) resolveHardwareProfile(ctx context.Context) error {
-	if r.cfg.MemoryStore == nil && strings.TrimSpace(r.cfg.HardwareDir) == "" && strings.TrimSpace(r.cfg.HardwareProfileID) == "" {
-		return nil
+// usesHardwareFacts tells whether cfg may read hardware profiles. A run without memory and without a hardware setting
+// must not pick up the public profiles.
+func usesHardwareFacts(cfg OptimizeConfig) bool {
+	return cfg.MemoryStore != nil || strings.TrimSpace(cfg.HardwareDir) != "" || strings.TrimSpace(cfg.HardwareProfileID) != ""
+}
+
+// matchHardwareProfile finds the profile that cfg names, or that of the device or chip that cfg runs on.
+func matchHardwareProfile(ctx context.Context, cfg OptimizeConfig, dev int) (memory.HardwareProfile, bool, error) {
+	if !usesHardwareFacts(cfg) {
+		return memory.HardwareProfile{}, false, nil
 	}
-	pubDir := memory.DiscoverPublicHardwareDir(r.cfg.HardwareDir)
+	pubDir := memory.DiscoverPublicHardwareDir(cfg.HardwareDir)
 	var prof memory.HardwareProfile
 	var found bool
 	var err error
-	if strings.TrimSpace(r.cfg.HardwareProfileID) != "" {
-		prof, found, err = r.cfg.MemoryStore.GetHardwareProfile(r.cfg.HardwareProfileID, pubDir)
+	if strings.TrimSpace(cfg.HardwareProfileID) != "" {
+		prof, found, err = cfg.MemoryStore.GetHardwareProfile(cfg.HardwareProfileID, pubDir)
 	} else {
-		mon := strings.ToLower(strings.TrimSpace(r.cfg.Monitor))
+		mon := strings.ToLower(strings.TrimSpace(cfg.Monitor))
 		var fp memory.EnvFingerprint
 		if mon == "nvidia-smi" || mon == "rocm-smi" || mon == "mx-smi" {
 			if snap, err := probe.CollectEnvSnapshot(ctx, probe.EnvProbeConfig{
 				Backend:     mon,
-				DeviceIndex: r.defaultDev,
+				DeviceIndex: dev,
 			}); err == nil {
 				fp = memory.FingerprintOf(snap)
 			}
-		} else if r.cfg.ArchSpec != nil && strings.TrimSpace(r.cfg.ArchSpec.Name) != "" {
-			fp.Hardware.DeviceName = r.cfg.ArchSpec.Name
+			// A probe that fails once must not leave the campaign without the limits of a chip that the contract names.
+			if fp.Hardware.DeviceName == "" && fp.Hardware.Arch == "" && cfg.ArchSpec != nil && verify.IsConcreteArchTag(cfg.ArchSpec.Name) {
+				fp = memory.EnvFingerprint{Hardware: memory.HardwareFingerprint{Arch: cfg.ArchSpec.Name}}
+			}
+		} else if cfg.ArchSpec != nil && strings.TrimSpace(cfg.ArchSpec.Name) != "" {
+			fp.Hardware.DeviceName = cfg.ArchSpec.Name
 		}
 		if fp.Hardware.DeviceName != "" || fp.Hardware.Arch != "" {
-			prof, found, err = r.cfg.MemoryStore.MatchHardwareProfile(fp, pubDir)
+			prof, found, err = cfg.MemoryStore.MatchHardwareProfile(fp, pubDir)
 		}
 	}
+	return prof, found, err
+}
+
+// hardwareTag is the backend or the chip of prof, which selects its lint policy.
+func hardwareTag(prof memory.HardwareProfile) string {
+	return cmp.Or(prof.Fingerprint.Hardware.Backend, prof.Fingerprint.Hardware.Arch)
+}
+
+// hardwareLintPolicy loads the static rules for a backend or a chip, or nil when there are none.
+func hardwareLintPolicy(hardwareDir, backendOrArch string) *verify.PreflightPolicy {
+	pol, _, err := memory.LoadHardwareLintPolicy(memory.DiscoverPublicHardwareDir(hardwareDir), backendOrArch)
+	if err != nil {
+		return nil
+	}
+	return pol
+}
+
+// resolveHardwareProfile loads an explicit or auto-matched hardware profile (from MemoryStore
+// and public hardware/profiles/) and merges verified metrics into ArchSpec.
+func (r *optimizeRun) resolveHardwareProfile(ctx context.Context) error {
+	if !usesHardwareFacts(r.cfg) {
+		return nil
+	}
+	prof, found, err := matchHardwareProfile(ctx, r.cfg, r.defaultDev)
 	if err != nil {
 		return err // the default hardware data could change the flush size between two evaluations
 	}
 	if !found {
+		if r.cfg.archSpecLocked {
+			r.applyAdaptiveFlushBytes()
+		}
 		return nil
 	}
-	r.cfg.ArchSpec = prof.MergeArchSpec(r.cfg.ArchSpec)
-	if !r.cfg.SkipT0 {
-		r.cfg.LintPolicy = t0Policy(r.ownPolicy, r.cfg.HardwareDir, prof.Fingerprint.Hardware.Backend, r.cfg.ControlPath, r.ctrlRaw)
+	if !r.cfg.archSpecLocked {
+		r.cfg.ArchSpec = prof.MergeArchSpec(r.cfg.ArchSpec)
+		if !r.cfg.SkipT0 {
+			r.cfg.LintPolicy = t0Policy(r.ownPolicy, r.cfg.HardwareDir, hardwareTag(prof), r.cfg.ControlPath, r.ctrlRaw)
+		}
 	}
 	r.hardwareSummary = prof.CompactSummary(1000)
 	r.sum.HardwareSummary = r.hardwareSummary
@@ -743,9 +782,7 @@ func (r *optimizeRun) resolveHardwareProfile(ctx context.Context) error {
 // the operator.
 func t0Policy(own *verify.PreflightPolicy, hardwareDir, backendOrArch, controlPath string, control []byte) *verify.PreflightPolicy {
 	if own == nil {
-		if pol, _, err := memory.LoadHardwareLintPolicy(memory.DiscoverPublicHardwareDir(hardwareDir), backendOrArch); err == nil {
-			own = pol
-		}
+		own = hardwareLintPolicy(hardwareDir, backendOrArch)
 	}
 	return harness.PolicyWithControlContext(own, controlPath, control)
 }

@@ -32,7 +32,7 @@ type longHorizonEngine struct {
 	lastRecalledPairIDs   []int64
 	lastRecalledBulletIDs []string
 	lastRecalledExpIDs    []string
-	baselineUs            map[int]float64 // shared with optimizeRun, guarded by its mu
+	baselineUs            map[int]float64 // the latencies of the root candidate, guarded by the mu of optimizeRun
 }
 
 func newLongHorizonPopulation(numIslands int) *evo.Population {

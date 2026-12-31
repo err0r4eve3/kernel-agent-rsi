@@ -285,6 +285,7 @@ func TestGatewayRecoveryTurnLowersEffortOnce(t *testing.T) {
 		if resp.StatusCode != http.StatusOK {
 			t.Fatalf("status=%d", resp.StatusCode)
 		}
+		waitForAudit(t, gw)
 		mu.Lock()
 		defer mu.Unlock()
 		return lastDoc

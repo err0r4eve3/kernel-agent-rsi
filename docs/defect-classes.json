@@ -276,6 +276,14 @@
         "1",
         "2"
       ]
+    },
+    {
+      "id": "2026-12-31-goal-r17-review",
+      "date": "2026-12-31",
+      "commit": "3dbeef9",
+      "findings": 3,
+      "complete": true,
+      "one_offs": []
     }
   ],
   "classes": [
@@ -487,7 +495,8 @@
         "internal/search/campaign_autonomy_test.go#TestReceiptNeedsAContractVerifiedOnItsOwnControl",
         "internal/adapter/interpreter_test.go#TestJudgePythonDoesNotDependOnTheDirectory",
         "internal/store/promotion_test.go#TestAPairWithASplitCharacterIsFoundAgain",
-        "internal/datarsi/complete_reads_test.go#TestPublicMapKeepsEveryEntry"
+        "internal/datarsi/complete_reads_test.go#TestPublicMapKeepsEveryEntry",
+        "internal/patch/lock_and_identity_test.go#TestPythonWithEmbeddedCKeepsItsIdentity"
       ],
       "occurrences": [
         {
@@ -601,6 +610,13 @@
           "what": "map keys that got one public name replaced each other in random order, so the dataset lost all but one probe hash of a record and changed between two runs",
           "missed_by": "no test had two paths as keys",
           "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-goal-r17-review",
+          "finding": "1",
+          "what": "a Python file with C source in a string was taken for C, so its // divisions were dropped from the code identity and two different candidates could look the same",
+          "missed_by": "the tests used Python files without an #include line",
+          "status": "fixed"
         }
       ]
     },
@@ -704,7 +720,8 @@
         "internal/gateway/partial_data_test.go#TestGatewayKeepsStreamOptionsAfterAnInconclusiveResend",
         "internal/gateway/partial_data_test.go#TestStreamWithADamagedEventIsRetried",
         "internal/patch/silent_damage_test.go#TestBalanceFollowsPreprocessorBranches",
-        "internal/patch/silent_damage_test.go#TestOverrideChangesCodeOrFails"
+        "internal/patch/silent_damage_test.go#TestOverrideChangesCodeOrFails",
+        "internal/patch/lock_and_identity_test.go#TestDamagedMarkersInTheParentAreReported"
       ],
       "occurrences": [
         {
@@ -1063,6 +1080,13 @@
           "what": "a parameter override that changed only a comment, or only the first line of a macro, was reported as applied",
           "missed_by": "the tests read the replacement count and not the place of the replacement",
           "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-goal-r17-review",
+          "finding": "3",
+          "what": "damaged lock markers in the parent switched the lock check off without a message",
+          "missed_by": "no test had a parent with damaged markers",
+          "status": "fixed"
         }
       ]
     },
@@ -1083,7 +1107,8 @@
         "internal/verify/source_ext_test.go#TestSourceExtsCoverEveryBackend",
         "internal/patch/autofix_test.go#TestAutoFixTreatsMacaSourceAsCuda",
         "internal/datarsi/complete_reads_test.go#TestHarvestKeepsMacaSources",
-        "internal/patch/silent_damage_test.go#TestLooseParserRejectsABlockWithoutItsEndMarker"
+        "internal/patch/silent_damage_test.go#TestLooseParserRejectsABlockWithoutItsEndMarker",
+        "internal/patch/lock_and_identity_test.go#TestEveryMarkerSpellingLocks"
       ],
       "occurrences": [
         {
@@ -1238,6 +1263,13 @@
           "finding": "4",
           "what": "the loose SEARCH/REPLACE parser accepted a block without its end marker, which the strict parser rejects, and wrote the markers into the source",
           "missed_by": "the test of the malformed block called the strict parser only",
+          "status": "fixed"
+        },
+        {
+          "review": "2026-12-31-goal-r17-review",
+          "finding": "2",
+          "what": "knob discovery accepted marker spellings that the lock check ignored, so a region marked with START was not locked",
+          "missed_by": "each test used the spelling of its own copy of the patterns",
           "status": "fixed"
         }
       ]

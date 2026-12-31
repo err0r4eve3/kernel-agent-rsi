@@ -88,6 +88,7 @@ func TestSetDeadlineActivatesWallTailAndInjectsChatStreamOptions(t *testing.T) {
 	}
 	_, _ = io.ReadAll(resp.Body)
 	_ = resp.Body.Close()
+	waitForAudit(t, gw)
 	if got, _ := gotMessagesEffort.Load().(string); got != "medium" {
 		t.Fatalf("expected SetDeadline to trigger wall_tail effort=medium, got %q", got)
 	}
@@ -103,6 +104,7 @@ func TestSetDeadlineActivatesWallTailAndInjectsChatStreamOptions(t *testing.T) {
 	}
 	_, _ = io.ReadAll(cresp.Body)
 	_ = cresp.Body.Close()
+	waitForAudit(t, gw)
 	if !gotChatStreamOpts.Load() {
 		t.Fatal("expected gateway to inject stream_options.include_usage=true on streaming /v1/chat/completions")
 	}
@@ -118,6 +120,7 @@ func TestSetDeadlineActivatesWallTailAndInjectsChatStreamOptions(t *testing.T) {
 	}
 	_, _ = io.ReadAll(sresp.Body)
 	_ = sresp.Body.Close()
+	waitForAudit(t, gw)
 	if sresp.StatusCode != http.StatusOK || strict400Calls.Load() != 2 {
 		t.Fatalf("expected transparent 400 fallback on stream_options (2 upstream calls, status 200), got status=%d calls=%d", sresp.StatusCode, strict400Calls.Load())
 	}

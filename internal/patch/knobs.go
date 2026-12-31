@@ -23,10 +23,6 @@ var (
 	reKnobConstexpr  = regexp.MustCompile(`^[ \t]*(?:static[ \t]+)?(?:constexpr|const)[ \t]+[A-Za-z0-9_:<>\s\*&]+[ \t]+([A-Za-z_][A-Za-z0-9_]*)[ \t]*=[ \t]*([0-9]+)[ \t]*;`)
 	reKnobPyConst    = regexp.MustCompile(`^([A-Z][A-Z0-9_]*)[ \t]*(?::[ \t]*[A-Za-z_][A-Za-z0-9_.\[\] \t|]*[ \t]*)?=[ \t]*([0-9]+)[ \t]*(?:#.*)?$`)
 	reKnobPyKwarg    = regexp.MustCompile(`\b(num_warps|num_stages|maxnreg|[A-Z][A-Z0-9_]*)[ \t]*=[ \t]*([0-9]+)[ \t]*[,)]`)
-	reProtectedStart = regexp.MustCompile(`(?i)(?:KARSI-PROTECTED|KARSI-LOCKED)-(?:START|BEGIN)\b`)
-	reProtectedEnd   = regexp.MustCompile(`(?i)(?:KARSI-PROTECTED|KARSI-LOCKED)-END\b`)
-	reEvolveStart    = regexp.MustCompile(`(?i)(?:EVOLVE-BLOCK|KARSI-EVOLVE|KARSI-EDITABLE)-(?:START|BEGIN)\b`)
-	reEvolveEnd      = regexp.MustCompile(`(?i)(?:EVOLVE-BLOCK|KARSI-EVOLVE|KARSI-EDITABLE)-END\b`)
 	rePyIndentedLoop = regexp.MustCompile(`^[ \t]+(?:for|while)\b`)
 	rePyTopNumStages = regexp.MustCompile(`(?m)^([ \t]*NUM_STAGES\s*(?::[^=\n]+)?=\s*)\d+\b`)
 	rePyKwNumStages  = regexp.MustCompile(`\bnum_stages\s*=\s*[A-Za-z_][A-Za-z0-9_]*|\bnum_stages\s*=\s*\d+`)
@@ -269,7 +265,7 @@ func DiscoverKnobs(source string) []DiscoveredKnob {
 	lines := strings.Split(source, "\n")
 	hasEvolve := false
 	for _, ln := range lines {
-		if reEvolveStart.MatchString(ln) {
+		if evolveBeginRe.MatchString(ln) {
 			hasEvolve = true
 			break
 		}
@@ -307,20 +303,20 @@ func DiscoverKnobs(source string) []DiscoveredKnob {
 
 	for idx, raw := range lines {
 		lineNo := idx + 1
-		if reProtectedStart.MatchString(raw) {
+		if lockedBeginRe.MatchString(raw) {
 			inProtected = true
 			continue
 		}
-		if reProtectedEnd.MatchString(raw) {
+		if lockedEndRe.MatchString(raw) {
 			inProtected = false
 			continue
 		}
 		if hasEvolve {
-			if reEvolveStart.MatchString(raw) {
+			if evolveBeginRe.MatchString(raw) {
 				inEvolve = true
 				continue
 			}
-			if reEvolveEnd.MatchString(raw) {
+			if evolveEndRe.MatchString(raw) {
 				inEvolve = false
 				continue
 			}

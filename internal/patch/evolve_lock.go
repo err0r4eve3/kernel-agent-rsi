@@ -18,10 +18,11 @@ type LockViolation struct {
 }
 
 var (
-	evolveBeginRe = regexp.MustCompile(`(?i)^\s*(?://|#)\s*(?:KARSI-EVOLVE-BEGIN|KARSI-EDITABLE-BEGIN|EVOLVE-BLOCK-START)\b`)
-	evolveEndRe   = regexp.MustCompile(`(?i)^\s*(?://|#)\s*(?:KARSI-EVOLVE-END|KARSI-EDITABLE-END|EVOLVE-BLOCK-END)\b`)
-	lockedBeginRe = regexp.MustCompile(`(?i)^\s*(?://|#)\s*(?:KARSI-LOCKED-BEGIN|KARSI-PROTECTED-BEGIN)\b`)
-	lockedEndRe   = regexp.MustCompile(`(?i)^\s*(?://|#)\s*(?:KARSI-LOCKED-END|KARSI-PROTECTED-END)\b`)
+	// A marker is a comment line of its own. Knob discovery reads the same four patterns.
+	evolveBeginRe = regexp.MustCompile(`(?i)^\s*(?://|#|/\*)\s*(?:KARSI-EVOLVE|KARSI-EDITABLE|EVOLVE-BLOCK)-(?:BEGIN|START)\b`)
+	evolveEndRe   = regexp.MustCompile(`(?i)^\s*(?://|#|/\*)\s*(?:KARSI-EVOLVE|KARSI-EDITABLE|EVOLVE-BLOCK)-END\b`)
+	lockedBeginRe = regexp.MustCompile(`(?i)^\s*(?://|#|/\*)\s*(?:KARSI-LOCKED|KARSI-PROTECTED)-(?:BEGIN|START)\b`)
+	lockedEndRe   = regexp.MustCompile(`(?i)^\s*(?://|#|/\*)\s*(?:KARSI-LOCKED|KARSI-PROTECTED)-END\b`)
 
 	wsCollapseRe = regexp.MustCompile(`\s+`)
 	tritonDecoRe = regexp.MustCompile(`^\s*@triton\.jit\b`)
@@ -415,6 +416,14 @@ func extractEntrySignatures(src string) []string {
 	return sigs
 }
 
+// damagedParentMarkers refuses the candidate: without usable markers nobody knows what is locked.
+func damagedParentMarkers(kind, problem string) LockViolation {
+	return LockViolation{
+		Rule:    "MARKER_TAMPERED",
+		Message: fmt.Sprintf("%s markers in the parent are damaged (%s); correct the baseline and start again", kind, problem),
+	}
+}
+
 // ValidateLockedRegions deterministically checks evolve-block boundaries, explicit locked
 // regions, and (when enabled) kernel entry-point signatures before compile or GPU timing.
 func ValidateLockedRegions(parent, candidate string, policy LockPolicy) []LockViolation {
@@ -422,7 +431,9 @@ func ValidateLockedRegions(parent, candidate string, policy LockPolicy) []LockVi
 
 	// 1. Evolve-block check: if parent defines >=1 evolve block, all text outside must stay byte-identical.
 	pOut, pIn, pErr := splitByMarkers(parent, evolveBeginRe, evolveEndRe)
-	if pErr == "" && len(pIn) > 0 {
+	if pErr != "" {
+		out = append(out, damagedParentMarkers("evolve-block", pErr))
+	} else if len(pIn) > 0 {
 		cOut, cIn, cErr := splitByMarkers(candidate, evolveBeginRe, evolveEndRe)
 		if cErr != "" {
 			out = append(out, LockViolation{
@@ -458,7 +469,9 @@ func ValidateLockedRegions(parent, candidate string, policy LockPolicy) []LockVi
 
 	// 2. Explicit locked regions: every KARSI-LOCKED block in parent must survive verbatim.
 	_, plIn, plErr := splitByMarkers(parent, lockedBeginRe, lockedEndRe)
-	if plErr == "" && len(plIn) > 0 {
+	if plErr != "" {
+		out = append(out, damagedParentMarkers("KARSI-LOCKED", plErr))
+	} else if len(plIn) > 0 {
 		_, clIn, clErr := splitByMarkers(candidate, lockedBeginRe, lockedEndRe)
 		if clErr != "" {
 			out = append(out, LockViolation{

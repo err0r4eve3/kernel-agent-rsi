@@ -410,7 +410,8 @@ func splitDefineValueAndComment(rest string) (val, trailWS, comment string) {
 }
 
 var (
-	cInclude = regexp.MustCompile(`(?m)^[ \t]*#[ \t]*include[ \t]*[<"]`)
+	pyLongString = regexp.MustCompile(`(?s)""".*?"""|'''.*?'''`)
+	cInclude     = regexp.MustCompile(`(?m)^[ \t]*#[ \t]*include[ \t]*[<"]`)
 	// Whole statements only: prose in a C comment may start with "import the ..." or "from the ... import".
 	pyStatement = regexp.MustCompile(`(?m)^[ \t]*(?:(?:async[ \t]+)?def[ \t]+\w+[ \t]*\(|@triton\.jit|@T\.prim_func|` +
 		`from[ \t]+[\w.]+[ \t]+import[ \t]+[\w(*]|` +
@@ -419,7 +420,11 @@ var (
 
 // IsPython reports whether source is Python, for example a Triton kernel, and not a C dialect.
 func IsPython(source string) bool {
-	return !cInclude.MatchString(source) && pyStatement.MatchString(source)
+	if !pyStatement.MatchString(source) {
+		return false
+	}
+	// C source inside a Python string has its own #include lines.
+	return !cInclude.MatchString(source) || !cInclude.MatchString(pyLongString.ReplaceAllString(source, `""`))
 }
 
 // CheckDelimiterBalance verifies balanced {}, (), and [] while skipping comments and string/char literals.

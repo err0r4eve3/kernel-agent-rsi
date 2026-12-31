@@ -36,11 +36,18 @@ func startMeteredGatewayWithConfig(t *testing.T, cfg Config, handler http.Handle
 	return gw, log
 }
 
-func lastAudit(t *testing.T, gw *Gateway, log string) AuditEvent {
+// waitForAudit waits for the audit event of the last request. The gateway writes it after the answer,
+// so without this wait the event may be missing, or the event of the next request may come first.
+func waitForAudit(t *testing.T, gw *Gateway) {
 	t.Helper()
 	if !gw.WaitIdle(10 * time.Second) {
 		t.Fatal("the gateway still has a request in flight")
 	}
+}
+
+func lastAudit(t *testing.T, gw *Gateway, log string) AuditEvent {
+	t.Helper()
+	waitForAudit(t, gw)
 	evs, err := ReadAuditLog(log)
 	if err != nil || len(evs) == 0 {
 		t.Fatalf("audit log: %d events, err=%v", len(evs), err)

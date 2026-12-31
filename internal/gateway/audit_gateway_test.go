@@ -64,6 +64,7 @@ func TestGatewayPersistsAuditLogAndClassifiesUpstreamErrors(t *testing.T) {
 		}
 		_, _ = io.ReadAll(resp.Body)
 		_ = resp.Body.Close()
+		waitForAudit(t, gw)
 	}
 	_ = gw.Close()
 

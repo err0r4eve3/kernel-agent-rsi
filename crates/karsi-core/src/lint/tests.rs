@@ -1874,7 +1874,8 @@ fn test_kp39_blocks_graph_capture_host_sync_and_allows_triton_device_and_cpu_gua
         ..pol.clone()
     };
     for (i, src) in cases.iter().enumerate() {
-        let still_error = src.contains("synchronize") || src.contains(".any()") || src.contains(".all(");
+        let still_error =
+            src.contains("synchronize") || src.contains(".any()") || src.contains(".all(");
         let rep = lint_kernel_source(src, &sized);
         assert_eq!(!rep.passed, still_error, "case {i}: {:?}", rep.diagnostics);
         assert!(

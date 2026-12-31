@@ -11,9 +11,10 @@ fn oob_lines(params: &str, body: &str) -> Vec<usize> {
          def run({params}):\n"
     );
     let first = head.lines().count();
-    let body: String = body.trim_matches('\n').lines().fold(String::new(), |acc, l| {
-        acc + "    " + l + "\n"
-    });
+    let body: String = body
+        .trim_matches('\n')
+        .lines()
+        .fold(String::new(), |acc, l| acc + "    " + l + "\n");
     let rep = lint_kernel_source(&(head + &body), &PreflightPolicy::default());
     rep.diagnostics
         .iter()

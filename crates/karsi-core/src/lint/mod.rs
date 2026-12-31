@@ -253,11 +253,11 @@ impl Default for PreflightPolicy {
 mod artifact;
 mod fast_filter;
 mod guard_lint;
+#[cfg(test)]
+mod host_rank_test;
 mod kb;
 mod kernel;
 mod kernel_ext;
-#[cfg(test)]
-mod host_rank_test;
 #[cfg(test)]
 mod kp06_case_test;
 mod lexer;

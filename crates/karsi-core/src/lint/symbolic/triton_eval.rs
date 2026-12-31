@@ -1589,7 +1589,9 @@ impl<'a> EvalCtx<'a> {
                         RankFact::Known => Some(rk).filter(|&r| out_of_range(r)),
                         // Under a further unknown condition the read may be guarded by the same
                         // test that chose the rank, so only an unguarded read is a defect.
-                        RankFact::PerPath { depth, .. } if self.unknown_branch_depth > depth => None,
+                        RankFact::PerPath { depth, .. } if self.unknown_branch_depth > depth => {
+                            None
+                        }
                         RankFact::PerPath { other, .. } => {
                             [rk, other as i64].into_iter().find(|&r| out_of_range(r))
                         }

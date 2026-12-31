@@ -908,12 +908,28 @@ func cmdRSIHarvest(ctx context.Context, o *rsiOptions) error {
 			return fmt.Errorf("export public catalog doc: %w", err)
 		}
 	}
-	if o.strict {
-		vc, verr := verify.NewClient("")
-		if verr != nil {
+	out := map[string]any{"catalog": cat, "benchmark_suite": suiteManifest}
+	vc, verr := verify.NewClient("")
+	if verr != nil {
+		if o.strict {
 			return verr
 		}
+		fmt.Fprintf(os.Stderr, "note: no T0 audit: %v\n", verr)
+	} else {
 		defer vc.Close()
+		audit, err := harness.AuditT0(vc, outDir, "")
+		if err != nil {
+			return fmt.Errorf("T0 audit: %w", err)
+		}
+		out["t0_audit"] = audit
+		if n := len(audit.Rejected); n > 0 {
+			fmt.Fprintf(os.Stderr, "note: T0 now rejects %d of %d kernels that were correct and faster on a GPU. Fix the rule, or give the reason in testdata/verifier_champions:\n", n, audit.FasterKernels)
+			for _, r := range audit.Rejected {
+				fmt.Fprintf(os.Stderr, "%7.2fx  %s on %s (%s): %s\n", r.Speedup, r.Operator, r.Arch, r.StepID, strings.Join(r.Errors, "; "))
+			}
+		}
+	}
+	if o.strict {
 		for _, target := range []string{filepath.Join(outDir, datarsi.VisibilityPublic), suiteDir, strings.TrimSpace(o.outPath)} {
 			if target == "" {
 				continue
@@ -927,8 +943,5 @@ func cmdRSIHarvest(ctx context.Context, o *rsiOptions) error {
 			}
 		}
 	}
-	return printJSON(map[string]any{
-		"catalog":         cat,
-		"benchmark_suite": suiteManifest,
-	})
+	return printJSON(out)
 }

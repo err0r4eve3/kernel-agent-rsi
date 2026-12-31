@@ -199,7 +199,7 @@ func EvaluateKernelCorpus(verifier *verify.Client, policyPath string, rules, liv
 	if rep.AdversarialTotal > 0 {
 		rep.Recall = float64(rep.AdversarialCaught) / float64(rep.AdversarialTotal)
 	}
-	err = appendPRCorpusCleanGate(&rep, rules, live)
+	err = appendNewRuleGate(&rep, rules, live)
 	return rep, err
 }
 

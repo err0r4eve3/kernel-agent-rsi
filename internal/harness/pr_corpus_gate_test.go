@@ -81,11 +81,11 @@ func TestCorpusGateNamesTheGateThatCouldNotRun(t *testing.T) {
 
 	loadPRCorpusCleanEntries = func() ([]prCorpusCleanEntry, error) { return nil, errNoPRCorpus }
 	var rep CorpusGateReport
-	if err := appendPRCorpusCleanGate(&rep, rule, nil); err != nil || len(rep.SkippedGates) != 1 {
+	if err := appendNewRuleGate(&rep, rule, nil); err != nil || len(rep.SkippedGates) != 1 {
 		t.Errorf("no corpus: %+v, %v", rep, err)
 	}
 	loadPRCorpusCleanEntries = func() ([]prCorpusCleanEntry, error) { return nil, errors.New("a shard is cut off") }
-	if err := appendPRCorpusCleanGate(&rep, rule, nil); err == nil {
+	if err := appendNewRuleGate(&rep, rule, nil); err == nil {
 		t.Error("a damaged corpus let the rule pass")
 	}
 }

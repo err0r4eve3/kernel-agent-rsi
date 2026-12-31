@@ -23,33 +23,12 @@ var errNoPRCorpus = errors.New("no 3-vendor PR corpus (testdata/verifier_pr_corp
 
 // loadPRCorpusCleanEntries reads the corpus once for the process.
 var loadPRCorpusCleanEntries = sync.OnceValues(func() ([]prCorpusCleanEntry, error) {
-	dir := locateDefaultPRCorpusDir()
-	if dir == "" {
+	manifest := locateTestdata(filepath.Join("verifier_pr_corpus", "manifest.json"))
+	if manifest == "" {
 		return nil, errNoPRCorpus
 	}
-	return readPRCorpusShards(dir)
+	return readPRCorpusShards(filepath.Dir(manifest))
 })
-
-func locateDefaultPRCorpusDir() string {
-	var roots []string
-	if wd, err := os.Getwd(); err == nil {
-		dir := wd
-		for i := 0; i < 6; i++ {
-			roots = append(roots, filepath.Join(dir, "testdata", "verifier_pr_corpus"))
-			parent := filepath.Dir(dir)
-			if parent == dir {
-				break
-			}
-			dir = parent
-		}
-	}
-	for _, cand := range roots {
-		if info, err := os.Stat(filepath.Join(cand, "manifest.json")); err == nil && !info.IsDir() {
-			return cand
-		}
-	}
-	return ""
-}
 
 func readPRCorpusShards(dir string) ([]prCorpusCleanEntry, error) {
 	var out []prCorpusCleanEntry
@@ -147,13 +126,25 @@ func checkNewRulesAgainstPRCorpus(rules, live []VerifierRule) ([]string, error) 
 	return fps, nil
 }
 
-func appendPRCorpusCleanGate(rep *CorpusGateReport, rules, live []VerifierRule) error {
-	fps, err := checkNewRulesAgainstPRCorpus(rules, live)
-	if errors.Is(err, errNoPRCorpus) {
-		rep.SkippedGates = append(rep.SkippedGates, err.Error())
-		return nil
+// checkNewRules returns the good kernels that a new rule would reject: the fixed kernels of the PR corpus, and the
+// kernels that beat their baseline on a GPU. skipped names a corpus that this host does not have.
+func checkNewRules(rules, live []VerifierRule) (hits, skipped []string, err error) {
+	for _, check := range []func(rules, live []VerifierRule) ([]string, error){checkNewRulesAgainstPRCorpus, checkNewRulesAgainstKnownKernels} {
+		found, err := check(rules, live)
+		if errors.Is(err, errNoPRCorpus) || errors.Is(err, errNoKnownKernels) {
+			skipped = append(skipped, err.Error())
+		} else if err != nil {
+			return nil, nil, err
+		}
+		hits = append(hits, found...)
 	}
-	rep.FalsePositives = append(rep.FalsePositives, fps...)
+	return hits, skipped, nil
+}
+
+func appendNewRuleGate(rep *CorpusGateReport, rules, live []VerifierRule) error {
+	hits, skipped, err := checkNewRules(rules, live)
+	rep.FalsePositives = append(rep.FalsePositives, hits...)
+	rep.SkippedGates = append(rep.SkippedGates, skipped...)
 	return err
 }
 
@@ -182,16 +173,15 @@ func runEvolutionCorpusGates(cfg RuleEvolutionConfig, existing, merged []Verifie
 			return false, nil
 		}
 	}
-	fps, err := checkNewRulesAgainstPRCorpus(merged, existing)
-	if errors.Is(err, errNoPRCorpus) {
-		rec.SkippedGates = append(rec.SkippedGates, err.Error())
-	} else if err != nil {
+	hits, skipped, err := checkNewRules(merged, existing)
+	if err != nil {
 		return false, err
 	}
-	if len(fps) > 0 {
+	rec.SkippedGates = append(rec.SkippedGates, skipped...)
+	if len(hits) > 0 {
 		rec.Approved = false
-		rec.FalsePositives = append(rec.FalsePositives, fps...)
-		rec.Errors = append(rec.Errors, fmt.Sprintf("3-vendor PR corpus clean gate rejected overbroad rule(s): %v", fps))
+		rec.FalsePositives = append(rec.FalsePositives, hits...)
+		rec.Errors = append(rec.Errors, fmt.Sprintf("a new rule rejects kernels that are known to be good: %v", hits))
 		rec.ActiveRules = existing
 		return false, nil
 	}

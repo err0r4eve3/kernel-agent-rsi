@@ -8,6 +8,7 @@ import (
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/bench"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/datarsi"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/harness"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 )
 
@@ -82,9 +83,13 @@ func TestCampaignFinishAutoArchivesToDatasetAndCLIHarvestSuite(t *testing.T) {
 	var hParsed struct {
 		Catalog        datarsi.CorpusCatalog        `json:"catalog"`
 		BenchmarkSuite bench.BenchmarkSuiteManifest `json:"benchmark_suite"`
+		T0Audit        *harness.T0Audit             `json:"t0_audit"`
 	}
 	if err := json.Unmarshal(hOut, &hParsed); err != nil {
 		t.Fatalf("parse rsi harvest output: %v\n%s", err, hOut)
+	}
+	if a := hParsed.T0Audit; a == nil || a.FasterKernels == 0 || len(a.Rejected) != 0 {
+		t.Errorf("t0_audit = %+v; want the faster kernels of the harvested campaign, none of them rejected", a)
 	}
 	if hParsed.Catalog.DedupedRuns == 0 || len(hParsed.Catalog.UnparsedErrors) != 0 || hParsed.Catalog.PrivateRuns == 0 {
 		t.Fatalf("unexpected harvest catalog (expected private run isolated): %+v", hParsed.Catalog)

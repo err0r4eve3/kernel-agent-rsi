@@ -90,6 +90,21 @@ impl Tok<'_> {
     }
 }
 
+/// `items` from `i` on; nothing when `i` is past the end.
+fn after<T>(items: &[T], i: usize) -> &[T] {
+    items.get(i..).unwrap_or_default()
+}
+
+/// The first `n` of `items`, or all of them.
+fn before<T>(items: &[T], n: usize) -> &[T] {
+    items.get(..n).unwrap_or(items)
+}
+
+/// `text` between two byte positions; empty when they do not cut it at characters.
+fn cut(text: &str, from: usize, to: usize) -> &str {
+    text.get(from..to).unwrap_or("")
+}
+
 const OPS: [&str; 30] = [
     "**=", "//=", ">>=", "<<=", "...", "==", "!=", "<=", ">=", ":=", "->", "+=", "-=", "*=", "/=",
     "%=", "&=", "|=", "^=", "@=", "**", "//", "<<", ">>", "=", ":", ",", ".", "*", "/",
@@ -100,16 +115,17 @@ fn string_len(text: &str, has_fields: bool) -> usize {
     let bytes = text.as_bytes();
     let mut fields = 0usize;
     let mut i = 1usize;
-    while i < bytes.len() {
-        match bytes[i] {
+    while let Some(&byte) = bytes.get(i) {
+        match byte {
             b'\\' if fields == 0 => i += 1,
             b'{' if has_fields && fields == 0 && bytes.get(i + 1) == Some(&b'{') => i += 1,
             b'{' if has_fields => fields += 1,
             b'}' => fields = fields.saturating_sub(1),
             b'"' | b'\'' if fields > 0 => {
-                i += string_len(&text[i..], has_format_prefix(&text[..i])) - 1
+                let inner = cut(text, i, text.len());
+                i += string_len(inner, has_format_prefix(cut(text, 0, i))).max(1) - 1
             }
-            q if q == bytes[0] && fields == 0 => return i + 1,
+            q if bytes.first() == Some(&q) && fields == 0 => return i + 1,
             _ => {}
         }
         i += 1;
@@ -134,17 +150,18 @@ fn tokenize(text: &str) -> Option<Vec<Tok<'_>>> {
     let mut lambdas: Vec<usize> = Vec::new();
     let mut i = 0usize;
     while i < text.len() {
-        let c = text[i..].chars().next()?;
+        let rest = cut(text, i, text.len());
+        let c = rest.chars().next()?;
         let start = i;
         if c.is_whitespace() {
             i += c.len_utf8();
             continue;
         }
         if c.is_alphabetic() || c == '_' {
-            i += text[i..]
+            i += rest
                 .find(|c: char| !c.is_alphanumeric() && c != '_')
-                .unwrap_or(text.len() - i);
-            let word = &text[start..i];
+                .unwrap_or(rest.len());
+            let word = cut(text, start, i);
             let is_prefix = word.len() <= 2 && word.bytes().all(|b| b"rRbBuUfFtT".contains(&b));
             if !(is_prefix && matches!(bytes.get(i), Some(b'"' | b'\''))) {
                 out.push(Tok {
@@ -160,30 +177,32 @@ fn tokenize(text: &str) -> Option<Vec<Tok<'_>>> {
                 continue;
             }
         }
-        let kind = match text[i..].chars().next()? {
+        // A prefix such as `f` stands before its quote.
+        let rest = cut(text, i, text.len());
+        let kind = match rest.chars().next()? {
             '"' | '\'' => {
-                let has_fields = has_format_prefix(&text[start..i]);
-                let len = string_len(&text[i..], has_fields);
+                let has_fields = has_format_prefix(cut(text, start, i));
+                let len = string_len(rest, has_fields);
                 // A walrus in a field binds a name, which a literal token does not show.
-                if has_fields && text[i..i + len].contains(":=") {
+                if has_fields && cut(rest, 0, len).contains(":=") {
                     return None;
                 }
                 i += len;
                 Kind::Literal
             }
             '0'..='9' => {
-                i += text[i..]
+                i += rest
                     .find(|c: char| !c.is_alphanumeric() && c != '_' && c != '.')
-                    .unwrap_or(text.len() - i);
+                    .unwrap_or(rest.len());
                 Kind::Literal
             }
             c => {
-                let op = OPS.iter().find(|op| text[i..].starts_with(**op));
+                let op = OPS.iter().find(|op| rest.starts_with(**op));
                 i += op.map_or(c.len_utf8(), |op| op.len());
                 Kind::Op
             }
         };
-        let s = &text[start..i];
+        let s = cut(text, start, i);
         if kind == Kind::Op && matches!(s, ")" | "]" | "}") {
             depth = depth.checked_sub(1)?;
         }
@@ -321,9 +340,10 @@ fn parse_block<'a>(
         }
         let toks = tokenize(text)?;
         // `{{NAME}}` is a slot of a search template, and `match` binds names in its patterns.
-        let slot = |w: &[Tok]| w[0].is_op("{") && w[1].is_op("{") && w[2].kind == Kind::Name;
+        let slot = |w: &[Tok]| matches!(w, [a, b, c] if a.is_op("{") && b.is_op("{") && c.kind == Kind::Name);
         let ends_block = toks.last().is_some_and(|t| t.is_op(":"));
-        if toks.windows(3).any(slot) || (ends_block && toks[0].is_word("match")) {
+        let is_match = toks.first().is_some_and(|t| t.is_word("match"));
+        if toks.windows(3).any(slot) || (ends_block && is_match) {
             return None;
         }
         let toks = match toks.first() {
@@ -331,11 +351,11 @@ fn parse_block<'a>(
             Some(t)
                 if t.is_word("async")
                     || (t.is_word("lazy")
-                        && toks[1..]
-                            .first()
+                        && toks
+                            .get(1)
                             .is_some_and(|n| n.is_word("import") || n.is_word("from"))) =>
             {
-                toks[1..].to_vec()
+                after(&toks, 1).to_vec()
             }
             Some(_) => toks,
         };
@@ -360,9 +380,10 @@ fn parse_block<'a>(
             continue;
         }
         let colon = toks.iter().position(|t| t.depth == 0 && t.is_op(":"))?;
+        let colon_pos = toks.get(colon)?.pos;
         let mut body = Vec::new();
         if colon + 1 < toks.len() {
-            let inline = text[toks[colon].pos + 1..].trim();
+            let inline = cut(text, colon_pos + 1, text.len()).trim();
             body.push(Stmt::Simple {
                 line,
                 text: inline,
@@ -370,7 +391,7 @@ fn parse_block<'a>(
             });
         }
         body.extend(parse_block(lines, at, Some(ln.indent), nesting + 1)?);
-        let head_toks = toks[1..colon].to_vec();
+        let head_toks = after(before(&toks, colon), 1).to_vec();
         if kind == Some(Block::Except) && catches_name_error(&head_toks) {
             let handler = |s: &&mut Stmt| {
                 matches!(
@@ -393,13 +414,14 @@ fn parse_block<'a>(
             Some(kind) => Stmt::Block {
                 line,
                 kind,
-                head: text[first.pos + first.s.len()..toks[colon].pos].trim(),
+                head: cut(text, first.pos + first.s.len(), colon_pos).trim(),
                 toks: head_toks,
                 body,
             },
             None if is_def => {
                 let arrow = head_toks.iter().position(|t| t.is_op("->"));
-                let (params, defaults) = parameters(&head_toks[..arrow.unwrap_or(head_toks.len())]);
+                let (params, defaults) =
+                    parameters(before(&head_toks, arrow.unwrap_or(head_toks.len())));
                 Stmt::Def {
                     line,
                     name: head_toks.first()?.s,
@@ -416,10 +438,10 @@ fn parse_block<'a>(
                     line,
                     name: head_toks.first()?.s,
                     type_params: match end {
-                        Some(end) if generic => parameters(&head_toks[..end]).0,
+                        Some(end) if generic => parameters(before(&head_toks, end)).0,
                         _ => Vec::new(),
                     },
-                    bases: head_toks[1..].to_vec(),
+                    bases: after(&head_toks, 1).to_vec(),
                     body,
                 }
             }
@@ -445,17 +467,15 @@ fn parameters<'a>(head: &[Tok<'a>]) -> (Vec<&'a str>, Vec<&'a str>) {
     let mut names = Vec::new();
     let mut defaults = Vec::new();
     for part in head.split(|t| t.depth == 0).flat_map(split_commas) {
-        let Some(first) = part.iter().position(|t| t.kind == Kind::Name) else {
+        let mut toks = part.iter();
+        let stars = |t: &&Tok| t.is_op("*") || t.is_op("**");
+        let Some(name) = toks.find(|t| !stars(t)).filter(|t| t.kind == Kind::Name) else {
             continue;
         };
-        if part[..first].iter().all(|t| t.is_op("*") || t.is_op("**")) {
-            names.push(part[first].s);
-            if let Some(eq) = part
-                .iter()
-                .position(|t| t.depth == part[0].depth && t.is_op("="))
-            {
-                defaults.extend(uses(&part[eq + 1..]).reads);
-            }
+        names.push(name.s);
+        let equals = |t: &Tok| t.depth == name.depth && t.is_op("=");
+        if let Some(eq) = part.iter().position(equals) {
+            defaults.extend(uses(after(part, eq + 1)).reads);
         }
     }
     (names, defaults)
@@ -480,11 +500,14 @@ struct Uses<'a> {
 
 /// The names that an expression reads, and the ones it binds with `:=`.
 fn uses<'a>(toks: &[Tok<'a>]) -> Uses<'a> {
-    let after_dot = |i: usize| i > 0 && toks[i - 1].is_op(".");
+    let after_dot = |i: usize| {
+        let last = i.checked_sub(1).and_then(|i| toks.get(i));
+        last.is_some_and(|t| t.is_op("."))
+    };
     // Lambda parameters and comprehension targets are visible in their expression only.
     let mut own: HashSet<&str> = HashSet::new();
     for (i, t) in toks.iter().enumerate() {
-        let rest = &toks[i + 1..];
+        let rest = after(toks, i + 1);
         if t.is_word("lambda") {
             let mut at_param = true;
             let header = rest.iter().take_while(|p| p.depth > t.depth);
@@ -563,7 +586,7 @@ fn effects<'a>(toks: &[Tok<'a>]) -> Uses<'a> {
     match first.s {
         "import" | "from" => {
             let names = match toks.iter().position(|t| t.is_word("import")) {
-                Some(i) => &toks[i + 1..],
+                Some(i) => after(toks, i + 1),
                 None => return out,
             };
             let names: Vec<Tok> = names
@@ -582,7 +605,7 @@ fn effects<'a>(toks: &[Tok<'a>]) -> Uses<'a> {
         }
         "global" | "nonlocal" => {
             out.binds.extend(
-                toks[1..]
+                after(toks, 1)
                     .iter()
                     .filter(|t| t.kind == Kind::Name)
                     .map(|t| t.s),
@@ -592,15 +615,15 @@ fn effects<'a>(toks: &[Tok<'a>]) -> Uses<'a> {
         "del" => return out,
         "type" if matches!(toks, [_, n, eq, ..] if n.kind == Kind::Name && (eq.is_op("=") || eq.is_op("["))) =>
         {
-            out.binds.push(toks[1].s);
+            out.binds.extend(toks.get(1).map(|t| t.s));
             return out;
         }
         _ => {}
     }
     if let Some(i) = toks.iter().position(|t| t.depth == 0 && is_augmented(t)) {
-        out = uses(&toks[i + 1..]);
-        out.reads.extend(uses(&toks[..i]).reads);
-        bind_target(&toks[..i], &mut out);
+        out = uses(after(toks, i + 1));
+        out.reads.extend(uses(before(toks, i)).reads);
+        bind_target(before(toks, i), &mut out);
         return out;
     }
     let mut parts: Vec<&[Tok]> = toks.split(|t| t.depth == 0 && t.is_op("=")).collect();
@@ -609,14 +632,17 @@ fn effects<'a>(toks: &[Tok<'a>]) -> Uses<'a> {
     if parts.is_empty() {
         // `x: T` declares a name without a value.
         match colon(value) {
-            Some(i) => bind_target(&value[..i], &mut out),
+            Some(i) => bind_target(before(value, i), &mut out),
             None => out = uses(value),
         }
         return out;
     }
     out = uses(value);
     for target in parts {
-        bind_target(&target[..colon(target).unwrap_or(target.len())], &mut out);
+        bind_target(
+            before(target, colon(target).unwrap_or(target.len())),
+            &mut out,
+        );
     }
     out
 }
@@ -626,26 +652,23 @@ fn head_effects<'a>(kind: Block, toks: &[Tok<'a>]) -> Uses<'a> {
     let mut out = Uses::default();
     if kind == Block::For {
         if let Some(i) = toks.iter().position(|t| t.depth == 0 && t.is_word("in")) {
-            out = uses(&toks[i + 1..]);
-            bind_target(&toks[..i], &mut out);
+            out = uses(after(toks, i + 1));
+            bind_target(before(toks, i), &mut out);
             return out;
         }
     }
     let mut plain = Vec::with_capacity(toks.len());
-    let mut i = 0;
-    while i < toks.len() {
-        if !toks[i].is_word("as") {
-            plain.push(toks[i]);
-            i += 1;
+    let mut rest = toks;
+    while let Some((t, tail)) = rest.split_first() {
+        rest = tail;
+        if !t.is_word("as") {
+            plain.push(*t);
             continue;
         }
-        let depth = toks[i].depth;
-        let len = toks[i + 1..]
-            .iter()
-            .position(|t| t.depth < depth || (t.depth == depth && t.is_op(",")))
-            .unwrap_or(toks.len() - i - 1);
-        bind_target(&toks[i + 1..i + 1 + len], &mut out);
-        i += 1 + len;
+        let ends = |p: &Tok| p.depth < t.depth || (p.depth == t.depth && p.is_op(","));
+        let len = tail.iter().position(ends).unwrap_or(tail.len());
+        bind_target(before(tail, len), &mut out);
+        rest = after(tail, len);
     }
     let u = uses(&plain);
     out.reads.extend(u.reads);
@@ -734,8 +757,7 @@ impl<'a> Check<'a, '_> {
             l.split(|c: char| !c.is_alphanumeric() && c != '_')
                 .any(|w| w == name)
         };
-        let from = line.saturating_sub(1).min(self.raw_lines.len());
-        let at = self.raw_lines[from..]
+        let at = after(self.raw_lines, line.saturating_sub(1))
             .iter()
             .position(|l| holds(l))
             .map_or(line, |i| line + i);
@@ -907,8 +929,8 @@ impl<'a> Check<'a, '_> {
     /// Returns true when the block ends with `return`; Triton skips what follows in the same block.
     fn jit_block<'s>(&mut self, walk: &JitWalk, stmts: &[Stmt<'s>], env: &mut Env<'s>) -> bool {
         let mut i = 0;
-        while i < stmts.len() {
-            match &stmts[i] {
+        while let Some(stmt) = stmts.get(i) {
+            match stmt {
                 Stmt::Simple { line, text, toks } => {
                     let e = effects(toks);
                     self.jit_reads(walk, *line, &e.reads, env);
@@ -921,7 +943,7 @@ impl<'a> Check<'a, '_> {
                 Stmt::Block {
                     kind: Block::If, ..
                 } => {
-                    let len = 1 + stmts[i + 1..]
+                    let len = 1 + after(stmts, i + 1)
                         .iter()
                         .take_while(|s| {
                             matches!(
@@ -933,7 +955,7 @@ impl<'a> Check<'a, '_> {
                             )
                         })
                         .count();
-                    self.jit_if(walk, &stmts[i..i + len], env);
+                    self.jit_if(walk, before(after(stmts, i), len), env);
                     i += len;
                 }
                 Stmt::Block {
@@ -1100,7 +1122,7 @@ impl<'a> Env<'a> {
         let equals = |t: &&Tok| t.depth == 0 && (t.is_op("=") || is_augmented(t));
         let on_device = match toks.iter().rfind(equals) {
             Some(eq) => {
-                let value = parse_expr(text[eq.pos + eq.s.len()..].trim());
+                let value = parse_expr(cut(text, eq.pos + eq.s.len(), text.len()).trim());
                 is_device_value(&value, &self.device)
                     || (is_augmented(eq) && binds.iter().all(|b| self.device.contains(b)))
             }

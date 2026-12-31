@@ -1246,7 +1246,9 @@ impl<'a> EvalCtx<'a> {
                 let bv = self.eval_host_expr(base, env, line);
                 if let PyExpr::Slice { lower, upper } = index.as_ref() {
                     if let Val::Tuple(elts) = bv {
-                        let len = elts.len() as i64;
+                        let Ok(len) = i64::try_from(elts.len()) else {
+                            return Val::Unknown;
+                        };
                         let from_end = |v: i64| if v < 0 { len + v } else { v }.clamp(0, len);
                         let lo = lower
                             .as_ref()
@@ -1593,7 +1595,8 @@ impl<'a> EvalCtx<'a> {
                             None
                         }
                         RankFact::PerPath { other, .. } => {
-                            [rk, other as i64].into_iter().find(|&r| out_of_range(r))
+                            let other = i64::try_from(other).unwrap_or(rk);
+                            [rk, other].into_iter().find(|&r| out_of_range(r))
                         }
                     };
                     if let Some(bad) = failing_rank {
@@ -3099,14 +3102,16 @@ fn apply_assign(target: &AssignTarget, val: Val, env: &mut EnvMap) {
             if let Val::Tuple(mut elts) = val {
                 // `a, *rest, z = t`: names before the star count from the front, names after it
                 // from the back, and the starred name takes what is left.
-                if let Some(star) = names.iter().position(|n| n.starts_with('*')) {
+                let starred =
+                    |(i, n): (usize, &String)| Some((i, n.strip_prefix('*')?.to_string()));
+                if let Some((star, name)) = names.iter().enumerate().find_map(starred) {
                     let after = names.len() - star - 1;
                     if elts.len() < star + after {
                         return;
                     }
                     let tail = elts.split_off(elts.len() - after);
                     let rest = elts.split_off(star);
-                    env.insert(names[star][1..].to_string(), Val::Tuple(rest));
+                    env.insert(name, Val::Tuple(rest));
                     elts.extend(tail);
                 }
                 let plain = names.iter().filter(|n| !n.starts_with('*'));

@@ -25,7 +25,7 @@
 11 indexing_slicing crates/karsi-core/src/lint/artifact.rs
 1 indexing_slicing crates/karsi-core/src/lint/kb.rs
 22 indexing_slicing crates/karsi-core/src/lint/kernel.rs
-8 indexing_slicing crates/karsi-core/src/lint/kernel_ext.rs
+3 indexing_slicing crates/karsi-core/src/lint/kernel_ext.rs
 8 indexing_slicing crates/karsi-core/src/lint/lexer.rs
 10 indexing_slicing crates/karsi-core/src/lint/retro.rs
 7 indexing_slicing crates/karsi-core/src/lint/strip.rs

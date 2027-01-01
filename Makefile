@@ -37,7 +37,7 @@ test-py:
 	exit "$$failed"
 
 check-py-scope:
-	@found=$$(git ls-files --cached --others --exclude-standard -- '*.py' $(foreach d,$(PY_ADAPTER_DIRS),':(exclude)$(d)/')); \
+	@found=$$(git ls-files --cached --others --exclude-standard -- '*.py' $(foreach d,$(PY_ADAPTER_DIRS),':(exclude)$(d)/')) || exit 1; \
 	if [ -n "$$found" ]; then \
 		echo "Python files outside PY_ADAPTER_DIRS (Makefile):"; echo "$$found"; exit 1; \
 	fi

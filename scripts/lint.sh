@@ -54,7 +54,7 @@ fetch_tool() {
     mkdir "$tmp/out"
     tar -xzf "$tmp/archive" -C "$tmp/out" --strip-components=1
     [ -x "$tmp/out/$name" ] || die "$name $version: no executable in the archive"
-    # Another process can finish first. Its copy passed the same checksum.
+    # best-effort: another process can finish first. Its copy passed the same checksum.
     mv "$tmp/out" "$dir" 2>/dev/null || true
     rm -rf "$tmp"
   fi

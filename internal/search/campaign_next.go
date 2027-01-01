@@ -185,6 +185,11 @@ const recentSubmissions = 5
 
 // Next suggests a parent and a direction from the current ledger, pumping queued work and updating hint/attribution watermarks.
 func (s *CampaignService) Next(ctx context.Context, a tools.CampaignNextArgs) (any, error) {
+	return s.next(ctx, a, nil)
+}
+
+// next is Next, and first adds what only the first view of a campaign tells. It returns the hint that leads that view.
+func (s *CampaignService) next(ctx context.Context, a tools.CampaignNextArgs, first func(v *CampaignNextView) string) (any, error) {
 	o, c, closeDB, err := s.openPumped(ctx, a.Campaign)
 	if err != nil {
 		return nil, err
@@ -418,18 +423,14 @@ func (s *CampaignService) Next(ctx context.Context, a tools.CampaignNextArgs) (a
 			out.NextStep = "Copy parent.source_path to your workspace and edit the copy, then call campaign_submit with parent=" + parent.ID + "."
 		}
 	}
+	var lead []string
+	if first != nil {
+		lead = []string{first(&out)}
+	}
 	if c.State == "active" {
-		out.hints = throttleNextHints(o.Dir, out)
-		for _, inf := range out.InFlight {
-			if inf.ParentID != "" && inf.ParentID == out.Parent.ID {
-				msg := fmt.Sprintf(
-					"[InFlight] %s (%s, family=%s) is already evaluating on parent=%s. Await via campaign_result(submission=%q) or target a distinct direction via campaign_submit.",
-					inf.ID, inf.Purpose, nonEmpty(inf.Family, "general"), inf.ParentID, inf.ID,
-				)
-				out.hints = tools.ClampHints(append([]string{msg}, out.hints...))
-				break
-			}
-		}
+		out.hints = throttleNextHints(o.Dir, out, lead...)
+	} else {
+		out.hints = tools.ClampHints(lead)
 	}
 	return out, nil
 }

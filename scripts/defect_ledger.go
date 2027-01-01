@@ -321,7 +321,7 @@ func runDefectClassGate(rt *repoTypes, prune bool) int {
 	}
 
 	scan := runClassScan(rt)
-	for _, d := range []string{"D1", "D2", "D3", "D4", "D5", "D6", "D7", "D8", "D9", "D10", "D11", "D12", "D13", "D14"} {
+	for _, d := range []string{"D1", "D2", "D3", "D4", "D5", "D6", "D7", "D8", "D9", "D10", "D11", "D12", "D13", "D14", "D15"} {
 		if scan.checked[d] == 0 {
 			failf("class-scan] %s checked nothing; the check no longer matches the code", d)
 		}
@@ -367,8 +367,8 @@ func runDefectClassGate(rt *repoTypes, prune bool) int {
 		}
 	}
 	if fails == 0 {
-		fmt.Printf("PASS [C20 defect-classes] (%d classes; checked D1=%d fields D2=%d calls D3=%d inputs D4=%d builders D5=%d decisions D6=%d lists D7=%d cuts D8=%d loops D9=%d results D10=%d outcomes D11=%d names D12=%d logs D13=%d functions D14=%d parameters; %d known violations)\n",
-			len(ledger.Classes), scan.checked["D1"], scan.checked["D2"], scan.checked["D3"], scan.checked["D4"], scan.checked["D5"], scan.checked["D6"], scan.checked["D7"], scan.checked["D8"], scan.checked["D9"], scan.checked["D10"], scan.checked["D11"], scan.checked["D12"], scan.checked["D13"], scan.checked["D14"], len(scan.hits)-fresh)
+		fmt.Printf("PASS [C20 defect-classes] (%d classes; checked D1=%d fields D2=%d calls D3=%d inputs D4=%d builders D5=%d decisions D6=%d lists D7=%d cuts D8=%d loops D9=%d results D10=%d outcomes D11=%d names D12=%d logs D13=%d functions D14=%d parameters D15=%d shell lines; %d known violations)\n",
+			len(ledger.Classes), scan.checked["D1"], scan.checked["D2"], scan.checked["D3"], scan.checked["D4"], scan.checked["D5"], scan.checked["D6"], scan.checked["D7"], scan.checked["D8"], scan.checked["D9"], scan.checked["D10"], scan.checked["D11"], scan.checked["D12"], scan.checked["D13"], scan.checked["D14"], scan.checked["D15"], len(scan.hits)-fresh)
 	}
 	return fails
 }
@@ -388,6 +388,7 @@ var classNames = map[string]string{
 	"D12": "D12 own-file-writer",
 	"D13": "D13 twin-code",
 	"D14": "D14 idle-parameter",
+	"D15": "D15 dropped-status",
 }
 
 var classAdvice = map[string]string{
@@ -402,6 +403,7 @@ var classAdvice = map[string]string{
 	"D9":  "Return or report the error; if the empty result is correct, put \"" + waiverPrefix + "<reason>\" on the line above",
 	"D10": "Ask verify.OutcomeOf or a function that uses it, or name every verdict of the outcome",
 	"D12": "Call proc.AppendLine for a log, and proc.WriteJSON for a document",
+	"D15": "Report the failure; if the empty result is correct, put \"# best-effort: <reason>\" on this line or the line above",
 	"D14": "Delete the parameter; if the function should use it, that is the defect to fix",
 	"D13": "Move the steps to one function that both call; if the copies must be free to differ, add the line to " + defectBaselinePath + " in a new block under a comment with the reason",
 	"D11": "Use a name of the set, or add the name to its table (verdicts: internal/verify/verdict_names.go); if it is no verdict of a candidate, add the line to " + defectBaselinePath + " in a new block under a comment with the reason",
@@ -442,6 +444,7 @@ func runClassSelftest() int {
 	want := []string{
 		"D1 lib.Clock.Sleep",
 		"D1 lib.ScreenConfig.CaseSpecs",
+		"D1 lib.tally.Seen",
 		"D10 lib.isLoss -> v oneSlow",
 		"D11 JobRow.State lost",
 		"D11 JobRow.State parked",
@@ -454,6 +457,7 @@ func runClassSelftest() int {
 		"D13 lib.spanOf ~ lib.spanSize",
 		"D14 lib.grid(dense)",
 		"D14 lib.share(strict)",
+		"D15 scripts/gate.sh -> bad=$(gofmt -l .",
 		"D2 lib.PersistReview -> InsertReview",
 		"D2 lib.leaveGPU -> Run",
 		"D2 lib.leaveGPU -> RunHook",
@@ -469,7 +473,9 @@ func runClassSelftest() int {
 		"D3 lib.JobConfig.RunID @ main.jobC",
 		"D3 lib.ScreenConfig.EvolvedRules @ main.cmdLate",
 		"D3 lib.ScreenConfig.EvolvedRules @ main.cmdScreen",
+		"D4 lib.QueryRequest @ main",
 		"D4 lib.QueryRequest @ main.cmdBypassBuilder",
+		"D4 lib.QueryRequest @ main.cmdBypassBuilder #2",
 		"D5 lib.isWrong -> v",
 		"D5 lib.isWrong -> v #2",
 		"D6 lib.isAsm ~ lib.isLowered",
@@ -563,7 +569,7 @@ func runClassSelftest() int {
 	expect("an unknown ledger key fails", decodeLedger([]byte(`{"compelte":true}`), &defectLedger{}) != nil, "passed")
 	_ = os.MkdirAll(filepath.Join(tmp, "empty", "internal", "lib"), fs.ModePerm)
 	_ = os.WriteFile(filepath.Join(tmp, "empty", "internal", "lib", "lib.go"), []byte("package lib\n\nfunc InsertReview() {}\n"), 0o644)
-	expect("a scan that checks nothing fails", gate("empty", list()) == 13, "passed")
+	expect("a scan that checks nothing fails", gate("empty", list()) == 14, "passed")
 	if bad == 0 {
 		fmt.Println("selftest OK (C20)")
 	}
@@ -580,6 +586,10 @@ func classFixture(fixed bool) map[string]string {
 	}
 	return map[string]string{
 		"go.mod": "module demo\n\ngo 1.26\n",
+		"scripts/gate.sh": "#!/bin/sh\nbad=$(gofmt -l . " + pick("|| true)", ") || exit 1") + `
+seen=$(grep -c x list || true)
+out=$(./gate.sh bad || true) # best-effort: the bad fixture must fail
+`,
 		"internal/lib/lib.go": `package lib
 
 import (
@@ -756,6 +766,14 @@ func Fill(c *ScreenConfig) { c.EvolvedRules = []string{decode(nil)}` + pick("", 
 
 type QueryRequest struct {
 	Scope string
+}
+
+type tally struct{ Seen int }
+
+func tallySize() (int, error) {
+	t := &tally{` + pick("", "Seen: 1") + `}
+	b, err := json.Marshal(t) // an encoder sets no field
+	return len(b) + t.Seen, err
 }
 
 type JobConfig struct {
@@ -943,7 +961,7 @@ func isWrong(v string) bool {
 	return n == "WRONG" || v == "FAIL_A" || v == "FAIL_B" || v == "WRONG" || v == "OTHER"
 `) + `}
 
-func Screen(c ScreenConfig) int { if judge(c.Path).Verdict == judge("").ErrorStage || isWrong(c.Path) || isLowered(c.Path) || clip(c.Path, 9, box{max: 9}) == "" || clipHead(c.Path, 1) == "" || countLines(c.Path) < 0 || countReviews() < 0 { return 1 }; saveState(); if Wait(Clock{}) != 0 || openChildLog() != nil || logLine(nil) != nil || saveDoc(nil) != nil { return 2 }; _, _ = readCounts([]byte{1}); if leaveGPU() != nil { return 0 }; return share([]int{1}, true) + share([]int{1}, false) + grid([]int{1}, false) + grid([]int{1}, ` + pick("false", "c.Path != \"\"") + `) + scoreOf(nil, nil) + ratio(nil, nil) + spanOf(window{Lo: 1, Hi: 2, Step: 3, Base: 4, Size: 5, Unit: 6, Skip: 7, Pad: 8}).Lo + spanSize(window{}) + len(c.CaseSpecs) + len(c.EvolvedRules) + len(c.Path) }
+func Screen(c ScreenConfig) int { if judge(c.Path).Verdict == judge("").ErrorStage || isWrong(c.Path) || isLowered(c.Path) || clip(c.Path, 9, box{max: 9}) == "" || clipHead(c.Path, 1) == "" || countLines(c.Path) < 0 || countReviews() < 0 { return 1 }; saveState(); if Wait(Clock{}) != 0 || openChildLog() != nil || logLine(nil) != nil || saveDoc(nil) != nil { return 2 }; _, _ = readCounts([]byte{1}); if leaveGPU() != nil { return 0 }; if n, err := tallySize(); err != nil || n == 0 { return 3 }; return share([]int{1}, true) + share([]int{1}, false) + grid([]int{1}, false) + grid([]int{1}, ` + pick("false", "c.Path != \"\"") + `) + scoreOf(nil, nil) + ratio(nil, nil) + spanOf(window{Lo: 1, Hi: 2, Step: 3, Base: 4, Size: 5, Unit: 6, Skip: 7, Pad: 8}).Lo + spanSize(window{}) + len(c.CaseSpecs) + len(c.EvolvedRules) + len(c.Path) }
 `,
 		"internal/lib/lib_test.go": `package lib
 
@@ -960,9 +978,11 @@ func TestWait(t *testing.T) {
 
 import "demo/internal/lib"
 
+var wide = ` + pick(`lib.QueryRequest{Scope: "b"}`, `lib.NewQueryRequest("b")`) + `
+
 func cmdBypassBuilder() int {
 	q := ` + pick(`lib.QueryRequest{Scope: "a"}`, `lib.NewQueryRequest("a")`) + `
-	return len(q.Scope)
+` + pick("	r := new(lib.QueryRequest)\n", "	r := wide\n") + `	return len(q.Scope) + len(r.Scope) + len(wide.Scope)
 }
 
 func cmdScreen() int {

@@ -132,11 +132,16 @@ func TestAgentResultStripsSealedFullReportPathAndEmitsToolchainHints(t *testing.
 		SourceExt:    ".py",
 		ResultJSON:   `{"verdict":"GAIN","accepted":true,"n_spills":0}`,
 	}
-	firstSweepHint := throttleKnobSweepHint(o, winSub, false, CampaignBudget{})
-	if !strings.Contains(firstSweepHint, `campaign_sweep(parent="s0005", mode="knobs", promote=true)`) {
-		t.Fatalf("expected post-GAIN knob sweep hint, got %q", firstSweepHint)
+	due := throttleKnobSweepHint(o, winSub, false, CampaignBudget{})
+	if hint := strings.Join(textsOf(due), ""); !strings.Contains(hint, `campaign_sweep(parent="s0005", mode="knobs", promote=true)`) {
+		t.Fatalf("expected post-GAIN knob sweep hint, got %q", hint)
 	}
-	if second := throttleKnobSweepHint(o, winSub, false, CampaignBudget{}); second != "" {
-		t.Fatalf("expected watermark to suppress duplicate knob sweep hint for same champion, got %q", second)
+	markShown(o.Dir, []string{"a hint", "b hint", "c hint"}, due)
+	if again := throttleKnobSweepHint(o, winSub, false, CampaignBudget{}); len(again) != 1 {
+		t.Fatalf("the agent never got the hint, but it is gone: %v", again)
+	}
+	markShown(o.Dir, textsOf(due), due)
+	if second := throttleKnobSweepHint(o, winSub, false, CampaignBudget{}); len(second) != 0 {
+		t.Fatalf("expected watermark to suppress duplicate knob sweep hint for same champion, got %v", second)
 	}
 }

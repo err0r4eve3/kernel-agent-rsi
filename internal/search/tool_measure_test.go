@@ -141,7 +141,7 @@ for line in sys.stdin:
 	if _, err := rw.MeasureMulti(adapter.MultiMeasureRequest{Ctx: context.Background(), SourcePath: ctrl, Cases: []int{1}, Samples: 2}); err != nil {
 		t.Fatal(err)
 	}
-	got, hit := r.baselineForWithCacheHit(context.Background(), routeResident, []int{1, 2})
+	got, hit, _ := r.baselineForWithCacheHit(context.Background(), routeResident, []int{1, 2})
 	if hit {
 		t.Fatalf("expected cache miss on case 2")
 	}

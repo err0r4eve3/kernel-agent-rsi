@@ -339,6 +339,20 @@ func lockArchSpec(ctx context.Context, opt *OptimizeConfig, connected OptimizeCo
 	return nil
 }
 
+// lockOperatorSchema writes the schema of the operator into the contract. A file of the judge holds it, or a file
+// beside the baseline, and the sealed copy of the baseline that the campaign judges with leads to neither.
+func lockOperatorSchema(opt *OptimizeConfig, judgeFiles []string) error {
+	if opt.SkipT0 {
+		return nil
+	}
+	control, err := os.ReadFile(opt.ControlPath)
+	if err != nil {
+		return fmt.Errorf("baseline: %w", err)
+	}
+	opt.LintPolicy = harness.PolicyWithControlContext(opt.LintPolicy, opt.ControlPath, control, judgeFiles...)
+	return nil
+}
+
 // buildT0Redlines returns the first-screen T0 static lint & evaluation hard redlines so agents never waste thinking budget on forbidden patterns.
 func buildT0Redlines(cfg OptimizeConfig) []string {
 	if cfg.SkipT0 {
@@ -427,6 +441,9 @@ func (s *CampaignService) Start(ctx context.Context, a tools.CampaignStartArgs) 
 	}
 	cfg.ArchSpec = spec.Optimize.ArchSpec
 	if err := lockArchSpec(ctx, &spec.Optimize, cfg); err != nil {
+		return nil, err
+	}
+	if err := lockOperatorSchema(&spec.Optimize, seal); err != nil {
 		return nil, err
 	}
 	cfg.ArchSpec, cfg.LintPolicy, spec.ArchSpecLocked = spec.Optimize.ArchSpec, spec.Optimize.LintPolicy, true
@@ -541,22 +558,15 @@ func (s *CampaignService) Start(ctx context.Context, a tools.CampaignStartArgs) 
 	}); werr != nil {
 		recordEngineRSIFailure(ctx, db, a.Campaign, "gateway:write_route_state_failed", werr)
 	}
-	rawView, err := s.Next(ctx, tools.CampaignNextArgs{Campaign: a.Campaign})
-	if err != nil {
-		return nil, err
-	}
-	view, ok := rawView.(CampaignNextView)
-	if !ok {
-		return rawView, nil
-	}
-	spec.Optimize.StateFile = filepath.Join(l.Dir, "state.json")
-	view.T0Redlines = buildT0Redlines(spec.Optimize)
-	if len(view.T0Redlines) > 0 {
-		redlineHint := fmt.Sprintf("Campaign %s locked on arch=%q (objective=%s, same-hash score after quick is free, first %d T0 zero-GPU rejects exempted). Hard T0 redlines: %s",
+	return s.next(ctx, tools.CampaignNextArgs{Campaign: a.Campaign}, func(view *CampaignNextView) string {
+		spec.Optimize.StateFile = filepath.Join(l.Dir, "state.json")
+		view.T0Redlines = buildT0Redlines(spec.Optimize)
+		if len(view.T0Redlines) == 0 {
+			return ""
+		}
+		return fmt.Sprintf("Campaign %s locked on arch=%q (objective=%s, same-hash score after quick is free, first %d T0 zero-GPU rejects exempted). Hard T0 redlines: %s",
 			a.Campaign, view.Arch, objectiveName(spec.Optimize.ObjectiveMode), store.MaxExemptT0Rejects, strings.Join(view.T0Redlines, " | "))
-		view.hints = tools.ClampHints(append([]string{redlineHint}, view.hints...))
-	}
-	return view, nil
+	})
 }
 
 // startRules are the verifier rules of a new campaign.
@@ -664,7 +674,8 @@ func (s *CampaignService) ActiveScope(ctx context.Context, campaignID string) (t
 	if cfg.ArchSpec != nil && !o.spec.ArchSpecLocked {
 		arch = cfg.ArchSpec.Name
 	}
-	lintPol := t0Policy(cfg.LintPolicy, cfg.HardwareDir, arch, ctrlPath, ctrlBytes)
+	// The judge sees the sealed baseline only, so a file that appears beside the original changes neither of them.
+	lintPol := t0Policy(cfg.LintPolicy, cfg.HardwareDir, arch, o.baseline, ctrlBytes)
 	var hostMinFree, hostMaxProcs int
 	if cfg.HostGuard != nil {
 		hostMinFree = cfg.HostGuard.MinFreeMemMB

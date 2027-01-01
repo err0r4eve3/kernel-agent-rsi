@@ -51,3 +51,33 @@ func TestHWRecordIsReadBackForTheCampaignChip(t *testing.T) {
 		})
 	}
 }
+
+// A record that the tool refuses must leave no evidence episode, and a metric without a value is no measurement of 0.
+func TestHWRecordRefusesAnIncompleteRecordBeforeItWrites(t *testing.T) {
+	t.Parallel()
+	vc, err := verify.NewClient("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer vc.Close()
+	mem, err := memory.Open(filepath.Join(t.TempDir(), "memory"), vc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mem.Close()
+	reg := NewBuiltinRegistry(BuiltinConfig{Verifier: vc, Memory: mem})
+	for _, args := range []string{
+		`{"profile_id":"gpu","kind":"metric","key":"ceiling.copy_bandwidth_gbps","status":"verified","raw_evidence":"bw"}`,
+		`{"profile_id":"gpu","kind":"metric","value":8,"status":"verified","raw_evidence":"bw"}`,
+		`{"profile_id":"gpu","kind":"finding","category":"cliff","status":"verified","raw_evidence":"bw"}`,
+		`{"profile_id":"gpu","kind":"note","summary":"x","status":"verified","raw_evidence":"bw"}`,
+	} {
+		if res := reg.Dispatch(context.Background(), "hw_record", json.RawMessage(args)); res.OK {
+			t.Errorf("accepted %s: %s", args, res.RawJSON)
+		}
+	}
+	eps, err := mem.ListEpisodes()
+	if err != nil || len(eps) != 0 {
+		t.Errorf("refused records left %d episodes (%v)", len(eps), err)
+	}
+}

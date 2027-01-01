@@ -1,6 +1,7 @@
 package search
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"math"
@@ -26,7 +27,7 @@ import (
 // `#define KEY`, `constexpr ... KEY = ...;`, or `/* KARSI_PARAM:KEY */`.
 type TuneSpace struct {
 	Params       map[string][]string `json:"params"`
-	Strategy     string              `json:"strategy"` // grid | random | coordinate | surrogate
+	Strategy     string              `json:"strategy"` // one of tuneStrategies; "" is grid
 	MaxTrials    int                 `json:"max_trials,omitempty"`
 	Seed         int64               `json:"seed,omitempty"`
 	ThreadsParam string              `json:"threads_param,omitempty"`
@@ -116,6 +117,9 @@ type TuneConfig struct {
 	GuardrailMaxPairs int
 }
 
+// tuneStrategies are the strategies that RunAutotune has a sweep for.
+var tuneStrategies = []string{"grid", "random", "coordinate", "surrogate", "eagle"}
+
 // RunAutotune decouples discrete parameter sweeps from LLM structural edits,
 // optionally pruning infeasible hardware configs statically and screening with
 // multi-fidelity T1 -> Top-K fresh isolated T2 promotion.
@@ -173,9 +177,9 @@ func newTuner(cfg TuneConfig) (*tuner, error) {
 		// The precompile filter and the screen must agree on what T0 rejects.
 		cfg.Policy = harness.PolicyWithControlContext(cfg.Policy, cfg.ControlPath, ctrl)
 	}
-	strat := strings.ToLower(strings.TrimSpace(cfg.Space.Strategy))
-	if strat == "" {
-		strat = "grid"
+	strat := cmp.Or(strings.ToLower(strings.TrimSpace(cfg.Space.Strategy)), "grid")
+	if !slices.Contains(tuneStrategies, strat) {
+		return nil, fmt.Errorf("unknown strategy %q (want one of %s)", cfg.Space.Strategy, strings.Join(tuneStrategies, ", "))
 	}
 	dev := 0
 	if len(cfg.DeviceIndices) > 0 {

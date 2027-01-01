@@ -15,12 +15,16 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
+
+// hintedSuffix marks the copy of a trajectory that carries a teacher hint.
+const hintedSuffix = ":hinted"
 
 // ListTrajectories returns all datarsi_trajectories rows for campaignID (or all campaigns if empty).
 func ListTrajectories(ctx context.Context, db *store.DB, campaignID string) ([]Trajectory, error) {
@@ -382,8 +386,7 @@ func exportArm(ctx context.Context, db *store.DB, opts ExportArmOptions, vc *ver
 		opts.SOLFloorFactor = defaultSOLFloorFactor
 	}
 	if opts.DatasetID == "" {
-		// byte-cut: an RFC 3339 time is ASCII
-		opts.DatasetID = fmt.Sprintf("ds-%s-%s", opts.Arm, strings.ReplaceAll(nowUTC()[:19], ":", ""))
+		opts.DatasetID = fmt.Sprintf("ds-%s-%s", opts.Arm, time.Now().UTC().Format("2006-01-02T150405.000000000"))
 	}
 
 	trajs, err := ListTrajectories(ctx, db, opts.CampaignID)
@@ -529,7 +532,7 @@ func exportArm(ctx context.Context, db *store.DB, opts ExportArmOptions, vc *ver
 						}
 						clean := rep
 						hinted := rep
-						hinted.EpisodeID = rep.EpisodeID + ":hinted"
+						hinted.EpisodeID = rep.EpisodeID + hintedSuffix
 						hintMetaByID[clean.EpisodeID] = hintMeta{groupKey: gk + "|clean", variant: "clean"}
 						diagCopy := diag
 						hintMetaByID[hinted.EpisodeID] = hintMeta{groupKey: gk + "|hinted", variant: "hinted", lossMasked: true, hint: &diagCopy}
@@ -658,7 +661,7 @@ func exportArm(ctx context.Context, db *store.DB, opts ExportArmOptions, vc *ver
 			rec.HintLossMasked = hm.lossMasked
 			rec.TeacherHint = hm.hint
 		}
-		if pc, ok := procAttr.credits[t.EpisodeID]; ok {
+		if pc, ok := procAttr.credits[strings.TrimSuffix(t.EpisodeID, hintedSuffix)]; ok {
 			rec.StateProgress = pc.gatedStateProgress
 			rec.ChecklistGain = pc.checklistGain
 			rec.ProcessCredit = pc.processCredit
@@ -712,14 +715,19 @@ func exportArm(ctx context.Context, db *store.DB, opts ExportArmOptions, vc *ver
 				regrade_flipped, anti_hack_count, stats_json, created_at
 			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT(dataset_id) DO UPDATE SET
+				arm = excluded.arm,
+				oracle_version = excluded.oracle_version,
+				parent_dataset_id = excluded.parent_dataset_id,
 				out_path = excluded.out_path,
 				sha256 = excluded.sha256,
+				total_input = excluded.total_input,
 				exported_count = excluded.exported_count,
 				dedup_dropped = excluded.dedup_dropped,
 				zero_var_dropped = excluded.zero_var_dropped,
 				regrade_flipped = excluded.regrade_flipped,
 				anti_hack_count = excluded.anti_hack_count,
-				stats_json = excluded.stats_json`,
+				stats_json = excluded.stats_json,
+				created_at = excluded.created_at`,
 			manifest.DatasetID, manifest.Arm, manifest.OracleVersion, manifest.ParentDatasetID,
 			manifest.OutPath, manifest.SHA256, manifest.TotalInput, manifest.ExportedCount,
 			manifest.DedupDropped, manifest.ZeroVarDropped, manifest.RegradeFlipped,

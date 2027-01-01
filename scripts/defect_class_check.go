@@ -14,6 +14,8 @@
 //     a closed set of values is in the set
 //   - D12: only package proc opens a file for append and writes to it, or encodes a JSON document for a file
 //   - D13: two functions run the same long sequence of steps
+//   - D14: a parameter that the function ignores, or that every caller sets to one value, is not there
+//   - D15: a shell gate reports a tool that could not run
 //
 // docs/defect-classes.json records the classes, their occurrences, and the known violations.
 package main
@@ -26,6 +28,7 @@ import (
 	"go/types"
 	"maps"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"sort"
 	"strings"
@@ -118,6 +121,7 @@ func runClassScan(rt *repoTypes) *classScan {
 	s.scanTwinCode()
 	s.scanPassThrough()
 	s.scanIdleParams()
+	s.scanDroppedStatus()
 	sort.SliceStable(s.hits, func(i, j int) bool {
 		a, b := s.hits[i], s.hits[j]
 		if a.Check != b.Check {
@@ -196,6 +200,8 @@ func baseSelector(e ast.Expr) *ast.SelectorExpr {
 	}
 }
 
+var decodeRe = regexp.MustCompile(`^(?:Unmarshal|Decode|Read)`)
+
 // scanUnwiredFields is D1. A field with a tag is left out, because a decoder can fill it. A struct-typed
 // field is left out, because its zero value is ready to use (sync.Mutex, bytes.Buffer).
 func (s *classScan) scanUnwiredFields() {
@@ -233,7 +239,7 @@ func (s *classScan) scanUnwiredFields() {
 				if id, ok := v.Fun.(*ast.Ident); ok && id.Name == "copy" && len(v.Args) == 2 {
 					mark(v.Args[0])
 				}
-				if callee := calleeOf(pi.info, v); callee != nil && callee.Pkg() != nil && strings.HasPrefix(callee.Pkg().Path(), "encoding/") {
+				if callee := calleeOf(pi.info, v); callee != nil && callee.Pkg() != nil && strings.HasPrefix(callee.Pkg().Path(), "encoding/") && decodeRe.MatchString(callee.Name()) {
 					for _, a := range v.Args { // a decoder fills the fields of its target
 						if _, isPtr := pi.info.Types[a].Type.(*types.Pointer); !isPtr {
 							continue
@@ -1024,16 +1030,20 @@ func (s *classScan) scanCanonicalBuilders() {
 	}
 	s.eachFile(func(pi *pkgInfo, f *ast.File) {
 		for _, d := range f.Decls {
-			fd, ok := d.(*ast.FuncDecl)
-			if !ok || fd.Body == nil {
-				continue
+			var self *types.Func
+			where := pi.pkg.Name()
+			if fd, ok := d.(*ast.FuncDecl); ok {
+				self, _ = pi.info.Defs[fd.Name].(*types.Func)
+				where += "." + funcLabel(fd)
 			}
-			self, _ := pi.info.Defs[fd.Name].(*types.Func)
-			where := pi.pkg.Name() + "." + funcLabel(fd)
-			ast.Inspect(fd.Body, func(n ast.Node) bool {
+			ast.Inspect(d, func(n ast.Node) bool {
 				switch v := n.(type) {
 				case *ast.CompositeLit:
 					checkBuild(pi, self, where, pi.info.Types[v].Type, v.Pos())
+				case *ast.CallExpr:
+					if id, ok := v.Fun.(*ast.Ident); ok && id.Name == "new" && len(v.Args) == 1 && pi.info.Types[v.Args[0]].IsType() {
+						checkBuild(pi, self, where, pi.info.Types[v.Args[0]].Type, v.Pos())
+					}
 				case *ast.ValueSpec:
 					if len(v.Values) != 0 {
 						return true

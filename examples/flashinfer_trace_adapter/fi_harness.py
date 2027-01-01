@@ -83,10 +83,10 @@ TL_PROBES_ENABLED = os.environ.get("KARSI_DISABLE_TL_PROBES", "0") != "1"
 ATOL = 1e-2
 RTOL = 1e-2
 ORACLE_POINTS = 4096
-ORACLE_CONFIG = {
-    "median_atol": 5e-3,
-    "p99_atol": 2e-2,
-    "max_atol": 6e-2,
+ORACLE_CONFIG = {  # the judge lowers a larger limit to these
+    "median_atol": 1e-3,
+    "p99_atol": 1e-2,
+    "max_atol": 5e-2,
     "min_cosine": 0.999,
     "max_norm_ratio_err": 1e-2,
     "max_error_ratio": 4.0,

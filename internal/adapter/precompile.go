@@ -68,7 +68,7 @@ func (r *Runner) Precompile(req MultiMeasureRequest) error {
 }
 
 func compileFault(res MeasureResult) error {
-	if res.CompileOK == nil || !*res.CompileOK {
+	if res.CompileOK == nil || !*res.CompileOK || res.ErrorStage == "candidate_oom" { // no binary in the cache
 		return fmt.Errorf("compile step failed: %s", res.CompileStderr)
 	}
 	return nil

@@ -1,0 +1,27 @@
+[
+  {
+    "run_id": "fused_qk_rmsnorm-off-batch_a",
+    "reason": "ran with the adapter spec of mla_decode_attention, so no draft could start",
+    "evidence": "its experimenter moved the folder to batch_a_bad_spec_invalidated and repeated the run as fused_qk_rmsnorm-off-batch_a_v2; the failures of its steps name arguments of mla_decode_attention"
+  },
+  {
+    "run_id": "fused_qk_rmsnorm-on-batch_a",
+    "reason": "ran with the adapter spec of mla_decode_attention, so no draft could start",
+    "evidence": "its experimenter moved the folder to batch_a_bad_spec_invalidated and repeated the run as fused_qk_rmsnorm-on-batch_a_v2"
+  },
+  {
+    "run_id": "fused_qkv_rope-off-batch_a",
+    "reason": "ran with the adapter spec of mla_decode_attention, so no draft could start",
+    "evidence": "its experimenter moved the folder to batch_a_bad_spec_invalidated and repeated the run as fused_qkv_rope-off-batch_a_v2"
+  },
+  {
+    "run_id": "fused_qkv_rope-on-batch_a",
+    "reason": "ran with the adapter spec of mla_decode_attention, so no draft could start",
+    "evidence": "its experimenter moved the folder to batch_a_bad_spec_invalidated and repeated the run as fused_qkv_rope-on-batch_a_v2; step s0004 reports kv_lora_rank and qk_rope_head_dim among its inputs"
+  },
+  {
+    "run_id": "v5-norm-dequant",
+    "reason": "the oracle truncated FP16 values where the operator rounds them, so it refused correct kernels",
+    "evidence": "the report of 2026-12-30-n260-mistral-v5 names the defect of the oracle, and the run was repeated as v5-norm-dequant-r2 with a correct one"
+  }
+]

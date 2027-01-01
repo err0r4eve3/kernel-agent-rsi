@@ -260,3 +260,59 @@ func TestBuildSkipsSymlinks(t *testing.T) {
 		}
 	}
 }
+
+// Text that is no code must not hide the functions below it, and the branches of an #if do not add up.
+func TestCSlicesSurvivePreprocessorTextAndConditionalBraces(t *testing.T) {
+	t.Parallel()
+	src := `#error don't build this
+constexpr int kSize = 1'024;
+#define BEGIN_LOOP(n) \
+  for (int i = 0; i < (n); ++i) {
+__device__ float first(float x) {
+  return x;
+}
+#ifdef WIDE
+__global__ void second(const float* in, float* out) {
+#else
+__global__ void second(const half* in, float* out) {
+#endif
+  out[0] = first(in[0]);
+}
+__device__ char third() {
+#if A
+  if (kSize > 1) {
+#else
+  if (kSize > 2) {
+#endif
+    return 'x';
+  }
+  return '{';
+}
+__global__ void last(float* out) {
+  out[1] = first(1.0f);
+}
+`
+	p := filepath.Join(t.TempDir(), "k.cu")
+	if err := os.WriteFile(p, []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	g, err := Build(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(src, "\n")
+	got := map[string]string{}
+	for _, s := range g.Symbols {
+		if s.Kind != "macro" {
+			got[s.Name] = strings.TrimSpace(lines[s.EndLine-1])
+		}
+	}
+	for _, name := range []string{"first", "second", "third", "last"} {
+		if got[name] != "}" {
+			t.Errorf("%s ends at %q, want its closing brace; all: %v", name, got[name], got)
+		}
+	}
+	if len(got) != 4 {
+		t.Errorf("symbols = %v, want 4", got)
+	}
+}

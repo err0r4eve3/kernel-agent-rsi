@@ -257,10 +257,12 @@ func (lh *longHorizonEngine) Observe(
 				}
 				anti := "Avoid [" + archLabel + "] " + cand.Family + " (" + tag + ", node " + cand.ID + ")"
 				err := lh.storeDB.ApplyPlaybookDeltas(ctx, []store.PlaybookDelta{{
-					Action:  "add",
-					Scope:   lh.campaignID,
-					Section: "anti-strategy",
-					Content: anti,
+					Action:       "add",
+					Scope:        lh.campaignID,
+					Section:      "anti-strategy",
+					Content:      anti,
+					CampaignID:   lh.campaignID,
+					SubmissionID: cand.ID,
 				}})
 				recordEngineRSIFailure(ctx, lh.storeDB, lh.campaignID, "playbook:add_anti_strategy_failed", err)
 				if err == nil {

@@ -388,9 +388,27 @@ func TestEvaluateCandidateCardFourTracksAndAntiFabrication(t *testing.T) {
 		t.Fatalf("expected <40-char anti-strategy mechanism rejected, got %+v", got)
 	}
 	vacuousAnti := anti
-	vacuousAnti.Mechanism = "Measured across all 3 shapes and observed no speedup gain compared to parent."
-	if got := EvaluateCandidateCard(vacuousAnti, ExtractedEvidence{LDSBytes: 98304}, limits); got.Verdict != VerdictReject {
-		t.Fatalf("expected vacuous outcome-only anti-strategy rejected, got %+v", got)
+	for _, outcome := range []string{
+		"Measured across all 3 shapes and observed no speedup gain compared to parent.",
+		"A performance regression shows on every shape with the default settings.", // "reg" and "fault"
+		"The dominant shape got slower and the run gave no more information.",      // "nan" and "inf"
+	} {
+		vacuousAnti.Mechanism = outcome
+		if got := EvaluateCandidateCard(vacuousAnti, ExtractedEvidence{LDSBytes: 98304}, limits); got.Verdict != VerdictReject {
+			t.Errorf("an outcome without a cause was admitted: %q, %+v", outcome, got)
+		}
+	}
+	for _, cause := range []string{
+		"ptxas rejects the 128-bit constant in the inline assembly and stops the build.",
+		"The unaligned vector access splits into byte loads and doubles the requests.",
+		"The loop body is larger than the icache, so the front end stalls on every pass.",
+		"每个波次的LDS占用超过单个工作组的上限，调度器只能逐个放行工作组，其余的工作组全部排队等待，所以吞吐下降。",
+	} {
+		caused := anti
+		caused.Mechanism = cause
+		if got := EvaluateCandidateCard(caused, ExtractedEvidence{LDSBytes: 98304}, limits); got.Verdict != VerdictInsert {
+			t.Errorf("a mechanism with a cause was refused: %q, %+v", cause, got)
+		}
 	}
 	bareOpAnti := anti
 	bareOpAnti.WhenNarrow = "on this operator with large inputs"
@@ -446,6 +464,16 @@ func TestBehavioralRubricValidationAndCampaignDiagnosis(t *testing.T) {
 	}
 	if !ids["promote-verified-quick-winner"] || !ids["pivot-after-three-failed-repairs"] || !ids["target-irregular-input-traffic"] {
 		t.Fatalf("unexpected rubric IDs: %+v", ids)
+	}
+	slow := slices.Clone(subs) // a correct kernel between the failures ends the streak, also a slow one
+	slow = slices.Insert(slow, 2, store.Submission{
+		ID: "s2b", Purpose: "quick", State: store.SubmissionDone,
+		ParentSHA256: "p0", SourceSHA256: "sha-u1b", Family: "unroll", ResultJSON: `{"verdict":"PASS_SLOWER"}`,
+	})
+	for _, r := range DiagnoseCampaignSubmissions(slow, nil) {
+		if r.ID == "pivot-after-three-failed-repairs" {
+			t.Errorf("fail, slower, fail, fail is no streak of three: %v", r.EvidenceIDs)
+		}
 	}
 	guidance := RenderRubricGuidance(rubrics)
 	if len(guidance) != 3 || !strings.Contains(guidance[0], "Not when:") {
@@ -600,6 +628,12 @@ func TestEvaluateCandidateCardPAIRVRealizationAndFalseDepGates(t *testing.T) {
 	}
 	if res := EvaluateCandidateCard(antiUnattributed, evBlocked, limits); res.Verdict != VerdictReject || !strings.Contains(strings.Join(res.Reasons, "; "), "post-RA WAR/WAW false dependence") {
 		t.Fatalf("expected unattributed post-RA false-dep anti-strategy rejected with false-dependence reason, got %+v", res)
+	}
+
+	antiWarps := antiUnattributed // "war" stands in "warp", which is no write-after-read dependence
+	antiWarps.Mechanism = "Interleaving the two chains changed the warp count of the workgroup, so the issue pipeline stalled."
+	if res := EvaluateCandidateCard(antiWarps, evBlocked, limits); res.Verdict != VerdictReject {
+		t.Errorf("a mechanism without the register reuse was admitted: %+v", res)
 	}
 
 	antiAttributed := antiUnattributed

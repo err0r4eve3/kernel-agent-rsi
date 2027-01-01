@@ -69,6 +69,21 @@ fn paragraph_window(lines: &[&str], idx: usize, radius: usize) -> String {
     lines[lo..=hi].join("\n")
 }
 
+/// The text that the strings of each line hold. The masks for quoted words must not see the quotes of JSON itself,
+/// because they would blank every short string before the word rules read it.
+fn json_string_text(content: &str) -> String {
+    let re_string = static_re!(r#""(?:[^"\\]|\\.)*""#);
+    let of_line = |line: &str| {
+        re_string
+            .find_iter(line)
+            .filter_map(|m| serde_json::from_str::<String>(m.as_str()).ok())
+            .map(|s| s.replace('\n', " "))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    content.lines().map(of_line).collect::<Vec<_>>().join("\n")
+}
+
 fn lint_retro_json(content: &str, val: &Value) -> LintReport {
     let mut diags = Vec::new();
     let Some(obj) = val.as_object() else {
@@ -112,7 +127,8 @@ fn lint_retro_json(content: &str, val: &Value) -> LintReport {
 
     // RL03: anti-optimism hype / premature venue / zero replay gap
     let is_dev_only = eb_tier == "offline_counterfactual" || eb_tier == "simulation_only";
-    check_rl03_anti_optimism(content, is_dev_only, &mut diags);
+    let text = json_string_text(content);
+    check_rl03_anti_optimism(&text, is_dev_only, &mut diags);
 
     // RL04: adverse baseline & cost metrics
     let ac = obj.get("adverse_and_cost").and_then(Value::as_object);
@@ -160,7 +176,7 @@ fn lint_retro_json(content: &str, val: &Value) -> LintReport {
                 .into(),
             excerpt: String::new(),
         });
-        check_rl07_relative_time(content, &mut diags);
+        check_rl07_relative_time(&text, &mut diags);
         return build_report("retro", diags);
     };
     {
@@ -228,7 +244,7 @@ fn lint_retro_json(content: &str, val: &Value) -> LintReport {
     }
 
     // RL07: unanchored relative time (warning)
-    check_rl07_relative_time(content, &mut diags);
+    check_rl07_relative_time(&text, &mut diags);
 
     build_report("retro", diags)
 }

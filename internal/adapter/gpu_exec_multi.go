@@ -149,7 +149,7 @@ func (r *multiRun) candidatePreflight() (done bool, err error) {
 		if !r.spec.StructuredErrors {
 			return false, fmt.Errorf("candidate_preflight_cmd failed for case %d: %w (stderr=%s)", cid, err, boundDiag(pErr))
 		}
-		return true, r.emitSame(MeasureResult{CompileOK: r.compileOK, CheckStderr: boundDiag(pErr), ErrorStage: "candidate_preflight"})
+		return true, r.emitSame(MeasureResult{CompileOK: r.compileOK, CheckStderr: boundDiag(pErr), ErrorStage: "candidate_preflight", TimedOut: r.timedOut})
 	}
 	return false, nil
 }
@@ -301,6 +301,7 @@ func (r *multiRun) result(cid int) MeasureResult {
 		SharedBytes:     r.sharedBytes,
 		HotPathAllocs:   hotPathAllocs,
 		ErrorStage:      r.stageMap[cid],
+		TimedOut:        r.timedOut,
 		ArtifactReused:  r.artifactReused,
 		CheckCached:     r.checkCachedMap[cid],
 		HarnessSHA256:   r.harnessSHA,

@@ -1,10 +1,13 @@
 package harness
 
 import (
+	"bytes"
+	"cmp"
 	"encoding/json"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
@@ -15,11 +18,13 @@ const maxOperatorContractBytes = 512 * 1024
 // dataDependentShapeRe matches torch calls whose result has a size that depends on input values.
 var dataDependentShapeRe = regexp.MustCompile(`(?m)^[^#\n]*\.(?:nonzero|argwhere|masked_select|unique|unique_consecutive)\s*\(`)
 
-// PolicyWithControlContext enriches pol with what the control kernel tells about the operator:
-// sibling schema files (FlashInfer definition.json or Atrex reference.py) for authoritative zero-GPU
-// schema checks, and whether output sizes depend on input values.
-func PolicyWithControlContext(pol *verify.PreflightPolicy, controlPath string, controlBytes []byte) *verify.PreflightPolicy {
-	pol = policyWithOperatorSchema(pol, controlPath, controlBytes)
+// PolicyWithControlContext enriches pol with what the control kernel and the files of its judge tell about the
+// operator: its schema for zero-GPU shape checks, and whether output sizes depend on input values.
+//
+// The schema is a FlashInfer definition or an Atrex reference model. judgeFiles can name it, it can lie beside the
+// control, and the control itself can be such a model.
+func PolicyWithControlContext(pol *verify.PreflightPolicy, controlPath string, controlBytes []byte, judgeFiles ...string) *verify.PreflightPolicy {
+	pol = policyWithOperatorSchema(pol, controlPath, controlBytes, judgeFiles)
 	if (pol != nil && pol.DataDependentShapes) || !dataDependentShapeRe.Match(controlBytes) {
 		return pol
 	}
@@ -31,76 +36,118 @@ func PolicyWithControlContext(pol *verify.PreflightPolicy, controlPath string, c
 	return &cp
 }
 
-func policyWithOperatorSchema(pol *verify.PreflightPolicy, controlPath string, controlBytes []byte) *verify.PreflightPolicy {
+func policyWithOperatorSchema(pol *verify.PreflightPolicy, controlPath string, controlBytes []byte, judgeFiles []string) *verify.PreflightPolicy {
 	if pol != nil && (strings.TrimSpace(pol.OperatorDefinitionJSON) != "" || strings.TrimSpace(pol.OperatorReferencePy) != "") {
 		return pol
 	}
-	cleanCtrl := strings.TrimSpace(controlPath)
-	if cleanCtrl == "" {
-		return pol
+	var cp verify.PreflightPolicy
+	if pol != nil {
+		cp = *pol
 	}
-	absCtrl, err := filepath.Abs(cleanCtrl)
-	if err != nil {
-		absCtrl = filepath.Clean(cleanCtrl)
-	}
-	dir := filepath.Dir(absCtrl)
-	searchDirs := []string{dir}
-	if parent := filepath.Dir(dir); parent != "" && parent != dir {
-		base := strings.ToLower(filepath.Base(dir))
-		if base == "solutions" || base == "kernels" || base == "candidates" || base == "src" {
-			searchDirs = append(searchDirs, parent)
-		}
-	}
-
-	if defJSON, dps, ok := discoverFlashInferDefinition(searchDirs, controlBytes); ok {
-		var cp verify.PreflightPolicy
-		if pol != nil {
-			cp = *pol
-		}
-		cp.OperatorDefinitionJSON = defJSON
-		cp.DestinationPassingStyle = dps
+	beside := operatorDirs(controlPath)
+	if def := cmp.Or(onlyDefinition(judgeFiles), firstDefinition(beside)); def != nil {
+		cp.OperatorDefinitionJSON = def.raw
+		cp.DestinationPassingStyle = inferControlDPS(string(controlBytes), def.inputs, def.outputs)
 		return &cp
 	}
-
-	if refPy, ok := discoverAtrexReference(searchDirs, absCtrl); ok {
-		var cp verify.PreflightPolicy
-		if pol != nil {
-			cp = *pol
-		}
-		cp.OperatorReferencePy = refPy
+	if ref := atrexReference(judgeFiles, beside, controlBytes); ref != "" {
+		cp.OperatorReferencePy = ref
 		return &cp
 	}
-
 	return pol
 }
 
-// readSiblingFile reads a file next to the control kernel, if there is one of a plausible size.
-func readSiblingFile(path string) ([]byte, bool) {
-	info, err := os.Stat(path)
-	if err != nil || info.IsDir() || info.Size() <= 0 || info.Size() > maxOperatorContractBytes {
-		return nil, false
+// operatorDirs lists the folders that can hold the files of the operator whose control kernel is at controlPath.
+func operatorDirs(controlPath string) []string {
+	if strings.TrimSpace(controlPath) == "" {
+		return nil
 	}
-	raw, err := os.ReadFile(path)
-	return raw, err == nil
+	dir := filepath.Dir(strings.TrimSpace(controlPath))
+	if abs, err := filepath.Abs(dir); err == nil {
+		dir = abs
+	}
+	switch strings.ToLower(filepath.Base(dir)) {
+	case "solutions", "kernels", "candidates", "src":
+		return []string{dir, filepath.Dir(dir)}
+	}
+	return []string{dir}
 }
 
-func discoverFlashInferDefinition(dirs []string, controlBytes []byte) (string, bool, bool) {
-	for _, d := range dirs {
-		raw, ok := readSiblingFile(filepath.Join(d, "definition.json"))
-		if !ok {
-			continue
-		}
-		var doc struct {
-			Inputs  map[string]json.RawMessage `json:"inputs"`
-			Outputs map[string]json.RawMessage `json:"outputs"`
-		}
-		if json.Unmarshal(raw, &doc) != nil || len(doc.Inputs) == 0 {
-			continue
-		}
-		dps := inferControlDPS(string(controlBytes), len(doc.Inputs), len(doc.Outputs))
-		return string(raw), dps, true
+// readSchemaFile reads a file that may hold the schema of an operator, if it exists and has a plausible size.
+func readSchemaFile(path string) []byte {
+	info, err := os.Stat(path)
+	if err != nil || info.IsDir() || info.Size() > maxOperatorContractBytes {
+		return nil
 	}
-	return "", false, false
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
+	return raw
+}
+
+type flashInferDefinition struct {
+	raw             string
+	inputs, outputs int
+}
+
+func readDefinition(path string) *flashInferDefinition {
+	raw := readSchemaFile(path)
+	var doc struct {
+		Inputs  map[string]struct{} `json:"inputs"`
+		Outputs map[string]struct{} `json:"outputs"`
+	}
+	if json.Unmarshal(raw, &doc) != nil || len(doc.Inputs) == 0 || len(doc.Outputs) == 0 {
+		return nil
+	}
+	return &flashInferDefinition{string(raw), len(doc.Inputs), len(doc.Outputs)}
+}
+
+func firstDefinition(dirs []string) *flashInferDefinition {
+	for _, d := range dirs {
+		if def := readDefinition(filepath.Join(d, "definition.json")); def != nil {
+			return def
+		}
+	}
+	return nil
+}
+
+// onlyDefinition returns the definition among the files of a judge. With two of them nothing tells which one the
+// campaign is about.
+func onlyDefinition(files []string) *flashInferDefinition {
+	var found *flashInferDefinition
+	for _, f := range files {
+		if !strings.EqualFold(filepath.Ext(f), ".json") {
+			continue
+		}
+		if def := readDefinition(f); def != nil {
+			if found != nil && found.raw != def.raw {
+				return nil
+			}
+			found = def
+		}
+	}
+	return found
+}
+
+func atrexReference(judgeFiles, dirs []string, controlBytes []byte) string {
+	isModel := func(src []byte) bool {
+		return bytes.Contains(src, []byte("class Model")) && bytes.Contains(src, []byte("def forward("))
+	}
+	const name = "reference.py"
+	files := slices.DeleteFunc(slices.Clone(judgeFiles), func(f string) bool { return filepath.Base(f) != name })
+	for _, d := range dirs {
+		files = append(files, filepath.Join(d, name))
+	}
+	for _, f := range files {
+		if raw := readSchemaFile(f); isModel(raw) {
+			return string(raw)
+		}
+	}
+	if isModel(controlBytes) {
+		return string(controlBytes)
+	}
+	return ""
 }
 
 func inferControlDPS(ctrlSrc string, nIn, nOut int) bool {
@@ -166,22 +213,4 @@ func inferControlDPS(ctrlSrc string, nIn, nOut int) bool {
 	}
 	flushParam(cur.String())
 	return count == nIn+nOut
-}
-
-func discoverAtrexReference(dirs []string, absCtrl string) (string, bool) {
-	for _, d := range dirs {
-		p := filepath.Join(d, "reference.py")
-		if filepath.Clean(p) == filepath.Clean(absCtrl) {
-			continue
-		}
-		raw, ok := readSiblingFile(p)
-		if !ok {
-			continue
-		}
-		txt := string(raw)
-		if strings.Contains(txt, "class Model") && strings.Contains(txt, "def forward(") {
-			return txt, true
-		}
-	}
-	return "", false
 }

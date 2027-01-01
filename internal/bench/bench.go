@@ -299,9 +299,9 @@ func ImportFlashInferTrace(path string) (FlashInferTraceSummary, error) {
 			UUID        string         `json:"uuid"`
 			Axes        map[string]any `json:"axes"`
 			InputShapes map[string]any `json:"input_shapes"`
-		} `json:"workloads"`
+		} `json:"workloads"` // nil for a line of a JSONL trace, which has no such key
 	}
-	if err := json.Unmarshal([]byte(trimmed), &obj); err == nil && len(obj.Workloads) > 0 {
+	if err := json.Unmarshal([]byte(trimmed), &obj); err == nil && obj.Workloads != nil {
 		for _, w := range obj.Workloads {
 			sum.Workloads = append(sum.Workloads, FlashInferWorkload{
 				Definition:  obj.Definition,
@@ -315,15 +315,19 @@ func ImportFlashInferTrace(path string) (FlashInferTraceSummary, error) {
 	}
 
 	// Fallback: JSONL lines of {definition, uuid, axes}.
-	for _, line := range strings.Split(trimmed, "\n") {
+	for i, line := range strings.Split(trimmed, "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" {
 			continue
 		}
 		var item FlashInferWorkload
-		if jerr := json.Unmarshal([]byte(line), &item); jerr == nil && (item.UUID != "" || item.Definition != "") {
-			sum.Workloads = append(sum.Workloads, item)
+		if err := json.Unmarshal([]byte(line), &item); err != nil {
+			return FlashInferTraceSummary{}, fmt.Errorf("%s:%d: %w", path, i+1, err)
 		}
+		if item.UUID == "" && item.Definition == "" {
+			return FlashInferTraceSummary{}, fmt.Errorf("%s:%d: a workload needs a uuid or a definition", path, i+1)
+		}
+		sum.Workloads = append(sum.Workloads, item)
 	}
 	sum.CaseCount = len(sum.Workloads)
 	return sum, nil
@@ -364,19 +368,22 @@ func LoadAmdahlOps(path string) ([]verify.AmdahlOpInput, error) {
 		if len(row) < 2 {
 			continue
 		}
-		dur, err := strconv.ParseFloat(strings.TrimSpace(row[1]), 64)
-		if err != nil {
-			return nil, fmt.Errorf("invalid duration_us %q: %w", row[1], err)
-		}
-		op := verify.AmdahlOpInput{Name: strings.TrimSpace(row[0]), DurationUs: dur}
-		if len(row) >= 3 && strings.TrimSpace(row[2]) != "" {
-			if capVal, cerr := strconv.ParseFloat(strings.TrimSpace(row[2]), 64); cerr == nil {
-				op.SpeedupCap = &capVal
+		op := verify.AmdahlOpInput{Name: strings.TrimSpace(row[0])}
+		for i, column := range []string{"duration_us", "speedup_cap", "launch_floor_us"} {
+			if i+1 >= len(row) || i > 0 && strings.TrimSpace(row[i+1]) == "" {
+				continue // the last two are optional
 			}
-		}
-		if len(row) >= 4 && strings.TrimSpace(row[3]) != "" {
-			if lf, lerr := strconv.ParseFloat(strings.TrimSpace(row[3]), 64); lerr == nil {
-				op.LaunchFloorUs = &lf
+			v, err := strconv.ParseFloat(strings.TrimSpace(row[i+1]), 64)
+			if err != nil {
+				return nil, fmt.Errorf("%s: invalid %s %q of %s: %w", path, column, row[i+1], op.Name, err)
+			}
+			switch column {
+			case "duration_us":
+				op.DurationUs = v
+			case "speedup_cap":
+				op.SpeedupCap = &v
+			case "launch_floor_us":
+				op.LaunchFloorUs = &v
 			}
 		}
 		ops = append(ops, op)

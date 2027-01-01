@@ -11,6 +11,8 @@ import (
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/campaign"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/datarsi"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/harness"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/rsi"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 )
@@ -35,10 +37,11 @@ func TestSubmitInlineAblateHintAndIRPathResolution(t *testing.T) {
 	}
 	rubs := rsi.DiagnoseCampaignSubmissionsWithPolicy(allSubs, nil, 3)
 	hints1 := throttleSubmitRubricHints(dir, o.baseline, "root", rubs)
-	joined1 := strings.Join(hints1, "\n")
+	joined1 := strings.Join(textsOf(hints1), "\n")
 	if !strings.Contains(joined1, `purpose="ablate"`) {
 		t.Fatalf("expected inline ablate hint on >=2 unrewarded submissions with 0 ablations, got %q", joined1)
 	}
+	markShown(dir, textsOf(hints1), hints1)
 	if hints2 := throttleSubmitRubricHints(dir, o.baseline, "root", rubs); len(hints2) != 0 {
 		t.Fatalf("expected watermark throttling on immediate repeat, got %v", hints2)
 	}
@@ -207,5 +210,56 @@ func TestStageAdviceInterval(t *testing.T) {
 	first := store.Submission{ID: "s0099", Purpose: campaign.PurposeQuick, State: store.SubmissionDone, ResultJSON: slower}
 	if stageAdviceDue(first, append(subs, gain, first)) {
 		t.Fatal("one turn after a gain is no stagnation")
+	}
+}
+
+// A reply shows three hints at most. The hints after the third were marked as given and never came again.
+func TestAHintThatTheLimitCutsOffStaysDue(t *testing.T) {
+	dir := t.TempDir()
+	view := CampaignNextView{
+		Campaign:          "c",
+		Parent:            CampaignParent{ID: "root"},
+		Cases:             []CampaignCase{{Case: 1}, {Case: 2}, {Case: 3}},
+		AnchorCases:       []int{1, 3},
+		ActiveFrictions:   []string{"eval.oom-loop"},
+		RegressedCases:    []RegressedCase{{Case: 2, FasterCandidateID: "s0001", RatioToArchiveBest: 0.8}},
+		ArchivePivot:      &ArchivePivotSuggestion{ParentID: "s0001", TrailingBarren: 3, Why: "faster on case 2"},
+		ResidualDiagnosis: &datarsi.TeacherDiagnosis{FailureType: "tail", Hypothesis: "h", NextDirection: "d"},
+	}
+	seen := make(map[string]int)
+	for range 3 {
+		for _, h := range throttleNextHints(dir, view, "lead") {
+			seen[h]++
+		}
+	}
+	if want := 1 + 5; len(seen) != want || seen["lead"] != 3 {
+		t.Fatalf("want the lead in each reply and 5 hints, got %d: %v", len(seen)-1, seen)
+	}
+	for h, n := range seen {
+		if h != "lead" && n != 1 {
+			t.Errorf("%d times: %s", n, h)
+		}
+	}
+}
+
+// One read error replaced the news and the read positions of every worker with an empty inbox.
+func TestATeamInboxThatCannotBeReadKeepsItsContent(t *testing.T) {
+	dir, work := t.TempDir(), t.TempDir()
+	sub := store.Submission{ID: "s0001", Purpose: campaign.PurposeQuick, State: store.SubmissionQueued}
+	registerSubmissionIntent(dir, "1", filepath.Join(work, "k.py"), sub, true)
+	path := filepath.Join(dir, teamInboxFilename)
+	whole, err := os.ReadFile(path)
+	if err != nil || !strings.Contains(string(whole), "[TeamIntent]") {
+		t.Fatalf("no news in the inbox: %s, %v", whole, err)
+	}
+	broken := whole[:len(whole)-4]
+	if err := os.WriteFile(path, broken, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sub.ID = "s0002"
+	registerSubmissionIntent(dir, "1", filepath.Join(work, "k.py"), sub, true)
+	recordAndCollectTeamDelta(dir, "2", filepath.Join(t.TempDir(), "k.py"), sub, harness.HintPolicy{}, &SubmissionReply{})
+	if kept, err := os.ReadFile(path); err != nil || string(kept) != string(broken) {
+		t.Errorf("the inbox was replaced: %s, %v", kept, err)
 	}
 }

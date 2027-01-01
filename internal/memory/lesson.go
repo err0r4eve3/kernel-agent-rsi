@@ -11,7 +11,6 @@ var (
 	hashScreenRe = regexp.MustCompile(`\bscreen [0-9a-f]{64}\.\w+ `)
 	retestRe     = regexp.MustCompile(`^re-test of \S+ with fresh inputs: `)
 	verdictTagRe = regexp.MustCompile(`\bverdict=\S+ ?`)
-	isoDateRe    = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}`)
 )
 
 // NamesOnlySourceHash reports whether text identifies a candidate only by its content-addressed file name.
@@ -62,5 +61,9 @@ func (ep Episode) EvidenceDate() string {
 	if t, err := time.Parse(time.RFC3339, ts); err == nil {
 		return t.UTC().Format(time.DateOnly)
 	}
-	return isoDateRe.FindString(ts)
+	day := ts[:min(len(ts), len(time.DateOnly))]
+	if _, err := time.Parse(time.DateOnly, day); err != nil {
+		return ""
+	}
+	return day
 }

@@ -152,6 +152,10 @@ class TestSharedPyEval(unittest.TestCase):
         self.assertIn("comm_overlap:", rep["summary"])
         self.assertAlmostEqual(rep["implicit_glue_pct"], 20.0 / 140.0 * 100.0, places=1)
         self.assertAlmostEqual(rep["comm_overlap_pct"], 40.0 / 100.0 * 100.0, places=1)
+        # A second stream in the same 40 us adds no covered time.
+        trace["traceEvents"].append({"name": "ncclBroadcast", "cat": "kernel", "ph": "X", "pid": 2, "tid": 9, "ts": 70.0, "dur": 30.0, "args": {"correlation": 45}})
+        two = analyze_kineto_chrome_trace(trace, top_k=3)
+        self.assertAlmostEqual(two["comm_overlap_pct"], rep["comm_overlap_pct"], places=1)
 
     def test_check_graph_capture_mock_pass_sync_fail_and_mutated_replay(self):
         class _FakeGraphTensor:

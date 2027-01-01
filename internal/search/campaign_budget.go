@@ -2,6 +2,7 @@ package search
 
 import (
 	"context"
+	"fmt"
 	"strings"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
@@ -83,19 +84,19 @@ func (o *openCampaign) budgetAt(ctx context.Context, endAtUTC string) (CampaignB
 	}, nil
 }
 
-func (o *openCampaign) isGPUOrWallExhausted(ctx context.Context, liveSpans []proc.TimeSpan) bool {
-	if o == nil || o.DB == nil || (o.contract.MaxGPUMillis == nil && o.contract.MaxWallMillis == nil) {
-		return false
+// checkTimeBudget fails with ErrBudgetExhausted when the GPU time or the wall clock of the campaign is used up, and with
+// the read error when the usage is unknown. liveSpans are the waits for the GPU lock that the ledger does not have yet.
+func (o *openCampaign) checkTimeBudget(ctx context.Context, liveSpans []proc.TimeSpan) error {
+	maxGPU, maxWall := o.contract.MaxGPUMillis, o.contract.MaxWallMillis
+	if maxGPU == nil && maxWall == nil {
+		return nil
 	}
 	u, err := o.DB.GetCampaignUsageWithLiveSpans(ctx, o.ID, "", liveSpans)
 	if err != nil {
-		return false
+		return fmt.Errorf("read the usage of %s: %w", o.ID, err)
 	}
-	if o.contract.MaxGPUMillis != nil && u.GPUMillis >= *o.contract.MaxGPUMillis {
-		return true
+	if maxGPU != nil && u.GPUMillis >= *maxGPU || maxWall != nil && u.WallMillis >= *maxWall {
+		return fmt.Errorf("%w: GPU or wall-clock budget exhausted", store.ErrBudgetExhausted)
 	}
-	if o.contract.MaxWallMillis != nil && u.WallMillis >= *o.contract.MaxWallMillis {
-		return true
-	}
-	return false
+	return nil
 }

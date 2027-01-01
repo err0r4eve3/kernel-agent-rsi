@@ -42,10 +42,7 @@ func TestT0AgreesWithKnownGPUResults(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if k.DataDependentShapes {
-			pol = PolicyWithControlContext(pol, "", []byte("torch.nonzero(x)\n"))
-		}
-		rep, err := LintKernelWithRules(client, k.Source, pol, spec, nil)
+		rep, err := LintKernelWithRules(client, k.Source, PolicyWithControlContext(pol, "", []byte(k.Control)), spec, nil)
 		if err != nil {
 			t.Fatalf("%s: %v", k.ID, err)
 		}

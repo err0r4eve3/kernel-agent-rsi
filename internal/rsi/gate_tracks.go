@@ -3,7 +3,9 @@ package rsi
 import (
 	"fmt"
 	"math"
+	"slices"
 	"strings"
+	"unicode"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
@@ -165,7 +167,7 @@ func EvaluateCandidateCard(card CandidateCard, ev ExtractedEvidence, limits Hard
 		return TrackGateResult{Verdict: VerdictReject, Reasons: []string{mechMsg}}
 	}
 	if card.Type == "anti-strategy" {
-		if isVacuousOutcomeMechanism(card.Mechanism) {
+		if !mentionsTerm(card.Mechanism, causeTerms) {
 			return TrackGateResult{Verdict: VerdictReject, Reasons: []string{"anti-strategy mechanism states an unattributed outcome without hardware, compiler, or resource cause"}}
 		}
 		if strings.TrimSpace(card.FailureCategory) == "" &&
@@ -243,7 +245,7 @@ func EvaluateCandidateCard(card CandidateCard, ev ExtractedEvidence, limits Hard
 		if ev.IRRealizationChecked && ev.IRNoOp {
 			return TrackGateResult{Verdict: VerdictReject, Reasons: []string{"ir_noop=true: compiler-eliminated edit is not a hardware anti-strategy"}}
 		}
-		if ev.IRRealizationChecked && ev.PostRAFalseDepBlocked && !mentionsFalseDepCause(card.Mechanism, card.WhenNarrow) {
+		if ev.IRRealizationChecked && ev.PostRAFalseDepBlocked && !mentionsTerm(card.Mechanism+" "+card.WhenNarrow, falseDepTerms) {
 			return TrackGateResult{Verdict: VerdictReject, Reasons: []string{"post-RA WAR/WAW false dependence blocked scheduling; attribute register reuse/recoloring rather than dismissing the schedule"}}
 		}
 		ldsOver := limits.MaxLDSBytes > 0 && ev.LDSBytes > limits.MaxLDSBytes
@@ -341,12 +343,34 @@ var KnownBenchmarkProblemIDs = []string{
 	"topp_renorm_probs",
 }
 
-var causalMechanismTokens = []string{
-	"vgpr", "reg", "lds", "smem", "shared", "warp", "wave", "barrier", "sync",
-	"coalesc", "bank", "spill", "scratch", "occupancy", "cache", "l2", "dram",
-	"hbm", "bandwidth", "tl.", "ptx", "amdgcn", "mma", "wmma", "compiler",
-	"toolchain", "overflow", "limit", "fault", "bug", "regression", "divergen",
-	"atomic", "ulp", "nan", "inf", "stride", "align", "launch", "dispatch",
+// causeTerms names what can cause an outcome, as mentionsTerm reads it. An outcome itself, such as a regression, is no
+// cause of itself.
+var causeTerms = []string{
+	"vgpr*", "sgpr*", "reg", "regs", "register*", "regalloc*", "lds", "wsm", "smem", "shared", "warp*", "wave*", "barrier*", "sync*", "async*",
+	"coalesc*", "bank*", "spill*", "scratch", "occupancy", "cache*", "icache*", "dcache*", "l2", "dram", "vram", "hbm*",
+	"bandwidth", "tl", "ptx*", "amdgcn", "llvm", "mma", "wmma", "compiler*", "toolchain*", "overflow*", "limit*",
+	"fault*", "segfault*", "bug", "bugs", "divergen*", "atomic*", "ulp", "ulps", "nan", "nans", "inf", "infinit*", "stride*",
+	"align*", "misalign*", "unalign*", "launch*", "dispatch*",
+}
+
+// falseDepTerms names the reuse of a register that blocks the schedule after register allocation.
+var falseDepTerms = []string{"register*", "vgpr*", "war", "waw", "live range*", "recolor*", "false dependence*"}
+
+// mentionsTerm is true when the text holds one of the terms as a word of its own. A term that ends in * also matches a
+// word that begins with it. A plain substring would find "reg" in "regression" and "war" in "warp". The terms are ASCII, so
+// a letter of another script ends a word.
+func mentionsTerm(text string, terms []string) bool {
+	words := strings.FieldsFunc(strings.ToLower(text), func(r rune) bool {
+		return r > unicode.MaxASCII || !unicode.IsLetter(r) && !unicode.IsDigit(r)
+	})
+	spaced := " " + strings.Join(words, " ") + " "
+	return slices.ContainsFunc(terms, func(term string) bool {
+		stem, open := strings.CutSuffix(term, "*")
+		if open {
+			return strings.Contains(spaced, " "+stem)
+		}
+		return strings.Contains(spaced, " "+stem+" ")
+	})
 }
 
 var nonPortableConditionPhrases = []string{
@@ -368,16 +392,6 @@ func findHardcodedBenchmarkID(fields ...string) string {
 	return ""
 }
 
-func isVacuousOutcomeMechanism(mechanism string) bool {
-	low := strings.ToLower(mechanism)
-	for _, tok := range causalMechanismTokens {
-		if strings.Contains(low, tok) {
-			return false
-		}
-	}
-	return true
-}
-
 func findNonPortableConditionPhrase(fields ...string) string {
 	for _, f := range fields {
 		low := strings.ToLower(f)
@@ -388,14 +402,4 @@ func findNonPortableConditionPhrase(fields ...string) string {
 		}
 	}
 	return ""
-}
-
-func mentionsFalseDepCause(mechanism, whenNarrow string) bool {
-	hay := strings.ToLower(mechanism + " " + whenNarrow)
-	for _, tok := range []string{"register", "vgpr", "war", "waw", "live range", "recolor", "false dependence", "false-dependence"} {
-		if strings.Contains(hay, tok) {
-			return true
-		}
-	}
-	return false
 }

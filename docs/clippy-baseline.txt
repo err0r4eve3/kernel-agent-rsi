@@ -2,7 +2,6 @@
 # A count can only go down. After a fix, run: ./scripts/lint.sh rust --update-baseline
 2 cast_possible_truncation crates/karsi-core/src/lint/symbolic/abstract_domains.rs
 6 cast_possible_truncation crates/karsi-core/src/lint/symbolic/cpp_verify.rs
-1 cast_possible_truncation crates/karsi-core/src/lint/symbolic/mod.rs
 15 cast_possible_truncation crates/karsi-core/src/lint/symbolic/triton_eval.rs
 1 cast_possible_truncation crates/karsi-core/src/main.rs
 5 cast_possible_truncation crates/karsi-core/src/oracle.rs
@@ -13,7 +12,6 @@
 2 cast_possible_wrap crates/karsi-core/src/lint/symbolic/abstract_domains.rs
 4 cast_possible_wrap crates/karsi-core/src/lint/symbolic/cpp_verify.rs
 9 cast_possible_wrap crates/karsi-core/src/lint/symbolic/triton_eval.rs
-1 cast_sign_loss crates/karsi-core/src/lint/symbolic/mod.rs
 14 cast_sign_loss crates/karsi-core/src/lint/symbolic/triton_eval.rs
 1 cast_sign_loss crates/karsi-core/src/main.rs
 8 cast_sign_loss crates/karsi-core/src/oracle.rs
@@ -31,7 +29,7 @@
 7 indexing_slicing crates/karsi-core/src/lint/strip.rs
 27 indexing_slicing crates/karsi-core/src/lint/symbolic/abstract_domains.rs
 10 indexing_slicing crates/karsi-core/src/lint/symbolic/cpp_verify.rs
-14 indexing_slicing crates/karsi-core/src/lint/symbolic/mod.rs
+2 indexing_slicing crates/karsi-core/src/lint/symbolic/mod.rs
 31 indexing_slicing crates/karsi-core/src/lint/symbolic/py_ast.rs
 18 indexing_slicing crates/karsi-core/src/lint/symbolic/recurring_defects.rs
 71 indexing_slicing crates/karsi-core/src/lint/symbolic/triton_eval.rs

@@ -1024,7 +1024,10 @@ pub fn diagnose_numerical_failure(req: &NumericalDiagRequest) -> NumericalDiagRe
 
     // 2. Text-based fallback from check_stderr.
     let low = req.check_stderr.to_ascii_lowercase();
-    if low.contains("nan") || low.contains("inf") {
+    // A letter next to them makes another word, such as INFO or FlashInfer.
+    if static_re!(r"(?:^|[^a-z])(?:nans?|infs?|infinit(?:y|ies)|non-?finite)(?:[^a-z]|$)")
+        .is_match(&low)
+    {
         return NumericalDiagReport {
             category: "NAN_OR_INF".into(),
             confidence: "medium".into(),
@@ -3061,6 +3064,22 @@ amdhsa.kernels:
             ..Default::default()
         });
         assert_eq!(r_nan.category, "NAN_OR_INF");
+        for (stderr, non_finite) in [
+            ("INFO: FlashInfer case 3: 4 of 4096 points differ", false),
+            (
+                "the dominant error is at row 7 of the inference output",
+                false,
+            ),
+            ("B4: non-finite output", true),
+            ("out[3] NaN/Inf pattern mismatch", true),
+            ("nan_count=12", true),
+        ] {
+            let r = diagnose_numerical_failure(&NumericalDiagRequest {
+                check_stderr: stderr.into(),
+                ..Default::default()
+            });
+            assert_eq!(r.category == "NAN_OR_INF", non_finite, "{stderr}");
+        }
 
         // 3. CONSTANT_SCALE_ERROR
         let sc: Vec<f64> = base.iter().map(|v| v * std::f64::consts::LOG2_E).collect();

@@ -61,6 +61,11 @@ func RunScreenWithScheduler(cfg ScreenConfig, sched *scheduler.Scheduler, prefli
 		},
 	}
 	defer func() {
+		for _, tr := range []*adapter.Transport{s.t1Trans, s.t2Trans} {
+			if tr != nil && tr.Dropped != nil && rep.ResidentDropped == "" {
+				rep.ResidentDropped = tr.Dropped.Error()
+			}
+		}
 		if err != nil {
 			return // the evaluation broke; there is no decision to replay
 		}

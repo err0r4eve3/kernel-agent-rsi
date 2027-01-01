@@ -816,15 +816,6 @@ impl<'a> EvalCtx<'a> {
 
     fn run_entry(&mut self, cls_opt: Option<&str>, entry: &PyFunc) {
         let mut axis_map: BTreeMap<String, i64> = BTreeMap::new();
-        for (_, rhs, _) in &self.sig.axis_couplings {
-            let _ = self.axis_value(rhs, &mut axis_map);
-        }
-        for (lhs, rhs, chunk) in &self.sig.axis_couplings {
-            let rv = self.axis_value(rhs, &mut axis_map);
-            let cv = (*chunk).max(1);
-            axis_map.insert(lhs.clone(), (rv + cv - 1) / cv);
-        }
-
         let strided_world = self.world >= 1;
         let axis0_only_strided = false;
 
@@ -2196,6 +2187,22 @@ impl<'a> EvalCtx<'a> {
                         }
                     }
                 },
+                // The number of passes is unknown, so an access in the body proves no overrun.
+                PyStmt::While { line, cond, body } => {
+                    let c = self.eval_kernel_expr(
+                        cond,
+                        kenv,
+                        pids,
+                        corner,
+                        active_guard,
+                        *line,
+                        check_oob,
+                    );
+                    if !matches!(c, Val::Bool(false)) {
+                        let mut sub = kenv.clone();
+                        self.exec_kernel_stmts(body, &mut sub, pids, corner, active_guard, false);
+                    }
+                }
                 PyStmt::Expr { line, expr } => {
                     let _ = self.eval_kernel_expr(
                         expr,
@@ -2320,7 +2327,45 @@ impl<'a> EvalCtx<'a> {
                             );
                         }
                     }
+                    self.eval_kernel_expr(base, kenv, pids, corner, active_guard, line, check_oob);
                 }
+                for a in args.iter().chain(kwargs.iter().map(|(_, v)| v)) {
+                    self.eval_kernel_expr(a, kenv, pids, corner, active_guard, line, check_oob);
+                }
+                Val::Unknown
+            }
+            PyExpr::IfExp {
+                cond,
+                then_expr,
+                else_expr,
+            } => {
+                let c =
+                    self.eval_kernel_expr(cond, kenv, pids, corner, active_guard, line, check_oob);
+                if let Val::Bool(c) = c {
+                    let taken = if c { then_expr } else { else_expr };
+                    return self.eval_kernel_expr(
+                        taken,
+                        kenv,
+                        pids,
+                        corner,
+                        active_guard,
+                        line,
+                        check_oob,
+                    );
+                }
+                for e in [then_expr, else_expr] {
+                    self.eval_kernel_expr(e, kenv, pids, corner, active_guard, line, false);
+                }
+                Val::Unknown
+            }
+            PyExpr::Tuple(items) => {
+                for e in items {
+                    self.eval_kernel_expr(e, kenv, pids, corner, active_guard, line, check_oob);
+                }
+                Val::Unknown
+            }
+            PyExpr::Attr { base, .. } => {
+                self.eval_kernel_expr(base, kenv, pids, corner, active_guard, line, check_oob);
                 Val::Unknown
             }
             _ => Val::Unknown,
@@ -2484,38 +2529,56 @@ impl<'a> EvalCtx<'a> {
                     line,
                     check_oob,
                 );
-                let mut has_mask_kw = false;
-                let mut mask_bool: Option<bool> = Some(true);
-                for (k, v) in kwargs {
-                    if k.as_deref() == Some("mask") {
-                        has_mask_kw = true;
-                        let mv = self.eval_kernel_expr(
-                            v,
-                            kenv,
-                            pids,
-                            corner,
-                            active_guard,
-                            line,
-                            check_oob,
-                        );
-                        mask_bool = match mv {
-                            Val::Bool(b) => Some(b),
-                            _ => None,
-                        };
+                let mask_at = if attr == "load" { 1 } else { 2 };
+                let mut mask = args.get(mask_at);
+                let mut rest: Vec<&PyExpr> = Vec::new();
+                for (i, a) in args.iter().enumerate().skip(1) {
+                    if i != mask_at {
+                        rest.push(a);
                     }
                 }
+                for (k, v) in kwargs {
+                    if k.as_deref() == Some("mask") {
+                        mask = Some(v);
+                    } else {
+                        rest.push(v);
+                    }
+                }
+                for e in rest {
+                    self.eval_kernel_expr(e, kenv, pids, corner, active_guard, line, check_oob);
+                }
+                let has_mask = mask.is_some();
+                let mask_bool = match mask {
+                    None => Some(true),
+                    Some(m) => match self.eval_kernel_expr(
+                        m,
+                        kenv,
+                        pids,
+                        corner,
+                        active_guard,
+                        line,
+                        check_oob,
+                    ) {
+                        Val::Bool(b) => Some(b),
+                        _ => None,
+                    },
+                };
                 return self.check_memory_op(
                     attr,
                     ptr_val,
                     mask_bool,
-                    has_mask_kw,
+                    has_mask,
                     corner,
                     active_guard,
                     line,
                     check_oob,
                 );
             }
-            _ => {}
+            _ => {
+                for a in args.iter().chain(kwargs.iter().map(|(_, v)| v)) {
+                    self.eval_kernel_expr(a, kenv, pids, corner, active_guard, line, check_oob);
+                }
+            }
         }
         Val::Unknown
     }
@@ -2526,7 +2589,7 @@ impl<'a> EvalCtx<'a> {
         op_kind: &str,
         ptr_val: Val,
         mask_bool: Option<bool>,
-        has_mask_kw: bool,
+        has_mask: bool,
         corner: CornerMode,
         active_guard: bool,
         line: usize,
@@ -2539,7 +2602,7 @@ impl<'a> EvalCtx<'a> {
         };
 
         // 1. Buffer Out-of-Bounds Check (`KP42`)
-        if check_oob && (!has_mask_kw || mask_bool.is_some()) {
+        if check_oob && (!has_mask || mask_bool.is_some()) {
             let eff_guard = active_guard && mask_bool.unwrap_or(true);
             if eff_guard && (offset.val < 0 || offset.val >= tensor.buf_numel) {
                 let has_foreign_stride = offset.has_grads() && tensor.is_compact_alloc;

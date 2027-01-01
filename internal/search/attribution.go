@@ -79,13 +79,9 @@ type AttributionRecord struct {
 	TailRegressionCases []int        `json:"tail_regression_cases,omitempty"`
 
 	// 4. Cost, gating & post-ablation hunk pricing.
-	LLMThinkMs      int64             `json:"llm_think_ms,omitempty"`
-	GPUEvalMs       int64             `json:"gpu_eval_ms,omitempty"`
-	InputTokens     int               `json:"input_tokens,omitempty"`
-	OutputTokens    int               `json:"output_tokens,omitempty"`
-	ReasoningTokens int               `json:"reasoning_tokens,omitempty"`
-	GateBlockedBy   string            `json:"gate_blocked_by,omitempty"`
-	Hunks           []HunkAttribution `json:"hunks,omitempty"`
+	GPUEvalMs     int64             `json:"gpu_eval_ms,omitempty"`
+	GateBlockedBy string            `json:"gate_blocked_by,omitempty"`
+	Hunks         []HunkAttribution `json:"hunks,omitempty"`
 }
 
 func (r *optimizeRun) attributionFile() string {
@@ -479,17 +475,12 @@ type EvidenceAttribution struct {
 // ExplainReport is the white-box causal waterfall view rendered by `kernel-agent-rsi explain`.
 type ExplainReport struct {
 	RunDir           string                `json:"run_dir"`
-	Mode             string                `json:"mode,omitempty"`
 	StopReason       string                `json:"stop_reason,omitempty"`
 	BestID           string                `json:"best_id,omitempty"`
 	BestSpeedupPct   float64               `json:"best_speedup_pct,omitempty"`
 	Confirmed        bool                  `json:"confirmed"`
 	TotalSteps       int                   `json:"total_steps"`
-	TotalLLMThinkMs  int64                 `json:"total_llm_think_ms"`
 	TotalGPUEvalMs   int64                 `json:"total_gpu_eval_ms"`
-	TotalInputTok    int                   `json:"total_input_tokens"`
-	TotalOutputTok   int                   `json:"total_output_tokens"`
-	TotalReasonTok   int                   `json:"total_reasoning_tokens"`
 	EpochResets      int                   `json:"epoch_resets"`
 	GateRejectCounts map[string]int        `json:"gate_reject_counts,omitempty"`
 	LineageSteps     []AttributionRecord   `json:"lineage_steps"`
@@ -507,14 +498,9 @@ func ExplainRunDir(runDir string) (ExplainReport, error) {
 	if sb, err := os.ReadFile(sumPath); err == nil {
 		var sum OptimizeSummary
 		if json.Unmarshal(sb, &sum) == nil {
-			rep.Mode = sum.Telemetry.OrchestratorMode
 			rep.StopReason = sum.StopReason
 			rep.Confirmed = sum.Telemetry.ChampionConfirmed
-			rep.TotalLLMThinkMs = sum.Telemetry.TotalLLMMs
 			rep.TotalGPUEvalMs = sum.Telemetry.TotalEvalMs
-			rep.TotalInputTok = sum.Telemetry.TotalInputTokens
-			rep.TotalOutputTok = sum.Telemetry.TotalOutputTokens
-			rep.TotalReasonTok = sum.Telemetry.TotalReasoningTokens
 			if sum.Best != nil {
 				rep.BestID = sum.Best.ID
 				rep.BestSpeedupPct = sum.Best.SpeedupPct
@@ -534,16 +520,11 @@ func ExplainRunDir(runDir string) (ExplainReport, error) {
 		sumDelta         float64
 	}
 	evMap := map[string]*evAcc{}
-	var thinkSum, evalSum int64
-	var inSum, outSum, reasonSum int
+	var evalSum int64
 
 	for _, r := range recs {
 		rep.TotalSteps++
-		thinkSum += r.LLMThinkMs
 		evalSum += r.GPUEvalMs
-		inSum += r.InputTokens
-		outSum += r.OutputTokens
-		reasonSum += r.ReasoningTokens
 		if r.GateBlockedBy != "" {
 			rep.GateRejectCounts[r.GateBlockedBy]++
 		}
@@ -578,20 +559,8 @@ func ExplainRunDir(runDir string) (ExplainReport, error) {
 			}
 		}
 	}
-	if rep.TotalLLMThinkMs == 0 {
-		rep.TotalLLMThinkMs = thinkSum
-	}
 	if evalSum > rep.TotalGPUEvalMs {
 		rep.TotalGPUEvalMs = evalSum
-	}
-	if rep.TotalInputTok == 0 {
-		rep.TotalInputTok = inSum
-	}
-	if rep.TotalOutputTok == 0 {
-		rep.TotalOutputTok = outSum
-	}
-	if rep.TotalReasonTok == 0 {
-		rep.TotalReasonTok = reasonSum
 	}
 	for ref, a := range evMap {
 		rep.EvidenceStats = append(rep.EvidenceStats, EvidenceAttribution{
@@ -615,14 +584,9 @@ func ExplainRunDir(runDir string) (ExplainReport, error) {
 func (rep ExplainReport) Markdown() string {
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "# Causal Attribution Report (`%s`)\n\n", rep.RunDir)
-	fmt.Fprintf(&sb, "- **Best**: `%s` (`%+.2f%%` vs root, confirmed=`%v`) | **Mode**: `%s` | **Steps**: `%d` (epoch resets=`%d`)\n",
-		rep.BestID, rep.BestSpeedupPct, rep.Confirmed, rep.Mode, rep.TotalSteps, rep.EpochResets)
-	reasonPct := 0.0
-	if rep.TotalOutputTok > 0 {
-		reasonPct = 100.0 * float64(rep.TotalReasonTok) / float64(rep.TotalOutputTok)
-	}
-	fmt.Fprintf(&sb, "- **Budget Breakdown**: LLM=`%dms` | GPU Eval=`%dms` | Input=`%d` tok | Output=`%d` tok (reasoning=`%.1f%%`)\n",
-		rep.TotalLLMThinkMs, rep.TotalGPUEvalMs, rep.TotalInputTok, rep.TotalOutputTok, reasonPct)
+	fmt.Fprintf(&sb, "- **Best**: `%s` (`%+.2f%%` vs root, confirmed=`%v`) | **Steps**: `%d` (epoch resets=`%d`)\n",
+		rep.BestID, rep.BestSpeedupPct, rep.Confirmed, rep.TotalSteps, rep.EpochResets)
+	fmt.Fprintf(&sb, "- **GPU time of the evaluations**: `%dms`\n", rep.TotalGPUEvalMs)
 	if rep.StopReason != "" {
 		fmt.Fprintf(&sb, "- **Stop Reason**: `%s`\n", rep.StopReason)
 	}

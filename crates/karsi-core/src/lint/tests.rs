@@ -1783,10 +1783,9 @@ def run(x, out):
     return out
 "#;
     let r38w = lint_kernel_source(short_2d, &pol);
-    assert!(r38w
-        .diagnostics
-        .iter()
-        .any(|d| d.rule_id == "KP38" && d.severity == Severity::Warning));
+    assert!(r38w.diagnostics.iter().any(|d| d.rule_id == "KP38"
+        && d.severity == Severity::Warning
+        && d.message.contains("(BN=128)")));
 
     let host_sync = r#"
 import triton
@@ -2288,4 +2287,33 @@ fn recurring_defect_rules_fire_on_defect_and_clear_on_repair() {
         );
         assert!(hits(&good).is_empty(), "{rule} must clear on:\n{good}");
     }
+}
+
+/// The mask for quoted words must not take the quotes of JSON for those of the text, or every short value goes unread.
+#[test]
+fn test_json_retro_words_are_checked_as_in_markdown() {
+    let retro = |summary: &str| {
+        format!(
+            r#"{{
+  "schema": "karsi-retro/v1",
+  "evidence_boundary": {{"tier": "offline_counterfactual", "scope": "two ledgers"}},
+  "adverse_and_cost": {{"adverse_baseline": "1.0x", "worst_case_or_failure_boundary": "none", "gpu_seconds": 1.0}},
+  "layered_actions": [{{"layer": "lint", "target_owner": "crates/karsi-core", "evidence_ids": ["sub-1"],
+    "summary": {}}}]
+}}"#,
+            serde_json::to_string(summary).unwrap()
+        )
+    };
+    let hits = |summary: &str| {
+        let report = lint_retro_artifact(&retro(summary), &RetroLintConfig::default());
+        report
+            .diagnostics
+            .iter()
+            .map(|d| (d.rule_id.clone(), d.line))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(hits("完全消除溢出"), [("RL03".to_string(), 6)]);
+    assert_eq!(hits("目前仍有溢出"), [("RL07".to_string(), 6)]);
+    assert_eq!(hits("旧稿写“完全消除”，已改为 2026-12-29 的实测值"), []);
+    assert_eq!(hits("old text said \"目前\""), []);
 }

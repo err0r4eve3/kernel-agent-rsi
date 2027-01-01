@@ -65,7 +65,7 @@ func TestToolchainPropagationMACAIRAndSweepHintsAndRecentWarnings(t *testing.T) 
 	if err := os.WriteFile(asmPath, []byte("// xcore1020 dlink-asm\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if got := profiler.BestIRFile(cacheDir); got != asmPath {
+	if got := profiler.BestIRFile(cacheDir, "auto"); got != asmPath {
 		t.Fatalf("BestIRFile missed .maca_asm: got %q want %q", got, asmPath)
 	}
 
@@ -105,7 +105,7 @@ func TestToolchainPropagationMACAIRAndSweepHintsAndRecentWarnings(t *testing.T) 
 	if err := os.WriteFile(nestedASM, []byte("v_fma_f32 v0, v1, v2, v3\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if got := profiler.BestIRFile(tritonCache); got != nestedASM {
+	if got := profiler.BestIRFile(tritonCache, "auto"); got != nestedASM {
 		t.Fatalf("BestIRFile did not prefer nested .amdgcn over .ttgir: got %q want %q", got, nestedASM)
 	}
 }

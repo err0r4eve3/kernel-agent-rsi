@@ -121,6 +121,7 @@ type PublicDatasetCatalogDoc struct {
 	TotalDedupedRuns          int                    `json:"total_deduped_runs"`
 	PublicRuns                int                    `json:"public_runs"`
 	PrivateRunsIsolated       int                    `json:"private_runs_isolated"`
+	InvalidRuns               int                    `json:"invalid_runs"` // rows that give a reason in place of a usable result; the counts by kind, origin and card leave them out
 	TotalSteps                int                    `json:"total_steps"`
 	PublicSteps               int                    `json:"public_steps"`
 	TotalMeasurements         int                    `json:"total_measurements"`
@@ -469,8 +470,8 @@ func buildCalibBenchCases(
 				trueRatio := gtA / gtB
 				biasRatio := biA / biB
 				rev := (trueRatio > 1.01 && biasRatio < 0.99) || (trueRatio < 0.99 && biasRatio > 1.01)
-				if !rev && pairSeq >= 80 {
-					continue
+				if !rev && (pairSeq >= 80 || trueRatio >= 0.99 && trueRatio <= 1.01) {
+					continue // without a faster one of the two there is no answer to expect
 				}
 				pairSeq++
 				if rev {
@@ -508,6 +509,9 @@ func buildCampaignBenchTasks(runs []datarsi.CorpusRun, archFilter string, match 
 	archsSeen := make(map[string][]string)
 
 	for _, r := range runs {
+		if r.RecordKind != datarsi.RecordKindCampaign || r.OriginRegime == datarsi.OriginSyntheticCI {
+			continue // a note, a log, a set of shapes or a run on a simulated card
+		}
 		if r.OperatorID == "" || r.OperatorID == "unknown" || verify.IsRestrictedArch(r.ArchTag) {
 			continue
 		}
@@ -518,7 +522,7 @@ func buildCampaignBenchTasks(runs []datarsi.CorpusRun, archFilter string, match 
 		if r.ArchTag != "" && !slices.Contains(archsSeen[r.OperatorID], r.ArchTag) {
 			archsSeen[r.OperatorID] = append(archsSeen[r.OperatorID], r.ArchTag)
 		}
-		if (r.Verdict == "CONFIRMED" || r.Verdict == "ABBA_PASS") && r.SpeedupVsBase > 1.0 && r.ArchTag != "" {
+		if r.Verdict == "CONFIRMED" && r.SpeedupVsBase > 1.0 && r.ArchTag != "" {
 			if bestByOpArch[r.OperatorID] == nil {
 				bestByOpArch[r.OperatorID] = make(map[string]float64)
 			}
@@ -797,6 +801,7 @@ func ExportPublicCatalogDoc(datasetDir, suiteDir, outDocPath string) (PublicData
 		TotalDedupedRuns:          cat.DedupedRuns,
 		PublicRuns:                cat.PublicRuns,
 		PrivateRunsIsolated:       cat.PrivateRuns,
+		InvalidRuns:               cat.InvalidRuns,
 		TotalSteps:                cat.TotalSteps,
 		PublicSteps:               cat.PublicSteps,
 		TotalMeasurements:         cat.TotalMeasurements,

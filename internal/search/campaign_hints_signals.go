@@ -37,30 +37,20 @@ func hasSubmissionOccupancyCliff(s store.Submission) bool {
 
 // throttleKnobSweepHint emits at most one zero-LLM knob sweep hint per structural GAIN champion when
 // the winning kernel has 0 spills and discoverable tunable compile/launch knobs.
-func throttleKnobSweepHint(o *openCampaign, s store.Submission, hasSpill bool, budget CampaignBudget) string {
+func throttleKnobSweepHint(o *openCampaign, s store.Submission, hasSpill bool, budget CampaignBudget) []dueHint {
 	if o == nil || hasSpill || budget.Exhausted || budget.TooLateToScore || s.Purpose != campaign.PurposeScore || resultVerdict(s) != "GAIN" {
-		return ""
+		return nil
 	}
 	srcPath := o.SourcePath(s.SourceSHA256, nonEmpty(s.SourceExt, filepath.Ext(o.baseline)))
 	srcBytes, err := os.ReadFile(srcPath)
-	if err != nil || len(patch.DiscoverKnobs(string(srcBytes))) == 0 {
-		return ""
-	}
-	wmPath := filepath.Join(o.Dir, "hint_watermarks.json")
-	wm := make(map[string]watermarkEntry)
-	if b, rerr := os.ReadFile(wmPath); rerr == nil {
-		_ = json.Unmarshal(b, &wm)
-	}
 	key := "sweep_knobs:" + s.ID
-	if wm[key].Step > 0 {
-		return ""
+	if err != nil || len(patch.DiscoverKnobs(string(srcBytes))) == 0 || readWatermarks(o.Dir)[key].Step > 0 {
+		return nil
 	}
-	wm[key] = watermarkEntry{LastCount: 1, Step: 1}
-	saveWatermarks(wmPath, wm)
-	return fmt.Sprintf(
+	return []dueHint{{key, watermarkEntry{LastCount: 1, Step: 1}, fmt.Sprintf(
 		"New champion %s has tunable compile/launch knobs and 0 register spills. Sweep tile/warp knobs without spending LLM turns on demand: campaign_sweep(parent=%q, mode=\"knobs\", promote=true)",
 		s.ID, s.ID,
-	)
+	)}}
 }
 
 func findCachedIRForSHA(campaignDir, sha string) string {
@@ -72,11 +62,11 @@ func findCachedIRForSHA(campaignDir, sha string) string {
 	if len(short) > 16 {
 		short = short[:16]
 	}
-	if p := profiler.BestIRFile(filepath.Join(shared, "cache-"+short)); p != "" {
+	if p := profiler.BestIRFile(filepath.Join(shared, "cache-"+short), "auto"); p != "" {
 		return p
 	}
 	if len(sha) > 16 {
-		return profiler.BestIRFile(filepath.Join(shared, "cache-"+sha))
+		return profiler.BestIRFile(filepath.Join(shared, "cache-"+sha), "auto")
 	}
 	return ""
 }

@@ -28,8 +28,8 @@ import time
 
 ORACLE_POINTS = 4096
 ORACLE_CONFIG = {
-    "median_atol": 5e-3,
-    "p99_atol": 2e-2,
+    "median_atol": 1e-3,
+    "p99_atol": 1e-2,
     "max_atol": 5e-2,
     "max_rtol": 5e-2,
     "max_bad_frac": 0.005,

@@ -72,6 +72,7 @@ type ScreenReport struct {
 	RetestEvidence      *RetestEvidence                `json:"retest_evidence,omitempty"` // of a confirmation run that reached T2
 	CornerChecksPassed  *bool                          `json:"corner_checks_passed,omitempty"`
 	PreLockCPUMillis    int64                          `json:"pre_lock_cpu_ms,omitempty"`
+	ResidentDropped     string                         `json:"resident_dropped,omitempty"` // why the rest ran in slower one-shot processes
 }
 
 type T1CaseResult struct {

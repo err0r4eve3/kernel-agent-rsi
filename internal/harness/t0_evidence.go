@@ -18,12 +18,14 @@ import (
 
 // KnownKernel is a row of testdata/verifier_champions: a kernel that ran on a GPU, and what T0 must say about it.
 type KnownKernel struct {
-	ID                  string  `json:"id"`
-	Operator            string  `json:"operator"`
-	Arch                string  `json:"arch"`
-	Verdict             string  `json:"verdict"`
-	Speedup             float64 `json:"speedup"`
-	DataDependentShapes bool    `json:"data_dependent_shapes"`
+	ID       string  `json:"id"`
+	Operator string  `json:"operator"`
+	Arch     string  `json:"arch"`
+	Verdict  string  `json:"verdict"`
+	Speedup  float64 `json:"speedup"`
+	// Control is the baseline of the campaign, for an operator whose baseline tells T0 something (see
+	// PolicyWithControlContext).
+	Control string `json:"control"`
 	// Errors maps each T0 error that is right (see T0ErrorKey) to its reason. T0 must report these and no others.
 	Errors map[string]string `json:"errors"`
 	Source string            `json:"source"`

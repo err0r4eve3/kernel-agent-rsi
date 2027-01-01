@@ -275,6 +275,7 @@ func (r *singleRun) candidatePreflight() (done bool, err error) {
 				CompileStderr:   r.compileStderr,
 				CheckStderr:     boundDiag(pErr),
 				ErrorStage:      "candidate_preflight",
+				TimedOut:        r.timedOut,
 			})
 		}
 		return false, fmt.Errorf("candidate_preflight_cmd failed: %w (stderr=%s)", err, boundDiag(pErr))
@@ -445,6 +446,7 @@ func (r *singleRun) result() MeasureResult {
 		SharedBytes:     r.sharedBytes,
 		HotPathAllocs:   r.hotPathAllocs,
 		ErrorStage:      r.errorStage,
+		TimedOut:        r.timedOut,
 		ArtifactReused:  r.artifactReused,
 		SharedArtifact:  len(r.spec.CompileCmd) > 0 && !usesVar(r.spec.CompileCmd, "case"),
 		CheckCached:     r.checkCached,

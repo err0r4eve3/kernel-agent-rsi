@@ -78,6 +78,7 @@ type MeasureResult struct {
 	SanitizerStderr        string         `json:"sanitizer_stderr,omitempty"`
 	PtxasRaw               string         `json:"ptxas_raw,omitempty"`
 	ErrorStage             string         `json:"error_stage,omitempty"`
+	TimedOut               bool           `json:"timed_out,omitempty"` // a step that judges the source ran into its time limit
 	ArtifactReused         bool           `json:"artifact_reused,omitempty"`
 	CheckCached            bool           `json:"check_cached,omitempty"`
 	HarnessSHA256          string         `json:"harness_sha256,omitempty"`

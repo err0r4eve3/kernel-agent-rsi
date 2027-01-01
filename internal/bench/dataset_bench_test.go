@@ -2,6 +2,7 @@ package bench
 
 import (
 	"context"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -194,4 +195,52 @@ func TestCalibrationCasesHoldNoRefutedAnswer(t *testing.T) {
 	if want := []string{"step-rejection", "step-wrong"}; !slices.Equal(got, want) {
 		t.Errorf("got %v, want %v", got, want)
 	}
+}
+
+// Two kernels that take the same time have no faster one, and a case that names one of them has a random answer.
+func TestACalibrationPairNeedsAFasterKernel(t *testing.T) {
+	var meas []datarsi.CorpusMeasurement
+	for cand, us := range map[string]float64{"a": 100, "b": 100.5, "c": 150} {
+		for _, proto := range []string{"GT_HOT", "NO_PRELOAD"} {
+			meas = append(meas, datarsi.CorpusMeasurement{
+				Kind: "timing_bias", OperatorID: "rms_norm", ArchTag: "gfx1100", CaseID: "1", Protocol: proto, CandidateID: cand, MedianUs: us,
+			})
+		}
+	}
+	cases, _ := buildCalibBenchCases(nil, meas, func(_, _, _ string) bool { return true })
+	got := make(map[string]string)
+	for _, c := range cases {
+		if c.CandAID != "" {
+			got[c.CandAID+c.CandBID] = c.ExpectedVerdict
+		}
+	}
+	if want := map[string]string{"ac": "CAND_A_FASTER", "bc": "CAND_A_FASTER"}; !maps.Equal(got, want) {
+		t.Errorf("got %v, want %v", got, want)
+	}
+}
+
+// The task of paged decode counted 181 runs of 50, and its best speedup came from a simulated card.
+func TestATaskCountsOnlyRealCampaigns(t *testing.T) {
+	run := func(kind, regime, verdict string, speedup float64) datarsi.CorpusRun {
+		return datarsi.CorpusRun{RecordKind: kind, OriginRegime: regime, OperatorID: "mla_paged_decode", ArchTag: "gfx1100", Verdict: verdict, SpeedupVsBase: speedup}
+	}
+	agent := datarsi.OriginAutonomousAgent
+	tasks, _ := buildCampaignBenchTasks([]datarsi.CorpusRun{
+		run(datarsi.RecordKindCampaign, agent, "CONFIRMED", 2),
+		run(datarsi.RecordKindCampaign, agent, "UNCONFIRMED_GAIN", 3),
+		run(datarsi.RecordKindCampaign, datarsi.OriginSyntheticCI, "CONFIRMED", 7),
+		run(datarsi.RecordKindABBAJudge, agent, "ABBA_PASS", 5),
+		run(datarsi.RecordKindExperimentLog, agent, "", 0),
+		run(datarsi.RecordKindWorkloadSuite, agent, "", 0),
+	}, "", func(_, _, _ string) bool { return true })
+	for _, task := range tasks {
+		if task.OperatorID != "mla_paged_decode" {
+			continue
+		}
+		if task.EmpiricalRunsRecorded != 2 || task.ConfirmedBestSpeedupArchs["gfx1100"] != 2 {
+			t.Errorf("%d runs with the best speedups %v, want 2 runs and 2x", task.EmpiricalRunsRecorded, task.ConfirmedBestSpeedupArchs)
+		}
+		return
+	}
+	t.Error("the task of paged decode is missing")
 }

@@ -126,6 +126,9 @@ func RecommendedFlushBytes(arch *verify.ArchSpec) int64 {
 	return scaled
 }
 
+// minVerdictPairs is the number of timing pairs below which the verifier decides nothing.
+const minVerdictPairs = 3
+
 // withDefaults fills zero-valued knobs; OutputDir is created on demand.
 func (cfg *ScreenConfig) withDefaults() error {
 	if err := CheckPromotionRule(cfg.PromotionRule); err != nil {
@@ -164,6 +167,7 @@ func (cfg *ScreenConfig) withDefaults() error {
 	if cfg.PairedProcs < 2 {
 		cfg.PairedProcs = 4
 	}
+	cfg.PairedProcs = max(cfg.PairedProcs, minVerdictPairs) // fewer pairs can only end INCONCLUSIVE
 	if cfg.PairedSamples <= 0 {
 		cfg.PairedSamples = 10
 	}

@@ -153,4 +153,7 @@ else:
 	if ferr != nil || len(fallbackRes.SamplesUs) != 2 || tCrash.ResidentActive() {
 		t.Fatalf("expected clean fallback to singleRunner after resident crash, active=%v res=%+v err=%v", tCrash.ResidentActive(), fallbackRes, ferr)
 	}
+	if tCrash.Dropped == nil || tRes.Dropped != nil {
+		t.Errorf("reason of the crash %v, reason of the live worker %v", tCrash.Dropped, tRes.Dropped)
+	}
 }

@@ -77,4 +77,13 @@ func TestParseRocmUseCSVByColumn(t *testing.T) {
 	if v, err := parseRocmUseOutput(multi, -1); err != nil || v != 87 {
 		t.Fatalf("multi max => got=%d err=%v, want 87", v, err)
 	}
+	if v, err := parseRocmUseOutput(multi, 2); err == nil {
+		t.Errorf("card2 is not in the table, but its use is %d", v)
+	}
+	if v, err := parseRocmUseOutput("GPU[0] : busy", 0); err == nil {
+		t.Errorf("the index of a card became the use %d", v)
+	}
+	if v, err := parseRocmUseOutput("GPU[0] : 42%", 0); err != nil || v != 42 {
+		t.Errorf("text form = %d, %v, want 42", v, err)
+	}
 }

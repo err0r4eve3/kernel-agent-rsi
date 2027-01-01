@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/bench"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/datarsi"
@@ -121,10 +122,37 @@ func TestCampaignFinishAutoArchivesToDatasetAndCLIHarvestSuite(t *testing.T) {
 		t.Fatalf("VerifyCorpusIntegrity after incremental finish: %v", err)
 	}
 
+	typo := filepath.Join(f.dir, "datset")
+	if out, err := f.command("bench", "suite", "--file", typo).CombinedOutput(); err == nil {
+		t.Errorf("bench suite accepted a dataset that does not exist: %s", out)
+	}
+	if _, err := os.Stat(typo); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("bench suite created the mistyped dataset folder: %v", err)
+	}
+
+	// The suite reads every table, so it must wait for a writer that is replacing them.
+	unlock, err := datarsi.LockDataset(t.Context(), harvestOutDir)
+	if err != nil {
+		t.Fatal(err)
+	}
 	suiteOut := filepath.Join(f.dir, "standalone-suite")
-	bOut, bErr := f.command("bench", "suite", "--file", harvestOutDir, "--out-dir", suiteOut, "--arch", "gfx1100").CombinedOutput()
-	if bErr != nil {
-		t.Fatalf("bench suite CLI failed: %v\n%s", bErr, bOut)
+	bCmd := f.command("bench", "suite", "--file", harvestOutDir, "--out-dir", suiteOut, "--arch", "gfx1100")
+	var bOut strings.Builder
+	bCmd.Stdout, bCmd.Stderr = &bOut, &bOut
+	if err := bCmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- bCmd.Wait() }()
+	select {
+	case err := <-done:
+		t.Errorf("bench suite read the tables of a locked dataset (%v)", err)
+		done <- err
+	case <-time.After(time.Second):
+	}
+	unlock()
+	if bErr := <-done; bErr != nil {
+		t.Fatalf("bench suite CLI failed: %v\n%s", bErr, bOut.String())
 	}
 	if _, err := bench.VerifyBenchmarkSuite(suiteOut); err != nil {
 		t.Fatalf("VerifyBenchmarkSuite on CLI output: %v", err)

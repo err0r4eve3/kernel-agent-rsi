@@ -190,6 +190,69 @@ func TestInScribeResidualRescueAndNoLeak(t *testing.T) {
 	}
 }
 
+// The hinted copy of a trajectory did the same work, so it earns the same process credit.
+func TestAHintedCopyKeepsTheProcessCredit(t *testing.T) {
+	t.Parallel()
+	dir, ctx := t.TempDir(), context.Background()
+	db, err := store.Open(filepath.Join(dir, "campaigns.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for _, ep := range []string{"e1", "e2"} {
+		insertTestDatarsiTraj(t, ctx, db, "c1", "memory_bw", ep, "p", "INCORRECT_ORACLE", "precision", "bf16 tolerance exceeded", 0)
+	}
+	export := func(oracle string) (DatasetManifest, map[string]DataSampleV2) {
+		t.Helper()
+		out := filepath.Join(dir, "out.jsonl")
+		m, err := ExportDatasetArm(ctx, db, ExportArmOptions{CampaignID: "c1", Arm: ArmRewritten, OutPath: out, RescueResidualHints: true, OracleVersion: oracle})
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := os.ReadFile(out)
+		if err != nil {
+			t.Fatal(err)
+		}
+		recs := map[string]DataSampleV2{}
+		for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+			var rec DataSampleV2
+			if err := json.Unmarshal([]byte(line), &rec); err != nil {
+				t.Fatal(err)
+			}
+			recs[rec.EpisodeID] = rec
+		}
+		return m, recs
+	}
+	first, recs := export("v1")
+	compared := 0
+	for id, rec := range recs {
+		base, isHinted := strings.CutSuffix(id, hintedSuffix)
+		if !isHinted {
+			continue
+		}
+		clean := recs[base]
+		compared++
+		if rec.ProcessCredit != clean.ProcessCredit || rec.SemanticRegression != clean.SemanticRegression || rec.StateProgress != clean.StateProgress || rec.ChecklistGain != clean.ChecklistGain {
+			t.Errorf("%s: credit %v/%v, its clean copy has %v/%v", id, rec.ProcessCredit, rec.SemanticRegression, clean.ProcessCredit, clean.SemanticRegression)
+		}
+	}
+	if compared == 0 {
+		t.Fatalf("no hinted copy in %d records", len(recs))
+	}
+
+	// Two exports in one second are two datasets, and each row tells its own oracle.
+	second, _ := export("v2")
+	if first.DatasetID == second.DatasetID {
+		t.Errorf("both exports have the ID %s", first.DatasetID)
+	}
+	for _, m := range []DatasetManifest{first, second} {
+		var oracle string
+		if err := db.Raw().QueryRowContext(ctx, `SELECT oracle_version FROM datarsi_dataset_manifests WHERE dataset_id = ?`, m.DatasetID).Scan(&oracle); err != nil || oracle != m.OracleVersion {
+			t.Errorf("%s: oracle %q in the table, %q in the manifest (%v)", m.DatasetID, oracle, m.OracleVersion, err)
+		}
+	}
+}
+
 func TestHardeningSingletonGainCrossHostLogAndGPUFlip(t *testing.T) {
 	t.Parallel()
 	// 1. Cross-host absolute log path fallback + multi-result resumed log accumulation.

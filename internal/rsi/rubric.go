@@ -185,8 +185,11 @@ func DiagnoseCampaignSubmissionsWithPolicy(subs []store.Submission, workloadTags
 		o := parseSubOutcome(s.ResultJSON)
 		if isHardFailureVerdict(o.Verdict) {
 			failStreak[k] = append(failStreak[k], s.ID)
-		} else if o.Accepted || o.Verdict == "PASS_FASTER" || o.Verdict == "GAIN" {
-			delete(failStreak, k)
+			continue
+		}
+		switch verify.OutcomeOf(o.Verdict, "") {
+		case verify.OutcomeFaster, verify.OutcomeSlower, verify.OutcomeMixed, verify.OutcomeUndecided, verify.OutcomeUntimed:
+			delete(failStreak, k) // the kernel was correct, also when it was slow
 		}
 	}
 	var worstStreak []string

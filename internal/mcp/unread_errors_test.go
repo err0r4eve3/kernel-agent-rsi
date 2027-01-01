@@ -2,6 +2,8 @@ package mcp
 
 import (
 	"context"
+	"errors"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -43,5 +45,24 @@ func TestScopeReportsDamagedVerifierRules(t *testing.T) {
 	}
 	if _, err := (&Server{Campaigns: noCampaignOps{}}).scope(""); err == nil {
 		t.Fatal("the tools go on without the rules that they cannot read")
+	}
+}
+
+type brokenPipe struct{ writes int }
+
+func (p *brokenPipe) Write([]byte) (int, error) {
+	p.writes++
+	return 0, io.ErrClosedPipe
+}
+
+// A client that is gone reads no answer, so the server must not go on with the next request.
+func TestServeStopsWhenItsAnswerCannotBeWritten(t *testing.T) {
+	t.Parallel()
+	for name, bad := range map[string]string{"parse error": "{", "oversize request": strings.Repeat("x", 17<<20)} {
+		var pipe brokenPipe
+		err := (&Server{}).Serve(strings.NewReader(bad+"\n"+bad+"\n"), &pipe)
+		if !errors.Is(err, io.ErrClosedPipe) || pipe.writes != 1 {
+			t.Errorf("%s: err = %v after %d writes, want the write error after 1", name, err, pipe.writes)
+		}
 	}
 }

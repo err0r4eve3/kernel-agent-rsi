@@ -14,6 +14,9 @@ import (
 	"time"
 )
 
+// maxHeldLine bounds the part of an unfinished line that waits for its end.
+const maxHeldLine = 1 << 20
+
 type syncLineTee struct {
 	mu  sync.Mutex
 	dst io.Writer
@@ -32,6 +35,9 @@ func (w *lineStreamWriter) Write(p []byte) (int, error) {
 		nl := bytes.IndexByte(p, '\n')
 		if nl < 0 {
 			_, _ = w.buf.Write(p)
+			if w.buf.Len() > maxHeldLine {
+				return total, w.flushUnderLock()
+			}
 			break
 		}
 		_, _ = w.buf.Write(p[:nl+1])

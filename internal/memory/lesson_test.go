@@ -67,3 +67,18 @@ func TestNoteHookSpendsNoSpaceOnTags(t *testing.T) {
 		}
 	}
 }
+
+func TestEvidenceDateIsADayOfTheCalendar(t *testing.T) {
+	t.Parallel()
+	for ts, want := range map[string]string{
+		"2026-12-28T01:02:03Z":      "2026-12-28",
+		"2026-12-28T07:00:00+09:00": "2026-12-27",
+		"2026-12-28 07:00":          "2026-12-28",
+		"2026-13-45 07:00":          "", // the newest date of a set wins, and this one would win over every real one
+		"yesterday":                 "",
+	} {
+		if got := (Episode{Timestamp: ts}).EvidenceDate(); got != want {
+			t.Errorf("EvidenceDate(%q) = %q, want %q", ts, got, want)
+		}
+	}
+}

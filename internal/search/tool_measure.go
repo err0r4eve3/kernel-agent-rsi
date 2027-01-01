@@ -348,8 +348,16 @@ func (r *optimizeRun) parentBaselineFor(ctx context.Context, route measureRoute,
 
 // baselineFor returns the baseline latency of each case on the given route and measures what is missing.
 func (r *optimizeRun) baselineFor(ctx context.Context, route measureRoute, cases []int) map[int]float64 {
-	out, _ := r.baselineForWithCacheHit(ctx, route, cases)
+	out, _, err := r.baselineForWithCacheHit(ctx, route, cases)
+	r.noteBaselineFault(ctx, err)
 	return out
+}
+
+// noteBaselineFault records why trials have no baseline to compare with. A canceled measurement needs no reason.
+func (r *optimizeRun) noteBaselineFault(ctx context.Context, err error) {
+	if err != nil && ctx.Err() == nil {
+		recordEngineRSIFailure(ctx, r.cfg.Store, r.campaignID, "measure:baseline_failed", err)
+	}
 }
 
 func (r *optimizeRun) knownRouteBaseline(route measureRoute, cases []int) (map[int]float64, []int) {
@@ -382,14 +390,16 @@ func pickIf(cond bool, v float64) float64 {
 	return 0
 }
 
-func (r *optimizeRun) baselineForWithCacheHit(ctx context.Context, route measureRoute, cases []int) (map[int]float64, bool) {
+// baselineForWithCacheHit returns the baseline latency of each case on the given route, and whether all of them were
+// known before. It measures what is missing. The error says why the baseline has no timing on a case.
+func (r *optimizeRun) baselineForWithCacheHit(ctx context.Context, route measureRoute, cases []int) (map[int]float64, bool, error) {
 	out, missing := r.knownRouteBaseline(route, cases)
 	if len(missing) > 0 {
 		r.loadDiskRouteBaseline(route, missing)
 		out, missing = r.knownRouteBaseline(route, cases)
 	}
 	if len(missing) == 0 {
-		return out, len(cases) > 0
+		return out, len(cases) > 0, nil
 	}
 	m, err := r.measureVia(ctx, route, r.cfg.ControlPath, missing, false)
 	if (err != nil || !hasMeasuredCorrectCases(m, missing)) && route == routeResident && r.cfg.T1Resident != nil && ctx.Err() == nil {
@@ -399,9 +409,14 @@ func (r *optimizeRun) baselineForWithCacheHit(ctx context.Context, route measure
 	}
 	if err == nil {
 		r.storeBaseline(m)
+		for _, cid := range missing {
+			if mr, ok := m.results[cid]; ok && err == nil {
+				err = adapter.ControlFault(cid, mr)
+			}
+		}
 	}
 	out, _ = r.knownRouteBaseline(route, cases)
-	return out, false
+	return out, false, err
 }
 
 func quickNeedsPairedRootRecheck(rep map[string]any) bool {
@@ -656,7 +671,7 @@ func (r *optimizeRun) quickEvalReport(draftPath string, cases []int, m caseMeasu
 		res["verdict"], res["diag_hint"] = "FAIL_CHECK", hint
 	case len(summary) == 0:
 		res["verdict"], res["diag_hint"] = "PASS_UNTIMED", "Correct, but there is no baseline timing to compare with."
-	case objective > 1 && len(parentSummary) > 0 && parentObjective < 0.995:
+	case objective > 1 && len(parentSummary) > 0 && parentObjective < 1: // a score compares with the parent too
 		res["verdict"] = "PASS_SLOWER_THAN_PARENT"
 		res["diag_hint"] = fmt.Sprintf("Faster than root baseline (%.3fx), but slower than current parent %s (%.3fx vs parent); improve over parent before submitting.", objective, parentID, parentObjective)
 	case objective > 1 && minSpeedup < 0.99:

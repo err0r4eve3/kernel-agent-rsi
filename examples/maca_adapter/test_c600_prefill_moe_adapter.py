@@ -193,6 +193,17 @@ maca info : Used 252 MTregisters, 28 STregisters, 66560 bytes shared mem, static
                 self.assertIn("moe_g2_m32_kernel(mtreg=120", pr_out)
                 self.assertTrue((cache_dir / "candidate.dlink-asm").is_file())
 
+                def traffic_mb(*flags: str) -> float:
+                    buf = io.StringIO()
+                    with redirect_stdout(buf):
+                        self.assertEqual(moe.main(["profile", "--artifact", str(art), "--case", "10", *flags]), 0)
+                    return float(buf.getvalue().split("~")[2].split("MB")[0])
+
+                # The estimate follows the workload of the campaign.
+                uniform = traffic_mb()
+                self.assertAlmostEqual(traffic_mb("--preset", "ds_fp8_block_scale_moe_h7168") / uniform, 7168 / 6144, delta=0.02)
+                self.assertLess(traffic_mb("--routing-profile", "zipf", "--zipf-alpha", "1.35"), uniform)
+
     def test_zipf_routing_profile_and_graph_capture_sync_gate(self) -> None:
         buf = io.StringIO()
         with redirect_stdout(buf):

@@ -87,10 +87,7 @@ pub(super) fn triton_deductive_contract_diags(
                 if let Some(caps) = re_small_inner.captures(stripped) {
                     if let Ok(v) = caps[1].parse::<u64>() {
                         if v > 0 && v <= 256 {
-                            small_inner_desc = Some(format!(
-                                "{}={v}",
-                                caps.get(0).map(|m| m.as_str()).unwrap_or("")
-                            ));
+                            small_inner_desc = Some(caps[0].to_string());
                         }
                     }
                 }

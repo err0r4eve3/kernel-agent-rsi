@@ -262,7 +262,7 @@ func (s *screenRun) pairedBatchCase() error {
 		if side == 0 {
 			err = s.controlCall(err)
 			for i := 0; err == nil && i < len(cfg.Cases); i++ {
-				err = controlFault(cfg.Cases[i], mres[cfg.Cases[i]])
+				err = adapter.ControlFault(cfg.Cases[i], mres[cfg.Cases[i]])
 			}
 		}
 		if err != nil {
@@ -308,7 +308,7 @@ func (s *screenRun) timeBatchCase(schedule []int, targetCases []int) error {
 		if side == 0 {
 			err = s.controlCall(err)
 			for i := 0; err == nil && i < len(targetCases); i++ {
-				err = controlFault(targetCases[i], mres[targetCases[i]])
+				err = adapter.ControlFault(targetCases[i], mres[targetCases[i]])
 			}
 		}
 		if err != nil {
@@ -341,7 +341,7 @@ func (s *screenRun) pairedPerCase() error {
 			})
 			if side == 0 {
 				if err = s.controlCall(err); err == nil {
-					err = controlFault(caseID, r)
+					err = adapter.ControlFault(caseID, r)
 				}
 			}
 			if err != nil {
@@ -378,7 +378,7 @@ func (s *screenRun) timeCase(p *pairedCase, schedule []int) error {
 		})
 		if side == 0 {
 			if err = s.controlCall(err); err == nil {
-				err = controlFault(p.caseID, r)
+				err = adapter.ControlFault(p.caseID, r)
 			}
 		}
 		if err != nil {

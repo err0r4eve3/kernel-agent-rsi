@@ -460,24 +460,34 @@ func NewBuiltinRegistry(cfg BuiltinConfig) *Registry {
 		},
 	}, func(_ context.Context, raw json.RawMessage) (any, error) {
 		var args struct {
-			ProfileID   string  `json:"profile_id"`
-			Arch        string  `json:"arch"`
-			Kind        string  `json:"kind"`
-			Key         string  `json:"key"`
-			Value       float64 `json:"value"`
-			Unit        string  `json:"unit"`
-			Scope       string  `json:"scope"`
-			Method      string  `json:"method"`
-			Status      string  `json:"status"`
-			Category    string  `json:"category"`
-			Summary     string  `json:"summary"`
-			Notes       string  `json:"notes"`
-			EpisodeID   string  `json:"episode_id"`
-			RawEvidence string  `json:"raw_evidence"`
-			Campaign    string  `json:"campaign"`
+			ProfileID   string   `json:"profile_id"`
+			Arch        string   `json:"arch"`
+			Kind        string   `json:"kind"`
+			Key         string   `json:"key"`
+			Value       *float64 `json:"value"`
+			Unit        string   `json:"unit"`
+			Scope       string   `json:"scope"`
+			Method      string   `json:"method"`
+			Status      string   `json:"status"`
+			Category    string   `json:"category"`
+			Summary     string   `json:"summary"`
+			Notes       string   `json:"notes"`
+			EpisodeID   string   `json:"episode_id"`
+			RawEvidence string   `json:"raw_evidence"`
+			Campaign    string   `json:"campaign"`
 		}
 		if err := json.Unmarshal(raw, &args); err != nil {
 			return nil, err
+		}
+		// A refused record must leave no evidence behind, so the checks come before the first write.
+		kind := strings.ToLower(strings.TrimSpace(args.Kind))
+		switch {
+		case kind != "metric" && kind != "finding":
+			return nil, fmt.Errorf("unsupported hw_record kind %q (expected metric or finding)", args.Kind)
+		case kind == "metric" && (strings.TrimSpace(args.Key) == "" || args.Value == nil):
+			return nil, errors.New("a metric needs a key and a value")
+		case kind == "finding" && strings.TrimSpace(args.Summary) == "":
+			return nil, errors.New("a finding needs a summary")
 		}
 		var sc CampaignScope
 		if cfg.ScopeResolver != nil {
@@ -510,11 +520,10 @@ func NewBuiltinRegistry(cfg BuiltinConfig) *Registry {
 		if err != nil {
 			return nil, err
 		}
-		switch strings.ToLower(strings.TrimSpace(args.Kind)) {
-		case "metric":
+		if kind == "metric" {
 			p, err := mem.RecordHardwareMetric(profileID, fp, memory.HardwareMetric{
 				Key:       args.Key,
-				Value:     args.Value,
+				Value:     *args.Value,
 				Unit:      args.Unit,
 				Scope:     args.Scope,
 				Method:    args.Method,
@@ -526,22 +535,19 @@ func NewBuiltinRegistry(cfg BuiltinConfig) *Registry {
 				return nil, err
 			}
 			return hardwareRecordReply(mem, p, epID, args.Status, pubDirs)
-		case "finding":
-			p, err := mem.RecordHardwareFinding(profileID, fp, memory.HardwareFinding{
-				Category:  args.Category,
-				Summary:   args.Summary,
-				Scope:     args.Scope,
-				Status:    args.Status,
-				EpisodeID: epID,
-				Evidence:  args.RawEvidence,
-			}, pubDirs...)
-			if err != nil {
-				return nil, err
-			}
-			return hardwareRecordReply(mem, p, epID, args.Status, pubDirs)
-		default:
-			return nil, fmt.Errorf("unsupported hw_record kind %q (expected metric or finding)", args.Kind)
 		}
+		p, err := mem.RecordHardwareFinding(profileID, fp, memory.HardwareFinding{
+			Category:  args.Category,
+			Summary:   args.Summary,
+			Scope:     args.Scope,
+			Status:    args.Status,
+			EpisodeID: epID,
+			Evidence:  args.RawEvidence,
+		}, pubDirs...)
+		if err != nil {
+			return nil, err
+		}
+		return hardwareRecordReply(mem, p, epID, args.Status, pubDirs)
 	})
 
 	return reg

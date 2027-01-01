@@ -173,7 +173,7 @@ func TestThreeConsecutiveSlowerEmitsStructuralPivotHintAndNextStep(t *testing.T)
 		t.Fatal(err)
 	}
 	rubs := rsi.DiagnoseCampaignSubmissionsWithPolicy(allSubs, nil, 3)
-	hints := strings.Join(throttleSubmitRubricHints(filepath.Join(dir, "camp-slow"), filepath.Join(dir, "cand.py"), "root", rubs), "\n")
+	hints := strings.Join(textsOf(throttleSubmitRubricHints(filepath.Join(dir, "camp-slow"), filepath.Join(dir, "cand.py"), "root", rubs)), "\n")
 	if !strings.Contains(hints, "campaign_restore_parent") || !strings.Contains(hints, "parallelization axis") {
 		t.Fatalf("expected structural pivot hint after 3 slower submissions (subs=%+v rubs=%+v), got: %q", allSubs, rubs, hints)
 	}

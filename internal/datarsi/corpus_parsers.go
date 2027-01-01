@@ -16,6 +16,7 @@ import (
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/memory"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/rsi"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
@@ -310,7 +311,7 @@ func classifyStepFailure(verdict, stage, resReason, subReason string) string {
 		return "t0_lint_reject"
 	case strings.Contains(combined, "suspicious_too_fast") || strings.Contains(combined, "gaming") || strings.Contains(combined, "anti_hack"):
 		return "anti_hack_reject"
-	case strings.Contains(combined, "fail_check") || strings.Contains(combined, "incorrect") || strings.Contains(combined, "numerical") || strings.Contains(combined, "nan"):
+	case strings.Contains(combined, "fail_check") || strings.Contains(combined, "incorrect") || strings.Contains(combined, "numerical") || nonFiniteRe.MatchString(combined):
 		return "numerical_mismatch"
 	case strings.Contains(combined, "timeout") || strings.Contains(combined, "oom"):
 		return "timeout_or_resource"
@@ -479,6 +480,7 @@ func (c *corpusCollector) ingestProbeEventsTable(ctx context.Context, raw *sql.D
 	machine := inferMachineFromPath(originPath, arch)
 	vis := classifyVisibility(arch, machine, "probe_events", originPath)
 	runID := "probe-ledger-" + sha256HexBytes([]byte(originPath))[:10]
+	c.namedByPath[runID] = true
 	count := 0
 	for rows.Next() {
 		var id int64
@@ -623,18 +625,20 @@ func asString(v any) string {
 }
 
 func asFloat(v any) float64 {
+	f, _ := number(v)
+	return f
+}
+
+// number reads a JSON value that is a number, or a string that holds one.
+func number(v any) (float64, bool) {
 	switch tv := v.(type) {
 	case float64:
-		return tv
-	case int:
-		return float64(tv)
-	case int64:
-		return float64(tv)
+		return tv, true
 	case string:
-		f, _ := strconv.ParseFloat(strings.TrimSpace(tv), 64)
-		return f
+		f, err := strconv.ParseFloat(strings.TrimSpace(tv), 64)
+		return f, err == nil && !math.IsNaN(f) && !math.IsInf(f, 0)
 	default:
-		return 0
+		return 0, false
 	}
 }
 
@@ -649,7 +653,9 @@ func asFloatSlice(v any) []float64 {
 	}
 	out := make([]float64, 0, len(arr))
 	for _, x := range arr {
-		out = append(out, asFloat(x))
+		if f, ok := number(x); ok { // a sample that is null is no sample of 0 us
+			out = append(out, f)
+		}
 	}
 	return out
 }
@@ -752,7 +758,7 @@ func (c *corpusCollector) ingestSubmissionsCorpusJSONL(originPath string, objs [
 func (c *corpusCollector) ingestABBAJSONL(originPath string, objs []map[string]any) {
 	arch := inferArchFromPath(originPath, "")
 	machine := inferMachineFromPath(originPath, arch)
-	runID := "abba-" + strings.TrimSuffix(filepath.Base(originPath), filepath.Ext(originPath)) + "-" + sha256HexBytes([]byte(originPath))[:8]
+	runID := c.fileRunID("abba-"+strings.TrimSuffix(filepath.Base(originPath), filepath.Ext(originPath)), originPath)
 	vis := classifyVisibility(arch, machine, runID, originPath)
 	for i, o := range objs {
 		expID := firstNonEmpty(asString(o["exp_id"]), fmt.Sprintf("row-%d", i))
@@ -828,7 +834,7 @@ func (c *corpusCollector) ingestTimingRowsJSONL(originPath string, objs []map[st
 	machine := inferMachineFromPath(originPath, arch)
 	stem := strings.TrimSuffix(filepath.Base(originPath), filepath.Ext(originPath))
 	parentDir := filepath.Base(filepath.Dir(originPath))
-	runID := "timing-" + parentDir + "-" + stem + "-" + sha256HexBytes([]byte(originPath))[:8]
+	runID := c.fileRunID("timing-"+parentDir+"-"+stem, originPath)
 	vis := classifyVisibility(arch, machine, parentDir, originPath)
 	kind := "timing_bias"
 	if strings.Contains(strings.ToLower(originPath), "rank-reversal") {
@@ -907,7 +913,6 @@ func (c *corpusCollector) ingestKBEvidenceJSONL(originPath string, objs []map[st
 			pubCnt++
 		}
 		measID := rid + ":" + evID
-		t := true
 		c.meas[measID] = CorpusMeasurement{
 			Schema:     CorpusSchemaV1,
 			MeasID:     measID,
@@ -918,7 +923,6 @@ func (c *corpusCollector) ingestKBEvidenceJSONL(originPath string, objs []map[st
 			MachineID:  machine,
 			OperatorID: op,
 			Protocol:   "verified_kb_evidence",
-			Passed:     &t,
 			Metrics:    map[string]any{"metric": asString(o["metric"]), "source": asString(o["source"])},
 			SourceFile: originPath,
 		}
@@ -969,7 +973,10 @@ func (c *corpusCollector) ingestMemoryEpisodesJSONL(originPath string, objs []ma
 		vis := classifyVisibility(arch, machine, epID, originPath, summary, content)
 		runID := "episode-" + epID
 		measID := runID + ":0"
-		t := true
+		op := inferOperatorName(asString(o["family"]), runID) // preloadExistingDataset names old rows the same way
+		if op == runID {
+			op = ""
+		}
 		c.meas[measID] = CorpusMeasurement{
 			Schema:     CorpusSchemaV1,
 			MeasID:     measID,
@@ -978,9 +985,8 @@ func (c *corpusCollector) ingestMemoryEpisodesJSONL(originPath string, objs []ma
 			Kind:       "memory_episode",
 			ArchTag:    arch,
 			MachineID:  machine,
-			OperatorID: asString(o["family"]),
+			OperatorID: op,
 			Protocol:   asString(o["kind"]),
-			Passed:     &t,
 			Metrics:    map[string]any{"verdict": asString(o["verdict"]), "summary": summary},
 			SourceFile: originPath,
 		}
@@ -995,7 +1001,7 @@ func (c *corpusCollector) ingestMemoryEpisodesJSONL(originPath string, objs []ma
 				ArchTag:           arch,
 				Backend:           verify.InferBackendFromArch(arch),
 				MachineID:         machine,
-				OperatorID:        asString(o["family"]),
+				OperatorID:        op,
 				State:             "closed",
 				Verdict:           strings.ToUpper(asString(o["verdict"])),
 				StartedAt:         asString(o["timestamp"]),
@@ -1070,7 +1076,7 @@ func (c *corpusCollector) ingestDataSampleJSONL(originPath string, objs []map[st
 func (c *corpusCollector) ingestWorkloadCasesJSONL(originPath string, objs []map[string]any) {
 	arch := inferArchFromPath(originPath, "")
 	machine := inferMachineFromPath(originPath, arch)
-	runID := "workloads-" + filepath.Base(filepath.Dir(originPath)) + "-" + sha256HexBytes([]byte(originPath))[:8]
+	runID := c.fileRunID("workloads-"+filepath.Base(filepath.Dir(originPath)), originPath)
 	vis := classifyVisibility(arch, machine, runID, originPath)
 	for i, o := range objs {
 		def := asString(o["definition"])
@@ -1093,7 +1099,7 @@ func (c *corpusCollector) ingestWorkloadCasesJSONL(originPath string, objs []map
 		run: CorpusRun{
 			Schema:            CorpusSchemaV1,
 			RunID:             runID,
-			RecordKind:        RecordKindABBAJudge,
+			RecordKind:        RecordKindWorkloadSuite,
 			OriginRegime:      OriginManualTuning,
 			Visibility:        vis,
 			CompletenessTier:  CompletenessMetrics,
@@ -1114,7 +1120,7 @@ func (c *corpusCollector) ingestGenericExperimentJSONL(originPath string, objs [
 	baseMachine := inferMachineFromPath(originPath, baseArch)
 	stem := strings.TrimSuffix(filepath.Base(originPath), filepath.Ext(originPath))
 	parentDir := filepath.Base(filepath.Dir(originPath))
-	baseRunID := "expjsonl-" + parentDir + "-" + stem + "-" + sha256HexBytes([]byte(originPath))[:8]
+	baseRunID := c.fileRunID("expjsonl-"+parentDir+"-"+stem, originPath)
 	baseVis := classifyVisibility(baseArch, baseMachine, stem, originPath)
 
 	pubCnt, privCnt := 0, 0
@@ -1160,7 +1166,7 @@ func (c *corpusCollector) ingestGenericExperimentJSONL(originPath string, objs [
 			run: CorpusRun{
 				Schema:            CorpusSchemaV1,
 				RunID:             runID,
-				RecordKind:        RecordKindTimingControl,
+				RecordKind:        RecordKindExperimentLog,
 				OriginRegime:      classifyOriginRegime(baseRunID, stem, originPath, cnt),
 				Visibility:        vis,
 				CompletenessTier:  CompletenessMetrics,
@@ -1293,7 +1299,7 @@ func (c *corpusCollector) ingestABBARowArrayJSON(originPath string, rows []map[s
 	op := inferOperatorName(stem, originPath)
 	machine := inferMachineFromPath(originPath+" "+archHint, arch)
 	vis := classifyVisibility(arch, machine, op, originPath)
-	runID := stem + "-" + sha256HexBytes([]byte(originPath))[:8]
+	runID := c.fileRunID(stem, originPath)
 
 	var logSpdSum, logTpsSum float64
 	var spdN, tpsN int
@@ -1344,17 +1350,7 @@ func (c *corpusCollector) ingestABBARowArrayJSON(originPath string, rows []map[s
 	if tpsN > 0 {
 		gmTps = math.Exp(logTpsSum / float64(tpsN))
 	}
-	verdict := "ABBA_MEASURED"
-	accepted := false
-	if spdN > 0 {
-		if gmSpd > 1.0 {
-			verdict = "ABBA_PASS"
-			accepted = true
-		} else {
-			verdict = "ABBA_REGRESSION"
-		}
-	}
-	t := true
+	const verdict = "ABBA_MEASURED" // the rows hold speeds, and no correctness check
 	measID := runID + ":0"
 	c.meas[measID] = CorpusMeasurement{
 		Schema:     CorpusSchemaV1,
@@ -1366,7 +1362,6 @@ func (c *corpusCollector) ingestABBARowArrayJSON(originPath string, rows []map[s
 		MachineID:  machine,
 		OperatorID: op,
 		Protocol:   "abba_array/v1",
-		Passed:     &t,
 		Metrics: map[string]any{
 			"row_count":          len(rows),
 			"geomean_speedup":    gmSpd,
@@ -1388,7 +1383,6 @@ func (c *corpusCollector) ingestABBARowArrayJSON(originPath string, rows []map[s
 		ArchTag:          arch,
 		OperatorID:       op,
 		Verdict:          verdict,
-		Accepted:         accepted,
 		SpeedupVsBase:    gmSpd,
 		GainVsBasePct:    gainPct,
 		PerCaseBaseUs:    perBase,
@@ -1429,7 +1423,6 @@ func (c *corpusCollector) ingestHardwareEvidenceJSON(originPath string, doc map[
 	vis := classifyVisibility(arch, machine, epID, originPath)
 	runID := "hw-evidence-" + epID
 	measID := runID + ":0"
-	t := true
 	c.meas[measID] = CorpusMeasurement{
 		Schema:     CorpusSchemaV1,
 		MeasID:     measID,
@@ -1440,7 +1433,6 @@ func (c *corpusCollector) ingestHardwareEvidenceJSON(originPath string, doc map[
 		MachineID:  machine,
 		OperatorID: "hardware_probe",
 		Protocol:   "karsi-evidence/v1",
-		Passed:     &t,
 		Metrics:    doc,
 		SourceFile: originPath,
 	}
@@ -1457,7 +1449,7 @@ func (c *corpusCollector) ingestHardwareEvidenceJSON(originPath string, doc map[
 			MachineID:         machine,
 			OperatorID:        "hardware_probe",
 			State:             "closed",
-			Verdict:           "VERIFIED",
+			Verdict:           "RECORDED",
 			StartedAt:         asString(doc["date"]),
 			MeasurementCount:  1,
 			ProvenanceSources: []string{originPath},
@@ -1493,7 +1485,12 @@ func (c *corpusCollector) ingestOpReportJSON(originPath string, doc map[string]a
 	accepted := verdict == "CONFIRMED"
 	var steps []CorpusStep
 	fullCnt := 0
-	champID, champSHA := "", ""
+	// The conclusion starts with the submission that the report is about. The list may lack it.
+	champID, _, _ := strings.Cut(asString(doc["conclusion"]), " ")
+	if !strings.HasPrefix(champID, cid) {
+		champID = ""
+	}
+	champSHA := ""
 	if subs, ok := doc["submissions"].([]any); ok {
 		for i, item := range subs {
 			sm, mok := item.(map[string]any)
@@ -1512,31 +1509,40 @@ func (c *corpusCollector) ingestOpReportJSON(originPath string, doc map[string]a
 					vis = VisibilityPrivate
 				}
 			}
-			champID = sid
-			champSHA = sha
-			steps = append(steps, CorpusStep{
-				Schema:             CorpusSchemaV1,
-				StepID:             sid,
-				RunID:              cid,
-				Seq:                i + 1,
-				ParentStepID:       firstNonEmpty(asString(sm["parent"]), "root"),
-				Purpose:            "score",
-				State:              "done",
-				OriginRegime:       origin,
-				Visibility:         vis,
-				CompletenessTier:   tier,
-				ArchTag:            arch,
-				OperatorID:         op,
-				Verdict:            verdict,
-				Accepted:           accepted,
-				SourceSHA256:       sha,
-				SourceExt:          ".py",
-				BlobRelPath:        blobRel,
-				SpeedupVsBase:      spd,
-				GainVsBasePct:      gainPct,
-				BaselineGeomeanUs:  baseUs,
-				CandidateGeomeanUs: candUs,
-			})
+			// The confirmed speed is that of the champion. Every other draft has its own result, or none in this report.
+			step := CorpusStep{
+				Schema:           CorpusSchemaV1,
+				StepID:           sid,
+				RunID:            cid,
+				Seq:              i + 1,
+				ParentStepID:     firstNonEmpty(asString(sm["parent"]), "root"),
+				Purpose:          firstNonEmpty(asString(sm["purpose"]), "score"),
+				State:            store.SubmissionDone,
+				OriginRegime:     origin,
+				Visibility:       vis,
+				CompletenessTier: tier,
+				ArchTag:          arch,
+				OperatorID:       op,
+				Verdict:          strings.ToUpper(asString(sm["verdict"])),
+				SourceSHA256:     sha,
+				SourceExt:        ".py",
+				BlobRelPath:      blobRel,
+				SpeedupVsBase:    asFloat(sm["speedup"]),
+			}
+			if sid == champID {
+				champSHA = sha
+			}
+			switch {
+			case step.Verdict != "":
+				step.FailClass = classifyStepFailure(step.Verdict, "", "", "")
+			case sid == champID:
+				step.Verdict, step.Accepted, step.SpeedupVsBase = verdict, accepted, spd
+				step.BaselineGeomeanUs, step.CandidateGeomeanUs = baseUs, candUs
+			default:
+				step.Verdict = strings.ToUpper(step.State)
+			}
+			step.GainVsBasePct = memory.ReductionPctFromSpeedup(step.SpeedupVsBase)
+			steps = append(steps, step)
 		}
 	}
 	if len(steps) == 0 {
@@ -1772,7 +1778,7 @@ func (c *corpusCollector) ingestStandaloneABBAJSON(originPath string, doc map[st
 	op := inferOperatorName(stem, originPath)
 	machine := inferMachineFromPath(originPath, arch)
 	vis := classifyVisibility(arch, machine, op, originPath)
-	runID := stem + "-" + sha256HexBytes([]byte(originPath))[:8]
+	runID := c.fileRunID(stem, originPath)
 	spd := asFloat(doc["speedup"])
 	gainPct := memory.ReductionPctFromSpeedup(spd)
 	baseUs := asFloat(doc["baseline_geomean_us"])
@@ -1835,7 +1841,7 @@ func (c *corpusCollector) ingestOpCacheJSON(originPath string, doc map[string]an
 	arch := verify.CanonicalArchTag(inferArchFromPath(originPath, op))
 	machine := inferMachineFromPath(originPath, arch)
 	vis := classifyVisibility(arch, machine, op, originPath)
-	runID := fmt.Sprintf("judge-opcache-%s-%s-%s", op, tag, sha256HexBytes([]byte(originPath))[:8])
+	runID := c.fileRunID("judge-opcache-"+op+"-"+tag, originPath)
 	spd := asFloat(doc["vnext_speedup_vs_ref"])
 	okVal, hasOK := doc["ok"].(bool)
 	if !hasOK {
@@ -1918,9 +1924,8 @@ func (c *corpusCollector) ingestProfilerJSON(originPath string, doc map[string]a
 	arch := verify.CanonicalArchTag(inferArchFromPath(originPath, stem))
 	machine := inferMachineFromPath(originPath, arch)
 	vis := classifyVisibility(arch, machine, stem, originPath)
-	runID := "profiler-" + stem + "-" + sha256HexBytes([]byte(originPath))[:8]
+	runID := c.fileRunID("profiler-"+stem, originPath)
 	measID := runID + ":0"
-	t := true
 	c.meas[measID] = CorpusMeasurement{
 		Schema:     CorpusSchemaV1,
 		MeasID:     measID,
@@ -1931,7 +1936,6 @@ func (c *corpusCollector) ingestProfilerJSON(originPath string, doc map[string]a
 		MachineID:  machine,
 		OperatorID: stem,
 		Protocol:   "profiler_trace",
-		Passed:     &t,
 		Metrics:    doc,
 		SourceFile: originPath,
 	}
@@ -1962,7 +1966,9 @@ func parseCaseFloatMap(v any) map[string]float64 {
 	}
 	out := make(map[string]float64, len(m))
 	for k, val := range m {
-		out[k] = asFloat(val)
+		if f, ok := number(val); ok {
+			out[k] = f
+		}
 	}
 	return out
 }

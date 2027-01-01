@@ -203,7 +203,9 @@ func (r *optimizeRun) initLongHorizon(ctx context.Context) {
 			lhArchTag = strings.TrimSpace(r.cfg.ArchSpec.Name)
 		}
 		r.lh = newLongHorizonEngine(ctx, r.cfg.Store, r.campaignID, lhArchTag, r.cfg.NumIslands)
-		r.lh.waveWidth = r.cfg.WaveWidth
+		if r.lh.waveWidth = r.cfg.WaveWidth; r.lh.waveWidth == 0 && r.cfg.ArchSpec != nil && r.cfg.ArchSpec.WarpSize != nil {
+			r.lh.waveWidth = int(*r.cfg.ArchSpec.WarpSize)
+		}
 		r.lh.holdoutTask = holdoutTask(r.cfg)
 		if r.arch != nil && r.arch.byID["root"] != nil { // archived latencies are on the baseline of the root
 			root := r.arch.byID["root"]
@@ -222,9 +224,6 @@ func (r *optimizeRun) initLongHorizon(ctx context.Context) {
 			// Refresh activeHint after rsiDir and waveWidth are configured so ratchet-evicted
 			// experience entries and wave-width vetoes apply to the very first campaign_next.
 			r.lh.activeHint = r.lh.RecallForMode(ctx, "", "q2")
-		}
-		if r.lh.waveWidth == 0 && r.cfg.ArchSpec != nil && r.cfg.ArchSpec.WarpSize != nil {
-			r.lh.waveWidth = int(*r.cfg.ArchSpec.WarpSize)
 		}
 		if r.bandit.Steps == 0 && (r.cfg.MemoryStore != nil || r.cfg.Store != nil) {
 			r.sum.Telemetry.BanditWarmPriorsLoaded = WarmStartBandit(ctx, r.bandit, r.cfg.MemoryStore, r.cfg.Store)

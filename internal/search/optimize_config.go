@@ -273,11 +273,6 @@ func optimizeConfigKeys() []string {
 
 // SlowLLMTelemetry tracks evaluation, gating, and sweep metrics recorded across a campaign run.
 type SlowLLMTelemetry struct {
-	OrchestratorMode       string  `json:"orchestrator_mode,omitempty"`
-	TotalInputTokens       int     `json:"total_input_tokens,omitempty"`
-	TotalOutputTokens      int     `json:"total_output_tokens,omitempty"`
-	TotalReasoningTokens   int     `json:"total_reasoning_tokens,omitempty"`
-	TotalLLMMs             int64   `json:"total_llm_ms,omitempty"`
 	CandidatesEvaluated    int     `json:"candidates_evaluated"`
 	TotalEvalMs            int64   `json:"total_eval_ms"`
 	RSIGatesPassed         int     `json:"rsi_gates_passed"`

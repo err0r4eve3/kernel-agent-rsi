@@ -17,7 +17,7 @@ func (s *screenRun) judge() (Aggregate, error) {
 		opts.FloorPct = 0.5
 	}
 	if opts.MinPairs <= 0 {
-		opts.MinPairs = 3
+		opts.MinPairs = minVerdictPairs
 	}
 	// Bonferroni across the cases of one candidate is on by default (review P1-statistics).
 	// A negative value disables it explicitly.
@@ -494,7 +494,7 @@ func (s *screenRun) applyAggregate(agg Aggregate) {
 		case agg.HasRegression:
 			rep.Reason = "GAIN on some case but another case REGRESSED"
 		default:
-			rep.Reason = fmt.Sprintf("GAIN on some case but weighted total time did not improve (%.2f%%)", agg.GainPct)
+			rep.Reason = fmt.Sprintf("GAIN on some case but the %s objective did not improve (%.2f%%)", agg.ObjectiveMode, agg.GainPct)
 		}
 	}
 	if s.t1Rejected && hasGain && !hasBad {

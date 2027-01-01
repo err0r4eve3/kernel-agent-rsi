@@ -166,6 +166,9 @@ for line in sys.stdin:
 		if len(rep.T1Summary) != 1 {
 			t.Fatalf("expected 1 T1Summary row, got %+v", rep.T1Summary)
 		}
+		if !strings.Contains(rep.ResidentDropped, "resident") {
+			t.Errorf("the report does not say why the resident worker is gone: %q", rep.ResidentDropped)
+		}
 		got := rep.T1Summary[0]
 		if math.Abs(got.ControlUs-25.0) > 1e-6 || math.Abs(got.CandidateUs-20.0) > 1e-6 {
 			t.Fatalf("T1 mixed timing routes! expected isolated pair (25.0, 20.0), got (%v, %v)", got.ControlUs, got.CandidateUs)

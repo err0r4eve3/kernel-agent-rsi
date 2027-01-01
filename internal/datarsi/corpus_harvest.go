@@ -53,6 +53,8 @@ type corpusCollector struct {
 	unknownJSON map[string]int  // folder -> .json files with no known record layout
 	copies      []string        // tables of other datasets
 	copiedRuns  map[string]bool // public IDs of the runs in those tables
+	preloaded   map[string]bool // IDs of the runs that the dataset already holds
+	namedByPath map[string]bool // public IDs that fileRunID gave
 	filesSeen   int
 	tarsSeen    int
 	sqlitesSeen int
@@ -78,6 +80,8 @@ func newCorpusCollector(wsRoot, datasetAbs string) *corpusCollector {
 
 		unknownJSON: make(map[string]int),
 		copiedRuns:  make(map[string]bool),
+		preloaded:   make(map[string]bool),
+		namedByPath: make(map[string]bool),
 	}
 }
 
@@ -192,7 +196,7 @@ func HarvestCorpus(ctx context.Context, opts HarvestOptions) (CorpusCatalog, err
 	defer unlock()
 
 	col := newCorpusCollector(wsAbs, datasetAbs)
-	if _, err := col.preloadExistingDataset(""); err != nil {
+	if _, err := col.preloadExistingDataset(); err != nil {
 		return CorpusCatalog{}, err
 	}
 	var cleanRoots []string
@@ -231,7 +235,7 @@ func HarvestCorpus(ctx context.Context, opts HarvestOptions) (CorpusCatalog, err
 
 // preloadExistingDataset reads what the dataset already holds. The tables decide that. The catalog is an index of them,
 // which a copy of the public repository lacks, and adds only facts about earlier scans, such as their file counts.
-func (c *corpusCollector) preloadExistingDataset(replaceCampaignID string) ([]string, error) {
+func (c *corpusCollector) preloadExistingDataset() ([]string, error) {
 	prevCat, lerr := LoadCorpusCatalog(c.datasetAbs)
 	if lerr != nil && !errors.Is(lerr, fs.ErrNotExist) {
 		return nil, fmt.Errorf("load existing dataset catalog: %w", lerr)
@@ -246,18 +250,19 @@ func (c *corpusCollector) preloadExistingDataset(replaceCampaignID string) ([]st
 		rc := ref
 		c.extRefs[rc.Name] = &rc
 	}
-	existingRuns, rerr := ReadCorpusRuns(c.datasetAbs, "all")
+	existingRuns, rerr := readCorpusPartitions(c.datasetAbs, "all", CorpusRunsFile, proc.ReadAllOfJSONL[CorpusRun])
 	if rerr != nil {
 		return nil, fmt.Errorf("read existing dataset runs: %w", rerr)
 	}
-	existingSteps, sterr := ReadCorpusSteps(c.datasetAbs, "all")
+	existingSteps, sterr := readCorpusPartitions(c.datasetAbs, "all", CorpusStepsFile, proc.ReadAllOfJSONL[CorpusStep])
 	if sterr != nil {
 		return nil, fmt.Errorf("read existing dataset steps: %w", sterr)
 	}
-	existingMeas, merr := ReadCorpusMeasurements(c.datasetAbs, "all")
+	existingMeas, merr := readCorpusPartitions(c.datasetAbs, "all", CorpusMeasurementsFile, proc.ReadAllOfJSONL[CorpusMeasurement])
 	if merr != nil {
 		return nil, fmt.Errorf("read existing dataset measurements: %w", merr)
 	}
+	slices.SortFunc(existingSteps, compareSteps)
 	stepsByRun := make(map[string][]CorpusStep)
 	for _, st := range existingSteps {
 		origVis := st.Visibility
@@ -284,9 +289,6 @@ func (c *corpusCollector) preloadExistingDataset(replaceCampaignID string) ([]st
 	}
 	renamedRunID := make(map[string]string)
 	for _, r := range existingRuns {
-		if replaceCampaignID != "" && r.RunID == replaceCampaignID {
-			continue
-		}
 		oldID := r.RunID
 		r.MachineID = rePxAlias.ReplaceAllString(r.MachineID, "metax-n260")
 		if restrictedMeasRuns[oldID] {
@@ -325,10 +327,11 @@ func (c *corpusCollector) preloadExistingDataset(replaceCampaignID string) ([]st
 			prev.steps = append(prev.steps, steps...)
 			continue
 		}
+		c.preloaded[r.RunID] = true
 		c.runs[r.RunID] = &runBundle{
 			run:          r,
 			steps:        steps,
-			fromSQLite:   r.RecordKind == RecordKindCampaign,
+			fromSQLite:   r.BaselineSHA256 != "", // only a ledger names the baseline
 			dbInlineSrcs: inlineCnt,
 		}
 	}
@@ -404,7 +407,7 @@ func ArchiveCampaignToDataset(ctx context.Context, db *store.DB, campaignID, cam
 
 	wsAbs, _ := os.Getwd()
 	col := newCorpusCollector(wsAbs, datasetAbs)
-	prevRoots, err := col.preloadExistingDataset(campaignID)
+	prevRoots, err := col.preloadExistingDataset()
 	if err != nil {
 		return err
 	}
@@ -443,9 +446,12 @@ func ArchiveCampaignToDataset(ctx context.Context, db *store.DB, campaignID, cam
 	if strings.TrimSpace(campaignDir) != "" {
 		origin = store.CampaignsDBPath(campaignDir)
 	}
-	if err := col.extractCampaignFromOpenDB(ctx, db, campaignID, campaignDir, origin, archHint); err != nil {
+	campaign, err := col.readCampaign(ctx, db, campaignID, campaignDir, origin, archHint)
+	if err != nil {
 		return err
 	}
+	delete(col.runs, PublicID(campaign.run.RunID)) // the ledger holds the newest state
+	col.upsertRunBundle(campaign)
 
 	_, err = col.finalizeAndWrite(prevRoots)
 	return err
@@ -883,7 +889,12 @@ func (c *corpusCollector) harvestSQLiteFile(ctx context.Context, dbDiskPath, ori
 					campDir = filepath.Dir(dbDiskPath)
 				}
 			}
-			c.miss(originPath, "campaign "+cid, c.extractCampaignFromOpenDB(ctx, ro, cid, campDir, originPath, ""))
+			campaign, err := c.readCampaign(ctx, ro, cid, campDir, originPath, "")
+			if err != nil {
+				c.miss(originPath, "campaign "+cid, err)
+				continue
+			}
+			c.upsertRunBundle(campaign)
 		}
 	}
 
@@ -902,10 +913,10 @@ func (c *corpusCollector) harvestSQLiteFile(ctx context.Context, dbDiskPath, ori
 	}
 }
 
-func (c *corpusCollector) extractCampaignFromOpenDB(ctx context.Context, db *store.DB, cid, campDir, originPath, archHint string) error {
+func (c *corpusCollector) readCampaign(ctx context.Context, db *store.DB, cid, campDir, originPath, archHint string) (*runBundle, error) {
 	tabs, err := sqliteTableSet(ctx, db.Raw())
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	// 1. Load inline campaign_sources if present.
@@ -913,13 +924,13 @@ func (c *corpusCollector) extractCampaignFromOpenDB(ctx context.Context, db *sto
 	if tabs["campaign_sources"] {
 		srows, err := db.Raw().QueryContext(ctx, `SELECT sha256, ext, content FROM campaign_sources WHERE campaign_id = ?`, cid)
 		if err != nil {
-			return fmt.Errorf("campaign sources: %w", err)
+			return nil, fmt.Errorf("campaign sources: %w", err)
 		}
 		defer srows.Close()
 		for srows.Next() {
 			var sha, ext, content string
 			if err := srows.Scan(&sha, &ext, &content); err != nil {
-				return fmt.Errorf("campaign sources: %w", err)
+				return nil, fmt.Errorf("campaign sources: %w", err)
 			}
 			if content != "" {
 				c.addSourceBytes(originPath+"::campaign_sources/"+sha+ext, ext, []byte(content))
@@ -927,16 +938,19 @@ func (c *corpusCollector) extractCampaignFromOpenDB(ctx context.Context, db *sto
 			}
 		}
 		if err := errors.Join(srows.Err(), srows.Close()); err != nil {
-			return fmt.Errorf("campaign sources: %w", err)
+			return nil, fmt.Errorf("campaign sources: %w", err)
 		}
 	}
 
 	// 2. Read contract metadata flexibly across schema versions.
 	var cfgJSON, baseSHA, startedAt string
 	if tabs["campaign_contracts"] {
-		_ = db.Raw().QueryRowContext(ctx,
+		err := db.Raw().QueryRowContext(ctx,
 			`SELECT config_json, baseline_sha256, started_at FROM campaign_contracts WHERE campaign_id = ?`, cid,
 		).Scan(&cfgJSON, &baseSHA, &startedAt)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return nil, fmt.Errorf("campaign contract: %w", err)
+		}
 	}
 
 	// 3. Read campaign state flexibly across Schema V5..V16.
@@ -944,7 +958,7 @@ func (c *corpusCollector) extractCampaignFromOpenDB(ctx context.Context, db *sto
 	if tabs["campaigns"] {
 		cols, err := sqliteColumnSet(ctx, db.Raw(), "campaigns")
 		if err != nil {
-			return fmt.Errorf("campaign columns: %w", err)
+			return nil, fmt.Errorf("campaign columns: %w", err)
 		}
 		champCol := "''"
 		if cols["champion_node_id"] {
@@ -968,7 +982,10 @@ func (c *corpusCollector) extractCampaignFromOpenDB(ctx context.Context, db *sto
 		}
 		q := fmt.Sprintf(`SELECT COALESCE(state, ''), %s, %s, %s, %s FROM campaigns WHERE id = ?`,
 			closedCol, champCol, opCol, hwCol)
-		_ = db.Raw().QueryRowContext(ctx, q, cid).Scan(&state, &closedAt, &champNode, &opName, &hwID)
+		err = db.Raw().QueryRowContext(ctx, q, cid).Scan(&state, &closedAt, &champNode, &opName, &hwID)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return nil, fmt.Errorf("campaign state: %w", err)
+		}
 	}
 
 	archTag, opFromCfg, modelFromCfg, kbHoldout := parseCampaignConfigHints(cfgJSON)
@@ -982,7 +999,15 @@ func (c *corpusCollector) extractCampaignFromOpenDB(ctx context.Context, db *sto
 
 	subs, err := db.ListSubmissions(ctx, cid, "")
 	if err != nil {
-		return err
+		return nil, err
+	}
+	runID := c.runIDOf(cid, startedAt)
+	// The name of a submission starts with that of its campaign.
+	nodeID := func(id string) string {
+		if rest, ok := strings.CutPrefix(id, cid+"-"); ok {
+			return runID + "-" + rest
+		}
+		return id
 	}
 
 	var steps []CorpusStep
@@ -1066,7 +1091,9 @@ func (c *corpusCollector) extractCampaignFromOpenDB(ctx context.Context, db *sto
 			SharedBytes    *int     `json:"shared_bytes"`
 			Errors         []string `json:"errors"`
 		}
-		_ = json.Unmarshal([]byte(s.ResultJSON), &res)
+		if s.ResultJSON != "" {
+			c.miss(originPath, "result of "+s.ID, json.Unmarshal([]byte(s.ResultJSON), &res))
+		}
 		stage := firstNonEmpty(res.ErrorStage, res.Stage)
 		verdict := firstNonEmpty(nameVerdict(res.Verdict, stage), strings.ToUpper(s.State))
 		speedup := res.GeomeanSpeedup
@@ -1111,10 +1138,10 @@ func (c *corpusCollector) extractCampaignFromOpenDB(ctx context.Context, db *sto
 		antiHack := isAntiHackVerdict(verdict, res.Reason, s.Reason)
 		steps = append(steps, CorpusStep{
 			Schema:             CorpusSchemaV1,
-			StepID:             s.ID,
-			RunID:              cid,
+			StepID:             nodeID(s.ID),
+			RunID:              runID,
 			Seq:                int(s.Seq),
-			ParentStepID:       s.ParentID,
+			ParentStepID:       nodeID(s.ParentID),
 			Purpose:            s.Purpose,
 			State:              s.State,
 			OriginRegime:       originRegime,
@@ -1183,7 +1210,7 @@ func (c *corpusCollector) extractCampaignFromOpenDB(ctx context.Context, db *sto
 
 	run := CorpusRun{
 		Schema:             CorpusSchemaV1,
-		RunID:              cid,
+		RunID:              runID,
 		RecordKind:         RecordKindCampaign,
 		OriginRegime:       originRegime,
 		Visibility:         vis,
@@ -1196,7 +1223,7 @@ func (c *corpusCollector) extractCampaignFromOpenDB(ctx context.Context, db *sto
 		ThinkingMode:       tel.thinkingMode,
 		State:              state,
 		Verdict:            runVerdict,
-		ChampionID:         champNode,
+		ChampionID:         nodeID(champNode),
 		ChampionSHA256:     champSHA,
 		BaselineSHA256:     baseSHA,
 		SpeedupVsBase:      bestSpeedup,
@@ -1217,13 +1244,19 @@ func (c *corpusCollector) extractCampaignFromOpenDB(ctx context.Context, db *sto
 		ProvenanceSources:  []string{originPath},
 	}
 
-	c.upsertRunBundle(&runBundle{
-		run:          run,
-		steps:        steps,
-		fromSQLite:   true,
-		dbInlineSrcs: inlineSrcCount,
-	})
-	return nil
+	return &runBundle{run: run, steps: steps, fromSQLite: true, dbInlineSrcs: inlineSrcCount}, nil
+}
+
+// runIDOf returns the run ID of campaign cid. Two ledgers can hold different campaigns of one name. The start of a
+// campaign never changes, so the one that is read later gets its start behind the name, and both keep their steps.
+func (c *corpusCollector) runIDOf(cid, startedAt string) string {
+	for _, id := range []string{cid, PublicID(cid)} {
+		if b := c.runs[id]; b != nil && b.fromSQLite && b.run.StartedAt != "" && startedAt != "" && b.run.StartedAt != startedAt {
+			second, _, _ := strings.Cut(startedAt, ".")
+			return cid + "-" + strings.NewReplacer("-", "", ":", "", "Z", "").Replace(second)
+		}
+	}
+	return cid
 }
 
 // PublicID replaces the host aliases in a run, step or measurement ID.
@@ -1262,10 +1295,28 @@ func bundleRichness(b *runBundle) int {
 	if b.fromSQLite {
 		score += 10000
 	}
-	if b.run.State == "closed" || b.run.Verdict == "CONFIRMED" {
+	if b.run.State == "closed" {
 		score += 25
 	}
+	if b.run.Verdict == "CONFIRMED" {
+		score += 25 // an aborted attempt may have left a report under the same campaign ID
+	}
 	return score
+}
+
+// namesForeignChampion is true when the champion of other is no submission of ledger. Two campaigns can have one name, and
+// a report carries only that name, so other then tells about the second campaign. A confirmation without a champion cannot
+// be placed either.
+func namesForeignChampion(ledger *runBundle, other CorpusRun) bool {
+	if !ledger.fromSQLite || other.ChampionID == "root" {
+		return false
+	}
+	if other.ChampionID == "" && other.ChampionSHA256 == "" {
+		return other.Verdict == "CONFIRMED"
+	}
+	return !slices.ContainsFunc(ledger.steps, func(st CorpusStep) bool {
+		return PublicID(st.StepID) == PublicID(other.ChampionID) || other.ChampionSHA256 != "" && st.SourceSHA256 == other.ChampionSHA256
+	})
 }
 
 func (c *corpusCollector) upsertRunBundle(incoming *runBundle) {
@@ -1310,30 +1361,63 @@ func (c *corpusCollector) upsertRunBundle(incoming *runBundle) {
 	if primary.run.Model == "" {
 		primary.run.Model = secondary.run.Model
 	}
-	if primary.run.Conclusion == "" {
+	foreign := namesForeignChampion(primary, secondary.run)
+	if primary.run.Conclusion == "" && !foreign {
 		primary.run.Conclusion = secondary.run.Conclusion
 	}
+	primary.run.Invalid = cmp.Or(primary.run.Invalid, secondary.run.Invalid)
 	// The gateway logs hold these, and the ledger of a campaign may come without them.
 	primary.run.ThinkingMode = cmp.Or(primary.run.ThinkingMode, secondary.run.ThinkingMode)
 	primary.run.TotalTokens = cmp.Or(primary.run.TotalTokens, secondary.run.TotalTokens)
 	primary.run.ReasoningTokens = cmp.Or(primary.run.ReasoningTokens, secondary.run.ReasoningTokens)
-	if primary.run.Verdict != "CONFIRMED" && secondary.run.Verdict == "CONFIRMED" {
+	primary.run.GPUSeconds = cmp.Or(primary.run.GPUSeconds, secondary.run.GPUSeconds)
+	primary.run.WallSeconds = cmp.Or(primary.run.WallSeconds, secondary.run.WallSeconds)
+	// A confirmation that only the other copy holds comes with its own kernel and speed. It does not undo a failed one.
+	confirmed := !foreign && secondary.run.Verdict == "CONFIRMED" && primary.run.Verdict != "CONFIRMED" && primary.run.Verdict != "NOT_CONFIRMED"
+	if confirmed {
 		primary.run.Verdict = "CONFIRMED"
-		if primary.run.ChampionID == "" {
-			primary.run.ChampionID = secondary.run.ChampionID
-		}
-		if primary.run.ChampionSHA256 == "" {
-			primary.run.ChampionSHA256 = secondary.run.ChampionSHA256
-		}
+		primary.run.ChampionID = cmp.Or(secondary.run.ChampionID, primary.run.ChampionID)
+		primary.run.ChampionSHA256 = cmp.Or(secondary.run.ChampionSHA256, primary.run.ChampionSHA256)
 	}
-	if primary.run.SpeedupVsBase <= 0 && secondary.run.SpeedupVsBase > 0 {
+	if !foreign && secondary.run.SpeedupVsBase > 0 && (confirmed || primary.run.SpeedupVsBase <= 0) {
 		primary.run.SpeedupVsBase = secondary.run.SpeedupVsBase
 		primary.run.GainVsBasePct = secondary.run.GainVsBasePct
 	}
 	c.runs[id] = primary
 }
 
+// visibilityOf decides where a run goes, from the run itself, its steps and their sources. Until the tables are written,
+// the field of the run can be empty.
+func (c *corpusCollector) visibilityOf(b *runBundle) string {
+	if b.run.Visibility == VisibilityPrivate {
+		return VisibilityPrivate
+	}
+	for _, st := range b.steps {
+		if st.Visibility == VisibilityPrivate || classifyVisibility(st.ArchTag, "", st.OperatorID) == VisibilityPrivate {
+			return VisibilityPrivate
+		}
+		for _, sha := range []string{st.SourceSHA256, st.ParentSHA256} {
+			if bl, ok := c.lookupBlob(sha); ok && blobHasRestrictedOrLeakyContent(bl.data) {
+				return VisibilityPrivate
+			}
+		}
+	}
+	return classifyVisibility(b.run.ArchTag, b.run.MachineID, b.run.OperatorID, b.run.ProvenanceSources...)
+}
+
 func (c *corpusCollector) finalizeAndWrite(scannedRoots []string) (CorpusCatalog, error) {
+	c.usePublicIDs()
+	for _, b := range c.runs {
+		for i := range b.steps {
+			settleStep(&b.steps[i])
+		}
+	}
+	c.settleMeasurements()
+	c.joinCopies()
+	invalidNotHeld, err := c.markInvalidRuns()
+	if err != nil {
+		return CorpusCatalog{}, err
+	}
 	cat := CorpusCatalog{
 		Schema:               CorpusSchemaV1,
 		GeneratedAt:          time.Now().UTC().Format(time.RFC3339),
@@ -1350,6 +1434,7 @@ func (c *corpusCollector) finalizeAndWrite(scannedRoots []string) (CorpusCatalog
 		UnparsedErrors:       []string{},
 		UnknownJSON:          c.unknownJSON,
 		DatasetCopies:        c.copies,
+		InvalidRunsNotHeld:   invalidNotHeld,
 	}
 	if len(c.unparsed) > 0 {
 		cat.UnparsedErrors = append(cat.UnparsedErrors, c.unparsed...)
@@ -1362,7 +1447,6 @@ func (c *corpusCollector) finalizeAndWrite(scannedRoots []string) (CorpusCatalog
 		return cat.ExternalReferences[i].Name < cat.ExternalReferences[j].Name
 	})
 
-	c.usePublicIDs()
 	for _, id := range slices.Sorted(maps.Keys(c.copiedRuns)) {
 		if c.runs[id] == nil {
 			cat.RunsOnlyInCopies = append(cat.RunsOnlyInCopies, id)
@@ -1399,21 +1483,7 @@ func (c *corpusCollector) finalizeAndWrite(scannedRoots []string) (CorpusCatalog
 		if mc := runMeasCount[id]; mc > 0 {
 			r.MeasurementCount = mc
 		}
-		// Final visibility check over all steps and referenced blobs.
-		vis := classifyVisibility(r.ArchTag, r.MachineID, r.OperatorID, r.ProvenanceSources...)
-		if r.Visibility == VisibilityPrivate {
-			vis = VisibilityPrivate
-		}
-		for _, st := range b.steps {
-			if st.Visibility == VisibilityPrivate || classifyVisibility(st.ArchTag, "", st.OperatorID) == VisibilityPrivate {
-				vis = VisibilityPrivate
-			}
-			for _, sha := range []string{st.SourceSHA256, st.ParentSHA256} {
-				if bl, ok := c.lookupBlob(sha); ok && blobHasRestrictedOrLeakyContent(bl.data) {
-					vis = VisibilityPrivate
-				}
-			}
-		}
+		vis := c.visibilityOf(b)
 		r.Visibility = vis
 		b.run.Visibility = vis
 
@@ -1424,6 +1494,7 @@ func (c *corpusCollector) finalizeAndWrite(scannedRoots []string) (CorpusCatalog
 			st.Schema = CorpusSchemaV1
 			st.Visibility = vis
 			st.OriginRegime = r.OriginRegime
+			st.Invalid = r.Invalid
 			if bl, ok := c.lookupBlob(st.SourceSHA256); ok {
 				st.BlobRelPath = blobRelPathForSHA(bl.sha, bl.ext)
 				st.SourceExt = bl.ext
@@ -1470,7 +1541,6 @@ func (c *corpusCollector) finalizeAndWrite(scannedRoots []string) (CorpusCatalog
 			}
 		}
 
-		sort.Strings(r.ProvenanceSources)
 		if vis == VisibilityPublic {
 			r.OperatorID = sanitizePublicText(r.OperatorID)
 			cleanProvs := make([]string, 0, len(r.ProvenanceSources))
@@ -1483,11 +1553,16 @@ func (c *corpusCollector) finalizeAndWrite(scannedRoots []string) (CorpusCatalog
 			r.ProvenanceSources = cleanProvs
 			r.Conclusion = sanitizePublicText(r.Conclusion)
 			r.MachineID = sanitizePublicText(r.MachineID)
+			sort.Strings(r.ProvenanceSources) // the clean names sort in another order
 			pubRuns = append(pubRuns, r)
 		} else {
+			sort.Strings(r.ProvenanceSources)
 			privRuns = append(privRuns, r)
 		}
 
+		if r.Invalid != "" {
+			cat.InvalidRuns++
+		}
 		cat.ByRecordKind[r.RecordKind]++
 		cat.ByOriginRegime[r.OriginRegime]++
 		archKey := r.ArchTag
@@ -1511,8 +1586,11 @@ func (c *corpusCollector) finalizeAndWrite(scannedRoots []string) (CorpusCatalog
 		if vis == "" {
 			vis = VisibilityPublic
 		}
-		if b, ok := c.runs[m.RunID]; ok && b.run.Visibility == VisibilityPrivate {
-			vis = VisibilityPrivate
+		if b, ok := c.runs[m.RunID]; ok {
+			m.Invalid = b.run.Invalid
+			if b.run.Visibility == VisibilityPrivate {
+				vis = VisibilityPrivate
+			}
 		}
 		if classifyVisibility(m.ArchTag, m.MachineID, m.OperatorID, m.SourceFile) == VisibilityPrivate || valueHasRestrictedContent(m.Metrics) {
 			vis = VisibilityPrivate

@@ -163,3 +163,61 @@ def run(ids):
 		t.Fatalf("the caller's policy must be copied, not changed: got %+v, own %+v", got, own)
 	}
 }
+
+// A campaign judges with a sealed copy of its baseline, which has no neighbours. The files of the judge name the
+// operator there: a FlashInfer adapter passes `--definition <operator>.json`, an Atrex adapter lists reference.py.
+func TestPolicyWithControlContextReadsTheSchemaFromTheJudge(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name, content string) string {
+		t.Helper()
+		p := filepath.Join(dir, name)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	definition := func(name string) string {
+		return `{"name":"` + name + `","inputs":{"k":{"shape":["M"]}},"outputs":{"out":{"shape":["M"]}}}`
+	}
+	const model = "class Model(nn.Module):\n    def forward(self, x):\n        return x\n"
+	sealed := write("sealed/root.py", "def run(k):\n    return k\n")
+	paged := write("defs/mla_paged_decode.json", definition("mla_paged_decode"))
+	paged2 := write("copy/mla_paged_decode.json", definition("mla_paged_decode"))
+	norm := write("defs/rmsnorm.json", definition("rmsnorm"))
+	shapes := write("problem/shapes.json", `{"inputs":["x","cond"],"outputs":1}`)
+	reference := write("problem/reference.py", model)
+	script := write("judge.py", "# class Model: def forward(\n")
+
+	for name, tc := range map[string]struct {
+		control, controlSrc string
+		judge               []string
+		definition          string
+		reference           string
+	}{
+		"definition of the judge":           {control: sealed, judge: []string{script, paged, shapes}, definition: "mla_paged_decode"},
+		"the same definition twice":         {control: sealed, judge: []string{paged, paged2}, definition: "mla_paged_decode"},
+		"two operators":                     {control: sealed, judge: []string{paged, norm}},
+		"reference of the judge":            {control: sealed, judge: []string{script, shapes, reference}, reference: model},
+		"the baseline is the reference":     {control: sealed, controlSrc: model, judge: []string{script}, reference: model},
+		"no file of the judge has a schema": {control: sealed, judge: []string{script, shapes, filepath.Join(dir, "gone.json")}},
+	} {
+		if tc.controlSrc == "" {
+			tc.controlSrc = "def run(k):\n    return k\n"
+		}
+		pol := PolicyWithControlContext(nil, tc.control, []byte(tc.controlSrc), tc.judge...)
+		if pol == nil {
+			pol = &verify.PreflightPolicy{}
+		}
+		if (tc.definition == "") != (pol.OperatorDefinitionJSON == "") || !strings.Contains(pol.OperatorDefinitionJSON, tc.definition) || pol.OperatorReferencePy != tc.reference {
+			t.Errorf("%s: definition %q, reference %q", name, pol.OperatorDefinitionJSON, pol.OperatorReferencePy)
+		}
+	}
+
+	own := &verify.PreflightPolicy{OperatorDefinitionJSON: definition("rmsnorm")}
+	if got := PolicyWithControlContext(own, sealed, []byte("def run(k):\n    return k\n"), paged); got.OperatorDefinitionJSON != own.OperatorDefinitionJSON {
+		t.Errorf("the schema of the caller must win: %q", got.OperatorDefinitionJSON)
+	}
+}

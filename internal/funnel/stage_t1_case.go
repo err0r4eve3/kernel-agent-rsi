@@ -86,7 +86,7 @@ func (s *screenRun) t1Control(t *t1Loop, caseID int, ctrlBatch map[int]adapter.M
 		} else if res.CompileStderr != "" {
 			t.ctrlCompileLog = res.CompileStderr
 		}
-		if err := controlFault(caseID, res); err != nil {
+		if err := adapter.ControlFault(caseID, res); err != nil {
 			return b, err // before the cache write: a broken control is no baseline
 		}
 		if res.MedianUs == nil || *res.MedianUs <= 0 {

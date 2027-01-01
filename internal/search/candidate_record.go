@@ -206,11 +206,7 @@ func (r *optimizeRun) recordScreenAttribution(ctx context.Context, c *candidateE
 		WeightedSOL:         overallSOL,
 		Buckets:             buckets,
 		TailRegressionCases: tailRegs,
-		LLMThinkMs:          c.prop.TotalMs,
 		GPUEvalMs:           int64(c.wallSec * 1000),
-		InputTokens:         c.prop.InputTokens,
-		OutputTokens:        c.prop.OutputTokens,
-		ReasoningTokens:     c.prop.ReasoningTokens,
 		GateBlockedBy:       blockedBy,
 	})
 }

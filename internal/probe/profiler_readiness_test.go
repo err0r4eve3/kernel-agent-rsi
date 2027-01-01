@@ -3,6 +3,7 @@ package probe
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -98,8 +99,9 @@ func TestDetectProfilerReadinessTiersAndVendorDiscovery(t *testing.T) {
 	}
 
 	// 5. Public entrypoint also discovers extra vendor directories.
-	rPublic := DetectProfilerReadiness(pathDir, []string{vendorDir})
-	if rPublic.Tier != "hardware_pmu" {
-		t.Fatalf("expected public DetectProfilerReadiness tier=hardware_pmu, got %+v", rPublic)
+	// The host can have a real mcProfiler, which the default directories find first, so the directory adds a ncu too.
+	rPublic := DetectProfilerReadiness(pathDir, []string{vendorDir, cudaDir})
+	if rPublic.Tier != "hardware_pmu" || !slices.Contains(rPublic.HardwarePMU, mcPath) && !slices.Contains(rPublic.HardwarePMU, ncuPath) {
+		t.Fatalf("the extra directories are not in %+v", rPublic)
 	}
 }

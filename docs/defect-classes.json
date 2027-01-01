@@ -543,6 +543,39 @@
         "1"
       ],
       "complete": true
+    },
+    {
+      "id": "2027-01-01-record-error-rsi",
+      "date": "2027-01-01",
+      "commit": "16012a7",
+      "findings": 61,
+      "one_offs": [
+        "5",
+        "12",
+        "27",
+        "29",
+        "42",
+        "43",
+        "45",
+        "48",
+        "50",
+        "51",
+        "52",
+        "55",
+        "57",
+        "61"
+      ],
+      "complete": true
+    },
+    {
+      "id": "2027-01-01-record-error-review",
+      "date": "2027-01-01",
+      "commit": "954c7de",
+      "findings": 7,
+      "one_offs": [
+        "6"
+      ],
+      "complete": true
     }
   ],
   "classes": [
@@ -564,7 +597,10 @@
         "scripts/defect_idle_param_check.go#scanIdleParams",
         "internal/session/last_message_test.go#TestManagedServerGetsTheSharedDataset",
         "internal/search/t0_policy_test.go#TestT0PolicyKeepsTheHardwarePolicyBesideOperatorContext",
-        "internal/search/name_rules_test.go#TestStartSealsTheNamesThatFailedElsewhere"
+        "internal/search/name_rules_test.go#TestStartSealsTheNamesThatFailedElsewhere",
+        "cmd/kernel-agent-rsi/operator_schema_reach_test.go#TestTheDefinitionOfTheAdapterReachesEveryStaticCheck",
+        "internal/profiler/profiler_test.go#TestADirectoryOfReportsKeepsTheHintsInPlace",
+        "examples/maca_adapter/test_c600_prefill_moe_adapter.py"
       ],
       "occurrences": [
         {
@@ -664,6 +700,34 @@
           "what": "verifier_rules_dir none still gave a campaign the shared rules",
           "missed_by": "no test started a campaign with none",
           "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-record-error-rsi",
+          "finding": "2",
+          "what": "the judge of a campaign reads a sealed copy of the baseline, which has no operator definition next to it, so the shape rules never ran on a submission",
+          "missed_by": "D3 compares what the entries set, and every entry left the definition out; the tests gave the policy a reference with its neighbours",
+          "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-record-error-rsi",
+          "finding": "17",
+          "what": "explain printed 0 for the mode, the thinking time and the tokens of every campaign, because nothing writes these fields of a candidate record",
+          "missed_by": "D1 took json.Marshal of a struct for a writer of its fields; now only a decoder counts",
+          "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-record-error-rsi",
+          "finding": "35",
+          "what": "the merge of a folder of mcTracer reports left out the source hints",
+          "missed_by": "the test folder had its own merged report",
+          "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-record-error-rsi",
+          "finding": "59",
+          "what": "the profile of the C600 mixture-of-experts adapter ignored the routing skew and the hidden size of its campaign",
+          "missed_by": "the class checks read Go code only",
+          "status": "fixed"
         }
       ]
     },
@@ -688,7 +752,11 @@
         "internal/proc/json_test.go#TestWriteJSONKeepsTheOldDocumentWhenItCannotEncode",
         "internal/memory/index_sync_test.go#TestSyncNotesRetriesANoteThatDidNotReachTheIndex",
         "internal/session/last_message_test.go#TestLastAgentMessageSaysWhyASessionFailed",
-        "internal/session/last_message_test.go#TestLastMessageSkipsTheCutEvent"
+        "internal/session/last_message_test.go#TestLastMessageSkipsTheCutEvent",
+        "internal/datarsi/corpus_contract_test.go#TestAnUnreadableResultIsReported",
+        "internal/search/submission_hints_test.go#TestATeamInboxThatCannotBeReadKeepsItsContent",
+        "internal/mcp/unread_errors_test.go#TestServeStopsWhenItsAnswerCannotBeWritten",
+        "internal/search/control_blame_test.go#TestASweepRecordsWhyItsBaselineFailed"
       ],
       "occurrences": [
         {
@@ -900,6 +968,34 @@
           "what": "the reason of a failed agent session could be a piece of a tool result, because the read started inside an event",
           "missed_by": "the test logs were shorter than the tail",
           "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-record-error-rsi",
+          "finding": "9",
+          "what": "a submission whose result does not decode left the dataset without its verdict, and no line said so",
+          "missed_by": "D2 and D9 look at errors that go to _, and this reader went on after the error",
+          "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-record-error-rsi",
+          "finding": "23",
+          "what": "a team inbox that could not be read or locked counted as an empty one, and the next write removed the news and read positions of every worker",
+          "missed_by": "the reader returned an empty state for a read error and sent the decode error to _, and D9 covers only the results of this module",
+          "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-record-error-rsi",
+          "finding": "53",
+          "what": "the MCP server went on with the next request when it could not write the answer to an oversized or broken one",
+          "missed_by": "D2 covers calls that change a store, and a pipe is none",
+          "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-record-error-review",
+          "finding": "7",
+          "what": "a sweep acted on one kind of baseline fault and dropped the others, so its trials had no speed and the ledger gave no cause",
+          "missed_by": "D9 takes an error as used when one branch reads it",
+          "status": "fixed"
         }
       ]
     },
@@ -931,7 +1027,15 @@
         "cmd/kernel-agent-rsi/cmd_hw_test.go#TestHWProbeSavesNoPublicEntries",
         "internal/search/parent_drift_test.go#TestOldArchiveGetsTheLatenciesOfTheLedger",
         "internal/datarsi/failure_reason_test.go#TestASecondHarvestRefreshesTheStepsOfARun",
-        "examples/_shared/test_karsi_certified_check.py#test_a_key_covers_the_values_and_the_code"
+        "examples/_shared/test_karsi_certified_check.py#test_a_key_covers_the_values_and_the_code",
+        "internal/datarsi/corpus_contract_test.go#TestAMovedFileIsNoSecondExperiment",
+        "internal/datarsi/corpus_contract_test.go#TestTwoCampaignsOfOneNameKeepTheirSteps",
+        "internal/search/retrospective_regression_test.go#TestTheFirstHintKnowsTheWaveWidthOfTheCard",
+        "internal/search/retrospective_regression_test.go#TestAnAntiStrategyNamesItsSubmission",
+        "internal/mcp/diag_ir_test.go",
+        "internal/datarsi/dual_budget_inscribe_test.go#TestAHintedCopyKeepsTheProcessCredit",
+        "internal/datarsi/corpus_contract_test.go#TestAPrivateCopyOfAPublicExperimentStaysApart",
+        "internal/datarsi/corpus_contract_test.go#TestAReportConfirmsOnlyTheCampaignThatHoldsItsChampion"
       ],
       "occurrences": [
         {
@@ -1185,6 +1289,69 @@
           "what": "the key of a certified interval had the shapes of the inputs without their values, so the interval of the standard workload judged the skewed one",
           "missed_by": "the tests of the cache used one set of values for each shape",
           "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-record-error-rsi",
+          "finding": "6",
+          "what": "the ID of a run came from the path of its file, so a copied folder gave 200 of 1,658 runs a second time",
+          "missed_by": "no test harvested the same record at two paths",
+          "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-record-error-rsi",
+          "finding": "11",
+          "what": "a repeated round with the name of an earlier campaign replaced it in the dataset, and its steps were gone",
+          "missed_by": "no test harvested or finished two campaigns of one name",
+          "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-record-error-rsi",
+          "finding": "25",
+          "what": "the first hint of a campaign was recalled without the wave width of its card",
+          "missed_by": "the test cards had their wave width set by hand",
+          "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-record-error-rsi",
+          "finding": "26",
+          "what": "a learned anti-strategy or pitfall did not name the campaign and the submission that showed it",
+          "missed_by": "the tests read the text of the lesson and not its source",
+          "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-record-error-rsi",
+          "finding": "41",
+          "what": "the lookup of an IR file in a folder ignored the format of the request and diagnosed the file of another backend",
+          "missed_by": "the test folder held one format",
+          "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-record-error-rsi",
+          "finding": "46",
+          "what": "the process credit of a trajectory was looked up by the ID of its hinted copy, which has a suffix, and was not found",
+          "missed_by": "no test exported hinted copies together with credits",
+          "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-record-error-rsi",
+          "finding": "47",
+          "what": "the ID of an exported training set had the second as its finest part, so the second of two exports kept the manifest row of the first",
+          "missed_by": "the test exported once",
+          "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-record-error-review",
+          "finding": "1",
+          "what": "a private copy of a public experiment had the identity of the public one, so the join put the private path among the sources of the public run",
+          "missed_by": "the test of moved files joined copies of one visibility",
+          "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-record-error-review",
+          "finding": "2",
+          "what": "a report names its campaign by the name only, so it confirmed another campaign of that name with a kernel that the campaign never had",
+          "missed_by": "the test of two campaigns with one name had no report",
+          "status": "fixed"
         }
       ]
     },
@@ -1192,14 +1359,15 @@
       "id": "budget-accounting",
       "property": "GPU time and lock wait are charged once, before any decision that reads the budget.",
       "layer": "property-test",
-      "since": "2026-12-31",
+      "since": "2027-01-01",
       "enforcers": [
         "internal/search/budget_accounting_prop_test.go#TestBudgetAccountingAcrossSubmitSweepAndProfile",
         "internal/adapter/precompile_unlocked_test.go#TestCanPrecompileUnlockedDistinguishesAOTArtifactFromGPUJITCompile",
         "internal/funnel/jit_compile_lock_test.go#TestJITCompileDoesNotRunWhileGPULockIsHeld",
         "internal/search/live_phase_and_t0_lock_test.go#TestSchedulerScreenSkipsHeldGPUSlotOnT0Reject",
         "internal/search/inband_profile_budget_test.go#TestInBandSubmissionProfileNotDoubleChargedAndMACATightBudgetUsesMcTracer",
-        "internal/search/arch_audit_remediation_test.go#TestCampaignSubmitReturnsWhenGPUBusy"
+        "internal/search/arch_audit_remediation_test.go#TestCampaignSubmitReturnsWhenGPUBusy",
+        "internal/gateway/reliability_test.go#TestAFailedFallbackStillCountsItsTokens"
       ],
       "occurrences": [
         {
@@ -1249,6 +1417,13 @@
           "finding": "1",
           "what": "inspectOnce and runProfile put the lock limit and the wait meter inside a callback that already held the slot, so campaign_start and campaign_submit waited without a limit and the wait counted as campaign time",
           "missed_by": "the tests of inspectOnce never held the slot first, and no rule checked a limit on lock waits",
+          "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-record-error-rsi",
+          "finding": "37",
+          "what": "when the main model and its fallback both failed, the tokens of the fallback were not counted",
+          "missed_by": "the failed fallback of the test reported no tokens",
           "status": "fixed"
         }
       ]
@@ -1320,7 +1495,20 @@
         "examples/_shared/test_karsi_certified_gate.py#test_the_worker_makes_room_for_the_references_too",
         "examples/_shared/test_karsi_certified_gate.py#test_the_polymorphic_check_follows_a_certificate_to_host_memory",
         "examples/atrex_triton_adapter/test_karsi_official_adapter.py#test_the_worker_keeps_the_case_it_makes_room_for",
-        "examples/flashinfer_trace_adapter/test_fi_harness_timing.py#test_the_worker_keeps_the_case_it_makes_room_for"
+        "examples/flashinfer_trace_adapter/test_fi_harness_timing.py#test_the_worker_keeps_the_case_it_makes_room_for",
+        "internal/datarsi/corpus_contract_test.go#TestEachRunAndPassSaysWhatItsSourceSays",
+        "internal/datarsi/corpus_contract_test.go#TestAReportGivesEachDraftItsOwnResult",
+        "internal/bench/dataset_bench_test.go#TestATaskCountsOnlyRealCampaigns",
+        "scripts/defect_gate_status_check.go#scanDroppedStatus",
+        "scripts/arch_lint.sh",
+        "internal/harness/m2_defects_test.go#TestM2SurfaceAndParseRulesRejectInvalidRulesAndAliases",
+        "internal/search/early_win_test.go#TestCheckEarlyWinThresholdAndNonRegression",
+        "internal/search/budget_accounting_prop_test.go#TestBudgetAccountingAcrossSubmitSweepAndProfile",
+        "internal/memory/lesson_test.go#TestEvidenceDateIsADayOfTheCalendar",
+        "internal/bench/bench_test.go#TestBenchImportersNameTheBadLine",
+        "internal/probe/audit_probe_test.go#TestParseRocmUseCSVByColumn",
+        "examples/_shared/test_karsi_native_cpp.py",
+        "crates/karsi-core/src/lint/tests.rs#test_json_retro_words_are_checked_as_in_markdown"
       ],
       "occurrences": [
         {
@@ -1819,6 +2007,104 @@
           "what": "a small-input workload whose shadow intermediates exceeded half of the GPU was refused on GPU and then fell back to CPU allocation",
           "missed_by": "the half-card tests passed max_cpu_bytes=0 and never tested a small input with an over-half-card shadow",
           "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-record-error-rsi",
+          "finding": "4",
+          "what": "readers of the harvest wrote passed: true as a constant, so 224 rows said that a check had passed, 45 of them about a kernel with wrong results",
+          "missed_by": "the tests looked at the number of rows and never at what a row claims",
+          "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-record-error-rsi",
+          "finding": "8",
+          "what": "every draft of an operator report got the confirmed result and the speed of its champion",
+          "missed_by": "the fixture of the report had one draft",
+          "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-record-error-rsi",
+          "finding": "13",
+          "what": "a campaign on a simulated card counted as a confirmation on a device, with a best speedup of 6.71x, and files that are no campaigns counted as runs of the task",
+          "missed_by": "the benchmark tests had only confirmed campaigns of one device",
+          "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-record-error-rsi",
+          "finding": "15",
+          "what": "a shell gate dropped the exit status of its tool, so a tool that could not run looked like one that found nothing",
+          "missed_by": "the class checks read Go code only",
+          "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-record-error-rsi",
+          "finding": "16",
+          "what": "the layer check read no package from an arch contract on one line and then permitted every import",
+          "missed_by": "the selftest of the gate had only contracts with one list per line",
+          "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-record-error-rsi",
+          "finding": "20",
+          "what": "a hooks.json whose hooks is a number or a list was a valid surface, and the launcher then ran without any hook",
+          "missed_by": "the surface check looked only for the key",
+          "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-record-error-rsi",
+          "finding": "21",
+          "what": "an accepted score without a list of cases counted as an early win with no regressed case",
+          "missed_by": "every result in the test listed its cases",
+          "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-record-error-rsi",
+          "finding": "24",
+          "what": "a sweep whose budget could not be read went on as if budget was left",
+          "missed_by": "no test closed the ledger under a sweep",
+          "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-record-error-rsi",
+          "finding": "36",
+          "what": "the date 9999-99-99 was the newest evidence of a lesson",
+          "missed_by": "the check was a pattern of digits",
+          "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-record-error-rsi",
+          "finding": "39",
+          "what": "the workload importer skipped lines that do not decode and made a workload out of an empty list",
+          "missed_by": "every line of the test file was valid",
+          "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-record-error-rsi",
+          "finding": "40",
+          "what": "the importer of time shares replaced a speedup limit that is no number by the default, which changes the ranking",
+          "missed_by": "every limit in the test file was a number",
+          "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-record-error-rsi",
+          "finding": "49",
+          "what": "the probe answered for a card that rocm-smi does not list with the use of another card, and could take the index of a card for its use",
+          "missed_by": "the table in the test held every card that it asked for",
+          "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-record-error-rsi",
+          "finding": "58",
+          "what": "ptxas names the spills of a function on a line of its own, and the parser reported 0 spills because it read only the line with the registers",
+          "missed_by": "the log in the test had the spills on the line with the registers",
+          "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-record-error-rsi",
+          "finding": "60",
+          "what": "the lint of a retrospective in JSON took the quotes of JSON for quoted words, so it read no short value and reported nothing",
+          "missed_by": "the JSON fixtures had long values, and the word rules were tested on Markdown",
+          "status": "fixed"
         }
       ]
     },
@@ -1855,7 +2141,13 @@
         "scripts/defect_twin_code_check.go#scanPassThrough",
         "internal/rsi/rsi_test.go#TestEvaluateCandidateCardFourTracksAndAntiFabrication",
         "internal/harness/op_contract_test.go#TestShippedContractsRunEveryProbeWithTheSharedSuite",
-        "examples/atrex_triton_adapter/test_karsi_official_adapter.py#test_every_rule_binds_both"
+        "examples/atrex_triton_adapter/test_karsi_official_adapter.py#test_every_rule_binds_both",
+        "internal/adapter/v010_test.go#TestThrottleActiveMasksIdleBits",
+        "internal/search/retrospective_regression_test.go#TestAQuickWinnerIsNotSlowerThanItsParent",
+        "internal/funnel/adapter_stage_test.go#TestATimingRunHasEnoughPairsForAVerdict",
+        "cmd/kernel-agent-rsi/cmd_diag_ir_test.go#TestResourceDiffReadsAHardwareProfile",
+        "internal/funnel/oracle_test.go#TestHarnessesDeclareTheLimitsOfTheJudge",
+        "internal/kb/json_holdout_test.go#TestAFlatCardWithAStructuredPartKeepsItsScope"
       ],
       "occurrences": [
         {
@@ -2172,6 +2464,48 @@
           "what": "the worker that judges kernels during a search had its own list of output checks without the certified interval and stride probes, so kernels won the search and the final re-test refused them",
           "missed_by": "the check for copies compared whole functions, and the two lists had drifted apart",
           "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-record-error-rsi",
+          "finding": "19",
+          "what": "the readers of the throttle reason in Go and in Rust each had their own rule, and the one in Rust let a text pass that names idle next to a real slowdown",
+          "missed_by": "D6 and D13 compare Go functions only",
+          "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-record-error-rsi",
+          "finding": "32",
+          "what": "a quick run called a draft at 0.996x of its parent faster, and the score that followed called it a regression",
+          "missed_by": "the two limits are numbers in two packages, which no check compares",
+          "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-record-error-rsi",
+          "finding": "33",
+          "what": "a timing run with two pairs was accepted, although the judge needs three for any verdict",
+          "missed_by": "the two numbers were in two functions, which no check compares",
+          "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-record-error-rsi",
+          "finding": "44",
+          "what": "check resource-diff decoded an arch spec on its own and read no limit from a hardware profile, which profiler.LoadArchSpec unwraps",
+          "missed_by": "D6 and D13 look for lists and long sequences, and this copy was one call",
+          "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-record-error-rsi",
+          "finding": "56",
+          "what": "two harnesses declared looser limits for the error of a kernel than the judge applies",
+          "missed_by": "no check compared the Python limits with those of the judge",
+          "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-record-error-review",
+          "finding": "4",
+          "what": "the two layouts of a knowledge card read different keys, so a flat card with a provenance object lost its chips and one with a provenance text was skipped",
+          "missed_by": "the tests covered cards that were fully flat or fully structured",
+          "status": "fixed"
         }
       ]
     },
@@ -2245,10 +2579,11 @@
       "id": "exposure-as-use",
       "property": "Experience is scored only when the agent adopted it. What was only shown stays in the audit trail.",
       "layer": "property-test",
-      "since": "2026-12-30",
+      "since": "2027-01-01",
       "enforcers": [
         "internal/search/attribution_settlement_test.go#TestOnlyAdoptedMemoryIsScored",
-        "internal/search/attribution_settlement_test.go#TestSearchHitsDoNotPushOutAnOpenedNote"
+        "internal/search/attribution_settlement_test.go#TestSearchHitsDoNotPushOutAnOpenedNote",
+        "internal/search/submission_hints_test.go#TestAHintThatTheLimitCutsOffStaysDue"
       ],
       "occurrences": [
         {
@@ -2263,6 +2598,13 @@
           "finding": "3",
           "what": "search hits filled the 16 pending references and pushed out the notes that the agent opened",
           "missed_by": "no test records more than 16 references",
+          "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-record-error-rsi",
+          "finding": "22",
+          "what": "a hint that the limit of three cut off was marked as given, so a hint that comes only once never reached the agent",
+          "missed_by": "the tests asked for one hint at a time",
           "status": "fixed"
         }
       ]
@@ -2289,7 +2631,9 @@
         "internal/harness/op_contract_test.go#TestAKernelThatDidNotBuildBlamesNoPrecondition",
         "cmd/kernel-agent-rsi/agent_memory_reach_test.go#TestOptionsThatFailedToCompileReachTheNextCampaign",
         "internal/memory/step_test.go#TestIsSourceSlip",
-        "internal/harness/name_rules_test.go#TestLearnNameRulesReadsAllDatasets"
+        "internal/harness/name_rules_test.go#TestLearnNameRulesReadsAllDatasets",
+        "internal/adapter/precompile_test.go#TestPrecompileFillsTheCacheOfLaterRuns",
+        "internal/rsi/rsi_test.go#TestBehavioralRubricValidationAndCampaignDiagnosis"
       ],
       "occurrences": [
         {
@@ -2410,6 +2754,20 @@
           "what": "the name rules took every wrong result for a kernel that built, but earlier releases gave that verdict to kernels that the compiler had refused in a contract probe, so one old record cancelled a rule for good",
           "missed_by": "the tests wrote their steps with the vocabulary of the new contract suite only",
           "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-record-error-rsi",
+          "finding": "28",
+          "what": "a compiler that ran out of memory left no binary, but the precompile step reported success",
+          "missed_by": "D10 reads verdicts, and this decision read an error stage in a helper that had its own list",
+          "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-record-error-rsi",
+          "finding": "31",
+          "what": "a correct but slower kernel between failures did not end the streak of failed repairs",
+          "missed_by": "the test streak had only failures",
+          "status": "fixed"
         }
       ]
     },
@@ -2417,9 +2775,10 @@
       "id": "unguarded-write",
       "property": "A refused call changes no file, and no call that an agent makes writes a file that the engine sealed.",
       "layer": "property-test",
-      "since": "2026-12-31",
+      "since": "2027-01-01",
       "enforcers": [
-        "cmd/kernel-agent-rsi/agent_breaks_test.go#TestRefusedWritesLeaveTheSealedSourcesAlone"
+        "cmd/kernel-agent-rsi/agent_breaks_test.go#TestRefusedWritesLeaveTheSealedSourcesAlone",
+        "internal/tools/hardware_record_test.go#TestHWRecordRefusesAnIncompleteRecordBeforeItWrites"
       ],
       "occurrences": [
         {
@@ -2427,6 +2786,13 @@
           "finding": "1",
           "what": "campaign_submit with edits and campaign_sweep out_path wrote into sealed sources or the baseline, and the campaign could then only be abandoned",
           "missed_by": "only campaign_restore_parent had the guard, and its test covered that entry alone",
+          "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-record-error-rsi",
+          "finding": "38",
+          "what": "hw_record wrote an evidence episode before it checked the record, so a refused call left an episode, and a metric without a value became a measured 0",
+          "missed_by": "the test of a refused call looked at the answer and not at the store",
           "status": "fixed"
         }
       ]
@@ -2571,7 +2937,14 @@
         "internal/harness/name_rules_test.go#TestAKnownGoodKernelRefutesANameRule",
         "internal/harness/name_rules_test.go#TestNameRulesFollowTheBuilds",
         "internal/harness/op_contract_test.go#TestMicroFailureBlamesOnlyWhatTheProbesShow",
-        "internal/bench/dataset_bench_test.go#TestCalibrationCasesHoldNoRefutedAnswer"
+        "internal/bench/dataset_bench_test.go#TestCalibrationCasesHoldNoRefutedAnswer",
+        "crates/karsi-core/src/lint/symbolic/reference_sig_test.rs#a_shape_that_the_reference_leaves_out_rejects_no_kernel",
+        "internal/search/control_blame_test.go#TestQuickDoesNotBlameADraftForAFaultOfTheBaseline",
+        "internal/datarsi/corpus_contract_test.go#TestARowWithoutAKindOrARunIsReported",
+        "internal/bench/dataset_bench_test.go#TestACalibrationPairNeedsAFasterKernel",
+        "internal/rsi/rsi_test.go#TestEvaluateCandidateCardFourTracksAndAntiFabrication",
+        "internal/datarsi/trajectory_audit_test.go#TestOnlyTheWordMakesANonFiniteFailure",
+        "internal/adapter/audit_test.go#TestCompileTimeoutIsReported"
       ],
       "since": "2027-01-01",
       "occurrences": [
@@ -2637,6 +3010,62 @@
           "what": "the calibration benchmark took a rejection by T0 for the expected answer, also for a kernel that a GPU had found correct",
           "missed_by": "no test had two records of one kernel that contradict each other",
           "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-record-error-rsi",
+          "finding": "1",
+          "what": "T0 guessed the input shapes of an operator from the reference code and refused 200 of 1,480 kernels that the device had measured as correct",
+          "missed_by": "the shape rules were tested on references that state their shapes, and nobody replayed the kernels of the dataset with a guessed shape",
+          "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-record-error-rsi",
+          "finding": "3",
+          "what": "a quick run charged the draft with a failure of the baseline: four campaigns with the spec of another operator recorded 14 drafts as broken kernels",
+          "missed_by": "every test of a failed draft had a baseline that runs",
+          "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-record-error-rsi",
+          "finding": "7",
+          "what": "a log line without a known layout became a timing control, and a workload file became a verdict of the ABBA judge",
+          "missed_by": "a reader could name any kind, and no list of the kinds existed",
+          "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-record-error-rsi",
+          "finding": "14",
+          "what": "a calibration case named a faster kernel although both took the same time",
+          "missed_by": "the test pairs had different speeds",
+          "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-record-error-rsi",
+          "finding": "18",
+          "what": "the check for a cause in an experience card matched parts of words, so an outcome such as \"regression\" or \"warp\" passed as a mechanism",
+          "missed_by": "the rejected examples held none of the short words",
+          "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-record-error-rsi",
+          "finding": "54",
+          "what": "three readers of an error text named NaN or Inf as the cause when a word held these letters, such as INFO, FlashInfer or dominant",
+          "missed_by": "the texts in the tests held the plain words only",
+          "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-record-error-review",
+          "finding": "3",
+          "what": "a baseline build that ran into its time limit on a busy host was called a broken setup, so it was not tried again",
+          "missed_by": "the tests compared a lack of memory with the other faults and had no time limit",
+          "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-record-error-review",
+          "finding": "5",
+          "what": "the rule that refuses a lesson without a cause did not know ptxas, unaligned or icache as causes, because it compared whole words",
+          "missed_by": "the new test held only texts that must be refused",
+          "status": "fixed"
         }
       ]
     },
@@ -2648,7 +3077,10 @@
         "internal/datarsi/failure_reason_test.go#TestFailureReasonFindsTheLineThatSaysWhy",
         "internal/datarsi/failure_reason_test.go#TestDatasetKeepsTheReasonOfAFailure",
         "internal/search/dataset_attempts_test.go#TestAnAttemptSaysWhyItFailed",
-        "internal/search/attribution_settlement_test.go#TestAdviceIsNotBlamedForAMisspelledName"
+        "internal/search/attribution_settlement_test.go#TestAdviceIsNotBlamedForAMisspelledName",
+        "internal/datarsi/corpus_contract_test.go#TestAWriterRefusesAFieldThatItWouldDrop",
+        "internal/funnel/t1_fallback_route_test.go",
+        "internal/funnel/adapter_stage_test.go#TestTheReasonNamesTheObjectiveThatDidNotImprove"
       ],
       "since": "2027-01-01",
       "occurrences": [
@@ -2671,6 +3103,27 @@
           "finding": "2",
           "what": "the failure text of a contract probe was cut at 400 bytes, inside the statement of the precondition and before the exception",
           "missed_by": "no test had a contract failure with a long precondition",
+          "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-record-error-rsi",
+          "finding": "10",
+          "what": "an older program read the rows of a dataset, did not know the field for the reason of a failure, and wrote all of them back without it",
+          "missed_by": "the tests read and wrote with the same program",
+          "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-record-error-rsi",
+          "finding": "30",
+          "what": "the judge left the resident worker for slow subprocesses, and neither the report nor a log said why",
+          "missed_by": "the test of the fallback looked at the result and not at the report",
+          "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-record-error-rsi",
+          "finding": "34",
+          "what": "the reason of a refused gain named the weighted total time also when the campaign ranks by the geometric mean",
+          "missed_by": "the test of the reason had one objective",
           "status": "fixed"
         }
       ]

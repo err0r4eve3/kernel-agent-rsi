@@ -69,6 +69,14 @@ func TestM2SurfaceAndParseRulesRejectInvalidRulesAndAliases(t *testing.T) {
 		t.Fatalf("N195: parseRulesFromTree must return error on malformed JSON")
 	}
 
+	// The launcher reads "hooks" as an object, so any other value turns every hook off.
+	for hooks, legal := range map[string]bool{`{"hooks":{}}`: true, `{"hooks":null}`: false, `{"hooks":[]}`: false, `{"hooks":"all"}`: false, `{}`: false} {
+		errs := ValidateSurface(spec, Tree{"brief.md": "base", "hooks.json": hooks})
+		if legal != (len(errs) == 0) {
+			t.Errorf("hooks.json = %s: %q", hooks, errs)
+		}
+	}
+
 	// N227: alias keys brief.md and ./brief.md must be rejected by ValidateSurface; ApplyDiff normalizes clean updates.
 	aliasTree := Tree{
 		"brief.md":   "short",

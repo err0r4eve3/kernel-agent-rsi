@@ -82,9 +82,8 @@ func (s *screenRun) precompileBeforeLock() (bool, error) {
 			return false, s.controlCall(cerr)
 		}
 		for _, cid := range uncachedCtrl {
-			cr := cRes[cid]
-			if cr.CompileOK != nil && !*cr.CompileOK {
-				return false, fmt.Errorf("%w: control failed compile on case=%d: %s", adapter.ErrInfra, cid, cr.CompileStderr)
+			if cr := cRes[cid]; cr.CompileOK != nil && !*cr.CompileOK {
+				return false, adapter.ControlFault(cid, cr)
 			}
 		}
 		s.precompiledCtrl = cRes
@@ -446,7 +445,7 @@ func (s *screenRun) identicalMultiCase() (preflightCompare, error) {
 			return out, s.controlCall(cerr)
 		}
 		for _, cid := range uncachedCtrl {
-			if err := controlFault(cid, cRes[cid]); err != nil {
+			if err := adapter.ControlFault(cid, cRes[cid]); err != nil {
 				return out, err
 			}
 		}
@@ -521,7 +520,7 @@ func (s *screenRun) identicalPerCase() (preflightCompare, error) {
 			if err != nil {
 				return out, s.controlCall(err)
 			}
-			if err := controlFault(caseID, r); err != nil {
+			if err := adapter.ControlFault(caseID, r); err != nil {
 				return out, err
 			}
 			a = r.NativeSignature

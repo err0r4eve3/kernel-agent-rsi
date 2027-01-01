@@ -213,6 +213,9 @@ func TestCheckTimeoutAndCrashStayCandidateFailures(t *testing.T) {
 			if name == "timed out" && !strings.Contains(res.CheckStderr, name) {
 				t.Errorf("diagnostic must say timed out: %q", res.CheckStderr)
 			}
+			if res.TimedOut != (name == "timed out") {
+				t.Errorf("%q: TimedOut = %v", cmd, res.TimedOut)
+			}
 		})
 	}
 }
@@ -227,6 +230,14 @@ func TestCompileTimeoutIsReported(t *testing.T) {
 		}
 		if !strings.Contains(res.CompileStderr, "compile step timed out after 1s") {
 			t.Fatalf("the diagnostic must name the compile timeout: %q", res.CompileStderr)
+		}
+		// The same limit on the baseline can pass when the host is less busy, so the evaluation is tried again.
+		if fault := ControlFault(1, res); !errors.Is(fault, ErrInfra) || errors.Is(fault, ErrSetup) {
+			t.Fatalf("a baseline that ran into the limit: %v, want ErrInfra without ErrSetup", fault)
+		}
+		res.TimedOut = false
+		if fault := ControlFault(1, res); !errors.Is(fault, ErrSetup) {
+			t.Fatalf("a baseline that does not build: %v, want ErrSetup", fault)
 		}
 	}
 	f := newFixture(t, spec)

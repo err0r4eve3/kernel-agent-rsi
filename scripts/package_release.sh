@@ -220,7 +220,7 @@ if [ "$VERIFY" -eq 1 ]; then
     sha256_check "${TARBALL}.sha256" >/dev/null
   )
   tar -xzf "$OUT_DIR/$TARBALL" -C "$VERIFY_DIR/unpack"
-  pyc_leaks=$(find "$VERIFY_DIR/unpack" -name '*.pyc' -o -name '*.pyo' -o -name '__pycache__' || true)
+  pyc_leaks=$(find "$VERIFY_DIR/unpack" -name '*.pyc' -o -name '*.pyo' -o -name '__pycache__')
   if [ -n "$pyc_leaks" ]; then
     echo "error: release tarball contains Python bytecode cache artifacts: $pyc_leaks" >&2
     exit 1

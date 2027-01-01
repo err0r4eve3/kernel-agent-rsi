@@ -134,7 +134,7 @@ func ClassifyFailure(verdict, trace, summary, diff string) (failClass, signature
 		return "host_io_in_kernel", "host I/O or subprocess call inside kernel"
 	case v == "COMPILE_ERROR" || strings.Contains(hay, "syntax error") || strings.Contains(hay, "undeclared identifier"):
 		return "compile_error", "kernel compilation failure"
-	case v == "INCORRECT" || v == "SANITIZER_ERROR" || strings.Contains(hay, "mismatch") || strings.Contains(hay, "nan") || strings.Contains(hay, "out of bounds"):
+	case v == "INCORRECT" || v == "SANITIZER_ERROR" || strings.Contains(hay, "mismatch") || nonFiniteRe.MatchString(hay) || strings.Contains(hay, "out of bounds"):
 		return "numerical_mismatch", "numerical correctness or memory error"
 	case v == "CHECK_MEASUREMENT" || v == "REJECTED_T0" || v == "SUSPICIOUS_TOO_FAST":
 		return "measurement_invalid", "invalid measurement or T0 gate rejection"
@@ -143,6 +143,8 @@ func ClassifyFailure(verdict, trace, summary, diff string) (failClass, signature
 	}
 }
 
+// nonFiniteRe finds the words of a check that met NaN or Inf. A letter next to them makes another word (dominant, info).
+var nonFiniteRe = regexp.MustCompile(`(?i)(?:^|[^a-z])(?:nans?|infs?|infinit(?:y|ies)|non-?finite)(?:[^a-z]|$)`)
 var numRe = regexp.MustCompile(`\b\d+(\.\d+)?\b`)
 var spaceRe = regexp.MustCompile(`\s+`)
 

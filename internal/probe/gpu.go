@@ -57,10 +57,12 @@ func SwPowerCapOnly(reason string) bool {
 	return active != 0 && (active&^SwPowerCapMask) == 0
 }
 
-// ThrottleActive reports whether an nvidia-smi throttle-reason value indicates real throttling.
+// ThrottleActive reports whether an nvidia-smi throttle-reason value indicates real throttling. A text that is no bit
+// mask and no exact name of the idle state counts as throttling. throttle_is_active in the verifier reads the same.
 func ThrottleActive(reason string) bool {
 	low := strings.ToLower(strings.TrimSpace(reason))
-	if low == "" || low == "none" || low == "[n/a]" || low == "n/a" {
+	switch low {
+	case "", "none", "n/a", "[n/a]", "idle", "gpu_idle", "gpu idle":
 		return false
 	}
 	if strings.HasPrefix(low, "0x") {
@@ -185,7 +187,7 @@ func (g *GPUProbe) ReadUsage(ctx context.Context) (int, error) {
 	}
 }
 
-var rocmDevTokenRe = regexp.MustCompile(`(?i)\b(?:card\d+|gpu\[\d+\])\b`)
+var rocmDevTokenRe = regexp.MustCompile(`(?i)\b(?:card\d+\b|gpu\[\d+\])`)
 
 func parsePercentCell(cell string) (int, bool, error) {
 	s := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(cell), "%"))
@@ -249,7 +251,10 @@ func parseRocmUseOutput(raw string, targetDevice int) (int, error) {
 				if devCol >= 0 && devCol < len(rec) {
 					devName = strings.ToLower(strings.TrimSpace(rec[devCol]))
 				}
-				if wantDev != "" && devCol >= 0 && devName != "" && devName == wantDev {
+				if wantDev != "" && devName != "" {
+					if devName != wantDev {
+						continue
+					}
 					v, ok, perr := parsePercentCell(rec[useCol])
 					if perr != nil {
 						return 0, fmt.Errorf("rocm-smi %s: %w", devName, perr)
@@ -271,7 +276,7 @@ func parseRocmUseOutput(raw string, targetDevice int) (int, error) {
 			if foundAny {
 				return maxUse, nil
 			}
-			return 0, fmt.Errorf("could not parse utilization percent from rocm-smi CSV %q", raw)
+			return 0, fmt.Errorf("rocm-smi CSV has no utilization of device %d: %q", targetDevice, raw)
 		}
 	}
 	lines := strings.Split(raw, "\n")

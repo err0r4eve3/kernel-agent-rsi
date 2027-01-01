@@ -402,3 +402,24 @@ func TestLoadArchSpecUnwrapsHardwareProfileV1(t *testing.T) {
 		t.Fatalf("expected unwrapped sm_80 (108 SMs), got %+v", spec)
 	}
 }
+
+// The source of a kernel comes from the trace hint at its position, so a report without hints must not shift them.
+func TestADirectoryOfReportsKeepsTheHintsInPlace(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	for name, text := range map[string]string{
+		"a_counters.json": `{"name":"plain","metrics":{"device_time_us":10.0}}`,
+		"b_trace.json":    `{"traceEvents":[{"name":"traced","cat":"kernel","ph":"X","pid":1,"tid":1,"ts":0,"dur":4,"args":{"kernel_file":"traced.py"}}]}`,
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(text), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	prof, err := ParseMcProfilerPath(dir)
+	if err != nil || len(prof.Kernels) != 2 || len(prof.traceHints) != 2 {
+		t.Fatalf("kernels=%d hints=%d err=%v", len(prof.Kernels), len(prof.traceHints), err)
+	}
+	if prof.Kernels[1].Name != "traced" || prof.traceHints[0].kernelFile != "" || prof.traceHints[1].kernelFile == "" {
+		t.Errorf("hints are not next to their kernels: %+v", prof.traceHints)
+	}
+}

@@ -409,16 +409,17 @@ fn is_sw_power_cap_only_bits(bits: u64) -> bool {
 }
 
 /// Returns true when a throttle-reason string reports real throttling after masking benign bits.
+/// A text that is no bit mask and no exact name of the idle state counts as throttling, also one
+/// that names the idle state beside another reason. `probe.ThrottleActive` in Go reads the same.
 pub fn throttle_is_active(reason: &str) -> bool {
     let low = reason.trim().to_ascii_lowercase();
-    if low.is_empty() || low == "none" || low == "[n/a]" || low == "n/a" {
-        return false;
-    }
     if let Some(bits) = parse_throttle_bits(&low) {
         return bits & !BENIGN_THROTTLE_MASK != 0;
     }
-    // Unknown textual form: treat as active (fail closed) unless it names only idle states.
-    !(low.contains("idle") && !low.contains("power") && !low.contains("thermal"))
+    !matches!(
+        low.as_str(),
+        "" | "none" | "n/a" | "[n/a]" | "idle" | "gpu_idle" | "gpu idle"
+    )
 }
 
 fn validate_env_extras(obj: &serde_json::Map<String, Value>) -> Result<(), String> {
@@ -1574,6 +1575,10 @@ mod tests {
         );
         assert!(throttle_is_active("0x0000000000000005"));
         assert!(!throttle_is_active("0x1"));
+        assert!(!throttle_is_active("GPU Idle"));
+        for other in ["gpu_idle, hw_slowdown", "idle; sync_boost", "hw_slowdown"] {
+            assert!(throttle_is_active(other), "{other}");
+        }
 
         // Foreign-process metric: utilization percent is informational only.
         let fp = json!({

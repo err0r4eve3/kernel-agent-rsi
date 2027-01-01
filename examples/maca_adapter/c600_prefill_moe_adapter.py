@@ -354,10 +354,14 @@ def build_moe_routing_skew_spec(
     }
 
 
+def hidden_size_of(preset: str) -> int:
+    return H7168_HIDDEN_SIZE if preset == "ds_fp8_block_scale_moe_h7168" else HIDDEN_SIZE
+
+
 def cmd_inspect(args: argparse.Namespace) -> int:
     ids = parse_case_ids(args.cases)
     prof, alpha = validate_routing_profile(getattr(args, "routing_profile", "uniform"), getattr(args, "zipf_alpha", DEFAULT_ZIPF_ALPHA))
-    hidden = H7168_HIDDEN_SIZE if getattr(args, "preset", "") == "ds_fp8_block_scale_moe_h7168" else HIDDEN_SIZE
+    hidden = hidden_size_of(getattr(args, "preset", ""))
     cases = []
     for cid in ids:
         c = _CASE_BY_ID[cid]
@@ -545,6 +549,7 @@ def cmd_profile(args: argparse.Namespace) -> int:
         return 2
     spec = _CASE_BY_ID[cid]
     batch = int(spec["batch"])
+    hidden = hidden_size_of(args.preset)
     with tempfile.TemporaryDirectory(prefix="karsi-c600-moe-prof-") as td:
         td_path = Path(td)
         cache_dir = Path(args.cache_dir) if getattr(args, "cache_dir", "") else td_path
@@ -567,7 +572,10 @@ def cmd_profile(args: argparse.Namespace) -> int:
             res_info = json.loads(res_path.read_text(encoding="utf-8"))
 
         report_path = td_path / "moe_profile_perf.json"
-        rc = _run_bench_cli([cid], report_path, accuracy=False, artifact=artifact, seed=args.seed, samples=3)
+        rc = _run_bench_cli(
+            [cid], report_path, accuracy=False, artifact=artifact, seed=args.seed, samples=3,
+            routing_profile=args.routing_profile, zipf_alpha=args.zipf_alpha,
+        )
         if rc != 0:
             return rc
         doc = json.loads(report_path.read_text(encoding="utf-8"))
@@ -576,12 +584,12 @@ def cmd_profile(args: argparse.Namespace) -> int:
         vals = sorted(float(v) for v in entry["samples_us"])
         med_us = vals[len(vals) // 2]
 
-        # Estimate active experts under uniform top-k expectation: E*(1 - (1 - TOPK/E)^B).
-        active_experts = EXPERTS * (1.0 - math.pow(1.0 - TOPK / EXPERTS, batch))
-        weight_bytes = active_experts * (3 * INTERMEDIATE_TP4 * HIDDEN_SIZE)
-        act_bytes = batch * HIDDEN_SIZE * 4.0 + batch * TOPK * INTERMEDIATE_TP4 * 6.0
+        routing = build_moe_routing_skew_spec(batch, routing_profile=args.routing_profile, zipf_alpha=args.zipf_alpha)
+        active_experts = float(routing["active_experts"])
+        weight_bytes = active_experts * (3 * INTERMEDIATE_TP4 * hidden)
+        act_bytes = batch * hidden * 4.0 + batch * TOPK * INTERMEDIATE_TP4 * 6.0
         traffic_bytes = weight_bytes + act_bytes
-        flops = 2.0 * batch * TOPK * (3 * INTERMEDIATE_TP4 * HIDDEN_SIZE)
+        flops = 2.0 * batch * TOPK * (3 * INTERMEDIATE_TP4 * hidden)
         gbps = (traffic_bytes / (med_us * 1e-6) / 1e9) if med_us > 0 else 0.0
         tflops = (flops / (med_us * 1e-6) / 1e12) if med_us > 0 else 0.0
         parts = [
@@ -661,6 +669,9 @@ def main(argv: list[str] | None = None) -> int:
     p_pr.add_argument("--case", type=int, required=True)
     p_pr.add_argument("--seed", default="0")
     p_pr.add_argument("--cache-dir", default="")
+    p_pr.add_argument("--routing-profile", choices=list(VALID_ROUTING_PROFILES), default="uniform")
+    p_pr.add_argument("--zipf-alpha", type=float, default=DEFAULT_ZIPF_ALPHA)
+    p_pr.add_argument("--preset", default="")
     p_pr.set_defaults(func=cmd_profile)
 
     args = ap.parse_args(argv)

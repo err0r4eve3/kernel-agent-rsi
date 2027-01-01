@@ -103,7 +103,7 @@ func (s *screenRun) compileImpact() (bool, error) {
 			})
 			if side == 0 {
 				if err = s.controlCall(err); err == nil {
-					err = controlFault(caseID, r)
+					err = adapter.ControlFault(caseID, r)
 				}
 			}
 			if err != nil {

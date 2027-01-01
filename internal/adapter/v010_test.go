@@ -128,6 +128,9 @@ func TestThrottleActiveMasksIdleBits(t *testing.T) {
 		"0x0000000000000004": true,  // SwPowerCap
 		"0x0000000000000041": true,  // GpuIdle | HwSlowdown
 		"Active":             true,
+		"GPU Idle":           false,
+		"gpu_idle, hw_slow":  true,
+		"idle; sync_boost":   true,
 	}
 	for in, want := range cases {
 		if got := probe.ThrottleActive(in); got != want {

@@ -113,8 +113,10 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 			return nil, fmt.Errorf("out_path: %w", err)
 		}
 	}
-	if !internalPreFinish && o.isGPUOrWallExhausted(ctx, nil) {
-		return nil, fmt.Errorf("%w: GPU or wall-clock budget exhausted before sweep", store.ErrBudgetExhausted)
+	if !internalPreFinish {
+		if err := o.checkTimeBudget(ctx, nil); err != nil {
+			return nil, fmt.Errorf("before the sweep: %w", err)
+		}
 	}
 
 	mode := strings.ToLower(strings.TrimSpace(a.Mode))
@@ -238,7 +240,11 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 		if internalPreFinish {
 			return false
 		}
-		return o.isGPUOrWallExhausted(ctx, proc.CurrentLockWaitSpans(sweepCtx))
+		err := o.checkTimeBudget(ctx, proc.CurrentLockWaitSpans(sweepCtx))
+		if err != nil && !errors.Is(err, store.ErrBudgetExhausted) {
+			recordEngineRSIFailure(context.WithoutCancel(ctx), o.DB, o.ID, "sweep:usage_unknown", err)
+		}
+		return err != nil
 	}
 	budgetReached := func() bool {
 		if !time.Now().Before(effectiveSweepDeadline()) {
@@ -424,7 +430,13 @@ func (s *CampaignService) sweepWithOpts(ctx context.Context, a tools.CampaignSwe
 					rem = time.Second
 				}
 				preCtx, cancelPre := context.WithTimeout(lctx, rem)
-				rootBase = r.baselineFor(preCtx, prefRoute, cases)
+				var fault error
+				rootBase, _, fault = r.baselineForWithCacheHit(preCtx, prefRoute, cases)
+				if errors.Is(fault, adapter.ErrSetup) {
+					cancelPre()
+					return fault // every trial would fail for the same reason
+				}
+				r.noteBaselineFault(preCtx, fault)
 				if parentID != "root" && len(rootBase) > 0 && !budgetReached() {
 					_, parentBase = r.parentBaselineFor(preCtx, prefRoute, parentID, parentSrc, cases)
 				}
@@ -1031,7 +1043,7 @@ func sweepPromotionNextStep(sub SubmissionReply) string {
 		}
 		return msg
 	case store.SubmissionInfra:
-		return fmt.Sprintf("Submission %s was not charged because the environment failed: %s. Submit the same file again.", sub.ID, nonEmpty(sub.Reason, "no reason was recorded"))
+		return fmt.Sprintf("Submission %s was not charged because the environment failed: %s. Read this reason%s", sub.ID, nonEmpty(sub.Reason, "no reason was recorded"), infraRemedy(sub.Reason))
 	}
 	return "Call campaign_result with submission=" + sub.ID + " to await official paired T2 confirmation."
 }

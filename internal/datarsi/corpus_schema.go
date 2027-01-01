@@ -39,6 +39,8 @@ const (
 	RecordKindTimingControl    = "timing_control"
 	RecordKindProfilerBench    = "profiler_bench"
 	RecordKindHardwareEvidence = "hardware_evidence"
+	RecordKindExperimentLog    = "experiment_log" // rows that an experiment wrote in a layout of its own
+	RecordKindWorkloadSuite    = "workload_suite" // input shapes, without any result
 )
 
 // HarvestOptions configures read-only multi-source harvesting into DatasetDir.
@@ -84,6 +86,7 @@ type CorpusRun struct {
 	StartedAt          string   `json:"started_at,omitempty"`
 	ClosedAt           string   `json:"closed_at,omitempty"`
 	Conclusion         string   `json:"conclusion,omitempty"`
+	Invalid            string   `json:"invalid,omitempty"` // why this experiment proves nothing; see InvalidRunsFile
 	ProvenanceSources  []string `json:"provenance_sources"`
 }
 
@@ -130,6 +133,7 @@ type CorpusStep struct {
 	FailClass          string             `json:"fail_class,omitempty"`
 	Failure            string             `json:"failure,omitempty"` // one line: why the step has no usable result
 	IsAntiHackNegative bool               `json:"is_anti_hack_negative,omitempty"`
+	Invalid            string             `json:"invalid,omitempty"` // that of the run
 	CreatedAt          string             `json:"created_at,omitempty"`
 	FinishedAt         string             `json:"finished_at,omitempty"`
 }
@@ -159,6 +163,7 @@ type CorpusMeasurement struct {
 	Passed      *bool          `json:"passed,omitempty"`
 	MaxAbsErr   *float64       `json:"max_abs_err,omitempty"`
 	Metrics     map[string]any `json:"metrics,omitempty"`
+	Invalid     string         `json:"invalid,omitempty"` // that of the run
 	SourceFile  string         `json:"source_file"`
 }
 
@@ -181,6 +186,7 @@ type CorpusCatalog struct {
 	DedupedRuns               int                `json:"deduped_runs"`
 	PublicRuns                int                `json:"public_runs"`
 	PrivateRuns               int                `json:"private_runs"`
+	InvalidRuns               int                `json:"invalid_runs"`
 	TotalSteps                int                `json:"total_steps"`
 	PublicSteps               int                `json:"public_steps"`
 	PrivateSteps              int                `json:"private_steps"`
@@ -207,6 +213,8 @@ type CorpusCatalog struct {
 	DatasetCopies []string `json:"-"`
 	// RunsOnlyInCopies names the runs that such a table lists and this dataset does not hold.
 	RunsOnlyInCopies []string `json:"-"`
+	// InvalidRunsNotHeld names the runs that InvalidRunsFile lists and this dataset does not hold.
+	InvalidRunsNotHeld []string `json:"-"`
 }
 
 var (

@@ -58,7 +58,7 @@ run_audit() {
     [ -f "$cfg" ] || continue
     cfg_dir=$(dirname -- "$cfg")
     # Extract quoted relative paths ending in .cu/.c/.py/.sh/.json (skip template placeholders and URLs).
-    paths=$(grep -oE '"(\./|examples/|\{spec_dir\}/)[^"{}*[:space:]]+\.(cu|c|py|sh|json)"' "$cfg" 2>/dev/null | sed 's/^"//; s/"$//' | sort -u || true)
+    paths=$(grep -oE '"(\./|examples/|\{spec_dir\}/)[^"{}*[:space:]]+\.(cu|c|py|sh|json)"' "$cfg" | sed 's/^"//; s/"$//' | sort -u)
     for rel in $paths; do
       clean_rel="${rel#\{spec_dir\}/}"
       if [ ! -e "$cfg_dir/$clean_rel" ] && [ ! -e "$root/$clean_rel" ]; then
@@ -119,7 +119,7 @@ run_audit() {
           }
           ARGC = 1
         }
-      ' "$triton_policy" "$@" | "$verify_bin" ipc 2>/dev/null || true)
+      ' "$triton_policy" "$@" | "$verify_bin" ipc || true) # best-effort: a kernel without an answer fails below
       c2_idx=0
       for c2_item in "$@"; do
         c2_idx=$((c2_idx + 1))
@@ -145,14 +145,14 @@ run_audit() {
   c3_bad=0
   c3_checked=0
   for sym in ZooAudit ParseNCU CheckHostGuard ReadProcessThreads NewEagleOptimizer NewEnsembleBandit CheckBottleneckAlignment LoadVerifierRules CheckVerifierRules RatchetEvict; do
-    def_files=$(grep -rlE "func[[:space:]]+(\([^)]*\)[[:space:]]*)?${sym}[A-Za-z0-9_]*[[:space:]]*\(" "$root/internal" "$root/cmd" --include='*.go' --exclude='*_test.go' 2>/dev/null || true)
+    def_files=$(grep -rlE "func[[:space:]]+(\([^)]*\)[[:space:]]*)?${sym}[A-Za-z0-9_]*[[:space:]]*\(" "$root/internal" "$root/cmd" --include='*.go' --exclude='*_test.go' 2>/dev/null || true) # best-effort: an empty list fails below
     if [ -z "$def_files" ]; then
       echo "FAIL [C3 missing-core-api] $sym expected in internal/ or cmd/ Go code but no definition found"
       c3_bad=$((c3_bad + 1))
       continue
     fi
     c3_checked=$((c3_checked + 1))
-    callers=$(grep -rnE "(^|[^A-Za-z0-9_])${sym}[A-Za-z0-9_]*[[:space:]]*\(" "$root/internal" "$root/cmd" --include='*.go' --exclude='*_test.go' 2>/dev/null | grep -vE ':[0-9]+:[[:space:]]*//' | grep -vE "func[[:space:]]+(\([^)]*\)[[:space:]]*)?${sym}[A-Za-z0-9_]*[[:space:]]*\(" || true)
+    callers=$(grep -rnE "(^|[^A-Za-z0-9_])${sym}[A-Za-z0-9_]*[[:space:]]*\(" "$root/internal" "$root/cmd" --include='*.go' --exclude='*_test.go' 2>/dev/null | grep -vE ':[0-9]+:[[:space:]]*//' | grep -vE "func[[:space:]]+(\([^)]*\)[[:space:]]*)?${sym}[A-Za-z0-9_]*[[:space:]]*\(" || true) # best-effort: an empty list fails below
     if [ -z "$callers" ]; then
       echo "FAIL [C3 zero-prod-caller] $sym defined in Go code but has 0 non-test callers"
       c3_bad=$((c3_bad + 1))
@@ -235,7 +235,7 @@ run_audit() {
     for fld in ProfilerBackend ObjectiveMode VerifierRulesDir SearchResidentT2 EnableDropout; do
       grep -qE "^[[:space:]]*${fld}[[:space:]]+" "$opt_cfg" || continue
       c6_checked=$((c6_checked + 1))
-      hits=$(grep -rnE "(^|[^A-Za-z0-9_])${fld}([^A-Za-z0-9_]|$)" "$root/internal/search" --include='*.go' --exclude='*_test.go' --exclude='optimize_config.go' 2>/dev/null | grep -vE ':[0-9]+:[[:space:]]*//' || true)
+      hits=$(grep -rnE "(^|[^A-Za-z0-9_])${fld}([^A-Za-z0-9_]|$)" "$root/internal/search" --include='*.go' --exclude='*_test.go' --exclude='optimize_config.go' 2>/dev/null | grep -vE ':[0-9]+:[[:space:]]*//' || true) # best-effort: an empty list fails below
       if [ -z "$hits" ]; then
         echo "FAIL [C6 unread-optimize-config] $fld declared in optimize_config.go but never consumed in internal/search/"
         c6_bad=$((c6_bad + 1))
@@ -255,8 +255,10 @@ run_audit() {
     [ -d "$root/internal" ] && gf_targets="$gf_targets $root/internal"
     if [ -n "$gf_targets" ]; then
       # shellcheck disable=SC2086
-      unfmt=$(gofmt -l $gf_targets 2>/dev/null || true)
-      if [ -n "$unfmt" ]; then
+      if ! unfmt=$(gofmt -l $gf_targets 2>&1); then
+        echo "FAIL [C7 gofmt] gofmt could not read every file: $unfmt"
+        fails=$((fails + 1))
+      elif [ -n "$unfmt" ]; then
         for uf in $unfmt; do
           echo "FAIL [C7 gofmt] ${uf#"$root"/} is not gofmt-formatted"
           fails=$((fails + 1))
@@ -282,8 +284,10 @@ run_audit() {
 
   # Check 21b: Git-tracked .karsi runtime isolation (repository checkouts must have zero tracked files under .karsi/).
   if [ -e "$root/.git" ] && command -v git >/dev/null 2>&1; then
-    tracked_karsi=$(git -C "$root" ls-files .karsi 2>/dev/null || true)
-    if [ -n "$tracked_karsi" ]; then
+    if ! tracked_karsi=$(git -C "$root" ls-files .karsi 2>&1); then
+      echo "FAIL [C21 storage-topology-closure] git could not list the tracked files: $tracked_karsi"
+      fails=$((fails + 1))
+    elif [ -n "$tracked_karsi" ]; then
       echo "FAIL [C21 storage-topology-closure] .karsi/ contains git-tracked files (must be 100% untracked runtime state): $tracked_karsi"
       fails=$((fails + 1))
     fi
@@ -366,7 +370,7 @@ run_audit() {
             }
             ARGC = 1
           }
-        ' "$@" | "$verify_bin" ipc 2>/dev/null || true)
+        ' "$@" | "$verify_bin" ipc || true) # best-effort: a card without an answer fails below
         c18_idx=0
         for c18_card in "$@"; do
           c18_idx=$((c18_idx + 1))
@@ -467,6 +471,9 @@ run_selftest() {
   printf '# Demo\n\n## 约束\n- 保持零外部依赖。\n' > "$bad_root/specs/2026-12-22-a.md"
   printf '# B\n' > "$bad_root/specs/2026-12-22-b.md"
   printf '# C\n' > "$bad_root/specs/2026-12-22-c.md"
+  # Bad C7 (2026-12-29 audit): gofmt stops at a syntax error, and the gate took the empty list for a clean one
+  mkdir -p "$bad_root/internal/broken"
+  printf 'package broken\nfunc (\n' > "$bad_root/internal/broken/b.go"
   # Bad C8 (2026-12-24 audit): dead TPU hypotheses table (0 writers, 0 readers) + write-only reviews table (0 readers)
   printf 'CREATE TABLE hypotheses (id INTEGER PRIMARY KEY) STRICT;\nCREATE TABLE reviews (id INTEGER PRIMARY KEY) STRICT;\n' > "$bad_root/internal/store/schema.sql"
   printf 'package store\nfunc saveReview() string { return "INSERT INTO reviews (id) VALUES (1)" }\n' > "$bad_root/internal/store/db.go"
@@ -552,9 +559,9 @@ EOF_BAD_BRIDGE
   printf '!.karsi/memory/\n' > "$bad_root/.gitignore"
   printf 'package main\nimport "path/filepath"\nfunc bypassC21(d string) string { return filepath.Join(d, "enforcers.json") }\nvar scanRootsC21 = []string{".karsi", "docs"}\n' > "$bad_root/cmd/app/bad_paths.go"
 
-  bad_out=$(run_audit "$bad_root" 2>&1 || true)
+  bad_out=$(run_audit "$bad_root" 2>&1 || true) # best-effort: this fixture must fail, and the markers below say how
   st_fail=0
-  for marker in "FAIL [C1 missing-example-ref] examples/flash_mla_playbook/optimize-config.slow-llm.json: ./parent_mla.cu" "FAIL [C1 missing-example-ref] examples/flash_mla_playbook/optimize-config.slow-llm.json: {spec_dir}/missing_adapter.py" "FAIL [C3 zero-prod-caller] ZooAudit" "FAIL [C3 zero-prod-caller] CheckHostGuard" "FAIL [C3 zero-prod-caller] NewEagleOptimizer" "FAIL [C3 zero-prod-caller] NewEnsembleBandit" "FAIL [C3 zero-prod-caller] CheckBottleneckAlignment" "FAIL [C3 zero-prod-caller] LoadVerifierRules" "FAIL [C3 zero-prod-caller] CheckVerifierRules" "FAIL [C6 unread-optimize-config] ProfilerBackend" "FAIL [C4 spec-gomod-conflict]" "WARN [C4 active-specs]" "FAIL [C8 sqlite-table-rw-closure] table hypotheses" "FAIL [C8 sqlite-table-rw-closure] table reviews" "FAIL [C8 sqlite-single-ddl-home] internal/datarsi/schema.go:2" "FAIL [C9 zero-orphan-exports] internal/campaign/sol.go:3 RunOptimizationDropout" "FAIL [C9 dead-symbol] internal/campaign/sol.go:2 DeadLegacyConst" "FAIL [C9 zero-orphan-exports] cmd/app/dead.go:2 unusedCmdHelper" "FAIL [C9 dead-symbol] cmd/app/dead.go:3 genericBox.unreadField" "FAIL [C9 zero-orphan-exports] cmd/app/dead.go:4 *genericBox[T].unusedGenericMethod" "FAIL [C10 mcp-hint-tool-reachability] internal/search/campaign_hints.go" "FAIL [C10 mcp-hint-tool-reachability] internal/search/tool_measure.go" "FAIL [C11 anti-regression-contract] internal/search/python_router_synth.go" "FAIL [C11 anti-regression-contract] skills/kernel-agent-rsi/SKILL.md" "FAIL [C11 anti-regression-contract] cmd/karsi-rsi/main.go" "FAIL [C12 primary-entrypoint-closure] cmd/kernel-agent-rsi/cmd_campaign_run.go" "FAIL [C12 primary-entrypoint-closure] surface file \"brief.md\"" "FAIL [C12 primary-entrypoint-closure] CurateOnline is unreachable from (*CampaignService) exported methods" "FAIL [C12 primary-entrypoint-closure] HintPolicy.UnusedPolicyKnob" "FAIL [C12 primary-entrypoint-closure] partition skew" "FAIL [C12 primary-entrypoint-closure] internal/harness/rsi_loop.go synthesizeEvalTasksFromDB uses tautological markdown header" "FAIL [C13 persistent-json-rw-closure] \"ratchet_pool.json\"" "FAIL [C13 persistent-json-rw-closure] \"diag_ir_events.jsonl\"" "FAIL [C14 json-contract-fidelity]" "FAIL [C15 no-silent-rsi-error-drop]" "FAIL [C15 no-silent-rsi-error-drop] internal/datarsi/distill.go" "FAIL [C16 mcp-builtin-schema-parity] tool \"shadowed_tool\"" "FAIL [C16 mcp-builtin-schema-parity] handlers_workflow.go.toolScreen decodes arg \"early_stop_lambda\"" "FAIL [C16 mcp-builtin-schema-parity] cmd/ reports use of tool \"recall\"" "FAIL [C17 go-rust-ipc-archspec-parity] Rust ipc.rs exposes IPC op \"calibrate_stopper\"" "FAIL [C17 go-rust-ipc-archspec-parity] Go ArchSpec field \"l2_cache_bytes\"" "FAIL [C17 go-rust-ipc-archspec-parity] Rust TaskGraphSpec field \"inter_worker_handoff_us\"" "FAIL [C18 skill-kb-layer-bleed]" "FAIL [C18 missing-enforcer-fixture]" "FAIL [C19 memory-blob-and-router-closure] internal/memory/coverage.go" "FAIL [C19 memory-blob-and-router-closure] internal/search/native_router_synth.go" "FAIL [C21 storage-topology-closure] .gitignore:1" "FAIL [C21 storage-topology-closure] cmd/app/bad_paths.go:3" "FAIL [C21 storage-topology-closure] cmd/app/bad_paths.go:4"; do
+  for marker in "FAIL [C1 missing-example-ref] examples/flash_mla_playbook/optimize-config.slow-llm.json: ./parent_mla.cu" "FAIL [C1 missing-example-ref] examples/flash_mla_playbook/optimize-config.slow-llm.json: {spec_dir}/missing_adapter.py" "FAIL [C3 zero-prod-caller] ZooAudit" "FAIL [C3 zero-prod-caller] CheckHostGuard" "FAIL [C3 zero-prod-caller] NewEagleOptimizer" "FAIL [C3 zero-prod-caller] NewEnsembleBandit" "FAIL [C3 zero-prod-caller] CheckBottleneckAlignment" "FAIL [C3 zero-prod-caller] LoadVerifierRules" "FAIL [C3 zero-prod-caller] CheckVerifierRules" "FAIL [C6 unread-optimize-config] ProfilerBackend" "FAIL [C7 gofmt] gofmt could not read every file" "FAIL [C4 spec-gomod-conflict]" "WARN [C4 active-specs]" "FAIL [C8 sqlite-table-rw-closure] table hypotheses" "FAIL [C8 sqlite-table-rw-closure] table reviews" "FAIL [C8 sqlite-single-ddl-home] internal/datarsi/schema.go:2" "FAIL [C9 zero-orphan-exports] internal/campaign/sol.go:3 RunOptimizationDropout" "FAIL [C9 dead-symbol] internal/campaign/sol.go:2 DeadLegacyConst" "FAIL [C9 zero-orphan-exports] cmd/app/dead.go:2 unusedCmdHelper" "FAIL [C9 dead-symbol] cmd/app/dead.go:3 genericBox.unreadField" "FAIL [C9 zero-orphan-exports] cmd/app/dead.go:4 *genericBox[T].unusedGenericMethod" "FAIL [C10 mcp-hint-tool-reachability] internal/search/campaign_hints.go" "FAIL [C10 mcp-hint-tool-reachability] internal/search/tool_measure.go" "FAIL [C11 anti-regression-contract] internal/search/python_router_synth.go" "FAIL [C11 anti-regression-contract] skills/kernel-agent-rsi/SKILL.md" "FAIL [C11 anti-regression-contract] cmd/karsi-rsi/main.go" "FAIL [C12 primary-entrypoint-closure] cmd/kernel-agent-rsi/cmd_campaign_run.go" "FAIL [C12 primary-entrypoint-closure] surface file \"brief.md\"" "FAIL [C12 primary-entrypoint-closure] CurateOnline is unreachable from (*CampaignService) exported methods" "FAIL [C12 primary-entrypoint-closure] HintPolicy.UnusedPolicyKnob" "FAIL [C12 primary-entrypoint-closure] partition skew" "FAIL [C12 primary-entrypoint-closure] internal/harness/rsi_loop.go synthesizeEvalTasksFromDB uses tautological markdown header" "FAIL [C13 persistent-json-rw-closure] \"ratchet_pool.json\"" "FAIL [C13 persistent-json-rw-closure] \"diag_ir_events.jsonl\"" "FAIL [C14 json-contract-fidelity]" "FAIL [C15 no-silent-rsi-error-drop]" "FAIL [C15 no-silent-rsi-error-drop] internal/datarsi/distill.go" "FAIL [C16 mcp-builtin-schema-parity] tool \"shadowed_tool\"" "FAIL [C16 mcp-builtin-schema-parity] handlers_workflow.go.toolScreen decodes arg \"early_stop_lambda\"" "FAIL [C16 mcp-builtin-schema-parity] cmd/ reports use of tool \"recall\"" "FAIL [C17 go-rust-ipc-archspec-parity] Rust ipc.rs exposes IPC op \"calibrate_stopper\"" "FAIL [C17 go-rust-ipc-archspec-parity] Go ArchSpec field \"l2_cache_bytes\"" "FAIL [C17 go-rust-ipc-archspec-parity] Rust TaskGraphSpec field \"inter_worker_handoff_us\"" "FAIL [C18 skill-kb-layer-bleed]" "FAIL [C18 missing-enforcer-fixture]" "FAIL [C19 memory-blob-and-router-closure] internal/memory/coverage.go" "FAIL [C19 memory-blob-and-router-closure] internal/search/native_router_synth.go" "FAIL [C21 storage-topology-closure] .gitignore:1" "FAIL [C21 storage-topology-closure] cmd/app/bad_paths.go:3" "FAIL [C21 storage-topology-closure] cmd/app/bad_paths.go:4"; do
     if ! printf '%s\n' "$bad_out" | grep -qF "$marker"; then
       echo "SELFTEST FAIL: expected '$marker'"
       echo "$bad_out"

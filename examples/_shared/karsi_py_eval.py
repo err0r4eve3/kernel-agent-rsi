@@ -549,13 +549,13 @@ def analyze_kineto_chrome_trace(trace_doc: dict, top_k: int = 4) -> dict:
     for c in dev_spans:
         if c["is_comm"]:
             continue
-        for m in dev_spans:
-            if not m["is_comm"] or (m["tid"] and m["tid"] == c["tid"]):
-                continue
-            ov_s = max(c["start"], m["start"])
-            ov_e = min(c["end"], m["end"])
-            if ov_e > ov_s:
-                overlap_us += (ov_e - ov_s)
+        comms = sorted((m["start"], m["end"]) for m in dev_spans if m["is_comm"] and not (m["tid"] and m["tid"] == c["tid"]))
+        covered = c["start"]  # concurrent copies cover the same time once
+        for start, end in comms:
+            start, end = max(start, covered), min(end, c["end"])
+            if end > start:
+                overlap_us += end - start
+                covered = end
 
     glue_pct = (100.0 * glue_us / total_us) if total_us > 0 else 0.0
     comm_pct = min(100.0, (100.0 * overlap_us / compute_us)) if compute_us > 0 else 0.0

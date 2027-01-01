@@ -260,6 +260,9 @@ func (c *LLMClient) Chat(ctx context.Context, req ChatRequest) (ChatResponse, er
 				fbResp.UsedFallback = true
 				return fbResp, nil
 			}
+			resp.Usage.add(fbResp.Usage) // the provider bills a failed call too
+			resp.LengthTruncations += fbResp.LengthTruncations
+			err = fmt.Errorf("%w (fallback role %s: %w)", err, profile.FallbackRole, fbErr)
 		}
 	}
 	return resp, err

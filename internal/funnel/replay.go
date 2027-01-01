@@ -74,10 +74,11 @@ func LoadRecording(path string) ([]ScreenRecord, error) {
 		return nil, err
 	}
 	var old struct {
+		Schema   string                 `json:"schema"` // an older run wrote none
 		Rows     []map[string]any       `json:"rows"`
 		Verdicts []verify.VerdictResult `json:"verdicts"`
 	}
-	if json.Unmarshal(raw, &old) == nil && len(old.Rows) > 0 && !bytes.Contains(raw[:min(len(raw), 200)], []byte(recordingSchema)) {
+	if json.Unmarshal(raw, &old) == nil && old.Schema == "" && len(old.Rows) > 0 {
 		agg := AggregateVerdicts(old.Verdicts, nil)
 		return []ScreenRecord{{ID: path, Stage: "T2", Rows: old.Rows, Verdicts: old.Verdicts, Aggregate: &agg, Passed: agg.Pass()}}, nil
 	}
@@ -288,7 +289,7 @@ func replayOne(vc *verify.Client, r ScreenRecord, pol ReplayPolicy) (ReplayOutco
 	if _, err := reveal(cases, looks[0]); err != nil {
 		return out, err
 	}
-	base := verify.VerdictOptions{SigmaMult: pol.SigmaMult, FloorPct: pol.FloorPct, MinPairs: 3, ExpectedFlushBytes: r.Options.ExpectedFlushBytes, AllowIdenticalCases: r.Options.AllowIdenticalCases}
+	base := verify.VerdictOptions{SigmaMult: pol.SigmaMult, FloorPct: pol.FloorPct, MinPairs: minVerdictPairs, ExpectedFlushBytes: r.Options.ExpectedFlushBytes, AllowIdenticalCases: r.Options.AllowIdenticalCases}
 	if base.FloorPct <= 0 {
 		base.FloorPct = 0.5
 	}

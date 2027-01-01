@@ -52,6 +52,28 @@ func replyFault(stage, reason string) error {
 	return nil
 }
 
+// ControlFault says what is wrong with a result of the baseline, or nil when the baseline can be compared with.
+// A baseline that does not build or gives wrong results is a fault of the setup, such as the problem spec of
+// another operator. A lack of memory and a time limit on a busy host can pass.
+func ControlFault(caseID int, r MeasureResult) error {
+	var what, diag string
+	switch {
+	case r.CompileOK != nil && !*r.CompileOK:
+		what, diag = "compile", r.CompileStderr
+	case r.SanitizerPassed != nil && !*r.SanitizerPassed:
+		what, diag = "sanitizer", r.SanitizerStderr
+	case !r.Correct:
+		what, diag = "correctness check", r.CheckStderr
+	default:
+		return nil
+	}
+	fault := setupf
+	if r.TimedOut || strings.HasSuffix(r.ErrorStage, "_oom") {
+		fault = infraf
+	}
+	return fault("control failed %s on case=%d: %s", what, caseID, diag)
+}
+
 const maxErrTail = 4096
 
 // tailDiag keeps the end of subprocess output for use inside error messages.

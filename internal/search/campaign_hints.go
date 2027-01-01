@@ -31,6 +31,50 @@ type watermarkEntry struct {
 	Step      int `json:"step"`
 }
 
+// dueHint is a hint that the agent gets once for each step of its watermark.
+type dueHint struct {
+	key  string
+	mark watermarkEntry
+	text string
+}
+
+func textsOf(due []dueHint) []string {
+	texts := make([]string, 0, len(due))
+	for _, d := range due {
+		texts = append(texts, d.text)
+	}
+	return texts
+}
+
+func readWatermarks(dir string) map[string]watermarkEntry {
+	wm := make(map[string]watermarkEntry)
+	if b, err := os.ReadFile(filepath.Join(dir, "hint_watermarks.json")); err == nil {
+		_ = json.Unmarshal(b, &wm)
+	}
+	return wm
+}
+
+// markShown saves the watermark of each due hint that the reply shows. A hint that the limit of hints cut off stays due.
+// Without the watermarks the agent gets the same hints again, so a failed write only warns.
+func markShown(dir string, shown []string, due []dueHint) {
+	var marks map[string]watermarkEntry
+	for _, d := range due {
+		if !slices.Contains(shown, d.text) {
+			continue
+		}
+		if marks == nil {
+			marks = readWatermarks(dir)
+		}
+		marks[d.key] = d.mark
+	}
+	if marks == nil {
+		return
+	}
+	if err := proc.WriteJSON(filepath.Join(dir, "hint_watermarks.json"), marks, 0o644); err != nil {
+		fmt.Fprintf(os.Stderr, "warning: write hint watermarks: %v\n", err)
+	}
+}
+
 func campaignArchName(cfg OptimizeConfig) string {
 	if cfg.ArchSpec != nil {
 		return strings.TrimSpace(cfg.ArchSpec.Name)
@@ -161,45 +205,44 @@ func extractDiagTokens(text string) []string {
 	return out
 }
 
-// throttleNextHints emits stepped watermark <hint> guidance for campaign_next so repeated reads never spam.
-func throttleNextHints(dir string, v CampaignNextView) []string {
-	wmPath := filepath.Join(dir, "hint_watermarks.json")
-	wm := make(map[string]watermarkEntry)
-	if b, err := os.ReadFile(wmPath); err == nil {
-		_ = json.Unmarshal(b, &wm)
+// throttleNextHints gives the hints for campaign_next: first lead, then what runs now, then each due hint. It is the last
+// step before the view goes out, because it marks the hints that the agent gets.
+func throttleNextHints(dir string, v CampaignNextView, lead ...string) []string {
+	wm := readWatermarks(dir)
+	hints := lead
+	for _, inf := range v.InFlight {
+		if inf.ParentID != "" && inf.ParentID == v.Parent.ID {
+			hints = append(hints, fmt.Sprintf(
+				"[InFlight] %s (%s, family=%s) is already evaluating on parent=%s. Await via campaign_result(submission=%q) or target a distinct direction via campaign_submit.",
+				inf.ID, inf.Purpose, nonEmpty(inf.Family, "general"), inf.ParentID, inf.ID,
+			))
+			break
+		}
 	}
-	dirty := false
-	var hints []string
+	var once []dueHint
+	due := func(key string, mark watermarkEntry, text string) {
+		hints = append(hints, text)
+		once = append(once, dueHint{key, mark, text})
+	}
 	for _, r := range v.BehavioralRubrics {
 		key := "rubric:" + r.ID
 		n := len(r.EvidenceIDs)
 		cur := wm[key]
-		emit := false
 		if cur.Step == 0 || n < cur.LastCount {
-			emit = true
-			wm[key] = watermarkEntry{LastCount: n, Step: 1}
+			due(key, watermarkEntry{LastCount: n, Step: 1}, formatRubricHint(v, r))
 		} else if n >= cur.LastCount+(1<<min(cur.Step, 4)) {
-			emit = true
-			wm[key] = watermarkEntry{LastCount: n, Step: cur.Step + 1}
-		}
-		if emit {
-			dirty = true
-			hints = append(hints, formatRubricHint(v, r))
+			due(key, watermarkEntry{LastCount: n, Step: cur.Step + 1}, formatRubricHint(v, r))
 		}
 	}
 	if !v.Budget.Exhausted && budgetNearLimit(v.Budget) && wm["budget:80pct"].Step == 0 {
-		wm["budget:80pct"] = watermarkEntry{LastCount: int(v.Budget.SubmissionsUsed), Step: 1}
-		dirty = true
-		hints = append(hints, fmt.Sprintf(
+		due("budget:80pct", watermarkEntry{LastCount: int(v.Budget.SubmissionsUsed), Step: 1}, fmt.Sprintf(
 			"Campaign %s has consumed >=80%% of its budget (%d submissions, %ds GPU). If you have an unconfirmed gain or final high-confidence edit, prioritize full scoring now: campaign_submit(path=<kernel>, parent=%q, purpose=\"score\")",
 			v.Campaign, v.Budget.SubmissionsUsed, v.Budget.GPUSecondsUsed, v.Parent.ID,
 		))
 	}
 	if len(v.RegressedCases) > 0 && wm["synth:regressed"].LastCount != len(v.RegressedCases) {
-		wm["synth:regressed"] = watermarkEntry{LastCount: len(v.RegressedCases), Step: 1}
-		dirty = true
 		rc := v.RegressedCases[0]
-		hints = append(hints, fmt.Sprintf(
+		due("synth:regressed", watermarkEntry{LastCount: len(v.RegressedCases), Step: 1}, fmt.Sprintf(
 			"Best candidate trails archive node %s on %d shape(s) (worst case %d: %.3fx). Eliminate per-shape regressions with zero-LLM per-bucket router synthesis: campaign_sweep(mode=\"synthesize\", promote=true)",
 			rc.FasterCandidateID, len(v.RegressedCases), rc.Case, rc.RatioToArchiveBest,
 		))
@@ -207,9 +250,7 @@ func throttleNextHints(dir string, v CampaignNextView) []string {
 	if v.ArchivePivot != nil {
 		key := "pivot:" + v.ArchivePivot.ParentID
 		if cur := wm[key]; cur.Step == 0 || v.ArchivePivot.TrailingBarren > cur.LastCount {
-			wm[key] = watermarkEntry{LastCount: v.ArchivePivot.TrailingBarren, Step: 1}
-			dirty = true
-			hints = append(hints, fmt.Sprintf(
+			due(key, watermarkEntry{LastCount: v.ArchivePivot.TrailingBarren, Step: 1}, fmt.Sprintf(
 				"[ArchivePivot] %d barren turns; consider parent=%s (%s).",
 				v.ArchivePivot.TrailingBarren, v.ArchivePivot.ParentID, v.ArchivePivot.Why,
 			))
@@ -219,18 +260,14 @@ func throttleNextHints(dir string, v CampaignNextView) []string {
 		key := "residual:" + v.ResidualDiagnosis.FailureType
 		nSubs := int(v.Budget.SubmissionsUsed)
 		if cur := wm[key]; cur.Step == 0 || nSubs > cur.LastCount {
-			wm[key] = watermarkEntry{LastCount: nSubs, Step: 1}
-			dirty = true
-			hints = append(hints, fmt.Sprintf(
+			due(key, watermarkEntry{LastCount: nSubs, Step: 1}, fmt.Sprintf(
 				"[ResidualDiagnosis:%s] %s Next: %s",
 				v.ResidualDiagnosis.FailureType, v.ResidualDiagnosis.Hypothesis, v.ResidualDiagnosis.NextDirection,
 			))
 		}
 	}
 	if len(v.ActiveFrictions) > 0 && wm["friction:active"].LastCount != len(v.ActiveFrictions) {
-		wm["friction:active"] = watermarkEntry{LastCount: len(v.ActiveFrictions), Step: 1}
-		dirty = true
-		hints = append(hints, "[ActiveFriction] "+v.ActiveFrictions[0])
+		due("friction:active", watermarkEntry{LastCount: len(v.ActiveFrictions), Step: 1}, "[ActiveFriction] "+v.ActiveFrictions[0])
 	}
 	activeProf := strings.TrimSpace(v.BestProfile)
 	if activeProf == "" {
@@ -240,33 +277,20 @@ func throttleNextHints(dir string, v CampaignNextView) []string {
 		activeProf = strings.TrimSpace(v.BaselineProfile)
 	}
 	if npKernel, npKind, ok := extractNonPatchableHotspot(activeProf); ok && wm["patchability:"+npKind].Step == 0 {
-		wm["patchability:"+npKind] = watermarkEntry{LastCount: 1, Step: 1}
-		dirty = true
-		hints = append(hints, fmt.Sprintf(
+		due("patchability:"+npKind, watermarkEntry{LastCount: 1, Step: 1}, fmt.Sprintf(
 			"[Patchability] Hotspot %s is a precompiled non-patchable library kernel [%s] with Amdahl ceiling 1.0x. Focus edits on patchable kernels or fuse/replace the host dispatch site via campaign_submit(path=<kernel>, parent=%q, purpose=\"quick\")",
 			npKernel, npKind, v.Parent.ID,
 		))
 	}
 	if len(v.AnchorCases) > 0 && wm["anchors:fast"].Step == 0 {
-		wm["anchors:fast"] = watermarkEntry{LastCount: len(v.AnchorCases), Step: 1}
-		dirty = true
-		hints = append(hints, fmt.Sprintf(
+		due("anchors:fast", watermarkEntry{LastCount: len(v.AnchorCases), Step: 1}, fmt.Sprintf(
 			"Multi-shape operator (%d shapes): screen new edits fast in 1 step on representative anchor_cases=%v via campaign_submit(purpose=\"quick\", cases=%v), then promote winners for free with purpose=\"score\".",
 			len(v.Cases), v.AnchorCases, v.AnchorCases,
 		))
 	}
-	if dirty {
-		saveWatermarks(wmPath, wm)
-	}
-	return tools.ClampHints(hints)
-}
-
-// saveWatermarks keeps which hints the agent has seen. Without them it gets the same hints again, so a failed write
-// only warns.
-func saveWatermarks(path string, wm map[string]watermarkEntry) {
-	if err := proc.WriteJSON(path, wm, 0o644); err != nil {
-		fmt.Fprintf(os.Stderr, "warning: write hint watermarks: %v\n", err)
-	}
+	shown := tools.ClampHints(hints)
+	markShown(dir, shown, once)
+	return shown
 }
 
 func budgetNearLimit(b CampaignBudget) bool {
@@ -518,18 +542,13 @@ func isImmutableCampaignSourcePath(campaignDir, targetPath string) bool {
 	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
-func throttleSubmitRubricHints(dir, file, parent string, rubrics []rsi.BehavioralRubric) []string {
+func throttleSubmitRubricHints(dir, file, parent string, rubrics []rsi.BehavioralRubric) []dueHint {
 	if len(rubrics) == 0 {
 		return nil
 	}
-	wmPath := filepath.Join(dir, "hint_watermarks.json")
-	wm := make(map[string]watermarkEntry)
-	if b, err := os.ReadFile(wmPath); err == nil {
-		_ = json.Unmarshal(b, &wm)
-	}
+	wm := readWatermarks(dir)
 	file = hintPath(dir, file)
-	dirty := false
-	var hints []string
+	var hints []dueHint
 	for _, r := range rubrics {
 		if r.ID != "ablate-stage-ceiling-before-rewrite" && r.ID != "pivot-after-three-failed-repairs" && r.ID != "pivot-structure-after-three-slower" {
 			continue
@@ -537,39 +556,33 @@ func throttleSubmitRubricHints(dir, file, parent string, rubrics []rsi.Behaviora
 		key := "submit:" + r.ID
 		n := len(r.EvidenceIDs)
 		cur := wm[key]
-		emit := false
-		if cur.Step == 0 || n < cur.LastCount {
-			emit = true
-			wm[key] = watermarkEntry{LastCount: n, Step: 1}
-		} else if n >= cur.LastCount+max(2, 1<<min(cur.Step, 4)) {
-			emit = true
-			wm[key] = watermarkEntry{LastCount: n, Step: cur.Step + 1}
+		mark := watermarkEntry{LastCount: n, Step: 1}
+		if cur.Step > 0 && n >= cur.LastCount {
+			if n < cur.LastCount+max(2, 1<<min(cur.Step, 4)) {
+				continue
+			}
+			mark.Step = cur.Step + 1
 		}
-		if !emit {
-			continue
-		}
-		dirty = true
 		ev := strings.Join(r.EvidenceIDs, ", ")
+		var text string
 		switch r.ID {
 		case "ablate-stage-ceiling-before-rewrite":
-			hints = append(hints, fmt.Sprintf(
+			text = fmt.Sprintf(
 				"Submissions [%s] yielded no speedup and 0 stage ablations have been run. Before rewriting or adding a stage/pass, measure its true latency ceiling by bypassing/stubbing one stage (correctness check is skipped): campaign_submit(path=%s, parent=%q, edits=[...], purpose=\"ablate\")",
 				ev, file, parent,
-			))
+			)
 		case "pivot-after-three-failed-repairs":
-			hints = append(hints, fmt.Sprintf(
+			text = fmt.Sprintf(
 				"Consecutive submissions [%s] failed compilation or correctness. Pivot from a clean parent instead of patching the broken draft: campaign_restore_parent(path=%s, parent=%q)",
 				ev, file, parent,
-			))
+			)
 		case "pivot-structure-after-three-slower":
-			hints = append(hints, fmt.Sprintf(
+			text = fmt.Sprintf(
 				"Consecutive valid submissions [%s] were all slower than parent %s. Stop micro-tuning BLOCK/warps/knobs on this structure: restore clean parent via campaign_restore_parent(path=%s, parent=%q) and switch parallelization axis (grid/chunk/head/split-K), loop reduction tiling structure, or kernel split/fusion decomposition.",
 				ev, parent, file, parent,
-			))
+			)
 		}
-	}
-	if dirty {
-		saveWatermarks(wmPath, wm)
+		hints = append(hints, dueHint{key, mark, text})
 	}
 	return hints
 }

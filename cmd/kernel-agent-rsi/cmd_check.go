@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/kb"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/profiler"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
@@ -271,15 +272,11 @@ func cmdDiag(args []string) error {
 			"candidate_path": candTarget,
 		}
 		if *archSpecPath != "" {
-			ab, err := os.ReadFile(*archSpecPath)
+			spec, err := profiler.LoadArchSpec(*archSpecPath)
 			if err != nil {
 				return err
 			}
-			var spec verify.ArchSpec
-			if err := json.Unmarshal(ab, &spec); err != nil {
-				return err
-			}
-			targs["arch_spec"] = &spec
+			targs["arch_spec"] = spec
 		}
 		if *threads > 0 {
 			targs["threads_per_block"] = *threads

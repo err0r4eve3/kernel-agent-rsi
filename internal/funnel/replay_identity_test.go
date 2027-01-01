@@ -1,7 +1,10 @@
 package funnel
 
 import (
+	"os"
+	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -78,5 +81,29 @@ func TestReplayMatchesRetestByFullIdentity(t *testing.T) {
 	p := rep.Policies[0]
 	if p.OutOfData != 1 || len(p.Outcomes) != 1 || p.Passed+p.ConfirmedPasses+p.RefutedPasses+p.UntestedPasses+p.Changed != 0 {
 		t.Errorf("out-of-data replay counted: %+v", p)
+	}
+}
+
+// A record of a format that this program does not know must not pass for a file of an older run.
+func TestLoadRecordingReadsTheSchemaOfTheFile(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	load := func(name, text string) ([]ScreenRecord, error) {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte(text), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return LoadRecording(p)
+	}
+	rows := `"rows":[{"case":1}],"verdicts":[]`
+	if recs, err := load("old.json", "{"+rows+"}"); err != nil || len(recs) != 1 || recs[0].Stage != "T2" {
+		t.Errorf("older run: %+v, %v", recs, err)
+	}
+	if recs, err := load("next.json", `{"schema":"karsi-screen-recording/v2",`+rows+"}"); err == nil {
+		t.Errorf("unknown schema was read as %+v", recs)
+	}
+	late := `{"id":"` + strings.Repeat("x", 300) + `",` + rows + `,"stage":"T1","schema":"` + recordingSchema + `"}`
+	if recs, err := load("late.jsonl", late); err != nil || len(recs) != 1 || recs[0].Stage != "T1" {
+		t.Errorf("schema behind byte 200: %+v, %v", recs, err)
 	}
 }

@@ -307,11 +307,12 @@ func CurateOnline(ctx context.Context, db *store.DB, cfg OnlineCurateConfig) (On
 			pitContent = fmt.Sprintf("Avoid [%s] %s (%s, seen %dx%s)", inferredArch, cl.FailClass, cl.Signature, cl.Count, tried)
 		}
 		delta := store.PlaybookDelta{
-			Action:     "add",
-			Scope:      cfg.Scope,
-			Section:    "pitfall",
-			Content:    pitContent,
-			CampaignID: cfg.CampaignID,
+			Action:       "add",
+			Scope:        cfg.Scope,
+			Section:      "pitfall",
+			Content:      pitContent,
+			CampaignID:   cfg.CampaignID,
+			SubmissionID: newestOfCluster(cl, trajs),
 		}
 		deltas = append(deltas, delta)
 		if cfg.Scope != "global" && verify.IsConcreteArchTag(inferredArch) {
@@ -339,6 +340,17 @@ func CurateOnline(ctx context.Context, db *store.DB, cfg OnlineCurateConfig) (On
 	}
 	rep.BulletsPruned = pruned
 	return rep, nil
+}
+
+// newestOfCluster returns the last submission with the failure, so that a reader can look it up.
+func newestOfCluster(cl FailureCluster, trajs []Trajectory) string {
+	newest := ""
+	for _, t := range trajs {
+		if slices.Contains(cl.EpisodeIDs, t.EpisodeID) {
+			newest = firstNonEmpty(t.SubmissionID, t.EpisodeID)
+		}
+	}
+	return newest
 }
 
 // clusterFamilies names the change families behind a failure cluster, the most frequent first, so that the next agent

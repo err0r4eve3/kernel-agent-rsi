@@ -1,11 +1,13 @@
 package datarsi
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
@@ -39,10 +41,11 @@ func LoadCorpusCatalog(datasetDir string) (CorpusCatalog, error) {
 	return cat, nil
 }
 
-func readCorpusPartitions[T any](datasetDir, visibility, file string) ([]T, error) {
+// readCorpusPartitions returns every row, also those of invalid runs.
+func readCorpusPartitions[T any](datasetDir, visibility, file string, read func(path string) ([]T, error)) ([]T, error) {
 	var all []T
 	for _, vis := range resolveVisibilities(visibility) {
-		rows, err := proc.ReadJSONL[T](filepath.Join(datasetDir, vis, file))
+		rows, err := read(filepath.Join(datasetDir, vis, file))
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			return nil, err
 		}
@@ -72,40 +75,40 @@ func checkPartitions(datasetDir string) error {
 	return nil
 }
 
-// ReadCorpusRuns reads runs.jsonl from datasetDir for visibility ("public", "private", or "all"/"").
+// ReadCorpusRuns reads runs.jsonl from datasetDir for visibility ("public", "private", or "all"/""). Like the other
+// readers it leaves out the rows that are marked invalid.
 func ReadCorpusRuns(datasetDir, visibility string) ([]CorpusRun, error) {
-	all, err := readCorpusPartitions[CorpusRun](datasetDir, visibility, CorpusRunsFile)
+	all, err := readCorpusPartitions(datasetDir, visibility, CorpusRunsFile, proc.ReadJSONL[CorpusRun])
 	if err != nil {
 		return nil, err
 	}
+	all = slices.DeleteFunc(all, func(r CorpusRun) bool { return r.Invalid != "" })
 	sort.Slice(all, func(i, j int) bool { return all[i].RunID < all[j].RunID })
 	return all, nil
 }
 
 // ReadCorpusSteps reads steps.jsonl from datasetDir for visibility ("public", "private", or "all"/"").
 func ReadCorpusSteps(datasetDir, visibility string) ([]CorpusStep, error) {
-	all, err := readCorpusPartitions[CorpusStep](datasetDir, visibility, CorpusStepsFile)
+	all, err := readCorpusPartitions(datasetDir, visibility, CorpusStepsFile, proc.ReadJSONL[CorpusStep])
 	if err != nil {
 		return nil, err
 	}
-	sort.Slice(all, func(i, j int) bool {
-		if all[i].RunID != all[j].RunID {
-			return all[i].RunID < all[j].RunID
-		}
-		if all[i].Seq != all[j].Seq {
-			return all[i].Seq < all[j].Seq
-		}
-		return all[i].StepID < all[j].StepID
-	})
+	all = slices.DeleteFunc(all, func(st CorpusStep) bool { return st.Invalid != "" })
+	slices.SortFunc(all, compareSteps)
 	return all, nil
+}
+
+func compareSteps(a, b CorpusStep) int {
+	return cmp.Or(cmp.Compare(a.RunID, b.RunID), cmp.Compare(a.Seq, b.Seq), cmp.Compare(a.StepID, b.StepID))
 }
 
 // ReadCorpusMeasurements reads measurements.jsonl from datasetDir for visibility ("public", "private", or "all"/"").
 func ReadCorpusMeasurements(datasetDir, visibility string) ([]CorpusMeasurement, error) {
-	all, err := readCorpusPartitions[CorpusMeasurement](datasetDir, visibility, CorpusMeasurementsFile)
+	all, err := readCorpusPartitions(datasetDir, visibility, CorpusMeasurementsFile, proc.ReadJSONL[CorpusMeasurement])
 	if err != nil {
 		return nil, err
 	}
+	all = slices.DeleteFunc(all, func(m CorpusMeasurement) bool { return m.Invalid != "" })
 	sort.Slice(all, func(i, j int) bool { return all[i].MeasID < all[j].MeasID })
 	return all, nil
 }
@@ -207,11 +210,11 @@ func VerifyCorpusRows(datasetDir string, cat CorpusCatalog) error {
 			return fmt.Errorf("public table %s leaked restricted hardware term %q", rel, m)
 		}
 	}
-	pubRuns, err := ReadCorpusRuns(datasetDir, VisibilityPublic)
+	pubRuns, err := readCorpusPartitions(datasetDir, VisibilityPublic, CorpusRunsFile, proc.ReadJSONL[CorpusRun])
 	if err != nil {
 		return err
 	}
-	privRuns, err := ReadCorpusRuns(datasetDir, VisibilityPrivate)
+	privRuns, err := readCorpusPartitions(datasetDir, VisibilityPrivate, CorpusRunsFile, proc.ReadJSONL[CorpusRun])
 	if err != nil {
 		return err
 	}
@@ -225,11 +228,11 @@ func VerifyCorpusRows(datasetDir string, cat CorpusCatalog) error {
 		}
 	}
 
-	pubSteps, err := ReadCorpusSteps(datasetDir, VisibilityPublic)
+	pubSteps, err := readCorpusPartitions(datasetDir, VisibilityPublic, CorpusStepsFile, proc.ReadJSONL[CorpusStep])
 	if err != nil {
 		return err
 	}
-	privSteps, err := ReadCorpusSteps(datasetDir, VisibilityPrivate)
+	privSteps, err := readCorpusPartitions(datasetDir, VisibilityPrivate, CorpusStepsFile, proc.ReadJSONL[CorpusStep])
 	if err != nil {
 		return err
 	}
@@ -259,11 +262,11 @@ func VerifyCorpusRows(datasetDir string, cat CorpusCatalog) error {
 		}
 	}
 
-	pubMeas, err := ReadCorpusMeasurements(datasetDir, VisibilityPublic)
+	pubMeas, err := readCorpusPartitions(datasetDir, VisibilityPublic, CorpusMeasurementsFile, proc.ReadJSONL[CorpusMeasurement])
 	if err != nil {
 		return err
 	}
-	privMeas, err := ReadCorpusMeasurements(datasetDir, VisibilityPrivate)
+	privMeas, err := readCorpusPartitions(datasetDir, VisibilityPrivate, CorpusMeasurementsFile, proc.ReadJSONL[CorpusMeasurement])
 	if err != nil {
 		return err
 	}
@@ -275,6 +278,7 @@ func VerifyCorpusRows(datasetDir string, cat CorpusCatalog) error {
 		uniqueIDs("run", func(r CorpusRun) string { return r.RunID }, pubRuns, privRuns),
 		uniqueIDs("step", func(st CorpusStep) string { return st.StepID }, pubSteps, privSteps),
 		uniqueIDs("measurement", func(m CorpusMeasurement) string { return m.MeasID }, pubMeas, privMeas),
+		checkContract(append(pubRuns, privRuns...), append(pubSteps, privSteps...), append(pubMeas, privMeas...)),
 	)
 }
 

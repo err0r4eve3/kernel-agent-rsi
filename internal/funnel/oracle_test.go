@@ -1,10 +1,13 @@
 package funnel
 
 import (
+	"bytes"
 	"encoding/json"
 	"math"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -600,5 +603,43 @@ func TestAuditOracleSampleFP8MidpointULPvsDialectBias(t *testing.T) {
 	}
 	if rBadBias.Passed || rBadBias.CandidateAccepted {
 		t.Fatalf("expected 2x FP8 exponent-bias error to be rejected, got %+v", rBadBias)
+	}
+}
+
+// The judge lowers a looser limit without a word, so a harness that declares one tells its author a wrong limit.
+func TestHarnessesDeclareTheLimitsOfTheJudge(t *testing.T) {
+	t.Parallel()
+	files, err := filepath.Glob("../../examples/*/*.py")
+	if err != nil || len(files) == 0 {
+		t.Fatal(err, len(files))
+	}
+	files = append(files, "../bench/skb_adapter_template.go")
+	limit := regexp.MustCompile(`"(median_atol|p99_atol|max_atol)": ([0-9.e-]+)`)
+	seen := 0
+	for _, f := range files {
+		raw, err := os.ReadFile(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.HasPrefix(filepath.Base(f), "test_") {
+			continue
+		}
+		for _, m := range limit.FindAllSubmatchIndex(raw, -1) {
+			key := string(raw[m[2]:m[3]])
+			v, err := strconv.ParseFloat(string(raw[m[4]:m[5]]), 64)
+			if err != nil {
+				t.Fatal(f, err)
+			}
+			limits := oracleLimits
+			if before := raw[max(0, m[0]-300):m[0]]; bytes.Contains(before, []byte("fp8")) {
+				limits = fp8OracleLimits
+			}
+			if seen++; v > limits[key] {
+				t.Errorf("%s declares %s=%g, the judge applies %g", f, key, v, limits[key])
+			}
+		}
+	}
+	if seen < 9 {
+		t.Errorf("found only %d limits, so the pattern no longer fits the harnesses", seen)
 	}
 }

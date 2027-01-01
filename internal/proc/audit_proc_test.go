@@ -46,3 +46,22 @@ t1.join(); t2.join()
 		}
 	}
 }
+
+// A child that never ends its line must not fill the memory of this process.
+func TestTheLineTeeHoldsABoundedLine(t *testing.T) {
+	t.Parallel()
+	var dst bytes.Buffer
+	w := &lineStreamWriter{parent: &syncLineTee{dst: &dst}}
+	chunk := bytes.Repeat([]byte("x"), 64<<10)
+	for range 40 {
+		if _, err := w.Write(chunk); err != nil {
+			t.Fatal(err)
+		}
+		if w.buf.Len() > maxHeldLine {
+			t.Fatalf("%d bytes wait for the end of the line", w.buf.Len())
+		}
+	}
+	if err := w.flush(); err != nil || dst.Len() != 40*len(chunk) {
+		t.Errorf("%d of %d bytes arrived (%v)", dst.Len(), 40*len(chunk), err)
+	}
+}

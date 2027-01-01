@@ -70,6 +70,7 @@ type cmdExec struct {
 	timeout      time.Duration
 	env          []string
 	truncated    bool // the last step's stdout exceeded the capture limit
+	timedOut     bool // a step ran into its time limit
 
 	// Compile step results.
 	nativeSig      *string
@@ -281,6 +282,7 @@ func (e *cmdExec) runStep(tmpl []string, vars map[string]string) (stdout, stderr
 	case errors.As(err, &startErr):
 		err = startf(args[0], err)
 	case errors.Is(err, context.DeadlineExceeded):
+		e.timedOut = true
 		err = fmt.Errorf("timed out after %v: %w", e.timeout, err)
 	}
 	return res.Stdout, res.Stderr, err
@@ -293,7 +295,7 @@ func (e *cmdExec) runCompile(vars map[string]string) error {
 		step.timeout = min(step.timeout, limit)
 	}
 	_, stderr, err := step.runStep(e.spec.CompileCmd, vars)
-	e.truncated = step.truncated
+	e.truncated, e.timedOut = step.truncated, step.timedOut
 	e.compileStderr = boundDiag(stderr)
 	if errors.Is(err, context.DeadlineExceeded) {
 		e.compileStderr = strings.TrimSpace(e.compileStderr + "\ncompile step " + err.Error())
@@ -363,7 +365,7 @@ func (e *cmdExec) compileFailure(err error) (*MeasureResult, error) {
 	if hasCompilerResourceDiag(e.compileStderr) {
 		e.ptxasRaw = e.compileStderr
 	}
-	return &MeasureResult{CompileOK: new(false), CompileStderr: e.compileStderr, PtxasRaw: e.ptxasRaw, ErrorStage: "compile"}, nil
+	return &MeasureResult{CompileOK: new(false), CompileStderr: e.compileStderr, PtxasRaw: e.ptxasRaw, ErrorStage: "compile", TimedOut: e.timedOut}, nil
 }
 
 // fatal reports step errors that must abort the invocation instead of judging the candidate.

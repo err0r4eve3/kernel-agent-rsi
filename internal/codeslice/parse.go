@@ -269,7 +269,15 @@ func stripCLikeCommentsAndStrings(src string) string {
 				continue
 			}
 		}
-		// String or char literal.
+		// Number: a ' in it separates digits (1'024) and opens no literal.
+		if b[i] >= '0' && b[i] <= '9' && (i == 0 || !isWordByte(b[i-1])) {
+			for i < n && (isWordByte(b[i]) || b[i] == '\'' && i+1 < n && isWordByte(b[i+1])) {
+				out[i] = b[i]
+				i++
+			}
+			continue
+		}
+		// String or char literal. It ends with its line, so the apostrophe of a word (#error don't) hides no code below.
 		if b[i] == '"' || b[i] == '\'' {
 			q := b[i]
 			out[i] = ' '
@@ -285,14 +293,12 @@ func stripCLikeCommentsAndStrings(src string) string {
 					i += 2
 					continue
 				}
-				ch := b[i]
-				if ch == '\n' {
-					out[i] = '\n'
-				} else {
-					out[i] = ' '
+				if b[i] == '\n' {
+					break
 				}
+				out[i] = ' '
 				i++
-				if ch == q {
+				if b[i-1] == q {
 					break
 				}
 			}
@@ -302,6 +308,69 @@ func stripCLikeCommentsAndStrings(src string) string {
 		i++
 	}
 	return string(out)
+}
+
+func isWordByte(c byte) bool {
+	return c == '_' || c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
+}
+
+// blankDirectives leaves only the keyword of each preprocessor directive, because the braces of a macro body open no
+// block of the file.
+func blankDirectives(cleanLines []string) {
+	for i := 0; i < len(cleanLines); i++ {
+		kw := directiveOf(cleanLines[i])
+		if kw == "" {
+			continue
+		}
+		for strings.HasSuffix(strings.TrimRight(cleanLines[i], " \t\r"), "\\") && i+1 < len(cleanLines) {
+			cleanLines[i] = ""
+			i++
+		}
+		cleanLines[i] = "#" + kw
+	}
+}
+
+var cDirectiveRe = regexp.MustCompile(`^\s*#\s*([a-z]*)`)
+
+// directiveOf returns the keyword of a preprocessor line, and "#" for one that has none.
+func directiveOf(line string) string {
+	m := cDirectiveRe.FindStringSubmatch(line)
+	if m == nil {
+		return ""
+	}
+	return cmp.Or(m[1], "#")
+}
+
+// branchDepths holds the brace depth at each open #if. Only one branch of an #if is compiled, so each of them starts
+// at that depth and their braces do not add up.
+type branchDepths []int
+
+// after returns the depth after the directive kw.
+func (b *branchDepths) after(kw string, depth int) int {
+	open := len(*b)
+	switch {
+	case strings.HasPrefix(kw, "if"):
+		*b = append(*b, depth)
+	case open > 0 && strings.HasPrefix(kw, "el"):
+		return (*b)[open-1]
+	case open > 0 && kw == "endif":
+		*b = (*b)[:open-1]
+	}
+	return depth
+}
+
+// endOfBranches returns the line of the #endif that closes the #if around line i.
+func endOfBranches(cleanLines []string, i int) int {
+	for open := 1; open > 0 && i+1 < len(cleanLines); {
+		i++
+		switch kw := directiveOf(cleanLines[i]); {
+		case strings.HasPrefix(kw, "if"):
+			open++
+		case kw == "endif":
+			open--
+		}
+	}
+	return i
 }
 
 func resolveCLikeInclude(fromFile, target string, fileSet map[string]bool) string {
@@ -333,6 +402,7 @@ func compactSig(s string) string {
 func parseCLike(file, src string, lines []string, fileSet map[string]bool) ([]Symbol, []IncludeEdge) {
 	cleaned := stripCLikeCommentsAndStrings(src)
 	cleanLines := strings.Split(cleaned, "\n")
+	blankDirectives(cleanLines)
 
 	var syms []Symbol
 	var incs []IncludeEdge
@@ -376,6 +446,7 @@ func parseCLike(file, src string, lines []string, fileSet map[string]bool) ([]Sy
 	// Track brace depth and namespace nesting so we only scan top-level / namespace-level definitions.
 	braceDepth := 0
 	nsDepths := make(map[int]bool)
+	var branches branchDepths
 
 	isTopScope := func(depth int) bool {
 		if depth == 0 {
@@ -391,18 +462,12 @@ func parseCLike(file, src string, lines []string, fileSet map[string]bool) ([]Sy
 
 	for i := 0; i < len(cleanLines); i++ {
 		trimmed := strings.TrimSpace(cleanLines[i])
-		if trimmed == "" || strings.HasPrefix(strings.TrimSpace(lines[i]), "#") {
-			// Still update brace depth on preprocessor lines if any.
-			for _, ch := range cleanLines[i] {
-				if ch == '{' {
-					braceDepth++
-				} else if ch == '}' {
-					delete(nsDepths, braceDepth)
-					if braceDepth > 0 {
-						braceDepth--
-					}
-				}
+		if kw := directiveOf(trimmed); kw != "" || trimmed == "" {
+			d := branches.after(kw, braceDepth)
+			for ; braceDepth > d; braceDepth-- {
+				delete(nsDepths, braceDepth)
 			}
+			braceDepth = d
 			continue
 		}
 
@@ -494,7 +559,15 @@ func sortByLine(syms []Symbol) {
 func findMatchingBraceLine(cleanLines []string, startLine int) (int, bool) {
 	depth := 0
 	seenOpen := false
+	var branches branchDepths
 	for i := startLine; i < len(cleanLines); i++ {
+		if kw := directiveOf(cleanLines[i]); kw != "" {
+			if strings.HasPrefix(kw, "el") && len(branches) == 0 {
+				i = endOfBranches(cleanLines, i) // the block began in this #if, so the other branches are no part of it
+			}
+			depth = branches.after(kw, depth)
+			continue
+		}
 		for _, ch := range cleanLines[i] {
 			if ch == '{' {
 				depth++

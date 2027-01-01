@@ -84,9 +84,24 @@ type structuredJSONCard struct {
 func parseJSONCard(path string, raw []byte) (Card, bool) {
 	base := strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))
 
-	// Try flat Card JSON first when content is explicitly populated.
+	var sc structuredJSONCard
+	scErr := json.Unmarshal(raw, &sc)
+	// A flat card has none of these keys. Read as one, a structured card would lose its scope.
+	structured := sc.WikiID != "" || sc.AppliesTo != nil || sc.WhenConditions != nil || sc.Retrieval != nil || sc.Payload != nil || sc.Prov != nil
+	if scErr != nil { // a note such as "provenance": "docs/x.md" does no harm, but a scope that cannot be read does
+		var scope struct {
+			AppliesTo      json.RawMessage `json:"applies_to"`
+			WhenConditions json.RawMessage `json:"when_conditions"`
+			Retrieval      json.RawMessage `json:"retrieval"`
+		}
+		if json.Unmarshal(raw, &scope) != nil || scope.AppliesTo != nil || scope.WhenConditions != nil || scope.Retrieval != nil {
+			return Card{}, false
+		}
+		structured = false
+	}
 	var flat Card
-	if err := json.Unmarshal(raw, &flat); err == nil && strings.TrimSpace(flat.Content) != "" {
+	flatErr := json.Unmarshal(raw, &flat)
+	if flatErr == nil && !structured && strings.TrimSpace(flat.Content) != "" {
 		if flat.ID == "" {
 			flat.ID = base
 		}
@@ -97,12 +112,7 @@ func parseJSONCard(path string, raw []byte) (Card, bool) {
 		return flat, true
 	}
 
-	// Try structured clean-1.3 / karsi-kb-card/v1 JSON.
-	var sc structuredJSONCard
-	if err := json.Unmarshal(raw, &sc); err != nil {
-		return Card{}, false
-	}
-	if sc.WikiID == "" && sc.ID == "" && sc.Payload == nil && sc.IndexSummary == "" {
+	if scErr != nil || sc.WikiID == "" && sc.ID == "" && sc.Payload == nil && sc.IndexSummary == "" && strings.TrimSpace(sc.Content) == "" {
 		return Card{}, false
 	}
 	c := Card{
@@ -193,6 +203,17 @@ func parseJSONCard(path string, raw []byte) (Card, bool) {
 	}
 	if fc, ok := sc.Payload["failure_category"].(string); ok {
 		c.FailureCategory = strings.TrimSpace(fc)
+	}
+	if flatErr == nil { // a card can state its scope at the top level beside a structured part
+		if len(c.Arch) == 0 {
+			c.Arch = flat.Arch
+		}
+		c.WaveMode = firstNonEmpty(c.WaveMode, flat.WaveMode)
+		c.WhenNarrow = firstNonEmpty(c.WhenNarrow, flat.WhenNarrow)
+		c.WhenBroad = firstNonEmpty(c.WhenBroad, flat.WhenBroad)
+		c.Toolchain = firstNonEmpty(c.Toolchain, flat.Toolchain)
+		c.FailureCategory = firstNonEmpty(c.FailureCategory, flat.FailureCategory)
+		c.SourceRefs = appendUnique(c.SourceRefs, flat.SourceRefs...)
 	}
 
 	var sb strings.Builder

@@ -204,28 +204,48 @@ func normalizeWorkspaceKey(candPath string) string {
 	return filepath.Clean(dir)
 }
 
-func loadTeamInboxLocked(campaignDir string) teamInboxState {
-	st := teamInboxState{
-		NextSeq:        1,
-		Cursors:        make(map[string]int),
-		SeenAnti:       make(map[string]bool),
-		SeenSpecialist: make(map[string]bool),
-		SubWorkspace:   make(map[string]string),
-		SubWorker:      make(map[string]string),
-	}
+// workspaceOf returns the workspace that a draft lies in, and whether that is a folder of the campaign itself.
+func workspaceOf(campaignDir, candPath string) (ws string, internal bool) {
+	ws = normalizeWorkspaceKey(candPath)
+	camp := normalizeWorkspaceKey(filepath.Join(campaignDir, "_"))
+	return ws, ws != "" && camp != "" && (ws == camp || strings.HasPrefix(ws, camp+string(filepath.Separator)))
+}
+
+// withTeamInbox runs edit on the team inbox of a campaign under its lock and saves the inbox when edit changed it. An
+// inbox that cannot be locked or read stays as it is, because a save would replace the news and the read positions of
+// every worker with an empty state.
+func withTeamInbox(campaignDir string, edit func(st *teamInboxState) (changed bool)) {
 	if campaignDir == "" {
-		return st
+		return
 	}
-	b, err := os.ReadFile(filepath.Join(campaignDir, teamInboxFilename))
+	teamInboxMu.Lock()
+	defer teamInboxMu.Unlock()
+	if err := editTeamInbox(campaignDir, edit); err != nil {
+		fmt.Fprintf(os.Stderr, "warning: team inbox of %s: %v\n", campaignDir, err)
+	}
+}
+
+func editTeamInbox(campaignDir string, edit func(st *teamInboxState) (changed bool)) error {
+	if err := os.MkdirAll(campaignDir, 0o755); err != nil {
+		return err
+	}
+	unlock, err := proc.LockFile(context.Background(), filepath.Join(campaignDir, "team_inbox.lock"))
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	path := filepath.Join(campaignDir, teamInboxFilename)
+	b, err := os.ReadFile(path)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return st
+		return err
 	}
+	var st teamInboxState
 	if len(b) > 0 {
-		_ = json.Unmarshal(b, &st)
+		if err := json.Unmarshal(b, &st); err != nil {
+			return fmt.Errorf("decode %s: %w", teamInboxFilename, err)
+		}
 	}
-	if st.NextSeq <= 0 {
-		st.NextSeq = 1
-	}
+	st.NextSeq = max(st.NextSeq, 1)
 	if st.Cursors == nil {
 		st.Cursors = make(map[string]int)
 	}
@@ -241,23 +261,10 @@ func loadTeamInboxLocked(campaignDir string) teamInboxState {
 	if st.SubWorker == nil {
 		st.SubWorker = make(map[string]string)
 	}
-	return st
-}
-
-func lockTeamInbox(campaignDir string) func() {
-	teamInboxMu.Lock()
-	if campaignDir == "" {
-		return func() { teamInboxMu.Unlock() }
+	if !edit(&st) {
+		return nil
 	}
-	_ = os.MkdirAll(campaignDir, 0o755)
-	unlockFile, err := proc.LockFile(context.Background(), filepath.Join(campaignDir, "team_inbox.lock"))
-	if err != nil {
-		return func() { teamInboxMu.Unlock() }
-	}
-	return func() {
-		unlockFile()
-		teamInboxMu.Unlock()
-	}
+	return proc.WriteJSON(path, st, 0o644)
 }
 
 func countWorkerOpenExplorations(campaignDir, workerID string, subs []store.Submission) (count int, oldestID string) {
@@ -265,23 +272,20 @@ func countWorkerOpenExplorations(campaignDir, workerID string, subs []store.Subm
 	if campaignDir == "" || wid == "" || len(subs) == 0 {
 		return 0, ""
 	}
-	unlock := lockTeamInbox(campaignDir)
-	st := loadTeamInboxLocked(campaignDir)
-	unlock()
-	for _, sub := range subs {
-		if sub.Terminal() {
-			continue
-		}
-		if sub.Purpose != campaign.PurposeQuick && sub.Purpose != campaign.PurposeAblate {
-			continue
-		}
-		if st.SubWorker[sub.ID] == wid {
-			if oldestID == "" {
-				oldestID = sub.ID
+	withTeamInbox(campaignDir, func(st *teamInboxState) bool {
+		for _, sub := range subs {
+			if sub.Terminal() || sub.Purpose != campaign.PurposeQuick && sub.Purpose != campaign.PurposeAblate {
+				continue
 			}
-			count++
+			if st.SubWorker[sub.ID] == wid {
+				if oldestID == "" {
+					oldestID = sub.ID
+				}
+				count++
+			}
 		}
-	}
+		return false
+	})
 	return count, oldestID
 }
 
@@ -289,41 +293,28 @@ func registerSubmissionIntent(campaignDir, workerID, candPath string, sub store.
 	if campaignDir == "" || sub.ID == "" {
 		return
 	}
-	ws := normalizeWorkspaceKey(candPath)
-	campNorm := normalizeWorkspaceKey(filepath.Join(campaignDir, "_"))
-	isInternal := ws != "" && campNorm != "" && (ws == campNorm || strings.HasPrefix(ws, campNorm+string(filepath.Separator)))
+	ws, isInternal := workspaceOf(campaignDir, candPath)
 	wid := strings.TrimSpace(workerID)
 
-	unlock := lockTeamInbox(campaignDir)
-	defer unlock()
-	st := loadTeamInboxLocked(campaignDir)
-	dirty := false
-	if ws != "" && !isInternal && (created || st.SubWorkspace[sub.ID] == "") && st.SubWorkspace[sub.ID] != ws {
-		st.SubWorkspace[sub.ID] = ws
-		dirty = true
-	}
-	if wid != "" && (created || st.SubWorker[sub.ID] == "") && st.SubWorker[sub.ID] != wid {
-		st.SubWorker[sub.ID] = wid
-		dirty = true
-	}
-	if created && !sub.Terminal() && wid != "" && sub.Purpose != store.PurposeConfirm {
-		evWS := ws
-		if isInternal {
-			evWS = ""
+	withTeamInbox(campaignDir, func(st *teamInboxState) (changed bool) {
+		if ws != "" && !isInternal && (created || st.SubWorkspace[sub.ID] == "") && st.SubWorkspace[sub.ID] != ws {
+			st.SubWorkspace[sub.ID] = ws
+			changed = true
 		}
-		if evWS != "" {
-			text := fmt.Sprintf(
+		if wid != "" && (created || st.SubWorker[sub.ID] == "") && st.SubWorker[sub.ID] != wid {
+			st.SubWorker[sub.ID] = wid
+			changed = true
+		}
+		if created && !sub.Terminal() && wid != "" && sub.Purpose != store.PurposeConfirm && ws != "" && !isInternal {
+			st.appendEvent(ws, wid, sub.ID, "team_intent", fmt.Sprintf(
 				"[TeamIntent] Peer(w%s) queued %s (%s) on parent=%s family=%s (%s) — avoid duplicating.",
 				wid, sub.ID, sub.Purpose, nonEmpty(sub.ParentID, "root"),
 				nonEmpty(sub.Family, "general"), compactRecentField(sub.Hypothesis, 64, "..."),
-			)
-			st.appendEvent(evWS, wid, sub.ID, "team_intent", text, time.Now().UTC().Format(time.RFC3339))
-			dirty = true
+			), time.Now().UTC().Format(time.RFC3339))
+			changed = true
 		}
-	}
-	if dirty {
-		saveTeamInboxLocked(campaignDir, st)
-	}
+		return changed
+	})
 }
 
 func (st *teamInboxState) appendEvent(ws, wid, subID, kind, text, createdAt string) {
@@ -345,31 +336,37 @@ func (st *teamInboxState) appendEvent(ws, wid, subID, kind, text, createdAt stri
 	}
 }
 
-func saveTeamInboxLocked(campaignDir string, st teamInboxState) {
-	if campaignDir == "" {
-		return
-	}
-	if werr := proc.WriteJSON(filepath.Join(campaignDir, teamInboxFilename), st, 0o644); werr != nil {
-		fmt.Fprintf(os.Stderr, "warning: save team inbox %s: %v\n", campaignDir, werr)
-	}
-}
-
 // recordAndCollectTeamDelta implements SoL-Pi Swarm's tool-return piggyback inbox across
 // parallel workspaces sharing a campaign ledger: peer breakthroughs, complementary specialists,
 // auto-synthesized routers, and hard anti-strategies are delivered inline on the next
 // campaign_submit response without extra polling turns or SQLite schema migrations.
 func recordAndCollectTeamDelta(campaignDir, workerID, candPath string, sub store.Submission, pol harness.HintPolicy, out *SubmissionReply) {
-	if campaignDir == "" || out == nil {
+	if out == nil {
 		return
 	}
-	ws := normalizeWorkspaceKey(candPath)
-	campNorm := normalizeWorkspaceKey(filepath.Join(campaignDir, "_"))
-	unlock := lockTeamInbox(campaignDir)
-	defer unlock()
+	var unread []string
+	withTeamInbox(campaignDir, func(st *teamInboxState) (changed bool) {
+		unread, changed = st.recordResult(campaignDir, workerID, candPath, sub, pol, out.NextState)
+		return changed
+	})
+	if len(unread) == 0 {
+		return
+	}
+	if len(unread) > maxTeamDeltaBatch {
+		unread = unread[len(unread)-maxTeamDeltaBatch:]
+	}
+	if out.NextState == nil {
+		out.NextState = &SubmissionNextState{ParentID: nonEmpty(sub.ParentID, "root")}
+	}
+	out.NextState.TeamDelta = unread
+	out.hints = tools.ClampHints(append([]string{unread[len(unread)-1]}, out.hints...))
+}
 
-	st := loadTeamInboxLocked(campaignDir)
-	isInternalCampPath := ws != "" && campNorm != "" && (ws == campNorm || strings.HasPrefix(ws, campNorm+string(filepath.Separator)))
-	if isInternalCampPath {
+// recordResult adds what the result of sub means for the peers and returns the events that the workspace of sub has not
+// read yet.
+func (st *teamInboxState) recordResult(campaignDir, workerID, candPath string, sub store.Submission, pol harness.HintPolicy, next *SubmissionNextState) (unread []string, changed bool) {
+	ws, isInternal := workspaceOf(campaignDir, candPath)
+	if isInternal {
 		// Internal auto_promote (<campaignDir>/sources/*) and sweep (<campaignDir>/sweeps/*) paths
 		// belong to the originating parent's workspace rather than a synthetic peer workspace.
 		ws = ""
@@ -386,25 +383,25 @@ func recordAndCollectTeamDelta(campaignDir, workerID, candPath string, sub store
 		ws = st.SubWorkspace[sub.ID]
 	}
 	if ws == "" {
-		return
+		return nil, false
 	}
 	if sub.ID != "" && st.SubWorkspace[sub.ID] != ws {
 		st.SubWorkspace[sub.ID] = ws
+		changed = true
 	}
-	dirty := false
 	now := time.Now().UTC().Format(time.RFC3339)
 	wid := strings.TrimSpace(workerID)
 	appendEv := func(kind, text string) {
 		st.appendEvent(ws, wid, sub.ID, kind, text, now)
-		dirty = true
+		changed = true
 	}
 
 	if sub.Terminal() && sub.State == store.SubmissionDone {
 		verdict, _, diag := parseSubmissionDiag(sub)
-		if sub.Purpose == campaign.PurposeScore && verdict == "GAIN" && out.NextState != nil && out.NextState.BestID != "" {
-			if out.NextState.BestID != st.BestID || out.NextState.BestGainPct > st.BestGain+0.05 {
-				st.BestID = out.NextState.BestID
-				st.BestGain = out.NextState.BestGainPct
+		if sub.Purpose == campaign.PurposeScore && verdict == "GAIN" && next != nil && next.BestID != "" {
+			if next.BestID != st.BestID || next.BestGainPct > st.BestGain+0.05 {
+				st.BestID = next.BestID
+				st.BestGain = next.BestGainPct
 				appendEv("new_best", teamBestMessage(campaignDir, wid, st.BestID, st.BestGain, sub.Family))
 			}
 		}
@@ -412,27 +409,27 @@ func recordAndCollectTeamDelta(campaignDir, workerID, candPath string, sub store
 		if headroomFloor <= 0 {
 			headroomFloor = 1.5
 		}
-		isShardWin := out.NextState != nil && out.NextState.OwnedBucketBestID != "" && out.NextState.OwnedBucketBestID == sub.ID
-		isCompWin := out.NextState != nil && len(out.NextState.ComplementaryWinCases) > 0 && out.NextState.SynthesisHeadroomPct >= headroomFloor
+		isShardWin := next != nil && next.OwnedBucketBestID != "" && next.OwnedBucketBestID == sub.ID
+		isCompWin := next != nil && len(next.ComplementaryWinCases) > 0 && next.SynthesisHeadroomPct >= headroomFloor
 		if (isShardWin || isCompWin) && !st.SeenSpecialist[sub.ID] {
 			st.SeenSpecialist[sub.ID] = true
 			if isShardWin {
 				appendEv("specialist", fmt.Sprintf(
 					"[TeamSpecialist] Peer(w%s) set shard %v best %s (+%.1f%% on shard); complementary winners auto-synthesize.",
-					wid, out.NextState.OwnedBucketCases, sub.ID, out.NextState.OwnedBucketGainPct,
+					wid, next.OwnedBucketCases, sub.ID, next.OwnedBucketGainPct,
 				))
 			} else {
 				appendEv("specialist", fmt.Sprintf(
 					"[TeamSpecialist] Peer %s beat best on case(s) %v (+%.1f%% synthesis headroom); merge via campaign_sweep(mode=\"synthesize\", promote=true).",
-					sub.ID, out.NextState.ComplementaryWinCases, out.NextState.SynthesisHeadroomPct,
+					sub.ID, next.ComplementaryWinCases, next.SynthesisHeadroomPct,
 				))
 			}
 		}
-		if out.NextState != nil && out.NextState.AutoSynthesizedID != "" && !st.SeenSpecialist["synth:"+out.NextState.AutoSynthesizedID] {
-			st.SeenSpecialist["synth:"+out.NextState.AutoSynthesizedID] = true
+		if next != nil && next.AutoSynthesizedID != "" && !st.SeenSpecialist["synth:"+next.AutoSynthesizedID] {
+			st.SeenSpecialist["synth:"+next.AutoSynthesizedID] = true
 			appendEv("auto_synth", fmt.Sprintf(
 				"[TeamAutoSynth] Merged complementary shard winners into %s; keep pushing your owned shard.",
-				out.NextState.AutoSynthesizedID,
+				next.AutoSynthesizedID,
 			))
 		}
 		if isKernelRepairFailure(verdict, "", diag) {
@@ -452,7 +449,6 @@ func recordAndCollectTeamDelta(campaignDir, workerID, candPath string, sub store
 		// A newly joining workspace receives existing team findings from peers immediately.
 		lastSeen = 0
 	}
-	var unread []string
 	maxSeq := lastSeen
 	for _, ev := range st.Events {
 		if ev.Seq > maxSeq {
@@ -464,22 +460,9 @@ func recordAndCollectTeamDelta(campaignDir, workerID, candPath string, sub store
 	}
 	if maxSeq != lastSeen || !initialized {
 		st.Cursors[ws] = maxSeq
-		dirty = true
+		changed = true
 	}
-	if dirty {
-		saveTeamInboxLocked(campaignDir, st)
-	}
-	if len(unread) == 0 {
-		return
-	}
-	if len(unread) > maxTeamDeltaBatch {
-		unread = unread[len(unread)-maxTeamDeltaBatch:]
-	}
-	if out.NextState == nil {
-		out.NextState = &SubmissionNextState{ParentID: nonEmpty(sub.ParentID, "root")}
-	}
-	out.NextState.TeamDelta = unread
-	out.hints = tools.ClampHints(append([]string{unread[len(unread)-1]}, out.hints...))
+	return unread, changed
 }
 
 func isKernelRepairFailure(verdict, stage, diag string) bool {

@@ -119,6 +119,16 @@ ptxas info    : Used 40 registers, 0 bytes smem, 32 bytes lmem, 16 bytes spill s
         self.assertEqual(pr["max_regs"], 40)
         self.assertTrue(pr["has_spills"])
         self.assertEqual(pr["total_spill_bytes"], 32)
+        # Newer ptxas reports the spills on the line before, and only for the function that the line follows.
+        split = extract_native_resource_summary("""
+ptxas info    : Compiling entry function 'spills' for 'sm_89'
+ptxas info    : Function properties for spills
+    16 bytes stack frame, 8 bytes spill stores, 4 bytes spill loads
+ptxas info    : Used 32 registers, 0 bytes smem, 320 bytes cmem[0]
+ptxas info    : Compiling entry function 'clean' for 'sm_89'
+ptxas info    : Used 16 registers, 0 bytes smem, 320 bytes cmem[0]
+""")
+        self.assertEqual([k["spill_bytes"] for k in split["kernels"]], [12, 0])
 
         amd_ir = """
   - .name: muse_hip_k

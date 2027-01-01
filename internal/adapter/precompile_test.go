@@ -16,11 +16,7 @@ var precompileCLI = sync.OnceValues(func() (string, error) {
 			return envBin, nil
 		}
 	}
-	dir, err := os.MkdirTemp("", "karsi-adapter-cli-*")
-	if err != nil {
-		return "", err
-	}
-	cli := filepath.Join(dir, "karsi")
+	cli := filepath.Join(os.Getenv("KARSI_GPU_LOCK_DIR"), "karsi") // TestMain deletes this directory
 	cmd := exec.Command("go", "build", "-o", cli, "../../cmd/kernel-agent-rsi")
 	cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
 	if out, err := cmd.CombinedOutput(); err != nil {
@@ -47,11 +43,12 @@ func TestPrecompileFillsTheCacheOfLaterRuns(t *testing.T) {
 			dir := t.TempDir()
 			src, log := filepath.Join(dir, "k.c"), filepath.Join(dir, "compiles")
 			_ = os.WriteFile(src, []byte("int k;\n"), 0o644)
-			script := fmt.Sprintf(`grep -q broken "$1" && exit 1; echo x >> %q; cp "$1" "$2"`, log)
+			script := fmt.Sprintf(`grep -q broken "$1" && exit 1; grep -q huge "$1" && echo candidate_oom: 99 GB >&2 && exit 1; echo x >> %q; cp "$1" "$2"`, log)
 			spec := CmdAdapterSpec{
-				CompileCmd: []string{"/bin/sh", "-c", script, "sh", "{source}", "{artifact}"},
-				BenchCmd:   []string{"/bin/sh", "-c", `printf '{"samples_us":[10,10],"pre_call_flushes":2}\n'`},
-				CheckCmd:   []string{"/bin/sh", "-c", "echo c >> " + log + ".check"},
+				StructuredErrors: true,
+				CompileCmd:       []string{"/bin/sh", "-c", script, "sh", "{source}", "{artifact}"},
+				BenchCmd:         []string{"/bin/sh", "-c", `printf '{"samples_us":[10,10],"pre_call_flushes":2}\n'`},
+				CheckCmd:         []string{"/bin/sh", "-c", "echo c >> " + log + ".check"},
 			}
 			if tc.perCase {
 				spec.CompileCmd = append(spec.CompileCmd, "{case}")
@@ -89,9 +86,11 @@ func TestPrecompileFillsTheCacheOfLaterRuns(t *testing.T) {
 			if n := countLines(t, log); n != tc.compiles {
 				t.Errorf("later runs compiled again: %d", n)
 			}
-			_ = os.WriteFile(src, []byte("broken\n"), 0o644)
-			if err := r.Precompile(req); err == nil {
-				t.Error("a compile failure is not reported")
+			for _, source := range []string{"broken", "huge"} { // the second compiler ran out of memory and left no binary
+				_ = os.WriteFile(src, []byte(source+"\n"), 0o644)
+				if err := r.Precompile(req); err == nil {
+					t.Errorf("the compile failure of a %s source is not reported", source)
+				}
 			}
 		})
 	}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/campaign"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
@@ -51,15 +52,8 @@ func (s *CampaignService) CheckEarlyWin(ctx context.Context, campaignID string, 
 		if roof < minRooflinePct {
 			continue
 		}
-		allNonRegressing := true
-		for _, cs := range res.Cases {
-			if cs.GainPct < 0 {
-				allNonRegressing = false
-				break
-			}
-		}
-		if !allNonRegressing {
-			continue
+		if len(res.Cases) == 0 || slices.ContainsFunc(res.Cases, func(cs CaseOutcome) bool { return cs.GainPct < 0 }) {
+			continue // a result without cases shows no case that held its speed
 		}
 		if !best.Reached || roof > best.PhysicalRooflinePct || (roof == best.PhysicalRooflinePct && res.GainPct > best.GainPct) {
 			best = EarlyWinStatus{

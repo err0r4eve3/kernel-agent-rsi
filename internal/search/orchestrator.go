@@ -145,6 +145,9 @@ func (r *optimizeRun) screen(ctx context.Context, cfg funnel.ScreenConfig) (funn
 		rep, err = funnel.RunScreenWithScheduler(cfg, r.sched, r.preflightIDs...)
 		return err
 	})
+	if rep.ResidentDropped != "" { // the rest of the timing starts a process per request, which costs more of the budget
+		recordEngineRSIFailure(ctx, r.cfg.Store, r.campaignID, "measure:resident_worker_dropped", errors.New(rep.ResidentDropped))
+	}
 	if r.probeReg != nil && r.cfg.Store != nil {
 		if perr := r.probeReg.LastPersistError(); perr != nil {
 			r.cfg.Store.NoteFriction(ctx, store.Friction{

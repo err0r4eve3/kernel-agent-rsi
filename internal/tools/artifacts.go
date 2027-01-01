@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -188,7 +189,8 @@ func (a ArtifactResolver) ResolveProfileTarget(ctx context.Context, rawPath stri
 
 // ReadIR resolves inline IR text, a lowered-code file, the best IR file under a directory,
 // or a virtual candidate reference ("root", "baseline", "best", "parent", or submission ID).
-func (a ArtifactResolver) ReadIR(ctx context.Context, inlineIR, rawPath string, defaultToParent bool) (string, error) {
+// format is the one that the caller asked for, or "auto".
+func (a ArtifactResolver) ReadIR(ctx context.Context, inlineIR, rawPath, format string, defaultToParent bool) (string, error) {
 	trimmed := strings.TrimSpace(rawPath)
 	if inlineIR != "" {
 		if trimmed != "" && a.ResolvePath != nil && !a.isVirtualRefCandidate(trimmed) {
@@ -223,8 +225,8 @@ func (a ArtifactResolver) ReadIR(ctx context.Context, inlineIR, rawPath string, 
 	info, statErr := os.Stat(resolved)
 	switch {
 	case statErr == nil && info.IsDir():
-		if picked = profiler.BestIRFile(resolved); picked == "" {
-			return "", fmt.Errorf("no IR artifact found under directory %s", resolved)
+		if picked = profiler.BestIRFile(resolved, format); picked == "" {
+			return "", fmt.Errorf("no IR artifact of format %s found under directory %s", cmp.Or(format, "auto"), resolved)
 		}
 	case errors.Is(statErr, os.ErrNotExist):
 		dir := filepath.Dir(resolved)
@@ -232,7 +234,7 @@ func (a ArtifactResolver) ReadIR(ctx context.Context, inlineIR, rawPath string, 
 			return "", statErr
 		}
 		if picked = findFileNamed(dir, filepath.Base(resolved)); picked == "" {
-			if other := profiler.BestIRFile(dir); other != "" {
+			if other := profiler.BestIRFile(dir, format); other != "" {
 				return "", fmt.Errorf("%w (available IR under %s: %s)", statErr, dir, other)
 			}
 			return "", statErr

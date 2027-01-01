@@ -87,7 +87,7 @@ func TestBudgetAccountingAcrossSubmitSweepAndProfile(t *testing.T) {
 			MaxWallMillis: &maxWallMs,
 		},
 	}
-	if !oc.isGPUOrWallExhausted(ctx, nil) {
+	if err := oc.checkTimeBudget(ctx, nil); !errors.Is(err, store.ErrBudgetExhausted) {
 		t.Fatalf("expected sub-second GPU cap (530ms >= 500ms) to report exhausted while wall=%dms < %dms", usage.WallMillis, maxWallMs)
 	}
 
@@ -160,7 +160,7 @@ else:
 		t.Fatalf("backdate started_at: %v", err)
 	}
 	o2.contract.StartedAt = pastStart.Format(time.RFC3339Nano)
-	if !o2.isGPUOrWallExhausted(ctx, nil) {
+	if err := o2.checkTimeBudget(ctx, nil); !errors.Is(err, store.ErrBudgetExhausted) {
 		close2()
 		t.Fatalf("precondition failed: expected raw wall (~4s) >= MaxWallSeconds (2s) to report exhausted before lock-wait deduction")
 	}
@@ -180,7 +180,7 @@ else:
 		close2()
 		t.Fatalf("expected RawWallMillis>=2000 and net WallMillis<2000 after 3s lock-wait deduction, got raw=%d net=%d lock=%d", u2.RawWallMillis, u2.WallMillis, u2.GPULockWaitMillis)
 	}
-	if o2.isGPUOrWallExhausted(ctx, nil) {
+	if err := o2.checkTimeBudget(ctx, nil); err != nil {
 		close2()
 		t.Fatalf("expected 3000ms lock wait to be excluded from net wall clock budget (raw=%dms net=%dms)", u2.RawWallMillis, u2.WallMillis)
 	}
@@ -189,11 +189,14 @@ else:
 		close2()
 		t.Fatal(err)
 	}
-	if !o2.isGPUOrWallExhausted(ctx, nil) {
+	if err := o2.checkTimeBudget(ctx, nil); !errors.Is(err, store.ErrBudgetExhausted) {
 		close2()
 		t.Fatalf("expected GPU exhaustion when profile GPU meter (1000ms) hits MaxGPUMillis (1000ms)")
 	}
 	close2()
+	if err := o2.checkTimeBudget(ctx, nil); err == nil || errors.Is(err, store.ErrBudgetExhausted) { // its database is closed now
+		t.Fatalf("a usage that cannot be read let the sweep start: %v", err)
+	}
 	if _, err := svc.Sweep(ctx, tools.CampaignSweepArgs{Campaign: "lock-and-gpu", Mode: "knobs"}); !errors.Is(err, store.ErrBudgetExhausted) {
 		t.Fatalf("expected Sweep to return ErrBudgetExhausted after profile GPU hits cap, got %v", err)
 	}

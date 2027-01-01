@@ -30,10 +30,7 @@ func TestM2VerifyCorpusIntegrityRejectsMissingTablesOnZeroCounts(t *testing.T) {
 
 func TestM2OpReportAndOpCacheDoNotFabricatePassOrConfirmed(t *testing.T) {
 	t.Parallel()
-	col := &corpusCollector{
-		runs: make(map[string]*runBundle),
-		meas: make(map[string]CorpusMeasurement),
-	}
+	col := newCorpusCollector("", "")
 	col.harvestJSONBytes("/tmp/op_report.json", []byte(`{
 		"campaign_id": "op-missing-conf",
 		"operator": "rms_norm",

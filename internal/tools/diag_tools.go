@@ -201,11 +201,12 @@ func registerDiagTools(reg *Registry, cfg BuiltinConfig) {
 		}
 		campID := cmp.Or(strings.TrimSpace(args.Campaign), sc.CampaignID)
 		ar := cfg.artifactResolver(campID)
-		candIR, err := ar.ReadIR(ctx, args.IRText, args.Path, true)
+		args.Format = strings.ToLower(strings.TrimSpace(args.Format))
+		candIR, err := ar.ReadIR(ctx, args.IRText, args.Path, args.Format, true)
 		if err != nil {
 			return nil, err
 		}
-		ctrlIR, err := ar.ReadIR(ctx, args.ControlIR, args.ControlPath, false)
+		ctrlIR, err := ar.ReadIR(ctx, args.ControlIR, args.ControlPath, args.Format, false)
 		if err != nil {
 			return nil, err
 		}

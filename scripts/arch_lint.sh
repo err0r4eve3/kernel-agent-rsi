@@ -22,7 +22,7 @@ json_str_array() {
       if (line ~ /\]/) { sub(/\].*/, "", line); in_arr = 0 }
       print line
     }
-  ' "$file" | grep -oE '"[^"]+"' | sed 's/^"//; s/"$//' || true
+  ' "$file" | grep -oE '"[^"]+"' | sed 's/^"//; s/"$//'
 }
 
 # Print "<pkg> <layer_num>" for every package listed in docs/arch-contract.json "layers".
@@ -90,15 +90,17 @@ run_lint() {
   fi
 
   # A1: Lower-triangular L0->L4 dependency check & complete registration.
-  if (cd "$root" && go list -f '{{.ImportPath}} -> {{range .Imports}}{{.}} {{end}}' ./internal/... ./cmd/... > "$tmp_deps" 2>/dev/null); then
-    a1_out=$(awk -v mod="$mod" '
+  if [ ! -s "$tmp_layers" ]; then # awk would take the dependencies for the layers and find nothing wrong
+    echo "FAIL [A1 no-layers] read no package from \"layers\" in $contract (one list per line)"
+    fails=$((fails + 1))
+  elif (cd "$root" && go list -f '{{.ImportPath}} -> {{range .Imports}}{{.}} {{end}}' ./internal/... ./cmd/... > "$tmp_deps" 2>/dev/null); then
+    if ! a1_out=$(awk -v mod="$mod" '
       NR == FNR { lvl[$1] = $2; next }
       {
         src = $1
         sub("^" mod "/", "", src)
         if (!(src in lvl)) {
           print "FAIL [A1 unregistered-pkg] " src " is not declared in docs/arch-contract.json layers"
-          bad++
           next
         }
         sl = lvl[src] + 0
@@ -110,12 +112,12 @@ run_lint() {
           dl = lvl[dst] + 0
           if (dl > sl) {
             print "FAIL [A1 layer-violation] " src " (L" sl ") imports " dst " (L" dl ")"
-            bad++
           }
         }
       }
-      END { exit (bad > 0 ? 1 : 0) }
-    ' "$tmp_layers" "$tmp_deps") || true
+    ' "$tmp_layers" "$tmp_deps"); then
+      a1_out="FAIL [A1 check-stopped] awk could not compare the packages with the layers"
+    fi
     if [ -n "$a1_out" ]; then
       printf '%s\n' "$a1_out"
       n_a1=$(printf '%s\n' "$a1_out" | grep -c '^FAIL ' || true)
@@ -446,7 +448,7 @@ EOF
   printf 'package main\nfunc main(){}\n' > "$bad/cmd/extra/main.go"
   printf 'build:\n\tgo build ./cmd/app\n' > "$bad/Makefile"
 
-  bad_out=$(run_lint "$bad" 2>&1 || true)
+  bad_out=$(run_lint "$bad" 2>&1 || true) # best-effort: this fixture must fail, and the markers below say how
   st_fail=0
   for m in "FAIL [A1 layer-violation]" "FAIL [A2 direct-http]" "FAIL [A3 direct-probe-exec]" "FAIL [A4 adhoc-pgid]" "FAIL [A5 orphan-package]" "FAIL [A6 missing-cli-build]" "FAIL [A7 direct-exec]" "FAIL [A8 frozen-package-isolation]" "FAIL [A9 adhoc-file-write]" "FAIL [A9 scheduler-slot-bypass]" "FAIL [A9 lock-without-receipt]" "FAIL [A9 unlocked-gpu-command]" "FAIL [A10 promotion-bypass]"; do
     if ! printf '%s\n' "$bad_out" | grep -qF "$m"; then
@@ -482,6 +484,23 @@ EOF
   if ! printf '%s\n' "$good_out" | grep -qF "ARCH_LINT_SUMMARY: fails=0"; then
     echo "SELFTEST FAIL: good fixture expected fails=0"
     echo "$good_out"
+    st_fail=1
+  fi
+
+  # A layer table on one line is valid JSON that the line parser cannot read. It must be a failure and no
+  # empty table, because an empty table permits each import.
+  flat="$tmp/flat"
+  mkdir -p "$flat/docs" "$flat/internal/probe"
+  printf 'module example.com/demo\n\ngo 1.24\n' > "$flat/go.mod"
+  printf '{"module": "example.com/demo", "layers": {"L0": ["internal/probe"]}}\n' > "$flat/docs/arch-contract.json"
+  printf 'package probe\nfunc OK() {}\n' > "$flat/internal/probe/p.go"
+  if flat_out=$(run_lint "$flat" 2>&1); then
+    echo "SELFTEST FAIL: a layer table that cannot be read should exit 1"
+    st_fail=1
+  fi
+  if ! printf '%s\n' "$flat_out" | grep -qF "FAIL [A1 no-layers]"; then
+    echo "SELFTEST FAIL: expected 'FAIL [A1 no-layers]' for a layer table on one line"
+    echo "$flat_out"
     st_fail=1
   fi
 

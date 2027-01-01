@@ -559,3 +559,32 @@ func addTestAuditSub(t *testing.T, ctx context.Context, db *store.DB, campaignID
 		t.Fatal(ferr)
 	}
 }
+
+func TestAnAutotunedKernelIsOneKernel(t *testing.T) {
+	t.Parallel()
+	one := "@triton.autotune(configs=[triton.Config({})], key=[])\n@triton.jit\ndef k(x):\n    pass\n"
+	if fp := extractKernelStructure(one, ".py"); fp.TritonJITCount != 1 || fp.ParallelTopology != "single_cta_fused" {
+		t.Errorf("one kernel: %d kernels, %s", fp.TritonJITCount, fp.ParallelTopology)
+	}
+	if fp := extractKernelStructure(one+one, ".py"); fp.TritonJITCount != 2 || fp.ParallelTopology != "two_pass_materialized" {
+		t.Errorf("two kernels: %d kernels, %s", fp.TritonJITCount, fp.ParallelTopology)
+	}
+}
+
+// "dominant" holds the letters nan, and "FlashInfer" the letters inf.
+func TestOnlyTheWordMakesANonFiniteFailure(t *testing.T) {
+	t.Parallel()
+	for text, want := range map[string]string{
+		"regression; memory traffic stays dominant": "perf_regression",
+		"regression on the FlashInfer workload":     "perf_regression",
+		"output has NaN at row 3":                   "numerical_mismatch",
+		"nan_count=4":                               "numerical_mismatch",
+	} {
+		if got := classifyStepFailure("FAIL_X", "", text, ""); got != want {
+			t.Errorf("classifyStepFailure(%q) = %s, want %s", text, got, want)
+		}
+	}
+	if class, _ := ClassifyFailure("FAIL_X", "the dominant cost is the gather", "", ""); class == "numerical_mismatch" {
+		t.Errorf("ClassifyFailure calls a dominant cost a %s", class)
+	}
+}

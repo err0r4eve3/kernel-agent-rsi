@@ -6,7 +6,9 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 )
 
@@ -60,7 +62,26 @@ func WriteJSONL[T any](path string, rows []T) (string, error) {
 }
 
 // ReadJSONL reads the rows that WriteJSONL wrote. It skips blank lines and names the line that does not decode.
-func ReadJSONL[T any](path string) ([]T, error) {
+func ReadJSONL[T any](path string) ([]T, error) { return readJSONL[T](path, json.Unmarshal) }
+
+// ReadAllOfJSONL is ReadJSONL for a caller that writes the rows back. It fails on a field that T does not have, such as
+// one from a newer version of this program, because the rewrite would drop it.
+func ReadAllOfJSONL[T any](path string) ([]T, error) { return readJSONL[T](path, unmarshalAll) }
+
+// unmarshalAll is json.Unmarshal that fails on a field that v does not have.
+func unmarshalAll(line []byte, v any) error {
+	dec := json.NewDecoder(bytes.NewReader(line))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(v); err != nil {
+		return err
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return errors.New("text after the JSON value")
+	}
+	return nil
+}
+
+func readJSONL[T any](path string, decode func([]byte, any) error) ([]T, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
@@ -75,7 +96,7 @@ func ReadJSONL[T any](path string) ([]T, error) {
 			continue
 		}
 		var item T
-		if err := json.Unmarshal(line, &item); err != nil {
+		if err := decode(line, &item); err != nil {
 			return nil, fmt.Errorf("decode %s:%d: %w", path, n, err)
 		}
 		out = append(out, item)

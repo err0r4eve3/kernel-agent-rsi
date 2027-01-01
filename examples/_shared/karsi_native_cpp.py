@@ -306,26 +306,31 @@ def extract_native_resource_summary(
 
     # 1. ptxas -v blocks
     re_ptx_fn = re.compile(r"Compiling entry function\s+'([^']+)'")
+    re_ptx_props = re.compile(r"(\d+)\s+bytes\s+spill\s+stores,\s*(\d+)\s+bytes\s+spill\s+loads", re.IGNORECASE)
     re_ptx_used = re.compile(
         r"Used\s+(\d+)\s+registers(?:.*?(\d+)\s+bytes\s+smem)?(?:.*?(\d+)\s+bytes\s+lmem)?"
         r"(?:.*?(\d+)\s+bytes\s+spill\s+stores)?(?:.*?(\d+)\s+bytes\s+spill\s+loads)?",
         re.IGNORECASE,
     )
     cur_name = ""
+    props_spill = 0  # the "Function properties" lines come before the "Used" line, which then has no spills
     for raw in combined.splitlines():
         line = raw.strip()
         mfn = re_ptx_fn.search(line)
         if mfn:
-            cur_name = mfn.group(1)
+            cur_name, props_spill = mfn.group(1), 0
             continue
         mu = re_ptx_used.search(line)
+        mp = re_ptx_props.search(line)
+        if mp and not mu and eff_backend == "cuda":
+            props_spill += int(mp.group(1)) + int(mp.group(2))
         if mu:
             regs = int(mu.group(1))
             smem = int(mu.group(2) or 0)
             lmem = int(mu.group(3) or 0)
             sp_s = int(mu.group(4) or 0)
             sp_l = int(mu.group(5) or 0)
-            spill = sp_s + sp_l if (sp_s or sp_l) else lmem
+            spill = (sp_s + sp_l) or props_spill or lmem
             push_or_update(
                 {
                     "name": cur_name or f"kernel_{len(kernels)}",
@@ -335,7 +340,7 @@ def extract_native_resource_summary(
                     "spill_bytes": spill,
                 }
             )
-            cur_name = ""
+            cur_name, props_spill = "", 0
 
     # 2. ROCm .amdgpu_metadata YAML blocks (fields may precede .name inside each "- " item)
     amd_cur: dict[str, Any] | None = None

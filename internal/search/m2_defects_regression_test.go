@@ -491,7 +491,7 @@ func TestS168_RestoreParentRefusesImmutableSourcesAndHintsNeverSuggestSources(t 
 		{ID: "s3", Purpose: campaign.PurposeQuick, State: store.SubmissionDone, ResultJSON: `{"verdict":"PASS_SLOWER_THAN_PARENT"}`},
 	}
 	rubs := rsi.DiagnoseCampaignSubmissionsWithPolicy(subs, nil, 3)
-	hints := throttleSubmitRubricHints(campDir, snapPath, "root", rubs)
+	hints := textsOf(throttleSubmitRubricHints(campDir, snapPath, "root", rubs))
 	for _, h := range hints {
 		if strings.Contains(h, "campaign_restore_parent") && strings.Contains(h, snapPath) {
 			t.Fatalf("pivot hint must not suggest overwriting immutable snapshot %q: %s", snapPath, h)

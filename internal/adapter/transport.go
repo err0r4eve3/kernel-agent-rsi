@@ -16,6 +16,9 @@ type Transport struct {
 	Runner      *Runner
 	Resident    *ResidentWorker
 	UseResident bool
+	// Dropped is the error that ended the resident worker. From then on each request starts a process of its own, which
+	// is slower, so the report must name the reason.
+	Dropped error
 }
 
 // NewTransport constructs an execution transport over runner and optional resident worker.
@@ -46,15 +49,10 @@ func (t *Transport) SupportsBatch(nCases int) bool {
 	return t.ResidentActive() || (t.Runner != nil && t.Runner.SupportsMultiCase)
 }
 
-// ReleaseResident closes any attached ResidentWorker and switches subsequent calls to Runner.
-func (t *Transport) ReleaseResident() {
-	if t == nil {
-		return
-	}
-	if t.Resident != nil {
-		_ = t.Resident.Close()
-	}
-	t.UseResident = false
+// dropResident closes the resident worker after err and sends each later request to Runner.
+func (t *Transport) dropResident(err error) {
+	_ = t.Resident.Close()
+	t.UseResident, t.Dropped = false, err
 }
 
 // MeasureOne measures a single (source, case) pair, falling back cleanly from ResidentWorker
@@ -65,7 +63,7 @@ func (t *Transport) MeasureOne(req MeasureRequest) (MeasureResult, error) {
 		if rerr == nil || isContextTermination(req.Ctx, rerr) {
 			return r, rerr
 		}
-		t.ReleaseResident()
+		t.dropResident(rerr)
 	}
 	return t.Runner.Measure(req)
 }
@@ -85,7 +83,7 @@ func (t *Transport) TryBatchMeasure(req MultiMeasureRequest) (res map[int]Measur
 		if isContextTermination(req.Ctx, merr) {
 			return nil, 0, 0, merr
 		}
-		t.ReleaseResident()
+		t.dropResident(merr)
 		return nil, 0, 0, nil
 	}
 	if t.Runner != nil && t.Runner.SupportsMultiCase {
@@ -110,7 +108,7 @@ func (t *Transport) PreflightBatchT2(req MultiMeasureRequest) (res map[int]Measu
 			if isContextTermination(req.Ctx, rerr) {
 				return nil, false, rerr
 			}
-			t.ReleaseResident()
+			t.dropResident(rerr)
 			return nil, true, rerr
 		}
 		return mres, false, nil

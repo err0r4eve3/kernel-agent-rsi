@@ -61,7 +61,8 @@ func irKernelStem(base string) string {
 
 // BestIRFile returns the lowered-code file under dir that is closest to the machine code, or "". The larger
 // file wins a tie, because it holds the kernel and not a stub. Symlinks are not followed.
-func BestIRFile(dir string) string {
+// A format other than "auto" leaves out the files of every other named format.
+func BestIRFile(dir, format string) string {
 	if info, err := os.Stat(dir); dir == "" || err != nil || !info.IsDir() {
 		return ""
 	}
@@ -76,9 +77,15 @@ func BestIRFile(dir string) string {
 		if d.IsDir() {
 			return nil
 		}
-		_, prio, ok := classifyIR(p)
+		hint, prio, ok := classifyIR(p)
 		if !ok {
 			return nil
+		}
+		if format != "" && format != "auto" && hint != format {
+			if hint != "auto" {
+				return nil
+			}
+			prio += len(irKinds) // the name does not tell the format, so a file that names it goes first
 		}
 		fi, err := d.Info()
 		if err != nil || fi.Size() <= 0 || fi.Size() > MaxIRFileBytes {

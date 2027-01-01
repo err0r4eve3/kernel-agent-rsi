@@ -299,6 +299,7 @@ func ParseMcProfilerPath(path string) (RawProfile, error) {
 	for _, fp := range names {
 		data, err := os.ReadFile(fp)
 		if err != nil {
+			merged.Warnings = append(merged.Warnings, err.Error())
 			continue
 		}
 		combinedRaw.Write(data)
@@ -309,11 +310,15 @@ func ParseMcProfilerPath(path string) (RawProfile, error) {
 		} else {
 			sub, err = ParseMcProfilerJSON(data)
 		}
-		if err == nil {
-			merged.Kernels = append(merged.Kernels, sub.Kernels...)
-			merged.Warnings = append(merged.Warnings, sub.Warnings...)
-			merged.MissingDimensions = append(merged.MissingDimensions, sub.MissingDimensions...)
+		if err != nil { // many files of such a directory hold no kernel table
+			continue
 		}
+		merged.Kernels = append(merged.Kernels, sub.Kernels...)
+		// The hints go by position, so a file without hints still takes its places.
+		merged.traceHints = append(merged.traceHints, sub.traceHints...)
+		merged.traceHints = append(merged.traceHints, make([]kernelTraceHint, len(merged.Kernels)-len(merged.traceHints))...)
+		merged.Warnings = append(merged.Warnings, sub.Warnings...)
+		merged.MissingDimensions = append(merged.MissingDimensions, sub.MissingDimensions...)
 	}
 	merged.Warnings = dedupStrings(merged.Warnings)
 	merged.MissingDimensions = dedupStrings(merged.MissingDimensions)

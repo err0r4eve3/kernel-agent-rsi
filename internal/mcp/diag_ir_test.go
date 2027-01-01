@@ -92,8 +92,15 @@ func TestDiagIRFocusedAndRootConfined(t *testing.T) {
 		t.Fatal(err)
 	}
 	ar := tools.ArtifactResolver{ResolvePath: s.resolvePath, ResolveReadPath: s.resolveReadPath}
-	if text, err := ar.ReadIR(context.Background(), "", macaDir, false); err != nil || !strings.Contains(text, "xcore1020") {
+	if text, err := ar.ReadIR(context.Background(), "", macaDir, "", false); err != nil || !strings.Contains(text, "xcore1020") {
 		t.Fatalf("directory lookup must prefer the assembly: %q, %v", text, err)
+	}
+	// The format of the request wins over the closeness to the machine code.
+	if text, err := ar.ReadIR(context.Background(), "", macaDir, "ttgir", false); err != nil || text != "module {}\n" {
+		t.Fatalf("directory lookup for ttgir = %q, %v", text, err)
+	}
+	if text, err := ar.ReadIR(context.Background(), "", macaDir, "ptx", false); err == nil {
+		t.Fatalf("a directory without PTX answered a PTX request with %q", text)
 	}
 	// Focused+NoFinish mode must offer static verifier and compiler diag tools.
 	for _, toolName := range []string{"lint", "lint_and_check_patch", "diag_compiler"} {

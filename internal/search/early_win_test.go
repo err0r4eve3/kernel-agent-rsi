@@ -84,6 +84,8 @@ func TestCheckEarlyWinThresholdAndNonRegression(t *testing.T) {
 			{Case: 2, GainPct: -2.0},
 		},
 	})
+	// A result that lists no cases says nothing about a regressed case.
+	recordScore("s0", ScoreOutcome{Verdict: "GAIN", Accepted: true, PhysicalRooflinePct: 95, GainPct: 30})
 	ew, err := svc.CheckEarlyWin(ctx, "ew-test", 88.0)
 	if err != nil {
 		t.Fatal(err)

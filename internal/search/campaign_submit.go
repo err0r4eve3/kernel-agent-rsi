@@ -69,6 +69,7 @@ type SubmissionReply struct {
 	Budget           CampaignBudget       `json:"budget"`
 	NextStep         string               `json:"next_step"`
 	hints            []string
+	due              []dueHint // those of hints that finalizeSubmissionReply marks as shown
 }
 
 // ToolHints implements tools.HintCarrier so MCP hosts receive Just-in-Time guidance in a separate <hint> block.
@@ -152,6 +153,14 @@ func (o *openCampaign) liveSubmissionPhase(s store.Submission) string {
 	return "timing"
 }
 
+// infraRemedy ends the advice after an evaluation that the environment broke off. Waiting does not repair a setup.
+func infraRemedy(reason string) string {
+	if strings.Contains(reason, adapter.ErrSetup.Error()) {
+		return ": the setup must be corrected first (the adapter, the problem spec or the baseline). The same file fails again until then."
+	}
+	return ", then submit the same file again."
+}
+
 func (o *openCampaign) reply(ctx context.Context, s store.Submission) (SubmissionReply, error) {
 	budget, err := o.budget(ctx)
 	out := SubmissionReply{SubmissionView: viewSubmission(s), Budget: budget}
@@ -162,7 +171,7 @@ func (o *openCampaign) reply(ctx context.Context, s store.Submission) (Submissio
 	case !s.Terminal():
 		out.NextStep = formatLiveSubmissionNextStep(s, out.Phase, out.ElapsedSec)
 	case s.State == store.SubmissionInfra:
-		out.NextStep = "The environment failed, not your kernel, and the submission was not charged. Read reason, then submit the same file again."
+		out.NextStep = "The environment failed, not your kernel, and the submission was not charged. Read reason" + infraRemedy(s.Reason)
 	case s.State == store.SubmissionVoid:
 		out.NextStep = "Not judged and not charged; reason says why."
 	case budget.Exhausted:
@@ -299,9 +308,8 @@ func (o *openCampaign) reply(ctx context.Context, s store.Submission) (Submissio
 			if out.NextState != nil && out.NextState.ParentID != "" {
 				parent = out.NextState.ParentID
 			}
-			if rHints := throttleSubmitRubricHints(o.Dir, o.workFile, parent, rubs); len(rHints) > 0 {
-				out.hints = tools.ClampHints(append(rHints, out.hints...))
-			}
+			out.due = throttleSubmitRubricHints(o.Dir, o.workFile, parent, rubs)
+			out.hints = tools.ClampHints(append(textsOf(out.due), out.hints...))
 		}
 		if out.NextState != nil && len(out.NextState.ComplementaryWinCases) > 0 && out.NextState.SynthesisHeadroomPct >= 1.5 {
 			synthHint := fmt.Sprintf(
@@ -310,7 +318,9 @@ func (o *openCampaign) reply(ctx context.Context, s store.Submission) (Submissio
 			)
 			out.hints = tools.ClampHints(append([]string{synthHint}, out.hints...))
 		}
-		out.hints = tools.ClampHints(append(out.hints, throttleKnobSweepHint(o, s, hasSpill, budget)))
+		sweep := throttleKnobSweepHint(o, s, hasSpill, budget)
+		out.due = append(out.due, sweep...)
+		out.hints = tools.ClampHints(append(out.hints, textsOf(sweep)...))
 		dedupSubmissionWireProfile(&out, false)
 	}
 	if s.Terminal() {
@@ -677,6 +687,7 @@ func (s *CampaignService) submitWithOpts(ctx context.Context, a tools.CampaignSu
 			}))
 		}
 		recordAndCollectTeamDelta(o.Dir, s.WorkerID, submitPath, store.Submission{}, s.activeHintPolicy(), stuckRep)
+		markShown(o.Dir, stuckRep.hints, stuckRep.due)
 		return *stuckRep, nil
 	}
 	s.deliverSettlements(ctx, o) // what an interrupted settlement has scored must not reach this submission too
@@ -1007,6 +1018,7 @@ func (s *CampaignService) finalizeSubmissionReply(ctx context.Context, o *openCa
 		s.tryAutoSynthesizeShardedTeam(ctx, o, sub, out)
 	}
 	recordAndCollectTeamDelta(o.Dir, s.WorkerID, candPath, sub, pol, out)
+	markShown(o.Dir, out.hints, out.due)
 	if o.DB != nil {
 		if allSubs, err := o.DB.ListSubmissions(ctx, o.ID, ""); err == nil {
 			rs := computeCampaignRouteState(o.ID, allSubs, sub, pol)

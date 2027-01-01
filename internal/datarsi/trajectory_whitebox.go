@@ -90,7 +90,7 @@ type CampaignWhiteBoxAudit struct {
 }
 
 var (
-	wbTritonJITRe          = regexp.MustCompile(`@triton\.(?:jit|autotune)`)
+	wbTritonJITRe          = regexp.MustCompile(`(?m)^[ \t]*@triton\.jit\b`) // one on each kernel; autotune comes on top of it
 	wbCUDAKernelRe         = regexp.MustCompile(`\b__global__\b`)
 	wbDynLoopRe            = regexp.MustCompile(`\bfor\s+[A-Za-z_][A-Za-z0-9_,\s]*\bin\s+range\s*\(`)
 	wbStaticRangeRe        = regexp.MustCompile(`\btl\.static_range\s*\(`)

@@ -627,3 +627,27 @@ func TestGatewaySynchronousRolloverHandoverServesCleanEndTurnWithoutUpstreamHit(
 		t.Fatalf("expected 0 upstream hits on handover, got %d", upstreamHits.Load())
 	}
 }
+
+func TestAFailedFallbackStillCountsItsTokens(t *testing.T) {
+	t.Parallel()
+	// Both roles answer with a stream that breaks after the usage event, so both calls fail and both are billed.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":7}}\n\n"))
+	}))
+	defer srv.Close()
+	role := func(name, fallback string) RoleProfile {
+		return RoleProfile{Name: name, BaseURL: srv.URL, Model: name, AllowNoAPIKey: true, Stream: true, FallbackRole: fallback}
+	}
+	alone := NewLLMClient(map[string]RoleProfile{"a": role("a", "")})
+	with := NewLLMClient(map[string]RoleProfile{"a": role("a", "b"), "b": role("b", "")})
+	req := ChatRequest{Role: "a", Messages: []Message{{Role: "user", Content: "hi"}}}
+	one, err := alone.Chat(context.Background(), req)
+	if err == nil || one.Usage.PromptTokens == 0 {
+		t.Fatalf("the broken stream must fail and report its usage: %+v, %v", one.Usage, err)
+	}
+	two, err := with.Chat(context.Background(), req)
+	if err == nil || two.Usage.PromptTokens != 2*one.Usage.PromptTokens || !strings.Contains(err.Error(), "fallback role b") {
+		t.Errorf("usage of both calls = %+v, want twice %+v; err = %v", two.Usage, one.Usage, err)
+	}
+}

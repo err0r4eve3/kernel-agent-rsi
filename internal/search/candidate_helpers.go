@@ -28,10 +28,6 @@ type ProposalResponse struct {
 	EvidenceRefs    []string           `json:"evidence_refs,omitempty"`
 	FeatureX        int                `json:"feature_x,omitempty"`
 	FeatureY        int                `json:"feature_y,omitempty"`
-	InputTokens     int                `json:"input_tokens,omitempty"`
-	OutputTokens    int                `json:"output_tokens,omitempty"`
-	ReasoningTokens int                `json:"reasoning_tokens,omitempty"`
-	TotalMs         int64              `json:"total_ms,omitempty"`
 	Batch           []ProposalResponse `json:"batch,omitempty"`
 	AutofixCount    int                `json:"autofix_count,omitempty"`
 }

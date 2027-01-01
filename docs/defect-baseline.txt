@@ -104,7 +104,6 @@ D11 verdict UNCONFIRMED
 D11 verdict ABBA_FAIL
 D11 verdict ABBA_MEASURED
 D11 verdict ABBA_PASS
-D11 verdict ABBA_REGRESSION
 D11 verdict CALIBRATION_RECORDED
 D11 verdict EXPORTED_SAMPLE
 D11 verdict INGESTED_TRAJECTORY
@@ -115,7 +114,6 @@ D11 verdict PROFILED
 D11 verdict RECORDED
 D11 verdict RECORDED_CORPUS
 D11 verdict TIMELINE_INDEXED
-D11 verdict VERIFIED
 D11 verdict WORKLOAD_SUITE
 
 # runTool only reads the state of a machine, and such a command needs nothing but the inherited environment.

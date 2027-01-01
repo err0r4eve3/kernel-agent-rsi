@@ -264,7 +264,7 @@ func ValidateSurface(spec SurfaceSpec, tree Tree) []string {
 			var doc map[string]any
 			if err := json.Unmarshal([]byte(tree[rel]), &doc); err != nil {
 				errs = append(errs, fmt.Sprintf("%s invalid JSON: %v", norm, err))
-			} else if _, ok := doc["hooks"]; !ok {
+			} else if _, ok := doc["hooks"].(map[string]any); !ok {
 				errs = append(errs, fmt.Sprintf("%s missing top-level \"hooks\" object", norm))
 			}
 		}

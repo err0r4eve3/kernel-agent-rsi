@@ -887,6 +887,10 @@ func cmdRSIHarvest(ctx context.Context, o *rsiOptions) error {
 		fmt.Fprintf(os.Stderr, "note: %d runs are only in those copies and not in this dataset. Harvest their originals, or keep the copies: %s\n",
 			n, strings.Join(cat.RunsOnlyInCopies, ", "))
 	}
+	if n := len(cat.InvalidRunsNotHeld); n > 0 {
+		fmt.Fprintf(os.Stderr, "note: %s names %d runs that this dataset does not hold: %s\n",
+			datarsi.InvalidRunsFile, n, strings.Join(cat.InvalidRunsNotHeld, ", "))
+	}
 	unlock, err := datarsi.LockDataset(ctx, outDir)
 	if err != nil {
 		return err

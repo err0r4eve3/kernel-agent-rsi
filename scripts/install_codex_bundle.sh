@@ -272,7 +272,7 @@ else
     cp "$BUNDLE_ROOT/docs/codex-bundle.md" "$INSTALL_ROOT/CODEX-START.md"
   fi
   : > "$INSTALL_ROOT/.karsi-installed"
-  chmod +x "$INSTALL_ROOT"/bin/* 2>/dev/null || true
+  chmod +x "$INSTALL_ROOT"/bin/*
 fi
 
 INSTALL_ROOT=$(CDPATH= cd -- "$INSTALL_ROOT" && pwd)
@@ -340,8 +340,9 @@ for ptool in ncu mcProfiler rocprofv3 nsys mcTracer rocprof; do
       if [ -x "$vdir/$ptool" ] && [ ! -d "$vdir/$ptool" ]; then
         found_p="$vdir/$ptool"
         if [ ! -e "$BIN_DIR/$ptool" ]; then
-          ln -sf "$found_p" "$BIN_DIR/$ptool" 2>/dev/null || true
-          echo "profiler linked: $BIN_DIR/$ptool -> $found_p"
+          if ln -sf "$found_p" "$BIN_DIR/$ptool"; then
+            echo "profiler linked: $BIN_DIR/$ptool -> $found_p"
+          fi
         fi
         break
       fi
@@ -548,6 +549,7 @@ EOF
         write_codex_toml "$CODEX_HOME_DIR" "$@"
         ;;
       claude)
+        # best-effort: a first installation has no server to remove
         claude mcp remove --scope user kernel-agent-rsi >/dev/null 2>&1 || true
         claude mcp add --scope user kernel-agent-rsi \
           -e "KARSI_HOME=$INSTALL_ROOT" -e "KARSI_KB_DIR=$INSTALL_ROOT/kb" \

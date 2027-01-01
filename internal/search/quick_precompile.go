@@ -153,21 +153,22 @@ func buildQuickCliffMap(cases []int, totalCases int, dr adapter.MeasureResult, r
 	return rep
 }
 
-func (r *optimizeRun) quickResourceCliffReport(ctx context.Context, src string, cases []int, dRes map[int]adapter.MeasureResult) (map[string]any, bool) {
-	sc := r.cfg.BuildScreenConfig(ctx, "")
-	if r.cfg.Verifier == nil || strings.TrimSpace(r.cfg.ControlPath) == "" {
-		return nil, false
-	}
-	cRes, _, cerr := r.cfg.Adapter.CompileResults(adapter.MultiMeasureRequest{
+func (r *optimizeRun) compileUnlocked(ctx context.Context, path string, cases []int) (map[int]adapter.MeasureResult, error) {
+	res, _, err := r.cfg.Adapter.CompileResults(adapter.MultiMeasureRequest{
 		Ctx:         ctx,
 		DeviceIndex: r.defaultDev,
-		SourcePath:  r.cfg.ControlPath,
+		SourcePath:  path,
 		Cases:       cases,
 		Mode:        "public",
 		Seed:        r.cfg.EffectiveSeed(),
-		CacheRoot:   r.sourceCacheDir(r.cfg.ControlPath),
+		CacheRoot:   r.sourceCacheDir(path),
 	})
-	if cerr != nil {
+	return res, err
+}
+
+func (r *optimizeRun) quickResourceCliffReport(ctx context.Context, src string, cases []int, dRes, cRes map[int]adapter.MeasureResult) (map[string]any, bool) {
+	sc := r.cfg.BuildScreenConfig(ctx, "")
+	if r.cfg.Verifier == nil {
 		return nil, false
 	}
 	for _, cid := range cases {
@@ -191,22 +192,26 @@ func (r *optimizeRun) precompileQuickBeforeLock(ctx context.Context, draftPath, 
 	if r.cfg.T1Resident != nil || r.cfg.Adapter == nil || !r.cfg.Adapter.CanPrecompileUnlocked() || len(cases) == 0 {
 		return nil, false, nil
 	}
-	dRes, _, derr := r.cfg.Adapter.CompileResults(adapter.MultiMeasureRequest{
-		Ctx:         ctx,
-		DeviceIndex: r.defaultDev,
-		SourcePath:  draftPath,
-		Cases:       cases,
-		Mode:        "public",
-		Seed:        r.cfg.EffectiveSeed(),
-		CacheRoot:   r.sourceCacheDir(draftPath),
-	})
+	dRes, derr := r.compileUnlocked(ctx, draftPath, cases)
 	if derr != nil {
 		return nil, false, derr
+	}
+	var cRes map[int]adapter.MeasureResult
+	if strings.TrimSpace(r.cfg.ControlPath) != "" {
+		var cerr error
+		if cRes, cerr = r.compileUnlocked(ctx, r.cfg.ControlPath, cases); stopsRun(ctx, cerr) {
+			return nil, false, cerr
+		}
+		for _, cid := range cases {
+			if cr := cRes[cid]; cr.CompileOK != nil && !*cr.CompileOK {
+				return nil, false, adapter.ControlFault(cid, cr)
+			}
+		}
 	}
 	if rep, failed := r.quickCompileFailureReport(draftPath, cases, dRes); failed {
 		return rep, true, nil
 	}
-	rep, blocked := r.quickResourceCliffReport(ctx, src, cases, dRes)
+	rep, blocked := r.quickResourceCliffReport(ctx, src, cases, dRes, cRes)
 	return rep, blocked, nil
 }
 

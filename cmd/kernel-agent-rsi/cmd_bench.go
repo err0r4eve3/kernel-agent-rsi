@@ -1,15 +1,18 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/bench"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/campaign"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/datarsi"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/profiler"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/search"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
@@ -389,6 +392,15 @@ func benchSuite(c *verify.Client, o *benchOptions) error {
 	outDir := strings.TrimSpace(o.outDir)
 	if outDir == "" {
 		outDir = datasetDir + "/benchmarks"
+	}
+	// A harvest replaces the tables one by one, and this reads them all. A folder without the catalog of a harvest, such
+	// as a clone of the public repository, has no writer, and the lock would leave a file in it.
+	if _, err := os.Stat(filepath.Join(datasetDir, datarsi.CorpusCatalogFile)); err == nil {
+		unlock, err := datarsi.LockDataset(context.Background(), datasetDir)
+		if err != nil {
+			return err
+		}
+		defer unlock()
 	}
 	manifest, err := bench.BuildBenchmarkSuite(bench.BenchmarkSuiteConfig{
 		DatasetDir: datasetDir,

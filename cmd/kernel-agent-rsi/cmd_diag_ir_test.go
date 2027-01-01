@@ -48,3 +48,25 @@ func TestCmdDiagIRDiff(t *testing.T) {
 		t.Fatalf("unexpected ir-diff report: %+v", rep)
 	}
 }
+
+// A hardware profile wraps its arch spec. Read without the wrapper, every limit of the card was missing and no error came.
+func TestResourceDiffReadsAHardwareProfile(t *testing.T) {
+	t.Parallel()
+	f := newCampaignFixture(t)
+	log := f.write("build.log", "ptxas info    : Compiling entry function 'k' for 'sm_89'\nptxas info    : Used 96 registers, 16384 bytes smem, 320 bytes cmem[0]\n")
+	root, err := filepath.Abs("../..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	diff := func(spec string) string {
+		t.Helper()
+		out, err := f.command("diag", "resource-diff", "--control-log", log, "--candidate-log", log, "--threads", "256", "--arch-spec", filepath.Join(root, spec)).CombinedOutput()
+		if err != nil {
+			t.Fatalf("%s: %v\n%s", spec, err, out)
+		}
+		return string(out)
+	}
+	if plain, wrapped := diff("examples/profilers/arch_rx7900xtx.json"), diff("hardware/profiles/rx7900xtx-gfx1100.json"); plain != wrapped {
+		t.Errorf("same card, other answer:\n%s\n%s", plain, wrapped)
+	}
+}

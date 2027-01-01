@@ -425,10 +425,12 @@ func (s *Server) Serve(r io.Reader, w io.Writer) error {
 	for {
 		line, tooLong, err := readBoundedLine(br, maxLineBytes)
 		if tooLong {
-			_ = enc.Encode(rpcResponse{
+			if werr := enc.Encode(rpcResponse{
 				JSONRPC: "2.0",
 				Error:   &rpcError{Code: -32600, Message: fmt.Sprintf("request exceeds %d byte limit", maxLineBytes)},
-			})
+			}); werr != nil {
+				return werr
+			}
 			if err != nil {
 				return nil
 			}
@@ -445,10 +447,12 @@ func (s *Server) Serve(r io.Reader, w io.Writer) error {
 		}
 		var req rpcRequest
 		if jerr := json.Unmarshal(line, &req); jerr != nil {
-			_ = enc.Encode(rpcResponse{
+			if werr := enc.Encode(rpcResponse{
 				JSONRPC: "2.0",
 				Error:   &rpcError{Code: -32700, Message: "parse error: " + jerr.Error()},
-			})
+			}); werr != nil {
+				return werr
+			}
 			if errors.Is(err, io.EOF) {
 				return nil
 			}

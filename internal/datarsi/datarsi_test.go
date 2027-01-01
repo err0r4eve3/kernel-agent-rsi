@@ -95,6 +95,12 @@ func TestOnlineCurateIdempotentAndContextBudget(t *testing.T) {
 		t.Fatalf("expected idempotent curate #2, got %+v", r2)
 	}
 
+	// A repeated failure names a submission that shows it.
+	var source string
+	if err := db.Raw().QueryRowContext(ctx, `SELECT last_submission_id FROM playbook_bullets WHERE section = 'pitfall' AND content LIKE '%warp64_mask%'`).Scan(&source); err != nil || source != "ep-2" {
+		t.Errorf("source of the pitfall = %q (%v), want ep-2", source, err)
+	}
+
 	// Active context assembly must strictly honor MaxBytes.
 	ctxRes, err := AssembleWeakModelContext(ctx, db, store.ActiveContextRequest{
 		CampaignID: "mla-test",

@@ -15,9 +15,11 @@ pub mod cpp_verify;
 pub(super) mod name_scope;
 pub mod py_ast;
 mod recurring_defects;
+#[cfg(test)]
+mod reference_sig_test;
 pub mod triton_eval;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -60,8 +62,6 @@ pub struct OperatorSig {
     pub output_names: Vec<String>,
     pub destination_passing_style: bool,
     pub value_bounds: BTreeMap<usize, (SymbolicBoundKind, DimSpec, i64)>,
-    /// `(lhs_axis, rhs_axis, chunk_size)` encoding `lhs_axis == cdiv(rhs_axis, chunk_size)`.
-    pub axis_couplings: Vec<(String, String, i64)>,
 }
 
 impl OperatorSig {
@@ -230,11 +230,15 @@ impl OperatorSig {
             output_names: out_names,
             destination_passing_style: dps,
             value_bounds: val_bounds,
-            axis_couplings: Vec::new(),
         })
     }
 
     /// Construct an `OperatorSig` from an Atrex-Bench `reference.py` PyTorch `Model` source.
+    ///
+    /// A signature turns the shape rules into errors, so it holds only what the source states: a
+    /// `# [B, H, D]` comment or a full `b, h, d = x.shape` unpack for every input. `None` when one
+    /// input has neither; the kernel is then checked without a signature, where a rank read from
+    /// its own code counts as a guess.
     pub fn from_atrex_reference(name: &str, ref_src: &str) -> Option<Self> {
         let re_cmt = static_re!(
             r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*:\s*torch\.Tensor.*#\s*\[([^\]]+)\]\s*(.*)$"
@@ -271,39 +275,14 @@ impl OperatorSig {
             .methods
             .get("Model.forward")
             .or_else(|| module.funcs.get("forward"))?;
-
-        let mut shape_unpacks: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        let mut dim_assigns: BTreeMap<(String, usize), String> = BTreeMap::new();
-        let mut pad_ranks: BTreeMap<String, usize> = BTreeMap::new();
-        let mut permute_ranks: BTreeMap<String, usize> = BTreeMap::new();
-        scan_reference_forward_hints(
-            &fwd_fn.body,
-            &mut shape_unpacks,
-            &mut dim_assigns,
-            &mut pad_ranks,
-            &mut permute_ranks,
-        );
-
-        let args: Vec<String> = fwd_fn
-            .params
-            .iter()
-            .filter(|p| p.as_str() != "self")
-            .cloned()
-            .collect();
-        let first_shape = args
-            .first()
-            .and_then(|a| shape_unpacks.get(a))
-            .cloned()
-            .unwrap_or_default();
+        let shape_unpacks = shape_unpacks_of_params(&fwd_fn.body);
 
         let mut in_names = Vec::new();
         let mut in_shapes = Vec::new();
         let mut in_dtypes = Vec::new();
         let mut val_bounds = BTreeMap::new();
-        let mut couplings = Vec::new();
-
-        for (idx_i, a) in args.iter().enumerate() {
-            in_names.push(a.clone());
+        let args = fwd_fn.params.iter().filter(|p| p.as_str() != "self");
+        for (idx_i, a) in args.enumerate() {
             if let Some((shp, dt, rest)) = comment_shapes.get(a) {
                 let resolved = shp
                     .iter()
@@ -321,83 +300,29 @@ impl OperatorSig {
                         ),
                     );
                 }
-            } else if let Some(unp) = shape_unpacks.get(a) {
-                in_shapes.push(unp.iter().cloned().map(DimSpec::Axis).collect());
-                in_dtypes.push("bfloat16".into());
-            } else if permute_ranks.get(a) == Some(&5) && first_shape.len() == 4 {
-                let nh = dim_assigns
-                    .get(&("v".into(), 2))
-                    .cloned()
-                    .unwrap_or_else(|| "num_heads".into());
-                let vd = dim_assigns
-                    .get(&("v".into(), 3))
-                    .cloned()
-                    .unwrap_or_else(|| "value_dim".into());
-                in_shapes.push(vec![
-                    DimSpec::Axis(first_shape[0].clone()),
-                    DimSpec::Axis("num_chunks".into()),
-                    DimSpec::Axis(nh),
-                    DimSpec::Axis(first_shape[3].clone()),
-                    DimSpec::Axis(vd),
-                ]);
-                let cs = init_defaults.get("chunk_size").copied().unwrap_or(64);
-                couplings.push(("num_chunks".into(), first_shape[1].clone(), cs));
-                in_dtypes.push("bfloat16".into());
-            } else if pad_ranks.get(a) == Some(&3) && first_shape.len() == 4 {
-                let nh = dim_assigns
-                    .get(&("v".into(), 2))
-                    .cloned()
-                    .unwrap_or_else(|| "num_heads".into());
-                in_shapes.push(vec![
-                    DimSpec::Axis(first_shape[0].clone()),
-                    DimSpec::Axis(first_shape[1].clone()),
-                    DimSpec::Axis(nh),
-                ]);
-                in_dtypes.push("bfloat16".into());
-            } else if first_shape.len() == 4 {
-                let d2 = dim_assigns
-                    .get(&(a.clone(), 2))
-                    .cloned()
-                    .unwrap_or_else(|| first_shape[2].clone());
-                let d3 = dim_assigns
-                    .get(&(a.clone(), 3))
-                    .cloned()
-                    .unwrap_or_else(|| first_shape[3].clone());
-                in_shapes.push(vec![
-                    DimSpec::Axis(first_shape[0].clone()),
-                    DimSpec::Axis(first_shape[1].clone()),
-                    DimSpec::Axis(d2),
-                    DimSpec::Axis(d3),
-                ]);
-                in_dtypes.push("bfloat16".into());
             } else {
-                let rk = pad_ranks.get(a).copied().unwrap_or(2);
-                in_shapes.push(
-                    (0..rk)
-                        .map(|i| DimSpec::Axis(format!("{a}_d{i}")))
-                        .collect(),
-                );
+                let unpacked = shape_unpacks.get(a)?;
+                in_shapes.push(unpacked.iter().cloned().map(DimSpec::Axis).collect());
                 in_dtypes.push("bfloat16".into());
             }
+            in_names.push(a.clone());
         }
 
-        let out_rank = infer_reference_return_rank(&fwd_fn.body, &in_names, &in_shapes)
-            .unwrap_or_else(|| in_shapes.first().map_or(2, Vec::len));
-        let out_shapes = vec![(0..out_rank)
-            .map(|i| DimSpec::Axis(format!("out_d{i}")))
-            .collect()];
-
-        Some(Self {
+        let mut sig = Self {
             name: name.to_string(),
             input_names: in_names,
             input_shapes: in_shapes,
             input_dtypes: in_dtypes,
-            output_shapes: out_shapes,
-            output_names: vec!["output".into()],
-            destination_passing_style: false,
             value_bounds: val_bounds,
-            axis_couplings: couplings,
-        })
+            ..Default::default()
+        };
+        if let Some(rank) = returned_rank(&fwd_fn.body, &sig.input_names, &sig.input_shapes) {
+            sig.output_names = vec!["output".into()];
+            sig.output_shapes = vec![(0..rank)
+                .map(|i| DimSpec::Axis(format!("out_d{i}")))
+                .collect()];
+        }
+        Some(sig)
     }
 }
 
@@ -519,86 +444,37 @@ fn resolve_init_dim(d: &DimSpec, init_defaults: &BTreeMap<String, i64>) -> DimSp
     }
 }
 
-fn scan_reference_forward_hints(
-    stmts: &[py_ast::PyStmt],
-    shape_unpacks: &mut BTreeMap<String, Vec<String>>,
-    dim_assigns: &mut BTreeMap<(String, usize), String>,
-    pad_ranks: &mut BTreeMap<String, usize>,
-    permute_ranks: &mut BTreeMap<String, usize>,
-) {
+/// The full `a, b = x.shape` unpacks of names that the body has not assigned before.
+fn shape_unpacks_of_params(stmts: &[py_ast::PyStmt]) -> BTreeMap<String, Vec<String>> {
+    let mut unpacks = BTreeMap::new();
+    let mut rebound: BTreeSet<&str> = BTreeSet::new();
     for st in stmts {
-        if let py_ast::PyStmt::Assign { target, value, .. } = st {
-            if let (py_ast::AssignTarget::Tuple(names), py_ast::PyExpr::Attr { base, attr }) =
-                (target, value)
-            {
-                if attr == "shape" && !names.iter().any(|n| n.starts_with('*')) {
-                    if let py_ast::PyExpr::Name(tname) = base.as_ref() {
-                        shape_unpacks.insert(tname.clone(), names.clone());
-                    }
-                }
-            } else if let (py_ast::AssignTarget::Tuple(names), py_ast::PyExpr::Tuple(vals)) =
-                (target, value)
-            {
-                for (nm, ve) in names.iter().zip(vals.iter()) {
-                    if let py_ast::PyExpr::Subscript { base, index } = ve {
-                        if let (
-                            py_ast::PyExpr::Attr { base: tbase, attr },
-                            py_ast::PyExpr::Int(idx),
-                        ) = (base.as_ref(), index.as_ref())
-                        {
-                            if attr == "shape" && *idx >= 0 {
-                                if let py_ast::PyExpr::Name(tname) = tbase.as_ref() {
-                                    dim_assigns.insert((tname.clone(), *idx as usize), nm.clone());
-                                }
-                            }
-                        }
-                    }
+        let py_ast::PyStmt::Assign { target, value, .. } = st else {
+            continue;
+        };
+        if let (py_ast::AssignTarget::Tuple(names), py_ast::PyExpr::Attr { base, attr }) =
+            (target, value)
+        {
+            if let py_ast::PyExpr::Name(t) = base.as_ref() {
+                let full = attr == "shape" && !names.iter().any(|n| n.starts_with('*'));
+                if full && !rebound.contains(t.as_str()) {
+                    unpacks.insert(t.clone(), names.clone());
                 }
             }
-            scan_expr_for_pad_permute(value, pad_ranks, permute_ranks);
+        }
+        match target {
+            py_ast::AssignTarget::Name(n) => {
+                rebound.insert(n);
+            }
+            py_ast::AssignTarget::Tuple(names) => rebound.extend(names.iter().map(String::as_str)),
+            _ => {}
         }
     }
+    unpacks
 }
 
-fn scan_expr_for_pad_permute(
-    expr: &py_ast::PyExpr,
-    pad_ranks: &mut BTreeMap<String, usize>,
-    permute_ranks: &mut BTreeMap<String, usize>,
-) {
-    match expr {
-        py_ast::PyExpr::Call { func, args, .. } => {
-            if let py_ast::PyExpr::Attr { base, attr } = func.as_ref() {
-                if attr == "pad" && args.len() >= 2 {
-                    if let (py_ast::PyExpr::Name(tn), py_ast::PyExpr::Tuple(elts)) =
-                        (&args[0], &args[1])
-                    {
-                        pad_ranks.insert(tn.clone(), elts.len() / 2 + 1);
-                    }
-                } else if attr == "permute" {
-                    if let py_ast::PyExpr::Name(tn) = base.as_ref() {
-                        permute_ranks.insert(tn.clone(), args.len());
-                    }
-                }
-                scan_expr_for_pad_permute(base, pad_ranks, permute_ranks);
-            }
-            for a in args {
-                scan_expr_for_pad_permute(a, pad_ranks, permute_ranks);
-            }
-        }
-        py_ast::PyExpr::Attr { base, .. }
-        | py_ast::PyExpr::Unary { expr: base, .. }
-        | py_ast::PyExpr::Subscript { base, .. } => {
-            scan_expr_for_pad_permute(base, pad_ranks, permute_ranks);
-        }
-        py_ast::PyExpr::BinOp { left, right, .. } => {
-            scan_expr_for_pad_permute(left, pad_ranks, permute_ranks);
-            scan_expr_for_pad_permute(right, pad_ranks, permute_ranks);
-        }
-        _ => {}
-    }
-}
-
-fn infer_reference_return_rank(
+/// Rank of the tensor that the body returns, if every step to it has a known rank.
+fn returned_rank(
     stmts: &[py_ast::PyStmt],
     in_names: &[String],
     in_shapes: &[Vec<DimSpec>],
@@ -610,63 +486,65 @@ fn infer_reference_return_rank(
         .collect();
     for st in stmts {
         match st {
-            py_ast::PyStmt::Assign {
-                target: py_ast::AssignTarget::Name(nm),
-                value,
-                ..
-            } => {
-                if let Some(rk) = infer_expr_rank(value, &ranks) {
-                    ranks.insert(nm.clone(), rk);
+            py_ast::PyStmt::Assign { target, value, .. } => match target {
+                py_ast::AssignTarget::Name(nm) => {
+                    match expr_rank(value, &ranks) {
+                        Some(rk) => ranks.insert(nm.clone(), rk),
+                        None => ranks.remove(nm),
+                    };
                 }
+                py_ast::AssignTarget::Tuple(names) => {
+                    for nm in names {
+                        ranks.remove(nm.trim_start_matches('*'));
+                    }
+                }
+                _ => {}
+            },
+            py_ast::PyStmt::Return { value, .. } => {
+                return value.as_ref().and_then(|v| expr_rank(v, &ranks))
             }
-            py_ast::PyStmt::Return {
-                value: Some(val), ..
-            } => return infer_expr_rank(val, &ranks),
-            _ => {}
+            py_ast::PyStmt::Expr { .. } => {}
+            // A branch or a loop can rebind any name.
+            _ => return None,
         }
     }
     None
 }
 
-fn infer_expr_rank(expr: &py_ast::PyExpr, ranks: &BTreeMap<String, usize>) -> Option<usize> {
+fn expr_rank(expr: &py_ast::PyExpr, ranks: &BTreeMap<String, usize>) -> Option<usize> {
+    use py_ast::PyExpr;
+    const KEEPS_RANK: [&str; 8] = [
+        "to",
+        "float",
+        "bfloat16",
+        "half",
+        "contiguous",
+        "clone",
+        "tanh",
+        "sigmoid",
+    ];
     match expr {
-        py_ast::PyExpr::Name(n) => ranks.get(n).copied(),
-        py_ast::PyExpr::BinOp { left, right, .. } => {
-            match (infer_expr_rank(left, ranks), infer_expr_rank(right, ranks)) {
-                (Some(a), Some(b)) => Some(a.max(b)),
-                (Some(a), None) => Some(a),
-                (None, Some(b)) => Some(b),
-                (None, None) => None,
-            }
+        PyExpr::Name(n) => ranks.get(n).copied(),
+        PyExpr::Int(_) | PyExpr::Float(_) => Some(0),
+        PyExpr::BinOp { left, right, .. } => {
+            Some(expr_rank(left, ranks)?.max(expr_rank(right, ranks)?))
         }
-        py_ast::PyExpr::Subscript { base, .. } => infer_expr_rank(base, ranks),
-        py_ast::PyExpr::Call { func, args, .. } => {
-            if let py_ast::PyExpr::Attr { base, attr } = func.as_ref() {
-                if matches!(
-                    attr.as_str(),
-                    "to" | "float"
-                        | "bfloat16"
-                        | "half"
-                        | "contiguous"
-                        | "clone"
-                        | "tanh"
-                        | "sigmoid"
-                ) {
-                    return infer_expr_rank(base, ranks);
+        PyExpr::Call { func, args, .. } => {
+            let PyExpr::Attr { base, attr } = func.as_ref() else {
+                return None;
+            };
+            let of_torch = matches!(base.as_ref(), PyExpr::Name(n) if n == "torch");
+            match attr.as_str() {
+                a if KEEPS_RANK.contains(&a) => {
+                    expr_rank(if of_torch { args.first()? } else { base }, ranks)
                 }
-                if matches!(
-                    attr.as_str(),
-                    "reshape" | "view" | "empty" | "zeros" | "ones" | "full"
-                ) {
-                    if args.len() == 1 {
-                        if let py_ast::PyExpr::Tuple(elts) = &args[0] {
-                            return Some(elts.len());
-                        }
-                    }
-                    return Some(args.len());
-                }
+                "reshape" | "view" if !of_torch => match args.as_slice() {
+                    [PyExpr::Tuple(dims)] => Some(dims.len()),
+                    [_] => None,
+                    dims => Some(dims.len()),
+                },
+                _ => None,
             }
-            None
         }
         _ => None,
     }

@@ -360,9 +360,10 @@ func (r *optimizeRun) measureDraft(lctx context.Context, p, src string, cases []
 	}
 	prefRoute, hasPref := r.preferredMeasureRoute()
 	var rootBase map[int]float64
+	var rootFault error
 	rootCached := false
 	if hasPref {
-		rootBase, rootCached = r.baselineForWithCacheHit(lctx, prefRoute, cases)
+		rootBase, rootCached, rootFault = r.baselineForWithCacheHit(lctx, prefRoute, cases)
 	}
 	pInfo, hasParent := lctx.Value(quickEvalParentKey{}).(quickEvalParent)
 	sameAsParent := hasParent && pInfo.id != "" && pInfo.id != "root" && strings.TrimSpace(pInfo.src) != "" && equivKey(src) == equivKey(pInfo.src)
@@ -378,9 +379,14 @@ func (r *optimizeRun) measureDraft(lctx context.Context, p, src string, cases []
 	}
 	r.storeSourceTimings(src, m)
 	if !hasPref || m.route != prefRoute {
-		rootBase, rootCached = r.baselineForWithCacheHit(lctx, m.route, cases)
+		rootBase, rootCached, rootFault = r.baselineForWithCacheHit(lctx, m.route, cases)
 		if hasParent && !sameAsParent {
 			parentID, parentBase = r.parentBaselineFor(lctx, m.route, pInfo.id, pInfo.src, cases)
+		}
+	}
+	for cid, mr := range m.results {
+		if !mr.Correct && rootBase[cid] <= 0 && rootFault != nil {
+			return nil, rootFault // the draft is not to blame for a case that the baseline does not pass
 		}
 	}
 	if sameAsParent {
@@ -400,14 +406,16 @@ func (r *optimizeRun) measureDraft(lctx context.Context, p, src string, cases []
 	rep := r.quickEvalReport(p, cases, m, rootBase, parentID, parentBase)
 	if rootCached && m.route != routeResident && quickNeedsPairedRootRecheck(rep) {
 		freshRoot, ferr := r.measureVia(lctx, m.route, r.cfg.ControlPath, cases, false)
+		if ferr == nil && hasMeasuredCorrectCases(freshRoot, cases) {
+			r.storeBaseline(freshRoot)
+			if rootBase, _, ferr = r.baselineForWithCacheHit(lctx, m.route, cases); ferr == nil {
+				rep = r.quickEvalReport(p, cases, m, rootBase, parentID, parentBase)
+				rep["paired_control_rechecked"] = true
+			}
+		}
 		if ferr != nil {
 			// The comparison stands on a cached baseline that looked doubtful, so the reader must know.
 			rep["paired_control_recheck_error"] = ferr.Error()
-		} else if hasMeasuredCorrectCases(freshRoot, cases) {
-			r.storeBaseline(freshRoot)
-			rootBase, _ = r.baselineForWithCacheHit(lctx, m.route, cases)
-			rep = r.quickEvalReport(p, cases, m, rootBase, parentID, parentBase)
-			rep["paired_control_rechecked"] = true
 		}
 	}
 	return rep, nil

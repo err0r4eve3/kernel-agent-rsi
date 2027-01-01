@@ -1,31 +1,31 @@
 {
   "schema": "karsi-bench-suite/v1",
   "corpus_schema": "karsi-corpus/v1",
-  "total_files_inspected": 461458,
+  "total_files_inspected": 462462,
   "tar_archives_inspected": 155,
-  "sqlite_dbs_inspected": 896,
-  "total_deduped_runs": 1658,
-  "public_runs": 1658,
+  "sqlite_dbs_inspected": 916,
+  "total_deduped_runs": 1668,
+  "public_runs": 1668,
   "private_runs_isolated": 0,
-  "total_steps": 2166,
-  "public_steps": 2166,
+  "total_steps": 2275,
+  "public_steps": 2275,
   "total_measurements": 34644,
   "public_measurements": 34644,
-  "total_source_blobs": 1175,
-  "public_source_blobs": 1175,
-  "db_inline_source_campaigns": 227,
+  "total_source_blobs": 1243,
+  "public_source_blobs": 1243,
+  "db_inline_source_campaigns": 237,
   "backfilled_source_campaigns": 72,
-  "full_source_campaigns": 288,
+  "full_source_campaigns": 298,
   "public_by_record_kind": {
     "abba_judge": 352,
-    "campaign": 328,
+    "campaign": 338,
     "hardware_evidence": 662,
     "profiler_bench": 8,
     "timing_control": 308
   },
   "public_by_origin_regime": {
-    "autonomous_agent": 665,
-    "calibration_control": 734,
+    "autonomous_agent": 673,
+    "calibration_control": 736,
     "manual_tuning": 204,
     "prewritten_stress": 34,
     "synthetic_ci": 21
@@ -33,7 +33,7 @@
   "public_by_arch_tag": {
     "cpu": 2,
     "cpu-arm64": 5,
-    "gfx1100": 957,
+    "gfx1100": 967,
     "sm_80": 34,
     "sm_89": 83,
     "synthetic": 1,
@@ -44,21 +44,21 @@
   },
   "benchmark_suite": {
     "schema": "karsi-bench-suite/v1",
-    "generated_at": "2026-12-31T21:20:14Z",
+    "generated_at": "2027-01-01T10:19:06Z",
     "calib_case_count": 250,
     "calib_reversal_pairs": 46,
     "campaign_task_count": 20,
     "campaign_core8_count": 8,
-    "evol_sample_count": 1238,
+    "evol_sample_count": 1288,
     "evol_by_split": {
-      "failure_recovery": 196,
-      "kb_holdout_eval": 267,
-      "rlvr_confirmed": 775
+      "failure_recovery": 205,
+      "kb_holdout_eval": 300,
+      "rlvr_confirmed": 783
     },
     "track_checksums": {
-      "calib-bench/calib_cases.jsonl": "e743321af2ee8b5b21818adb95fdb2d4c3fe391b6fefc676dace6dafbcccd43b",
+      "calib-bench/calib_cases.jsonl": "15f8df88ec6761eb902e2e27c5b853a1b8950527c6f3bd9485f87c88015b2139",
       "campaign-bench/tasks.jsonl": "a02fd83e1f5206975b56c49a237af83496d94f414f1d38c6884079344d37927a",
-      "evol-corpus/evol_trajectories.jsonl": "893aa2a7c2e3f0a29380ac9bb5eea36eb7403a871711be727a7c85c2e6310522"
+      "evol-corpus/evol_trajectories.jsonl": "d449ebf50a14ff1e0679778702183c78956349b0d112af76179e7bd735394de9"
     }
   },
   "core8_task_ids": [

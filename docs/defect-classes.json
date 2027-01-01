@@ -533,6 +533,16 @@
         "4"
       ],
       "complete": true
+    },
+    {
+      "id": "2027-01-01-atrex-judge-least-bytes",
+      "date": "2027-01-01",
+      "commit": "f44ef3c",
+      "findings": 2,
+      "one_offs": [
+        "1"
+      ],
+      "complete": true
     }
   ],
   "classes": [
@@ -1304,6 +1314,9 @@
         "internal/datarsi/corpus_harvest_test.go#TestWritersRefuseADamagedDataset",
         "examples/_shared/test_karsi_certified_check.py#test_a_certificate_does_not_depend_on_what_the_worker_holds",
         "examples/_shared/test_karsi_certified_check.py#test_only_a_shortage_that_others_cause_is_tried_again",
+        "examples/_shared/test_karsi_certified_check.py#test_a_shadow_that_cannot_fit_is_not_started",
+        "examples/_shared/test_karsi_certified_check.py#test_the_least_need_counts_what_is_alive_at_once",
+        "examples/_shared/test_karsi_certified_check.py#test_the_least_need_is_not_above_the_real_one",
         "examples/_shared/test_karsi_certified_gate.py#test_the_worker_makes_room_for_the_references_too",
         "examples/_shared/test_karsi_certified_gate.py#test_the_polymorphic_check_follows_a_certificate_to_host_memory",
         "examples/atrex_triton_adapter/test_karsi_official_adapter.py#test_the_worker_keeps_the_case_it_makes_room_for",
@@ -1798,6 +1811,13 @@
           "finding": "3",
           "what": "a shortage that another process caused was kept as the lasting answer that a workload has no certificate",
           "missed_by": "no test asked for a certificate again after a failure",
+          "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-atrex-judge-least-bytes",
+          "finding": "2",
+          "what": "a small-input workload whose shadow intermediates exceeded half of the GPU was refused on GPU and then fell back to CPU allocation",
+          "missed_by": "the half-card tests passed max_cpu_bytes=0 and never tested a small input with an over-half-card shadow",
           "status": "fixed"
         }
       ]

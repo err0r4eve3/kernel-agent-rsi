@@ -36,6 +36,7 @@ import math
 import os
 import re
 import struct
+import weakref
 
 from karsi_mismatch_diag import build_interval_violation_summary
 from karsi_py_eval import _try_import_torch, bitwise_tensor_digest, sha256_file
@@ -183,6 +184,47 @@ def estimate_shadow_bytes(args: list[Any] | tuple[Any, ...]) -> int:
         if torch_mod.is_tensor(a) and a.is_floating_point():
             total_elems += int(a.numel())
     return total_elems * 32
+
+
+def least_gpu_bytes(run: Callable[..., Any], *groups: list[Any] | tuple[Any, ...]) -> int:
+    """Memory that `run(*groups)` takes at least, beside its arguments: the most that is alive at once when it runs on
+    shapes alone (meta tensors), which takes no memory. That run ends at the first operation that reads a value. What was
+    alive by then is needed in any case, so the result can be too low and never too high.
+    """
+    torch_mod = _try_import_torch()
+    alive: dict[int, int] = {}
+    now = most = 0
+
+    def freed(key: int) -> None:
+        nonlocal now
+        now -= alive.pop(key)
+
+    try:
+        from torch.utils._python_dispatch import TorchDispatchMode
+        from torch.utils._pytree import tree_leaves
+
+        class _Alive(TorchDispatchMode):
+            def __torch_dispatch__(self, f: Any, types: Any, args: tuple[Any, ...] = (), kwargs: dict[str, Any] | None = None):
+                nonlocal now, most
+                out = f(*args, **(kwargs or {}))
+                for t in tree_leaves(out):
+                    if torch_mod.is_tensor(t) and t.device.type == "meta":
+                        memory = t.untyped_storage()
+                        key = memory._cdata
+                        if key not in alive:
+                            alive[key] = memory.nbytes()
+                            now += alive[key]
+                            weakref.finalize(memory, freed, key)
+                most = max(most, now)
+                return out
+
+        shapes = [[a.to("meta") if torch_mod.is_tensor(a) else a for a in group] for group in groups]
+        alive.update((a.untyped_storage()._cdata, 0) for group in shapes for a in group if torch_mod.is_tensor(a))
+        with _Alive():
+            run(*shapes)
+    except Exception:
+        pass
+    return most
 
 
 def infer_accumulation_depth(args: list[Any] | tuple[Any, ...], ref_out: list[Any] | tuple[Any, ...]) -> int:
@@ -522,7 +564,7 @@ class FastCertificate:
             free, card = torch_mod.cuda.mem_get_info()
             unused = torch_mod.cuda.memory_reserved() - torch_mod.cuda.memory_allocated()
             self.crowded_out = free + unused < card // 2
-        if not done and est_bytes <= max_cpu_bytes:
+        if not done and est_bytes <= max_cpu_bytes and "more than half of the GPU" not in self.error:
             built([a.cpu() if torch_mod.is_tensor(a) else a for a in args])
 
         self.certified = bool(self.items) and all(it is not None for it in self.items)
@@ -554,12 +596,20 @@ class FastCertificate:
         noise: float,
         op_noise: bool,
     ) -> tuple[list[tuple[Any, Any, Any, Any] | None], list[float | None]]:
-        """Sample the shadow on the device of `args` and bound every output. Returns the intervals and their widths."""
+        """Sample the shadow on the device of `args` and bound every output. Returns the intervals and their widths.
+        On meta tensors, which have a shape and no values, it ends where the bounds begin."""
         items: list[tuple[Any, Any, Any, Any] | None] = []
         used_k: list[float | None] = []
         dev = next((a.device for a in args if torch_mod.is_tensor(a)), torch_mod.device("cpu"))
         gpu = torch_mod.cuda if dev.type == "cuda" else None
         if gpu is not None:
+            # The shadow may take half of the card. One that cannot do with that is not started: a card that is nearly
+            # full can hang, without an error, under WSL.
+            card = gpu.get_device_properties(dev).total_memory
+            sampling = {"seed": seed, "draws": 1, "k_min": k_min, "k_max": k_max, "noise": noise, "op_noise": op_noise}
+            least = least_gpu_bytes(lambda a, r: self._build(torch_mod, a, r, shadow_fn, **sampling), args, ref_list)
+            if least > card // 2:
+                raise MemoryError(f"the shadow takes at least {least >> 20} of {card >> 20} MiB, more than half of the GPU")
             gpu.reset_peak_memory_stats(dev)
             held = gpu.memory_allocated(dev)
 
@@ -592,7 +642,7 @@ class FastCertificate:
                 del y_raw
                 if len(y_list) != len(ref_list) or any(a.shape != b.shape for a, b in zip(y_list, ref_list)):
                     raise ValueError("shadow output arity or shape mismatch")
-                gen = torch_mod.Generator(device=dev)
+                gen = torch_mod.Generator(device="cpu" if dev.type == "meta" else dev)
                 gen.manual_seed(int(seed))
                 move = [torch_mod.zeros(t.shape, dtype=torch_mod.float32, device=t.device) for t in y_list]
                 for _ in range(max(1, int(draws))):
@@ -696,7 +746,7 @@ class FastCertificate:
             used_k.append(chosen_k)
 
         if gpu is not None:
-            taken, card = gpu.max_memory_allocated(dev) - held, gpu.get_device_properties(dev).total_memory
+            taken = gpu.max_memory_allocated(dev) - held
             if taken > card // 2:
                 raise MemoryError(f"the shadow takes {taken >> 20} of {card >> 20} MiB, more than half of the GPU")
         return items, used_k

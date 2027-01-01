@@ -225,6 +225,7 @@ class TestKarsiCertifiedCheck(unittest.TestCase):
             ("fits nowhere", large, True, [full, "room", full], ["cuda", "cuda"], False),
             ("fits nowhere in the re-test", large, False, [full], ["cuda"], False),
             ("takes too much of the card", large, True, [over], ["cuda"], False),
+            ("small input but shadow over half of the card", small, True, [over], ["cuda"], False),
             ("small and no room", small, True, [full, "room", full, None], ["cuda", "cuda", "cpu"], True),
             ("small and written for the CPU", small, True, [mixed, None], ["cuda", "cpu"], True),
             ("small on a CPU host", small.cpu(), False, [None], ["cpu"], True),
@@ -272,6 +273,80 @@ class TestKarsiCertifiedCheck(unittest.TestCase):
                 cert = kcc.FastCertificate([x], [x @ x.T], lambda xs: [xs[0] @ xs[0].T], max_cpu_bytes=0)
                 self.assertIn(want, cert.error)
                 self.assertEqual(cert.certified, not want, cert.error)
+
+    def test_a_shadow_that_cannot_fit_is_not_started(self):
+        """A card that is nearly full can hang, without an error, under WSL."""
+        torch = kcc._try_import_torch()
+        if torch is None or not torch.cuda.is_available():
+            self.skipTest("no GPU")
+        x = torch.randn(512, 512, device="cuda")  # 2 MiB in fp64
+        for name, reads_a_value, want in (("sizes tell", False, {"meta"}), ("a value is read first", True, {"meta", "cuda"})):
+            places, room = set(), mock.Mock()
+
+            def shadow(xs, places=places, reads_a_value=reads_a_value):
+                places.add(xs[0].device.type)
+                if reads_a_value:
+                    float(xs[0].sum())
+                return [xs[0] @ xs[0].T]
+
+            card = SimpleNamespace(total_memory=16 << 20)
+            with self.subTest(name), mock.patch.object(torch.cuda, "get_device_properties", return_value=card):
+                cert = kcc.FastCertificate([x], [x @ x.T], shadow, max_cpu_bytes=0, make_room=room)
+                self.assertIn("more than half of the GPU", cert.error)
+                self.assertEqual((places, cert.certified, cert.crowded_out), (want, False, False))
+                room.assert_not_called()
+
+    def test_the_least_need_counts_what_is_alive_at_once(self):
+        torch = kcc._try_import_torch()
+        if torch is None:
+            self.skipTest("PyTorch not installed")
+        n = 1 << 42  # 16 TiB in fp32: no host could run any of this
+        x = torch.empty(n, device="meta")
+
+        def reads_a_value(a):
+            y = a[0] + 1
+            float(y.sum())
+            return torch.cat([y] * 8)
+
+        for name, run, want in (
+            ("both results", lambda a: [a[0] + 1, a[0] * 2], 8 * n),
+            ("one after the other", lambda a: [(a[0] + 1).sum(), (a[0] * 2).sum()], 4 * n + 8),
+            ("a view of the argument", lambda a: a[0].view(2, -1).t(), 0),
+            ("the argument in place", lambda a: a[0].add_(1), 0),
+            ("until a value is read", reads_a_value, 4 * n + 4),
+        ):
+            with self.subTest(name):
+                self.assertEqual(kcc.least_gpu_bytes(run, [x]), want)
+
+    def test_the_least_need_is_not_above_the_real_one(self):
+        """A bound that is too high would take a certificate away."""
+        torch = kcc._try_import_torch()
+        if torch is None or not torch.cuda.is_available():
+            self.skipTest("no GPU")
+        x, ids = torch.randn(512, 1024, device="cuda"), torch.arange(512, device="cuda")
+
+        def in_place(xs):
+            return [xs[0].mul_(2.0).add_(1.0)]
+
+        for name, args, shadow in (
+            ("contraction", [x], lambda xs: [xs[0] @ xs[0].T]),
+            ("attention", [x.view(1, 4, 512, 256)], lambda xs: [torch.nn.functional.scaled_dot_product_attention(xs[0], xs[0], xs[0])]),
+            ("softmax and a view", [x], lambda xs: [torch.softmax(xs[0], -1).t()]),
+            ("expanded output", [x], lambda xs: [xs[0].sum(0, keepdim=True).expand(512, -1)]),
+            ("in place", [x], in_place),
+            ("fp64 input", [x.double()], lambda xs: [xs[0] + 1.0]),
+            ("integer input", [x, ids], lambda xs: [xs[0][xs[1].flip(0)]]),
+        ):
+            with self.subTest(name), mock.patch.object(kcc, "least_gpu_bytes", side_effect=kcc.least_gpu_bytes) as least:
+                found = []
+                least.side_effect = lambda *a, real=least.side_effect: found.append(real(*a)) or found[-1]
+                ref = [t.float() for t in shadow([a.clone() for a in args])]
+                held = torch.cuda.memory_allocated()
+                cert = kcc.FastCertificate(args, ref, shadow, max_cpu_bytes=0)
+                taken = torch.cuda.max_memory_allocated() - held
+                self.assertTrue(cert.certified, cert.error)
+                self.assertLessEqual(found[0], taken)
+                self.assertGreater(found[0], taken // 2)
 
     def test_nothing_of_the_shadow_outlives_it(self):
         torch = kcc._try_import_torch()

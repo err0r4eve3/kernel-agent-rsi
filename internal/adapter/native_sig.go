@@ -9,6 +9,8 @@ import (
 	"hash"
 	"os"
 	"strings"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 )
 
 // NativeArtifactSignature computes a deterministic SHA-256 signature of a
@@ -26,7 +28,7 @@ func NativeArtifactSignature(path string) (string, error) {
 	if sig, ok := machoArtifactSignature(path); ok {
 		return sig, nil
 	}
-	return SHA256File(path)
+	return proc.SHA256File(path)
 }
 
 func isDeviceCodeSection(name string) bool {

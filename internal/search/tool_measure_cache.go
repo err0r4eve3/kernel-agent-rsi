@@ -8,8 +8,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/funnel"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 )
 
 func (r *optimizeRun) routeBaselineCacheContext(route measureRoute) (ctrlSHA string, seed int, timingMode string, flushBytes int64, envFP string, ok bool) {
@@ -19,7 +19,7 @@ func (r *optimizeRun) routeBaselineCacheContext(route measureRoute) (ctrlSHA str
 	if len(r.ctrlRaw) > 0 {
 		sum := sha256.Sum256(r.ctrlRaw)
 		ctrlSHA = hex.EncodeToString(sum[:])
-	} else if sha, err := adapter.SHA256File(r.cfg.ControlPath); err == nil {
+	} else if sha, err := proc.SHA256File(r.cfg.ControlPath); err == nil {
 		ctrlSHA = sha
 	}
 	if ctrlSHA == "" {

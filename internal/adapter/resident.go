@@ -323,7 +323,7 @@ func (w *ResidentWorker) Profile(ctx context.Context, sourcePath string, cases [
 }
 
 func residentCache(cacheRoot, source string) (sha, cacheDir string) {
-	sha, err := SHA256File(source)
+	sha, err := proc.SHA256File(source)
 	if err != nil {
 		return "", ""
 	}

@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
@@ -182,7 +183,7 @@ for line in sys.stdin:
 		if err != nil {
 			t.Fatal(err)
 		}
-		ctrlSHA, err := adapter.SHA256File(ctrl)
+		ctrlSHA, err := proc.SHA256File(ctrl)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -244,7 +245,7 @@ for line in sys.stdin:
 		if err != nil {
 			t.Fatal(err)
 		}
-		ctrlSHA, _ := adapter.SHA256File(ctrl)
+		ctrlSHA, _ := proc.SHA256File(ctrl)
 		proto, _ := ar.ExecutionFingerprint()
 		isoFP := "noop:0|" + proto
 		resFP := isoFP + "|" + strings.Join(rw.Cmd, "\x00")

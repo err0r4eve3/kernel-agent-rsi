@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/scheduler"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 )
@@ -41,17 +42,14 @@ func TestRunScreenWithSchedulerPersistsJobReceiptAndContendedLockWaitSpan(t *tes
 	if err != nil {
 		t.Fatal(err)
 	}
-	go func() {
-		time.Sleep(120 * time.Millisecond)
-		unlock()
-	}()
+	waitCtx := proc.WithLockContendedHook(ctx, func(string) { time.AfterFunc(120*time.Millisecond, unlock) })
 
 	sched, pre := scheduler.NewCampaignJobScheduler(db, scheduler.CampaignProbeOptions{
 		CampaignID:   campID,
 		DeviceIndex:  dev,
 		MinFreeMemMB: 1,
 	})
-	cfg := NewScreenConfig(ctx, ctrl, cand, []int{1})
+	cfg := NewScreenConfig(waitCtx, ctrl, cand, []int{1})
 	cfg.CampaignID = campID
 	cfg.DeviceIndex = dev
 	cfg.Adapter = ar

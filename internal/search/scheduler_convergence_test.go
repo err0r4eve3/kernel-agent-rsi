@@ -97,10 +97,6 @@ func TestRunProfileRecordsRealLockWaitSpansViaUnifiedScheduler(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LockDevice: %v", err)
 	}
-	go func() {
-		time.Sleep(75 * time.Millisecond)
-		unlock()
-	}()
 
 	pReg := probe.NewRegistry().WithStore(db).WithCampaign("camp-prof-wait", "")
 	r := &optimizeRun{
@@ -116,7 +112,7 @@ func TestRunProfileRecordsRealLockWaitSpansViaUnifiedScheduler(t *testing.T) {
 		campaignID: "camp-prof-wait",
 	}
 
-	backend, text, reason := r.runProfile(ctx, srcPath, []int{1}, "resident")
+	backend, text, reason := r.runProfile(releaseAfterWait(ctx, 75*time.Millisecond, unlock), srcPath, []int{1}, "resident")
 	if backend != "profile_cmd" || !strings.Contains(text, "hotspot_ok") {
 		t.Fatalf("unexpected runProfile output: backend=%q text=%q reason=%q", backend, text, reason)
 	}

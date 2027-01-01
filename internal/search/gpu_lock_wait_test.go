@@ -59,16 +59,12 @@ func TestLedgerExcludesGPULockWaitFromBudgetAndWall(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Hold isolated GPU slot externally for 700ms, far above the 250ms below, because a loaded machine starts the worker late, so RunWorker blocks on LockDevice.
+	// Hold an isolated GPU slot externally until RunWorker has been blocked on LockDevice for 350ms.
 	_, unlockExt, err := adapter.LockDevice(ctx, devIdx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	go func() {
-		time.Sleep(700 * time.Millisecond)
-		unlockExt()
-	}()
-	if err := l.RunWorker(ctx, "job-1", func(rctx context.Context, s store.Submission, src string) (campaign.Evaluation, error) {
+	if err := l.RunWorker(releaseAfterWait(ctx, 350*time.Millisecond, unlockExt), "job-1", func(rctx context.Context, s store.Submission, src string) (campaign.Evaluation, error) {
 		_, unlock, lerr := adapter.LockDevice(rctx, devIdx)
 		if lerr != nil {
 			return campaign.Evaluation{}, lerr

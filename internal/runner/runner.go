@@ -2,8 +2,6 @@ package runner
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -79,15 +77,6 @@ type CollectSummary struct {
 	Verified     bool              `json:"verified"`
 }
 
-func sha256File(path string) (string, error) {
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return "", err
-	}
-	sum := sha256.Sum256(b)
-	return hex.EncodeToString(sum[:]), nil
-}
-
 func safeRel(name string) (string, error) {
 	if name == "" || filepath.IsAbs(name) {
 		return "", fmt.Errorf("expected relative path, got %q", name)
@@ -148,7 +137,7 @@ func Prepare(attemptDir, jobID string, command []string, files map[string]string
 		if err := copyFile(srcPath, dst); err != nil {
 			return Spec{}, err
 		}
-		h, err := sha256File(dst)
+		h, err := proc.SHA256File(dst)
 		if err != nil {
 			return Spec{}, err
 		}
@@ -507,14 +496,14 @@ func Collect(attemptDir, destDir string) (CollectSummary, error) {
 	}
 	var issues []string
 	for rel, expected := range manifest.Files {
-		actual, err := sha256File(filepath.Join(abs, "inputs", rel))
+		actual, err := proc.SHA256File(filepath.Join(abs, "inputs", rel))
 		if err != nil || actual != expected {
 			issues = append(issues, "frozen input mutated: "+rel)
 		}
 	}
 	hashes := make(map[string]string, len(spec.ExpectedOutputs))
 	for _, rel := range spec.ExpectedOutputs {
-		h, err := sha256File(filepath.Join(destDir, rel))
+		h, err := proc.SHA256File(filepath.Join(destDir, rel))
 		if err != nil {
 			return CollectSummary{}, err
 		}

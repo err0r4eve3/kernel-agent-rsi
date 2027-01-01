@@ -398,7 +398,7 @@ func isControlCompatibleWithContract(ctx context.Context, c *OperatorContract, c
 	if c == nil || strings.TrimSpace(controlPath) == "" {
 		return true
 	}
-	ctrlSHA, err := fileSHA256Hex(controlPath)
+	ctrlSHA, err := proc.SHA256File(controlPath)
 	if err != nil {
 		return true
 	}
@@ -754,15 +754,6 @@ func buildMicroArgv(c *OperatorContract, mc MicroCounterexampleSpec, ctrlPath, c
 	return out
 }
 
-func fileSHA256Hex(path string) (string, error) {
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return "", err
-	}
-	sum := sha256.Sum256(b)
-	return hex.EncodeToString(sum[:]), nil
-}
-
 // VerifyContractZeroFP gates an OperatorContract against the baseline/reference control source and
 // every supplied CONFIRMED champion kernel, rejecting any contract with >0 false positives. It records the digest
 // of a source only when every check ran on it, and returns ErrContractUnverified when a check did not run.
@@ -784,7 +775,7 @@ func VerifyContractZeroFP(ctx context.Context, c *OperatorContract, controlPath 
 		}
 		if !rep.Verified() {
 			unverified = "control: " + rep.SummaryLine()
-		} else if sha, serr := fileSHA256Hex(controlPath); serr == nil {
+		} else if sha, serr := proc.SHA256File(controlPath); serr == nil {
 			c.ControlVerifiedSHA = sha
 		}
 	}
@@ -805,7 +796,7 @@ func VerifyContractZeroFP(ctx context.Context, c *OperatorContract, controlPath 
 		}
 		if !rep.Verified() {
 			unverified = "champion " + filepath.Base(champ) + ": " + rep.SummaryLine()
-		} else if sha, serr := fileSHA256Hex(champ); serr == nil && !slices.Contains(c.VerifiedChampionSHAs, sha) {
+		} else if sha, serr := proc.SHA256File(champ); serr == nil && !slices.Contains(c.VerifiedChampionSHAs, sha) {
 			c.VerifiedChampionSHAs = append(c.VerifiedChampionSHAs, sha)
 		}
 	}
@@ -822,7 +813,7 @@ func RatchetContractAgainstChampion(ctx context.Context, c *OperatorContract, co
 	if c == nil || strings.TrimSpace(championPath) == "" {
 		return nil, false, nil
 	}
-	champSHA, serr := fileSHA256Hex(championPath)
+	champSHA, serr := proc.SHA256File(championPath)
 	if serr != nil {
 		return nil, false, serr
 	}

@@ -74,6 +74,8 @@ def singlewave_rmsnorm_gdn_mtp_kernel(
 
 def launch_norm_gdn_mtp(q, k, v, g, beta, state_in, state_out, out, norm_w, eps=1e-6):
     bh, t_steps, v_dim = v.shape
+    if q.shape[-1] > BLOCK_K.value:
+        raise ValueError(f"key dimension {q.shape[-1]} is larger than BLOCK_K={BLOCK_K.value}; the kernel would drop the rest")
     grid = (bh, triton.cdiv(v_dim, BLOCK_V))
     singlewave_rmsnorm_gdn_mtp_kernel[grid](
         q,

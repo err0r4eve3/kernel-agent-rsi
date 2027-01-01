@@ -24,16 +24,16 @@ func TestWithLockWaitTrackerMeasuresContention(t *testing.T) {
 		t.Fatalf("expected 0 wait on re-entrant LockSlot, got %d ms", reentWait.Load())
 	}
 
-	// Release holder after 220ms and assert live mid-wait increments occur BEFORE unlock (so Ledger
+	// Release holder 220ms after the wait starts and assert live mid-wait increments occur BEFORE unlock (so Ledger
 	// net-wall watchdogs never false-void an evaluation still queued on LockSlot).
 	var outer, inner, midSample atomic.Int64
-	go func() {
-		time.Sleep(110 * time.Millisecond)
-		midSample.Store(outer.Load())
-		time.Sleep(110 * time.Millisecond)
-		unlockHolder()
-	}()
-	waitCtx := WithLockWaitTracker(WithLockWaitTracker(context.Background(), &outer), &inner)
+	hookCtx := WithLockContendedHook(context.Background(), func(string) {
+		time.AfterFunc(220*time.Millisecond, func() {
+			midSample.Store(outer.Load())
+			unlockHolder()
+		})
+	})
+	waitCtx := WithLockWaitTracker(WithLockWaitTracker(hookCtx, &outer), &inner)
 	_, unlockWaiter, err := LockSlot(waitCtx, "gpu-7")
 	if err != nil {
 		t.Fatal(err)

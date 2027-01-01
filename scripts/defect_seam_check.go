@@ -61,38 +61,42 @@ func hasSeamReason(g *ast.CommentGroup) bool {
 // ".Field" for each assignment to a field.
 func testWrites(root string) map[string]bool {
 	set := map[string]bool{}
-	fset := token.NewFileSet()
+	eachTestFile(root, token.NewFileSet(), func(f *ast.File) {
+		ast.Inspect(f, func(n ast.Node) bool {
+			switch v := n.(type) {
+			case *ast.CompositeLit:
+				name := lastName(v.Type)
+				for _, el := range v.Elts {
+					if kv, ok := el.(*ast.KeyValueExpr); ok {
+						if id, ok := kv.Key.(*ast.Ident); ok && name != "" {
+							set[name+"."+id.Name] = true
+						}
+					}
+				}
+			case *ast.AssignStmt:
+				for _, l := range v.Lhs {
+					if sel, ok := l.(*ast.SelectorExpr); ok {
+						set["."+sel.Sel.Name] = true
+					}
+				}
+			}
+			return true
+		})
+	})
+	return set
+}
+
+// eachTestFile parses the test files. It leaves out a file that does not parse, because the compiler reports it.
+func eachTestFile(root string, fset *token.FileSet, visit func(f *ast.File)) {
 	for _, top := range []string{"internal", "cmd"} {
 		_ = filepath.WalkDir(filepath.Join(root, top), func(path string, d fs.DirEntry, err error) error {
 			if err != nil || d.IsDir() || !strings.HasSuffix(path, "_test.go") {
 				return nil
 			}
-			f, perr := parser.ParseFile(fset, path, nil, parser.SkipObjectResolution)
-			if perr != nil {
-				return nil // the compiler reports it, and a missing write only makes the check stricter
+			if f, perr := parser.ParseFile(fset, path, nil, parser.SkipObjectResolution); perr == nil {
+				visit(f)
 			}
-			ast.Inspect(f, func(n ast.Node) bool {
-				switch v := n.(type) {
-				case *ast.CompositeLit:
-					name := lastName(v.Type)
-					for _, el := range v.Elts {
-						if kv, ok := el.(*ast.KeyValueExpr); ok {
-							if id, ok := kv.Key.(*ast.Ident); ok && name != "" {
-								set[name+"."+id.Name] = true
-							}
-						}
-					}
-				case *ast.AssignStmt:
-					for _, l := range v.Lhs {
-						if sel, ok := l.(*ast.SelectorExpr); ok {
-							set["."+sel.Sel.Name] = true
-						}
-					}
-				}
-				return true
-			})
 			return nil
 		})
 	}
-	return set
 }

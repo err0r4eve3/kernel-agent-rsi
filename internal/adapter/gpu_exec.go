@@ -100,7 +100,7 @@ func (e *cmdExec) loadSource() error {
 	if err != nil {
 		return err
 	}
-	srcSHA, err := SHA256File(absSource)
+	srcSHA, err := proc.SHA256File(absSource)
 	if err != nil {
 		return err
 	}
@@ -153,7 +153,7 @@ func (e *cmdExec) commandFilesDigest(cmds ...[]string) (string, error) {
 	files = slices.DeleteFunc(slices.Compact(files), func(p string) bool { return p == e.absSource || !isCommandInput(p) })
 	var parts []string
 	for _, p := range files {
-		sum, err := SHA256File(p) // streamed: reference data can be large
+		sum, err := proc.SHA256File(p) // streamed: reference data can be large
 		if err != nil {
 			return "", setupf("command input %q: %w", p, err)
 		}

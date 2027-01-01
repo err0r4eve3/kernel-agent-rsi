@@ -67,9 +67,10 @@ func ComputeCampaignEfficiency(campaignDir string, subs []store.Submission) *Cam
 			eff.ScoreSubmissions++
 		}
 		verdict, errStage, _ := parseSubmissionDiag(sub)
-		if isRejectedSubmissionVerdict(verdict, errStage) {
+		switch {
+		case isRejectedSubmissionVerdict(verdict, errStage):
 			eff.RejectedSubmissions++
-		} else {
+		case verify.OutcomeOf(verdict, errStage) != verify.OutcomeUnknown: // a result without a known verdict proves no timing
 			eff.ValidTimedSubmissions++
 		}
 	}

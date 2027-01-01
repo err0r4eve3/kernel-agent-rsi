@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
@@ -17,7 +18,7 @@ func (s *screenRun) loadBaseline() (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	ctrlSHA, err := adapter.SHA256File(cfg.ControlPath)
+	ctrlSHA, err := proc.SHA256File(cfg.ControlPath)
 	if err != nil {
 		return false, err
 	}
@@ -149,7 +150,7 @@ func (s *screenRun) shortCircuitIdentical() (bool, error) {
 	if cfg.T1Resident != nil {
 		return false, nil
 	}
-	ds, err := adapter.SHA256File(cfg.CandidatePath)
+	ds, err := proc.SHA256File(cfg.CandidatePath)
 	if err != nil {
 		return false, err
 	}

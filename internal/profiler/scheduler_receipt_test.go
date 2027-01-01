@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/scheduler"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 )
@@ -43,17 +44,14 @@ open(out, "w").write(json.dumps({
 	if err != nil {
 		t.Fatal(err)
 	}
-	go func() {
-		time.Sleep(120 * time.Millisecond)
-		unlock()
-	}()
+	waitCtx := proc.WithLockContendedHook(ctx, func(string) { time.AfterFunc(120*time.Millisecond, unlock) })
 
 	sched, pre := scheduler.NewCampaignJobScheduler(db, scheduler.CampaignProbeOptions{
 		CampaignID:   campID,
 		DeviceIndex:  dev,
 		MinFreeMemMB: 1,
 	})
-	profCtx := WithScheduler(ctx, sched, campID, pre...)
+	profCtx := WithScheduler(waitCtx, sched, campID, pre...)
 	rawProf, err := captureLive(RunConfig{
 		Ctx:         profCtx,
 		Backend:     BackendCustom,

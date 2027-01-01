@@ -106,3 +106,17 @@ func TestComputeCampaignEfficiencySiemensTurnsMetrics(t *testing.T) {
 		t.Fatalf("expected turns_per_valid_submit=3.0 (6 turns / 2 valid submits), got %v", eff.TurnsPerValidSubmit)
 	}
 }
+
+// TestOnlyAKnownVerdictCountsAsAValidTiming: an empty or unknown result says nothing about a timing.
+func TestOnlyAKnownVerdictCountsAsAValidTiming(t *testing.T) {
+	t.Parallel()
+	done := func(result string) store.Submission {
+		return store.Submission{ID: "s", Purpose: "score", State: store.SubmissionDone, ResultJSON: result}
+	}
+	eff := ComputeCampaignEfficiency(t.TempDir(), []store.Submission{
+		done(`{"verdict":"GAIN"}`), done(``), done(`{}`), done(`{"verdict":"A_NEW_NAME"}`), done(`{"verdict":"INCORRECT"}`),
+	})
+	if eff.TotalSubmissions != 5 || eff.ValidTimedSubmissions != 1 || eff.RejectedSubmissions != 1 {
+		t.Errorf("total %d, valid %d, rejected %d; want 5, 1, 1", eff.TotalSubmissions, eff.ValidTimedSubmissions, eff.RejectedSubmissions)
+	}
+}

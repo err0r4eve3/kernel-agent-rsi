@@ -11,7 +11,6 @@ import (
 	"slices"
 	"time"
 
-	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
@@ -83,7 +82,7 @@ func (s *screenRun) record() {
 		rec.Looks = rep.Aggregate.Guardrail.Looks
 	}
 	var shaErr error
-	if rec.CandidateSHA256, shaErr = adapter.SHA256File(cfg.CandidatePath); shaErr != nil {
+	if rec.CandidateSHA256, shaErr = proc.SHA256File(cfg.CandidatePath); shaErr != nil {
 		rep.RecordingError = shaErr.Error()
 		fmt.Fprintf(os.Stderr, "screen recording %s failed: %v\n", cfg.RecordFile, shaErr)
 		return

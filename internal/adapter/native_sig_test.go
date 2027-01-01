@@ -8,6 +8,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"testing"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 )
 
 type syntheticELFSection struct {
@@ -157,11 +159,11 @@ func TestNativeArtifactSignatureELF(t *testing.T) {
 		[]byte("build-id-2-longer"), "control_comment.c", "GCC: 13.3.0", []byte("dbg-v2-different"),
 	))
 
-	shaA, err := SHA256File(pA)
+	shaA, err := proc.SHA256File(pA)
 	if err != nil {
 		t.Fatal(err)
 	}
-	shaB, err := SHA256File(pB)
+	shaB, err := proc.SHA256File(pB)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -228,7 +230,7 @@ func TestNativeArtifactSignatureFallbackAndErrors(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
 	txt := writeFixture(t, dir, "kernel.ptx", []byte(".version 8.0\n.target sm_89\n"))
-	want, err := SHA256File(txt)
+	want, err := proc.SHA256File(txt)
 	if err != nil {
 		t.Fatal(err)
 	}

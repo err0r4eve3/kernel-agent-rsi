@@ -81,11 +81,8 @@ func TestLedgerFormalBudgetAndConfirmExemptionInvariants(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LockSlot holder: %v", err)
 	}
-	go func() {
-		time.Sleep(220 * time.Millisecond)
-		unlockHolder()
-	}()
-	ev1, err := l.evalOne(ctx, contract, sub1, func(runCtx context.Context, _ store.Submission, _ string) (Evaluation, error) {
+	waitCtx := proc.WithLockContendedHook(ctx, func(string) { time.AfterFunc(220*time.Millisecond, unlockHolder) })
+	ev1, err := l.evalOne(waitCtx, contract, sub1, func(runCtx context.Context, _ store.Submission, _ string) (Evaluation, error) {
 		_, unlockEval, lerr := proc.LockSlot(runCtx, "formal-slot-1")
 		if lerr != nil {
 			return Evaluation{}, lerr

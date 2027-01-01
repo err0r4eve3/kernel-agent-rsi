@@ -62,6 +62,8 @@ def dsa_64lane_sparse_attn_kernel(
 
 
 def launch_dsa_64lane(q, kv, indices, out, scale):
+    if q.shape[1] > BLOCK_D.value:
+        raise ValueError(f"head dimension {q.shape[1]} is larger than BLOCK_D={BLOCK_D.value}; the kernel would drop the rest")
     dsa_64lane_sparse_attn_kernel[(q.shape[0],)](
         q,
         kv,

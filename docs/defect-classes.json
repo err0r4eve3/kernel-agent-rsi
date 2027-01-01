@@ -584,6 +584,18 @@
       "findings": 2,
       "one_offs": [],
       "complete": true
+    },
+    {
+      "id": "2027-01-01-record-error-recheck",
+      "date": "2027-01-01",
+      "commit": "9187dd8",
+      "findings": 7,
+      "one_offs": [
+        "4",
+        "5",
+        "6"
+      ],
+      "complete": true
     }
   ],
   "classes": [
@@ -1525,7 +1537,9 @@
         "internal/probe/audit_probe_test.go#TestParseRocmUseCSVByColumn",
         "examples/_shared/test_karsi_native_cpp.py",
         "crates/karsi-core/src/lint/tests.rs#test_json_retro_words_are_checked_as_in_markdown",
-        "cmd/kernel-agent-rsi/cmd_dataset_test.go#TestSyncScriptPublishesWithTheProgramAndIdentityOfItsCheckout"
+        "cmd/kernel-agent-rsi/cmd_dataset_test.go#TestSyncScriptPublishesWithTheProgramAndIdentityOfItsCheckout",
+        "internal/search/magos_gym_m4_test.go#TestOnlyAKnownVerdictCountsAsAValidTiming",
+        "examples/maca_adapter/test_c600_polymorphic_bridge.py#test_triton_skeletons_refuse_a_dimension_that_one_block_cannot_hold"
       ],
       "occurrences": [
         {
@@ -2129,6 +2143,20 @@
           "what": "the last gate before a public sync read the files and not the commit that carries them, and git makes the name and the address of a commit from the login and the host name when a clone has none",
           "missed_by": "no test ran the script, and the leak check reads files only",
           "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-record-error-recheck",
+          "finding": "1",
+          "what": "a finished submission with an empty or unknown result counted as a valid timing in the cost per valid submission",
+          "missed_by": "the test gave a known verdict to each submission",
+          "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-record-error-recheck",
+          "finding": "2",
+          "what": "two Triton skeletons took each dimension and computed the first 128 elements, so a larger one gave a partial result without an error",
+          "missed_by": "the skeletons were linted and never launched",
+          "status": "fixed"
         }
       ]
     },
@@ -2171,7 +2199,8 @@
         "internal/funnel/adapter_stage_test.go#TestATimingRunHasEnoughPairsForAVerdict",
         "cmd/kernel-agent-rsi/cmd_diag_ir_test.go#TestResourceDiffReadsAHardwareProfile",
         "internal/funnel/oracle_test.go#TestHarnessesDeclareTheLimitsOfTheJudge",
-        "internal/kb/json_holdout_test.go#TestAFlatCardWithAStructuredPartKeepsItsScope"
+        "internal/kb/json_holdout_test.go#TestAFlatCardWithAStructuredPartKeepsItsScope",
+        "internal/proc/atomicfile_test.go#TestSHA256FileReadsALargeFileInPieces"
       ],
       "occurrences": [
         {
@@ -2529,6 +2558,13 @@
           "finding": "4",
           "what": "the two layouts of a knowledge card read different keys, so a flat card with a provenance object lost its chips and one with a provenance text was skipped",
           "missed_by": "the tests covered cards that were fully flat or fully structured",
+          "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-record-error-recheck",
+          "finding": "3",
+          "what": "four functions hashed a file, and the one for large reference data read the whole file into memory while the comment at its call said that it streams",
+          "missed_by": "D13 compares the steps of two functions, and the copies used different steps",
           "status": "fixed"
         }
       ]
@@ -3148,6 +3184,24 @@
           "finding": "34",
           "what": "the reason of a refused gain named the weighted total time also when the campaign ranks by the geometric mean",
           "missed_by": "the test of the reason had one objective",
+          "status": "fixed"
+        }
+      ]
+    },
+    {
+      "id": "timed-release",
+      "property": "A test opens a lock when the tested code waits for it, and not a fixed time after its own start.",
+      "layer": "check",
+      "since": "2027-01-01",
+      "enforcers": [
+        "scripts/defect_timed_release_check.go#scanTimedReleases"
+      ],
+      "occurrences": [
+        {
+          "review": "2027-01-01-record-error-recheck",
+          "finding": "7",
+          "what": "eight tests opened a lock a fixed time after their own start, so a loaded machine could reach the lock when it was already open, and the receipt test of the screen failed in the race gate",
+          "missed_by": "bd7efed and cfbde3f each repaired one test, and no check looked for the others",
           "status": "fixed"
         }
       ]

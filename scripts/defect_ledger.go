@@ -321,7 +321,7 @@ func runDefectClassGate(rt *repoTypes, prune bool) int {
 	}
 
 	scan := runClassScan(rt)
-	for _, d := range []string{"D1", "D2", "D3", "D4", "D5", "D6", "D7", "D8", "D9", "D10", "D11", "D12", "D13", "D14", "D15"} {
+	for _, d := range []string{"D1", "D2", "D3", "D4", "D5", "D6", "D7", "D8", "D9", "D10", "D11", "D12", "D13", "D14", "D15", "D16"} {
 		if scan.checked[d] == 0 {
 			failf("class-scan] %s checked nothing; the check no longer matches the code", d)
 		}
@@ -367,8 +367,8 @@ func runDefectClassGate(rt *repoTypes, prune bool) int {
 		}
 	}
 	if fails == 0 {
-		fmt.Printf("PASS [C20 defect-classes] (%d classes; checked D1=%d fields D2=%d calls D3=%d inputs D4=%d builders D5=%d decisions D6=%d lists D7=%d cuts D8=%d loops D9=%d results D10=%d outcomes D11=%d names D12=%d logs D13=%d functions D14=%d parameters D15=%d shell lines; %d known violations)\n",
-			len(ledger.Classes), scan.checked["D1"], scan.checked["D2"], scan.checked["D3"], scan.checked["D4"], scan.checked["D5"], scan.checked["D6"], scan.checked["D7"], scan.checked["D8"], scan.checked["D9"], scan.checked["D10"], scan.checked["D11"], scan.checked["D12"], scan.checked["D13"], scan.checked["D14"], scan.checked["D15"], len(scan.hits)-fresh)
+		fmt.Printf("PASS [C20 defect-classes] (%d classes; checked D1=%d fields D2=%d calls D3=%d inputs D4=%d builders D5=%d decisions D6=%d lists D7=%d cuts D8=%d loops D9=%d results D10=%d outcomes D11=%d names D12=%d logs D13=%d functions D14=%d parameters D15=%d shell lines D16=%d test locks; %d known violations)\n",
+			len(ledger.Classes), scan.checked["D1"], scan.checked["D2"], scan.checked["D3"], scan.checked["D4"], scan.checked["D5"], scan.checked["D6"], scan.checked["D7"], scan.checked["D8"], scan.checked["D9"], scan.checked["D10"], scan.checked["D11"], scan.checked["D12"], scan.checked["D13"], scan.checked["D14"], scan.checked["D15"], scan.checked["D16"], len(scan.hits)-fresh)
 	}
 	return fails
 }
@@ -389,6 +389,7 @@ var classNames = map[string]string{
 	"D13": "D13 twin-code",
 	"D14": "D14 idle-parameter",
 	"D15": "D15 dropped-status",
+	"D16": "D16 timed-release",
 }
 
 var classAdvice = map[string]string{
@@ -404,6 +405,7 @@ var classAdvice = map[string]string{
 	"D10": "Ask verify.OutcomeOf or a function that uses it, or name every verdict of the outcome",
 	"D12": "Call proc.AppendLine for a log, and proc.WriteJSON for a document",
 	"D15": "Report the failure; if the empty result is correct, put \"# best-effort: <reason>\" on this line or the line above",
+	"D16": "Open the lock from the callback of proc." + lockWaitHook + ", which runs when the tested code starts to wait",
 	"D14": "Delete the parameter; if the function should use it, that is the defect to fix",
 	"D13": "Move the steps to one function that both call; if the copies must be free to differ, add the line to " + defectBaselinePath + " in a new block under a comment with the reason",
 	"D11": "Use a name of the set, or add the name to its table (verdicts: internal/verify/verdict_names.go); if it is no verdict of a candidate, add the line to " + defectBaselinePath + " in a new block under a comment with the reason",
@@ -458,6 +460,8 @@ func runClassSelftest() int {
 		"D14 lib.grid(dense)",
 		"D14 lib.share(strict)",
 		"D15 scripts/gate.sh -> bad=$(gofmt -l .",
+		"D16 lib.TestLockWait",
+		"D16 lib.TestLockWait #2",
 		"D2 lib.PersistReview -> InsertReview",
 		"D2 lib.leaveGPU -> Run",
 		"D2 lib.leaveGPU -> RunHook",
@@ -569,7 +573,7 @@ func runClassSelftest() int {
 	expect("an unknown ledger key fails", decodeLedger([]byte(`{"compelte":true}`), &defectLedger{}) != nil, "passed")
 	_ = os.MkdirAll(filepath.Join(tmp, "empty", "internal", "lib"), fs.ModePerm)
 	_ = os.WriteFile(filepath.Join(tmp, "empty", "internal", "lib", "lib.go"), []byte("package lib\n\nfunc InsertReview() {}\n"), 0o644)
-	expect("a scan that checks nothing fails", gate("empty", list()) == 14, "passed")
+	expect("a scan that checks nothing fails", gate("empty", list()) == 15, "passed")
 	if bad == 0 {
 		fmt.Println("selftest OK (C20)")
 	}
@@ -965,7 +969,25 @@ func Screen(c ScreenConfig) int { if judge(c.Path).Verdict == judge("").ErrorSta
 `,
 		"internal/lib/lib_test.go": `package lib
 
-import "testing"
+import (
+	"testing"
+	"time"
+)
+
+func TestLockWait(t *testing.T) {
+	_, unlock, _ := LockSlot("7")
+` + pick(`	time.AfterFunc(time.Second, unlock)
+	go func() {
+		time.Sleep(time.Second)
+		unlock()
+	}()
+`, `	WithLockContendedHook(func() { time.AfterFunc(time.Second, unlock) })
+`) + `	go func() { // it holds the lock itself
+		_, unlock, _ := LockSlot("7")
+		time.Sleep(time.Second)
+		unlock()
+	}()
+}
 
 func TestWait(t *testing.T) {
 	c := Clock{Now: func() int { return 1 }}

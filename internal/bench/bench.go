@@ -76,6 +76,7 @@ func AllocateAmdahlBudget(rep verify.AmdahlRankReport, totalBudget, topK int) Am
 		if w <= 0 {
 			w = 1.0
 		}
+		w *= 1 - 1/op.SpeedupCapUsed // only this part of the time can go away
 		weights[i] = w
 		weightSum += w
 	}

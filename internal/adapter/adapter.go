@@ -4,12 +4,9 @@ import (
 	"bytes"
 	"cmp"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -153,7 +150,7 @@ func (r *Runner) runMultiJSON(action string, req MultiMeasureRequest, extra []st
 	if len(r.BridgeCmd) == 0 {
 		return nil, fmt.Errorf("adapter BridgeCmd is empty")
 	}
-	sha, err := SHA256File(req.SourcePath)
+	sha, err := proc.SHA256File(req.SourcePath)
 	if err != nil {
 		return nil, err
 	}
@@ -268,15 +265,6 @@ func (r *Runner) MeasureMulti(req MultiMeasureRequest) (map[int]MeasureResult, e
 	return r.runMultiJSON("measure-multi", req, measureExtraArgs(req.Samples, req.TimingMode, req.FlushBytes, req.Monitor, req.DeviceIndex, req.Ablate))
 }
 
-func SHA256File(path string) (string, error) {
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return "", err
-	}
-	sum := sha256.Sum256(b)
-	return hex.EncodeToString(sum[:]), nil
-}
-
 func (r *Runner) cacheDirFor(cacheRoot, sha string) string {
 	if cacheRoot == "" {
 		return ""
@@ -293,7 +281,7 @@ func (r *Runner) runJSON(action string, req MeasureRequest, extra []string) (Mea
 	if len(r.BridgeCmd) == 0 {
 		return MeasureResult{}, fmt.Errorf("adapter BridgeCmd is empty")
 	}
-	sha, err := SHA256File(req.SourcePath)
+	sha, err := proc.SHA256File(req.SourcePath)
 	if err != nil {
 		return MeasureResult{}, err
 	}

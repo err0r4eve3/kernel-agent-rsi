@@ -104,13 +104,10 @@ func TestSubmitLockTimeoutAndWaitSpanPersistence(t *testing.T) {
 		t.Fatalf("expected non-zero LockWaitMs and FAILED receipt, got %+v", rec)
 	}
 
-	// Now release slot-7 after 60ms and verify an acquired job records non-zero LockWaitMs
+	// Now release slot-7 60ms after the job starts to wait, and verify an acquired job records non-zero LockWaitMs
 	// without carrying any short lock-wait deadline into Execute.
-	go func() {
-		time.Sleep(60 * time.Millisecond)
-		release()
-	}()
-	rec2, err := sched.Submit(context.Background(), WorkItem{
+	waitCtx := proc.WithLockContendedHook(context.Background(), func(string) { time.AfterFunc(60*time.Millisecond, release) })
+	rec2, err := sched.Submit(waitCtx, WorkItem{
 		ID:             "acquired-job",
 		CampaignID:     "c-wait",
 		Kind:           ResourceProfile,

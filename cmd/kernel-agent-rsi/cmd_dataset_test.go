@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -286,7 +287,9 @@ func TestSyncScriptPublishesWithTheProgramAndIdentityOfItsCheckout(t *testing.T)
 	// No request can leave this machine: git takes the address of GitHub for a local folder, speaks no network protocol,
 	// and the GitHub client is a stub.
 	f.write("stubs/gh", "#!/bin/sh\nexit 1\n")
-	env := append(f.command().Env, "PATH="+filepath.Join(f.dir, "stubs")+string(os.PathListSeparator)+os.Getenv("PATH"),
+	// A GIT_DIR of the caller, as in a hook, would point the git calls below at a real repository.
+	own := slices.DeleteFunc(f.command().Env, func(kv string) bool { return strings.HasPrefix(kv, "GIT_") })
+	env := append(own, "PATH="+filepath.Join(f.dir, "stubs")+string(os.PathListSeparator)+os.Getenv("PATH"),
 		"GIT_ALLOW_PROTOCOL=file", "GIT_CONFIG_NOSYSTEM=1", "LC_ALL=C",
 		"GIT_CONFIG_GLOBAL="+f.write("gitconfig", "[url \"file://"+filepath.Join(f.dir, "remote")+"/\"]\n\tinsteadOf = https://github.com/\n"))
 	run := func(name string, args ...string) (string, error) {

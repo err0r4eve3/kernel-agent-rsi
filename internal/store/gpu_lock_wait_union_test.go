@@ -38,8 +38,8 @@ func TestConcurrentGPULockWaitIntervalUnionNeverOverSubtractsWallClock(t *testin
 	// Simulate 160ms of genuine agent thinking BEFORE GPU contention starts.
 	time.Sleep(160 * time.Millisecond)
 
-	// External holder occupies slot "union-0" for 260ms while 3 concurrent campaign tasks
-	// (2 submissions + 1 auxiliary sweep/profile job) all block simultaneously on the same lock.
+	// External holder occupies slot "union-0" until 3 concurrent campaign tasks (2 submissions + 1 auxiliary
+	// sweep/profile job) have all been blocked on the same lock for 260ms.
 	_, unlockHolder, err := proc.LockSlot(context.Background(), "union-0")
 	if err != nil {
 		t.Fatal(err)
@@ -64,17 +64,19 @@ func TestConcurrentGPULockWaitIntervalUnionNeverOverSubtractsWallClock(t *testin
 
 	var wg sync.WaitGroup
 	wg.Add(3)
-	go func() {
-		time.Sleep(260 * time.Millisecond)
-		unlockHolder()
-	}()
+	var waiting atomic.Int32
+	waitCtx := proc.WithLockContendedHook(ctx, func(string) {
+		if waiting.Add(1) == 3 {
+			time.AfterFunc(260*time.Millisecond, unlockHolder)
+		}
+	})
 
 	for i := 0; i < 2; i++ {
 		idx := i
 		go func() {
 			defer wg.Done()
 			var waited atomic.Int64
-			tctx := proc.WithLockWaitTracker(ctx, &waited)
+			tctx := proc.WithLockWaitTracker(waitCtx, &waited)
 			_, unlock, lerr := proc.LockSlot(tctx, "union-0")
 			if lerr != nil {
 				t.Errorf("sub %d lock: %v", idx, lerr)
@@ -106,7 +108,7 @@ func TestConcurrentGPULockWaitIntervalUnionNeverOverSubtractsWallClock(t *testin
 	go func() {
 		defer wg.Done()
 		var waited atomic.Int64
-		tctx := proc.WithLockWaitTracker(ctx, &waited)
+		tctx := proc.WithLockWaitTracker(waitCtx, &waited)
 		_, unlock, lerr := proc.LockSlot(tctx, "union-0")
 		if lerr != nil {
 			t.Errorf("sweep lock: %v", lerr)

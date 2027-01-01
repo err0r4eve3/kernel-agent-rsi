@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import json
+import runpy
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 REPO_ROOT = HERE.parent.parent
@@ -477,6 +480,34 @@ class TestC600PolymorphicBridge(unittest.TestCase):
             self.assertEqual(row["timing_source"], "cpu_perf_counter")
             self.assertNotIn("gpu_event_us", row)
             self.assertEqual(row["flush_bytes"], 16 * 1024 * 1024)
+
+    def test_triton_skeletons_refuse_a_dimension_that_one_block_cannot_hold(self) -> None:
+        class Tensor:
+            def __init__(self, *shape: int) -> None:
+                self.shape = shape
+
+            def stride(self, _dim: int) -> int:
+                return 1
+
+        kernel = mock.MagicMock()
+        language = mock.MagicMock(constexpr=lambda value: SimpleNamespace(value=value))
+        triton = mock.MagicMock(jit=lambda _fn: kernel, language=language)
+        with mock.patch.dict(sys.modules, {"triton": triton, "triton.language": language}):
+            dsa = runpy.run_path(str(HERE / "skeletons" / "dsa_64lane_triton.py"))["launch_dsa_64lane"]
+            gdn = runpy.run_path(str(HERE / "skeletons" / "norm_gdn_mtp_triton.py"))["launch_norm_gdn_mtp"]
+        t = Tensor(1)
+        launchers = {
+            "dsa": lambda dim: dsa(Tensor(2, dim), t, Tensor(2, 64), t, 1.0),
+            "gdn": lambda dim: gdn(Tensor(2, 3, dim), t, Tensor(2, 3, 8), t, t, t, t, t, t),
+        }
+        for name, launch in launchers.items():
+            with self.subTest(skeleton=name):
+                launch(128)
+                self.assertEqual(kernel.__getitem__.return_value.call_count, 1)
+                with self.assertRaisesRegex(ValueError, "129"):
+                    launch(129)
+                self.assertEqual(kernel.__getitem__.return_value.call_count, 1, "the kernel ran on a cut dimension")
+                kernel.reset_mock()
 
     def test_dual_track_skeletons_pass_warp64_lint(self) -> None:
         verify_bin = REPO_ROOT / "target" / "release" / "karsi-verify"

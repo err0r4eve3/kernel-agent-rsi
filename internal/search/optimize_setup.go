@@ -121,7 +121,7 @@ func (r *optimizeRun) initPaths() error {
 }
 
 func (r *optimizeRun) sourceCacheDir(srcPath string) string {
-	if sha, serr := adapter.SHA256File(srcPath); serr == nil && len(sha) >= 16 {
+	if sha, serr := proc.SHA256File(srcPath); serr == nil && len(sha) >= 16 {
 		return filepath.Join(r.sharedCache, "cache-"+sha[:16])
 	}
 	return r.sharedCache

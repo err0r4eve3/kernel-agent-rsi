@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/err0r4eve3/kernel-agent-rsi/internal/adapter"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
@@ -107,7 +107,7 @@ func (s *screenRun) storeResult() {
 		}
 	}
 	id := cfg.EpisodeID
-	sha, err := adapter.SHA256File(cfg.CandidatePath)
+	sha, err := proc.SHA256File(cfg.CandidatePath)
 	if err != nil {
 		return // a result that names no source cannot be traced, and the next screen measures again
 	}

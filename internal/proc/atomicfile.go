@@ -1,7 +1,10 @@
 package proc
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 )
@@ -56,4 +59,18 @@ func writeFileAtomic(path string, data []byte, perm os.FileMode, sync bool) erro
 		return err
 	}
 	return os.Rename(tmp.Name(), path)
+}
+
+// SHA256File hashes a file in small pieces, because reference data can be larger than the free memory.
+func SHA256File(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
 }

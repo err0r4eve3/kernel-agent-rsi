@@ -2,10 +2,13 @@ package proc
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -129,5 +132,30 @@ func TestAppendLineKeepsEveryLineWhole(t *testing.T) {
 	}
 	if st, err := os.Stat(path); err != nil || st.Mode().Perm() != 0o600 {
 		t.Fatalf("mode = %v, %v", st.Mode(), err)
+	}
+}
+
+// TestSHA256FileReadsALargeFileInPieces hashes 64 MiB and permits 1 MiB of memory for it.
+func TestSHA256FileReadsALargeFileInPieces(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "reference.bin")
+	if err := os.WriteFile(p, []byte("reference"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(p, 64<<20); err != nil {
+		t.Fatal(err)
+	}
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	got, err := SHA256File(p)
+	runtime.ReadMemStats(&after)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if used := after.TotalAlloc - before.TotalAlloc; used > 1<<20 {
+		t.Errorf("hashing a 64 MiB file allocated %d bytes", used)
+	}
+	whole := sha256.Sum256(append([]byte("reference"), make([]byte, 64<<20-len("reference"))...))
+	if want := hex.EncodeToString(whole[:]); got != want {
+		t.Errorf("hash %s, want %s", got, want)
 	}
 }

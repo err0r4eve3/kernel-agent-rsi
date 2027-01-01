@@ -2,19 +2,17 @@ package store
 
 import (
 	"context"
-	"crypto/sha256"
 	"database/sql"
 	"database/sql/driver"
 	_ "embed"
-	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 	_ "modernc.org/sqlite"
 )
 
@@ -612,19 +610,6 @@ type SealedEntry struct {
 	SealedAt string
 }
 
-func fileSHA256(path string) (string, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return "", err
-	}
-	defer f.Close()
-	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(h.Sum(nil)), nil
-}
-
 // RecordSealedManifest pins SHA-256 digests for relPaths located beneath rootDir.
 func (d *DB) RecordSealedManifest(ctx context.Context, campaignID, rootDir string, relPaths []string) ([]SealedEntry, error) {
 	if campaignID == "" {
@@ -642,7 +627,7 @@ func (d *DB) RecordSealedManifest(ctx context.Context, campaignID, rootDir strin
 			return nil, fmt.Errorf("sealed path escapes root: %q", rel)
 		}
 		full := filepath.Join(absRoot, clean)
-		sum, err := fileSHA256(full)
+		sum, err := proc.SHA256File(full)
 		if err != nil {
 			return nil, fmt.Errorf("hash sealed file %q: %w", clean, err)
 		}
@@ -697,7 +682,7 @@ func (d *DB) VerifySealedManifests(ctx context.Context, campaignID, rootDir stri
 			return nil, err
 		}
 		full := filepath.Join(absRoot, filepath.FromSlash(rel))
-		got, err := fileSHA256(full)
+		got, err := proc.SHA256File(full)
 		if err != nil {
 			mismatches = append(mismatches, fmt.Sprintf("%s: unreadable (%v)", rel, err))
 			continue

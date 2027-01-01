@@ -16,6 +16,7 @@
 //   - D13: two functions run the same long sequence of steps
 //   - D14: a parameter that the function ignores, or that every caller sets to one value, is not there
 //   - D15: a shell gate reports a tool that could not run
+//   - D16: a test opens a lock when the tested code waits for it, and not a fixed time after its own start
 //
 // docs/defect-classes.json records the classes, their occurrences, and the known violations.
 package main
@@ -122,6 +123,7 @@ func runClassScan(rt *repoTypes) *classScan {
 	s.scanPassThrough()
 	s.scanIdleParams()
 	s.scanDroppedStatus()
+	s.scanTimedReleases()
 	sort.SliceStable(s.hits, func(i, j int) bool {
 		a, b := s.hits[i], s.hits[j]
 		if a.Check != b.Check {

@@ -159,3 +159,20 @@ func TestLoadAmdahlOpsFiltersNonPatchableAndMapsSources(t *testing.T) {
 		t.Fatalf("expected norm_gluon.py:3 for second target, got %+v", plan.Targets[1])
 	}
 }
+
+// TestAmdahlBudgetFollowsTheTimeThatCanGoAway: the longer operator can only become 1.05x faster, so it gets less.
+func TestAmdahlBudgetFollowsTheTimeThatCanGoAway(t *testing.T) {
+	t.Parallel()
+	plan := AllocateAmdahlBudget(verify.AmdahlRankReport{Ranked: []verify.AmdahlOpRanked{
+		{Name: "near_its_floor", SharePct: 50, SpeedupCapUsed: 1.05, CappedCeiling: 1.02, Patchable: true},
+		{Name: "slow_kernel", SharePct: 30, SpeedupCapUsed: 10, CappedCeiling: 1.37, Patchable: true},
+	}}, 40, 2)
+	got := map[string]int{}
+	for _, target := range plan.Targets {
+		got[target.Name] = target.RecommendedSubmissions
+	}
+	// 50 * (1 - 1/1.05) = 2.4 and 30 * (1 - 1/10) = 27 percent of the step can go away.
+	if got["slow_kernel"] != 35 || got["near_its_floor"] != 5 {
+		t.Errorf("budget %v, want 35 for slow_kernel and 5 for near_its_floor", got)
+	}
+}

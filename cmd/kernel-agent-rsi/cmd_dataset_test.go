@@ -5,6 +5,7 @@ import (
 	"errors"
 	"maps"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -258,5 +259,77 @@ func TestReadmeCommandChecksACloneOfThePublicDataset(t *testing.T) {
 		if !maps.Equal(before, after) {
 			t.Errorf("%s: the command changed the clone: %d files before, %d after", tc.name, len(before), len(after))
 		}
+	}
+}
+
+// A sync publishes rows and a commit. The rows must come from the program of this checkout, and the commit must show the
+// identity that the checkout states. Git makes one from the login and the host name when a clone has none.
+func TestSyncScriptPublishesWithTheProgramAndIdentityOfItsCheckout(t *testing.T) {
+	t.Parallel()
+	script, err := os.ReadFile("../../scripts/sync_github_dataset.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := newCampaignFixture(t)
+	for _, d := range []string{"checkout/bin", "checkout/docs", "checkout/scratch/runs", "checkout/scripts", "stubs"} {
+		if err := os.MkdirAll(filepath.Join(f.dir, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	checkout, remote := filepath.Join(f.dir, "checkout"), filepath.Join(f.dir, "remote", "owner", "dataset.git")
+	target := f.write("checkout/scripts/sync_github_dataset.sh", string(script))
+	f.write("checkout/bin/kernel-agent-rsi", "#!/bin/sh\necho 'this program is older than the sources' >&2\nexit 1\n")
+	f.write("checkout/Makefile", "build:\n\tln -sf '"+f.bin+"' bin/kernel-agent-rsi\n")
+	f.write("checkout/scratch/runs/kernel.py", "def kernel(x):\n    return x\n")
+	f.write("checkout/scratch/runs/op_report.json", `{"campaign_id": "published-1", "operator": "rms_norm", "confirmation": "CONFIRMED", "vs_ref": 2,
+		"submissions": [{"id": "published-1-s0001", "file": "kernel.py", "parent": "root"}]}`)
+	// No request can leave this machine: git takes the address of GitHub for a local folder, speaks no network protocol,
+	// and the GitHub client is a stub.
+	f.write("stubs/gh", "#!/bin/sh\nexit 1\n")
+	env := append(f.command().Env, "PATH="+filepath.Join(f.dir, "stubs")+string(os.PathListSeparator)+os.Getenv("PATH"),
+		"GIT_ALLOW_PROTOCOL=file", "GIT_CONFIG_NOSYSTEM=1", "LC_ALL=C",
+		"GIT_CONFIG_GLOBAL="+f.write("gitconfig", "[url \"file://"+filepath.Join(f.dir, "remote")+"/\"]\n\tinsteadOf = https://github.com/\n"))
+	run := func(name string, args ...string) (string, error) {
+		cmd := exec.Command(name, args...)
+		cmd.Dir, cmd.Env = f.dir, env
+		out, err := cmd.CombinedOutput()
+		return string(out), err
+	}
+	git := func(args ...string) string {
+		out, err := run("git", args...)
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+		return strings.TrimSpace(out)
+	}
+	git("init", "-q", "--bare", "-b", "main", remote)
+	git("init", "-q", checkout)
+
+	publish := func() (string, error) { return run("sh", target, "--repo", "owner/dataset") }
+	for _, tc := range []struct{ name, user, email, want string }{
+		{"no identity", "", "", "set user.name"},
+		{"an empty name", " ", "publisher@example.com", "empty ident name"},
+		{"the alias of a private host", "Publisher", "publisher@homeserver", "identity of its commit"},
+	} {
+		if tc.user != "" {
+			git("-C", checkout, "config", "user.name", strings.TrimSpace(tc.user))
+			git("-C", checkout, "config", "user.email", tc.email)
+		}
+		if out, err := publish(); err == nil || !strings.Contains(out, tc.want) {
+			t.Errorf("%s: want a refusal that says %q, got %v:\n%s", tc.name, tc.want, err, out)
+		}
+		if refs := git("-C", remote, "for-each-ref"); refs != "" {
+			t.Fatalf("%s: the refused sync published %s", tc.name, refs)
+		}
+	}
+	git("-C", checkout, "config", "user.email", "publisher@example.com")
+	if out, err := publish(); err != nil {
+		t.Fatalf("sync: %v\n%s", err, out)
+	}
+	if got := git("-C", remote, "log", "--format=%an <%ae> %cn <%ce>", "main"); got != "Publisher <publisher@example.com> Publisher <publisher@example.com>" {
+		t.Errorf("the public commit shows %q", got)
+	}
+	if rows := git("-C", remote, "show", "main:public/runs.jsonl"); !strings.Contains(rows, "published-1") {
+		t.Errorf("the published run is missing: %s", rows)
 	}
 }

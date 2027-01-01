@@ -37,10 +37,9 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+# A program that is older than the sources would write rows by old rules, and the checks below compare only the run IDs.
+make -C "$REPO_ROOT" build > /dev/null
 BIN="$REPO_ROOT/bin/kernel-agent-rsi"
-if [ ! -x "$BIN" ]; then
-  (cd "$REPO_ROOT" && CGO_ENABLED=0 go build -o "$BIN" ./cmd/kernel-agent-rsi)
-fi
 
 # 1. Incremental harvest + integrity + benchmark build + built-in strict leak-check.
 (cd "$REPO_ROOT" && "$BIN" rsi harvest --out docs/dataset-catalog.json --strict > /dev/null)
@@ -116,12 +115,24 @@ From a checkout of `kernel-agent-rsi`, after `make build`:
 ```
 EOF
 
-# 3. Final gate: native Rust leak-check + personal host/alias grep across the entire staged repository, which must also
-# pass the check that its README gives to readers.
+# The commit is public too. The clone has no name and address of its own, and git would make them from the login and the
+# host name of this machine.
+for key in user.name user.email; do
+  value=$(git -C "$REPO_ROOT" config "$key") || {
+    echo "ABORT: set $key for $REPO_ROOT first, because the public commit shows it" >&2
+    exit 1
+  }
+  git -C "$STAGE" config "$key" "$value"
+done
+git -C "$STAGE" var GIT_AUTHOR_IDENT > "$TMP_DIR/identity"
+git -C "$STAGE" var GIT_COMMITTER_IDENT >> "$TMP_DIR/identity"
+
+# 3. Final gate: native Rust leak-check + personal host/alias grep across the entire staged repository and the identity of
+# its commit. The repository must also pass the check that its README gives to readers.
 "$BIN" leak-check "$STAGE" > /dev/null
 "$BIN" bench suite --file "$STAGE" --out-dir "$TMP_DIR/suite" > /dev/null
-if grep -r -i -E '\b(nda-private|restricted-private|px-ts|px-wan|px-mxfae|artex|winhome|winschool|meowbox|fiberstate|ovhkelee|ocichuncheon|homeserver|error4ever|daniel)\b' "$STAGE/public" "$STAGE/benchmarks" "$STAGE/dataset-catalog.json" "$STAGE/README.md" >/dev/null 2>&1; then
-  echo "ABORT: personal host alias or explicit nda-private marker detected in staged public repo" >&2
+if grep -r -i -E '\b(nda-private|restricted-private|px-ts|px-wan|px-mxfae|artex|winhome|winschool|meowbox|fiberstate|ovhkelee|ocichuncheon|homeserver|error4ever|daniel)\b' "$STAGE/public" "$STAGE/benchmarks" "$STAGE/dataset-catalog.json" "$STAGE/README.md" "$TMP_DIR/identity" >/dev/null 2>&1; then
+  echo "ABORT: personal host alias or explicit nda-private marker detected in the staged public repo or in the identity of its commit" >&2
   exit 1
 fi
 

@@ -576,6 +576,14 @@
         "6"
       ],
       "complete": true
+    },
+    {
+      "id": "2027-01-01-public-sync",
+      "date": "2027-01-01",
+      "commit": "427aca0",
+      "findings": 2,
+      "one_offs": [],
+      "complete": true
     }
   ],
   "classes": [
@@ -1035,7 +1043,8 @@
         "internal/mcp/diag_ir_test.go",
         "internal/datarsi/dual_budget_inscribe_test.go#TestAHintedCopyKeepsTheProcessCredit",
         "internal/datarsi/corpus_contract_test.go#TestAPrivateCopyOfAPublicExperimentStaysApart",
-        "internal/datarsi/corpus_contract_test.go#TestAReportConfirmsOnlyTheCampaignThatHoldsItsChampion"
+        "internal/datarsi/corpus_contract_test.go#TestAReportConfirmsOnlyTheCampaignThatHoldsItsChampion",
+        "cmd/kernel-agent-rsi/cmd_dataset_test.go#TestSyncScriptPublishesWithTheProgramAndIdentityOfItsCheckout"
       ],
       "occurrences": [
         {
@@ -1352,6 +1361,13 @@
           "what": "a report names its campaign by the name only, so it confirmed another campaign of that name with a kernel that the campaign never had",
           "missed_by": "the test of two campaigns with one name had no report",
           "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-public-sync",
+          "finding": "2",
+          "what": "the sync script built the program only when there was none, so a program older than the sources beside it would publish rows by old rules",
+          "missed_by": "the guard of the sync compares the run IDs and not the rows",
+          "status": "fixed"
         }
       ]
     },
@@ -1508,7 +1524,8 @@
         "internal/bench/bench_test.go#TestBenchImportersNameTheBadLine",
         "internal/probe/audit_probe_test.go#TestParseRocmUseCSVByColumn",
         "examples/_shared/test_karsi_native_cpp.py",
-        "crates/karsi-core/src/lint/tests.rs#test_json_retro_words_are_checked_as_in_markdown"
+        "crates/karsi-core/src/lint/tests.rs#test_json_retro_words_are_checked_as_in_markdown",
+        "cmd/kernel-agent-rsi/cmd_dataset_test.go#TestSyncScriptPublishesWithTheProgramAndIdentityOfItsCheckout"
       ],
       "occurrences": [
         {
@@ -2104,6 +2121,13 @@
           "finding": "60",
           "what": "the lint of a retrospective in JSON took the quotes of JSON for quoted words, so it read no short value and reported nothing",
           "missed_by": "the JSON fixtures had long values, and the word rules were tested on Markdown",
+          "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-public-sync",
+          "finding": "1",
+          "what": "the last gate before a public sync read the files and not the commit that carries them, and git makes the name and the address of a commit from the login and the host name when a clone has none",
+          "missed_by": "no test ran the script, and the leak check reads files only",
           "status": "fixed"
         }
       ]

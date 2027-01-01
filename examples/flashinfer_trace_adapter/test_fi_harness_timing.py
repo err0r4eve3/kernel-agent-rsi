@@ -276,6 +276,28 @@ class ReferenceCacheTest(unittest.TestCase):
             )
         self.assertEqual(seen, ["v1", "v2"])
 
+    def test_the_worker_keeps_the_case_it_makes_room_for(self):
+        built, checked = [], []
+
+        def checks(*_args, make_room, **_kw):
+            checked.append(1)
+            if len(checked) == 2:
+                make_room()
+            return [], False, None, {}
+
+        run_harness(
+            self.argv("resident", "v1"),
+            lambda fi: fi.cmd_resident({"name": self.name}),
+            [{"id": i, "case": case, "seed": 7, "samples": 1, "source_path": __file__} for i, case in enumerate((1, 2, 1, 2))],
+            torch=file_torch(),
+            overrides={
+                "load_workload": lambda case: case,
+                "build_inputs": lambda _defn, case, _seed: built.append(case) or ({}, []),
+                "_run_candidate_checks": checks,
+            },
+        )
+        self.assertEqual(built, [1, 2, 1])
+
     def test_replay_reference(self):
         torch = file_torch()
         errors = []

@@ -35,7 +35,7 @@ class TestCertifiedGatePerfAndCache(unittest.TestCase):
         ref_src = (
             "import torch\n"
             "def run(x, w):\n"
-            "    if x.dtype == torch.float32:\n"
+            "    if x.element_size() == 4:\n"  # the fp64 copy of this source would compare with float64
             "        raise RuntimeError('unpromoted eager ref_run should not run when ref_outs_a is supplied')\n"
             "    return torch.matmul(x, w)\n"
         )

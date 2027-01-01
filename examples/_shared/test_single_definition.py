@@ -1,16 +1,21 @@
 #!/usr/bin/env python3
-"""Timing and checking primitives live in _shared only: a second copy misses the next fix.
+"""Timing and checking primitives live in _shared only, and an adapter judges a kernel in one function: a second
+copy misses the next fix.
 
-This happened: the clean L2 flush fix (ba1efd4) reached fi_harness.py but not the Atrex copy, and the Atrex
-copy of extract_triton_compile_metadata never learned to read ScratchSize.
+This happened: the clean L2 flush fix (ba1efd4) reached fi_harness.py but not the Atrex copy, the Atrex copy of
+extract_triton_compile_metadata never learned to read ScratchSize, and the certified interval check (8b887b3)
+reached one of the two Atrex functions that judge a kernel, so the search accepted what the re-test refused.
 """
 import ast
 import glob
+import itertools
 import os
+import re
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 MIN_COPIED_LINES = 4  # shorter helpers are cheaper to repeat than to share
+RULE_NAME = re.compile(r"_*(check|verify|compare)(_|$)")
 
 
 def functions(tree):
@@ -22,6 +27,19 @@ def functions(tree):
 def body_key(node):
     body = node.body[1:] if ast.get_docstring(node) is not None else node.body
     return ast.dump(ast.Module(body, []))
+
+
+def rules_called(fn):
+    """Names of the checks that fn calls itself. What its nested functions call is theirs."""
+    names, todo = set(), list(ast.iter_child_nodes(fn))
+    while todo:
+        node = todo.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and RULE_NAME.match(node.func.id):
+            names.add(node.func.id)
+        todo.extend(ast.iter_child_nodes(node))
+    return names
 
 
 def violations(shared, adapters):
@@ -59,6 +77,14 @@ def violations(shared, adapters):
                 found.append(f"{name}:{fn.lineno} {fn.name} computes a median; use exact_median_us")
             if "iter(lambda:" in text and "sha256" in text:
                 found.append(f"{name}:{fn.lineno} {fn.name} hashes a file; use sha256_file")
+        judges = [(fn, rules_called(fn)) for fn in sorted(functions(tree), key=lambda fn: fn.lineno)]
+        for (a, rules_a), (b, rules_b) in itertools.combinations(judges, 2):
+            both = rules_a & rules_b
+            if len(both) >= 2:
+                found.append(
+                    f"{name}:{b.lineno} {b.name} judges a kernel on its own, like {a.name} ({', '.join(sorted(both))});"
+                    " let both call one function"
+                )
         for lit in (n for n in ast.walk(tree) if isinstance(n, ast.Constant) and isinstance(n.value, str)):
             if "_TOKEN|" in lit.value:
                 found.append(f"{name}:{lit.lineno} filters credentials itself; use strip_eval_secrets")
@@ -102,6 +128,7 @@ class SingleDefinitionTest(unittest.TestCase):
             ("def _exact_median(v):\n    o = sorted(v)\n    m = len(o) // 2\n    return o[m] if len(o) % 2 else (o[m - 1] + o[m]) / 2\n", "exact_median_us"),
             ("def digest(p):\n    h = hashlib.sha256()\n    for c in iter(lambda: p.read(65536), b''):\n        h.update(c)\n", "sha256_file"),
             ("SECRET = re.compile('(?:_KEY|_TOKEN|_SECRET)$')\n", "strip_eval_secrets"),
+            ("def search(o):\n    return check_a(o) or compare_b(o)\ndef retest(o):\n    return check_a(o) or compare_b(o) or verify_c(o)\n", "let both call one function"),
         ):
             with self.subTest(source=source):
                 got = violations(shared, {"a_adapter/x.py": copied.format("parse_case_ids"), "b_adapter/y.py": source})

@@ -1034,7 +1034,7 @@ def _load_ref(path):
         return torch.load(path)
 
 
-def _run_candidate_checks(defn, inputs, fresh, set_a, set_b, seed, fn, ref, big, sums_before, active_slots=None, prefix="", source_path=None, zipf_alpha=None, cert_cache_dir=""):
+def _run_candidate_checks(defn, inputs, fresh, set_a, set_b, seed, fn, ref, big, sums_before, active_slots=None, prefix="", source_path=None, zipf_alpha=None, cert_cache_dir="", make_room=None):
     """Run candidate across Set A, Set B, algebraic probe, corner CSR buckets, and TensorLean checks.
     Returns (errors, mutated, oracle_doc, stateful_meta)."""
     names = list(defn["outputs"].keys())
@@ -1201,7 +1201,7 @@ def _run_candidate_checks(defn, inputs, fresh, set_a, set_b, seed, fn, ref, big,
             verify_flashinfer_certified_gate(
                 defn, inputs, set_a, outs_a, fn, as_tuple,
                 ref_outs_a=ref["A"], seed=seed, cache_dir=cert_cache_dir,
-                allow_atomic=allow_atomic, probes_enabled=TL_PROBES_ENABLED, prefix=prefix,
+                allow_atomic=allow_atomic, probes_enabled=TL_PROBES_ENABLED, prefix=prefix, make_room=make_room,
             )
         )
 
@@ -1699,6 +1699,12 @@ def cmd_resident(defn):
         if old is not None:
             input_cache_bytes[0] = max(0, input_cache_bytes[0] - old[9])
 
+    def _drop_other_cases(key):
+        """Free the GPU memory of every case but one. The dropped inputs are built again when they are needed."""
+        for other in [k for k in input_cache if k != key]:
+            _evict_input_key(other)
+        torch.cuda.empty_cache()
+
     def _res_key(case, seed, req=None):
         prof = (req or {}).get("workload_profile") or ARGS.workload_profile
         alpha = float((req or {}).get("zipf_alpha") or ARGS.zipf_alpha)
@@ -1744,9 +1750,7 @@ def cmd_resident(defn):
                 # Heavy-weight workloads (>=256 MiB inputs, e.g. 1.4 GiB FP8 MoE) need full GPU headroom
                 # when dequantizing FP32 reference weights on a cold disk cache miss.
                 if input_cache[key][9] >= 256 * 1024 * 1024 and len(input_cache) > 1:
-                    for ev_k in [k for k in list(input_cache.keys()) if k != key]:
-                        _evict_input_key(ev_k)
-                    torch.cuda.empty_cache()
+                    _drop_other_cases(key)
                 _, inputs, fresh, _, _, _, set_a, set_b, _, _ = input_cache[key]
                 for k in fresh:
                     inputs[k].copy_(set_a[k])
@@ -1921,6 +1925,7 @@ def cmd_resident(defn):
                     source_path=req.get("source_path"),
                     zipf_alpha=alpha,
                     cert_cache_dir=ref_disk_dir,
+                    make_room=lambda: _drop_other_cases(key_c),
                 )
             except Exception:
                 _evict_input_key(key_c)

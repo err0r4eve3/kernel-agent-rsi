@@ -1,6 +1,9 @@
+import gc
 import tempfile
 import time
 import unittest
+from types import SimpleNamespace
+from unittest import mock
 
 import karsi_certified_check as kcc
 
@@ -169,10 +172,148 @@ class TestKarsiCertifiedCheck(unittest.TestCase):
         overread = torch.as_strided(pt0, size=(8, 16), stride=pt0.stride(), storage_offset=0)
         self.assertTrue(bool(torch.isnan(overread[7]).all()))
 
-        # CPU explicit max_shadow_bytes cap is enforced directly without silent 32 GiB escalation
-        c_cap = kcc.FastCertificate([x8], [x8], lambda xs: xs, max_shadow_bytes=64)
+        # A shadow over the CPU limit is not computed on a CPU host
+        c_cap = kcc.FastCertificate([x8], [x8], lambda xs: xs, max_cpu_bytes=64)
         self.assertFalse(c_cap.certified)
         self.assertIn("shadow_budget_exceeded", c_cap.error)
+
+    def test_a_key_covers_the_values_and_the_code(self):
+        def key(op="op", scale=1.5, last=39, seed=1):
+            return kcc.build_input_signature(op, [scale, list(range(39)) + [last]], seed=seed)
+
+        self.assertEqual(key(), key())
+        for other in ({"op": "op2"}, {"scale": 2.5}, {"last": 0}, {"seed": 2}):
+            with self.subTest(other=other):
+                self.assertNotEqual(key(), key(**other))
+        with mock.patch.object(kcc, "_CODE_ID", "another version"):
+            changed = key()
+        self.assertNotEqual(key(), changed)
+        torch = kcc._try_import_torch()
+        if torch is None:
+            return
+        # The skew profile keeps the seed, shapes and dtypes of the standard one and draws other values.
+        standard, skew = torch.zeros(4, 8), torch.zeros(4, 8)
+        skew[3, 7] = 1.0
+        self.assertNotEqual(kcc.build_input_signature("op", [standard]), kcc.build_input_signature("op", [skew]))
+
+    def test_a_certificate_does_not_depend_on_what_the_worker_holds(self):
+        class Tensor:
+            dtype, ndim = "torch.float32", 1
+
+            def __init__(self, elements, place="cuda"):
+                self.shape, self.device = (elements,), SimpleNamespace(type=place)
+
+            def numel(self):
+                return self.shape[0]
+
+            def is_floating_point(self):
+                return True
+
+            def cpu(self):
+                return Tensor(self.shape[0], "cpu")
+
+        cuda = SimpleNamespace(mem_get_info=lambda: (10, 100), memory_reserved=lambda: 0, memory_allocated=lambda: 0)
+        torch = SimpleNamespace(is_tensor=lambda t: isinstance(t, Tensor), cuda=cuda)
+        full = RuntimeError("HIP out of memory. Tried to allocate 2.00 GiB")
+        over = MemoryError("the shadow takes more than half of the GPU")
+        mixed = RuntimeError("Expected all tensors to be on the same device, but found at least two devices")
+        small = Tensor(kcc.MAX_CPU_SHADOW_BYTES // 32)
+        large = Tensor(kcc.MAX_CPU_SHADOW_BYTES // 32 + 1)
+        for name, arg, worker, results, tried, certified in (
+            ("fits", large, True, [None], ["cuda"], True),
+            ("fits after the worker made room", large, True, [full, "room", None], ["cuda", "cuda"], True),
+            ("fits nowhere", large, True, [full, "room", full], ["cuda", "cuda"], False),
+            ("fits nowhere in the re-test", large, False, [full], ["cuda"], False),
+            ("takes too much of the card", large, True, [over], ["cuda"], False),
+            ("small and no room", small, True, [full, "room", full, None], ["cuda", "cuda", "cpu"], True),
+            ("small and written for the CPU", small, True, [mixed, None], ["cuda", "cpu"], True),
+            ("small on a CPU host", small.cpu(), False, [None], ["cpu"], True),
+            ("large on a CPU host", large.cpu(), False, [], [], False),
+        ):
+            places, script = [], list(results)
+
+            def build(_cert, _torch, args, _refs, _fn, places=places, script=script, **_kw):
+                places.append(args[0].device.type)
+                result = script.pop(0)
+                if result is not None:
+                    raise result
+                return [("lo", "hi", "fin", "ref")], [4.0]
+
+            def make_room(script=script):
+                self.assertEqual(script.pop(0), "room")
+
+            with self.subTest(name), mock.patch.object(kcc, "_try_import_torch", return_value=torch), \
+                    mock.patch.object(kcc.FastCertificate, "_build", build):
+                cert = kcc.FastCertificate([arg], [arg], None, make_room=make_room if worker else None)
+                self.assertEqual((places, script, cert.certified, bool(cert.error)), (tried, [], certified, not certified))
+
+    def test_only_a_shortage_that_others_cause_is_tried_again(self):
+        arg = SimpleNamespace(shape=(1 << 30,), dtype="torch.float32", ndim=1, device=SimpleNamespace(type="cuda"),
+                              numel=lambda: 1 << 30, is_floating_point=lambda: True)
+        for name, free, held_back, builds in (("another process", 30, 10, 2), ("the shadow itself", 30, 20, 1)):
+            cuda = SimpleNamespace(mem_get_info=lambda free=free: (free, 100), memory_reserved=lambda n=held_back: n + 5,
+                                   memory_allocated=lambda: 5, empty_cache=lambda: None)
+            torch = SimpleNamespace(is_tensor=lambda t: t is arg, cuda=cuda)
+            cache = kcc.CertifiedIntervalCache()
+            with self.subTest(name), mock.patch.object(kcc, "_try_import_torch", return_value=torch), \
+                    mock.patch.object(kcc.FastCertificate, "_build", side_effect=RuntimeError("out of memory")) as build:
+                for _ in range(2):
+                    self.assertFalse(cache.get_or_create("k", [arg], [arg], None).certified)
+                self.assertEqual(build.call_count, builds)
+
+    def test_a_shadow_over_half_of_the_card_gives_no_certificate(self):
+        torch = kcc._try_import_torch()
+        if torch is None or not torch.cuda.is_available():
+            self.skipTest("no GPU")
+        x = torch.randn(512, 512, device="cuda")
+        for card, want in ((1 << 40, ""), (1 << 20, "more than half of the GPU")):
+            properties = SimpleNamespace(total_memory=card)
+            with self.subTest(card=card), mock.patch.object(torch.cuda, "get_device_properties", return_value=properties):
+                cert = kcc.FastCertificate([x], [x @ x.T], lambda xs: [xs[0] @ xs[0].T], max_cpu_bytes=0)
+                self.assertIn(want, cert.error)
+                self.assertEqual(cert.certified, not want, cert.error)
+
+    def test_nothing_of_the_shadow_outlives_it(self):
+        torch = kcc._try_import_torch()
+        if torch is None:
+            self.skipTest("PyTorch not installed")
+
+        def tensors():
+            return {id(o) for o in gc.get_objects() if torch.is_tensor(o)}
+
+        x = torch.randn(8, 64)
+        ref = [x @ x.T]
+        gc.collect()
+        gc.disable()  # a worker can run for minutes before Python collects cycles
+        try:
+            before = tensors()
+            cert = kcc.FastCertificate([x], ref, lambda xs: [torch.softmax(xs[0] @ xs[0].T, -1).log() + 1.0 - 1.0])
+            left = len(tensors() - before)
+        finally:
+            gc.enable()
+        self.assertLessEqual(left, sum(len(it) for it in cert.items if it))
+
+    def test_only_a_large_certificate_moves_to_host_memory(self):
+        class Tensor:
+            def __init__(self, size, place="gpu"):
+                self.size, self.place = size, place
+
+            def numel(self):
+                return self.size
+
+            def element_size(self):
+                return 1
+
+            def cpu(self):
+                return Tensor(self.size, "host")
+
+        torch = SimpleNamespace(is_tensor=lambda t: isinstance(t, Tensor), cuda=mock.Mock())
+        for size, want in ((kcc.MAX_CERT_BYTES_ON_GPU // 8, "gpu"), (kcc.MAX_CERT_BYTES_ON_GPU, "host")):
+            cert = kcc.FastCertificate.__new__(kcc.FastCertificate)
+            cert.items = [tuple(Tensor(size) for _ in range(4)), None, (None, None, Tensor(1), Tensor(1))]
+            with mock.patch.object(kcc, "_try_import_torch", return_value=torch):
+                cert.release_gpu()
+            self.assertEqual({t.place for it in cert.items if it for t in it if t}, {want})
 
 
 if __name__ == "__main__":

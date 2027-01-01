@@ -1,4 +1,8 @@
+import contextlib
+import io
 import unittest
+from types import SimpleNamespace
+from unittest import mock
 
 import karsi_certified_check as kcc
 import karsi_certified_gate as kcg
@@ -107,6 +111,80 @@ class TestKarsiCertifiedGate(unittest.TestCase):
             any("prime_tail" in e for e in errs_tail),
             f"expected unmasked power-of-two tail overread to fail prime_tail probe, got {errs_tail}",
         )
+
+    def test_a_missing_certificate_is_named_once(self):
+        def make_room():
+            pass
+
+        for certified, error, want in (
+            (True, "", []),
+            (False, "no fp64", ["missing (no fp64)"]),
+            (False, "", ["missing (the reference output is outside it)"]),
+        ):
+            cert = SimpleNamespace(certified=certified, error=error)
+            cache = SimpleNamespace(misses=0)
+
+            def get_or_create(*_args, cache=cache, cert=cert, **kw):
+                self.assertIs(kw["make_room"], make_room)
+                cache.misses = 1  # the first call builds it, the second finds it
+                return cert
+
+            cache.get_or_create = get_or_create
+            with self.subTest(want=want), mock.patch.object(kcg, "_cache_for_dir", return_value=cache), \
+                    mock.patch.object(kcg, "_try_import_torch", return_value=SimpleNamespace(is_tensor=lambda _t: False)), \
+                    contextlib.redirect_stderr(io.StringIO()) as err:
+                for _ in range(2):
+                    self.assertIs(kcg._certificate("", "op", [1.0], [], lambda a: a, 0, "case1[A]", make_room), cert)
+                lines = err.getvalue().splitlines()
+                self.assertEqual(len(lines), len(want))
+                for line, text in zip(lines, want):
+                    self.assertTrue(line.startswith("case1[A] ") and text in line, line)
+
+    def test_the_worker_makes_room_for_the_references_too(self):
+        class Tensor:
+            def __init__(self, device):
+                self.device = device
+
+            def to(self, device):
+                if full:
+                    raise RuntimeError("HIP out of memory. Tried to allocate 2.00 GiB")
+                return Tensor(device)
+
+        full = [True]
+        cert = SimpleNamespace(certified=True, error="")
+        cache = mock.Mock(misses=0)
+        cache.get_or_create.return_value = cert
+        call = ("", "op", [Tensor("cuda")], [Tensor("cpu")], None, 0, "case1[A]")
+        with mock.patch.object(kcg, "_cache_for_dir", return_value=cache), \
+                mock.patch.object(kcg, "_try_import_torch", return_value=SimpleNamespace(is_tensor=lambda t: isinstance(t, Tensor))), \
+                mock.patch.object(kcg, "build_input_signature", return_value="key"):
+            with self.assertRaisesRegex(RuntimeError, "out of memory"):
+                kcg._certificate(*call)
+            self.assertIs(kcg._certificate(*call, full.clear), cert)
+        self.assertEqual(cache.get_or_create.call_args.args[2][0].device, "cuda")
+
+    def test_the_polymorphic_check_follows_a_certificate_to_host_memory(self):
+        class Tensor:
+            def __init__(self, device):
+                self.device = device
+
+            def is_floating_point(self):
+                return True
+
+            def to(self, device):
+                return Tensor(device)
+
+        seen = []
+        cert = SimpleNamespace(
+            certified=True, error="", items=[(None, None, None, Tensor("cpu"))],
+            accepts=lambda outs: seen.append(outs[0].device), violation_summary=lambda _outs: {"max_interval_excess": 0.5},
+        )
+        with mock.patch.object(kcg, "_certificate", return_value=cert), mock.patch.object(kcg, "_is_real_torch", return_value=True), \
+                mock.patch.object(kcg, "_try_import_torch", return_value=SimpleNamespace(is_tensor=lambda t: isinstance(t, Tensor))):
+            got = kcg.verify_polymorphic_certified_pair(
+                lambda x: x, {"x": Tensor("cuda")}, Tensor("cuda"), Tensor("cuda"), lambda *_a, **_kw: (True, 0.0)
+            )
+        self.assertEqual((seen, got), (["cpu"], (False, 0.5)))
 
 
 if __name__ == "__main__":

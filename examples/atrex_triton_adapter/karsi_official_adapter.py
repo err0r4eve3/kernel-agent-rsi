@@ -1604,79 +1604,74 @@ def main(argv=None):
             torch.save(_build_reference_doc(prob, case, c_seed), tmp_path)
             os.replace(tmp_path, out_path)
 
-    def _check_one(prob, mod, case, seed, ref, oracle_path, cert_cache_dir=""):
-        _, init_kw, inputs_a, inputs_b = build_inputs(prob, case, seed)
-        fn = make_runner(mod, init_kw)
-        saved_a = {k: checksum(v) for k, v in inputs_a.items() if torch.is_tensor(v)}
-        saved_b = {k: checksum(v) for k, v in inputs_b.items() if torch.is_tensor(v)}
-        out_layouts = prob.get("meta", {}).get("output_layouts") or ()
-        allowed_a = ref.get("allowed_alias_a")
-        if allowed_a is None:
-            allowed_a = get_ref_allowed_aliases(prob, case, init_kw, inputs_a)
-        allowed_b = ref.get("allowed_alias_b")
-        if allowed_b is None:
-            allowed_b = get_ref_allowed_aliases(prob, case, init_kw, inputs_b)
-        errors = []
-        n_out = len(ref["A"])
-        e_s, g_s, inf_bad_a = [], [], 0
-        eb_s, gb_s, inf_bad_b = [], [], 0
-        mut = []
-        with torch.no_grad():
-            raw_a = as_tuple(fn(**inputs_a))
-            _SYNC()
-            integ_a = check_raw_outputs_integrity(raw_a, inputs_a, out_layouts, allowed_a)
-            if integ_a:
-                errors.append(f"case{case}[A]: {integ_a}")
-            outs_a = [t.clone() for t in raw_a]
-            del raw_a
-            mut.extend(k for k in saved_a if checksum(inputs_a[k]) != saved_a[k])
-            if len(outs_a) != n_out:
-                errors.append(f"returned {len(outs_a)} outputs on A, expected {n_out}")
-            else:
-                tag_a = f"case{case}[A]"
-                errors.extend(compare_output_list(tag_a, outs_a, ref["A"], prob["atol"], prob["rtol"]))
-                errors.extend(
-                    verify_atrex_certified_gate(
-                        prob, fn, as_tuple, init_kw, inputs_a, outs_a, ref["A"],
-                        label=tag_a, seed=seed, cache_dir=cert_cache_dir,
-                    )
-                )
-                if oracle_path:
-                    e_s, g_s, inf_bad_a = sample_oracle_outputs(ref["A"], outs_a)
-            del inputs_a
-            del outs_a
-            torch.cuda.empty_cache()
+    def input_checksums(inputs):
+        return {k: checksum(v) for k, v in inputs.items() if torch.is_tensor(v)}
 
-            raw_b = as_tuple(fn(**inputs_b))
-            _SYNC()
-            integ_b = check_raw_outputs_integrity(raw_b, inputs_b, out_layouts, allowed_b)
-            if integ_b:
-                errors.append(f"case{case}[B]: {integ_b}")
-            outs_b = [t.clone() for t in raw_b]
-            del raw_b
-            mut.extend(k for k in saved_b if checksum(inputs_b[k]) != saved_b[k])
-            del inputs_b
-            if len(outs_b) != n_out:
-                errors.append(f"returned {len(outs_b)} outputs on B, expected {n_out}")
-            else:
-                errors.extend(compare_output_list(f"case{case}[B]", outs_b, ref["B"], prob["atol"], prob["rtol"]))
-                if oracle_path:
-                    eb_s, gb_s, inf_bad_b = sample_oracle_outputs(ref["B"], outs_b)
-            del outs_b
-            torch.cuda.empty_cache()
-        if mut:
-            errors.append(f"mutated read-only input(s): {sorted(set(mut))}")
-        if oracle_path and e_s:
+    def allowed_aliases(prob, ref, side, case, init_kw, inputs):
+        """The outputs that the reference returns in the memory of an input. An old reference file lacks the list."""
+        known = ref.get(f"allowed_alias_{side.lower()}")
+        return get_ref_allowed_aliases(prob, case, init_kw, inputs) if known is None else known
+
+    def judge_case(prob, fn, case, seed, init_kw, inputs_a, inputs_b, sums_a, sums_b, ref, cert_cache_dir, make_room=None):
+        """Apply every output rule to one kernel on both query sets. The search worker and the re-test both call
+        this, so they cannot disagree about a kernel. Returns (errors, changed input names, oracle document)."""
+        layouts = prob.get("meta", {}).get("output_layouts") or ()
+        queries = (("A", inputs_a, sums_a), ("B", inputs_b, sums_b))
+        allowed = {side: allowed_aliases(prob, ref, side, case, init_kw, inputs) for side, inputs, _ in queries}
+        errors = []
+        samples = {"A": ([], [], 0), "B": ([], [], 0)}
+        with torch.no_grad():
+            for side, inputs, sums in queries:
+                tag, want = f"case{case}[{side}]", ref[side]
+                outs = as_tuple(fn(**inputs))
+                _SYNC()
+                broken = check_raw_outputs_integrity(outs, inputs, layouts, allowed[side])
+                if broken:
+                    errors.append(f"{tag}: {broken}")
+                outs = list(outs)
+                if len(outs) != len(want):
+                    errors.append(f"returned {len(outs)} outputs on {side}, expected {len(want)}")
+                    continue
+                errors.extend(compare_output_list(tag, outs, want, prob["atol"], prob["rtol"]))
+                # Sample first: the gate calls the kernel again, and a kernel may reuse its output buffer.
+                samples[side] = sample_oracle_outputs(want, outs)
+                # A certificate of changed inputs would judge every later kernel, so there is none.
+                if side == "A" and input_checksums(inputs) == sums:
+                    errors.extend(
+                        verify_atrex_certified_gate(
+                            prob, fn, as_tuple, init_kw, inputs, outs, want,
+                            label=tag, seed=seed, cache_dir=cert_cache_dir, make_room=make_room,
+                        )
+                    )
+                del outs
+        changed = sorted({k for _, inputs, sums in queries for k in sums if checksum(inputs[k]) != sums[k]})
+        if changed:
+            errors.append(f"mutated read-only input(s): {changed}")
+        (want_a, got_a, inf_bad_a), (want_b, got_b, inf_bad_b) = samples["A"], samples["B"]
+        oracle = None
+        if want_a:
+            oracle = {
+                "expected": want_a,
+                "output": got_a,
+                "expected_b": want_b,
+                "output_b": got_b,
+                "mutated_input": bool(changed),
+                "inf_mismatch_count": int(inf_bad_a + inf_bad_b),
+                "config": oracle_config_for_outputs(ref["A"]),
+            }
+        return errors, changed, oracle
+
+    def _check_one(prob, mod, case, seed, ref, oracle_path, cert_cache_dir):
+        _, init_kw, inputs_a, inputs_b = build_inputs(prob, case, seed)
+        errors, _, oracle = judge_case(
+            prob, make_runner(mod, init_kw), case, seed, init_kw, inputs_a, inputs_b,
+            input_checksums(inputs_a), input_checksums(inputs_b), ref, cert_cache_dir,
+        )
+        del inputs_a, inputs_b
+        torch.cuda.empty_cache()
+        if oracle_path and oracle:
             with open(oracle_path, "w") as f:
-                json.dump({
-                    "expected": e_s,
-                    "output": g_s,
-                    "expected_b": eb_s,
-                    "output_b": gb_s,
-                    "mutated_input": bool(mut),
-                    "inf_mismatch_count": int(inf_bad_a + inf_bad_b),
-                    "config": oracle_config_for_outputs(ref["A"]),
-                }, f, allow_nan=False)
+                json.dump(oracle, f, allow_nan=False)
         return errors
 
     def cmd_check(prob):
@@ -1685,7 +1680,7 @@ def main(argv=None):
         errors = _check_one(prob, mod, args.case, args.seed, ref, args.oracle_out, os.path.dirname(os.path.abspath(args.ref)))
         if args.check_graph_capture and not errors:
             _, init_kw, ia, ib = build_inputs(prob, args.case, args.seed)
-            allowed_a = ref.get("allowed_alias_a") or get_ref_allowed_aliases(prob, args.case, init_kw, ia)
+            allowed_a = allowed_aliases(prob, ref, "A", args.case, init_kw, ia)
             gc_ok, gc_err, _ = _run_official_graph_capture_gate(prob, mod, args.case, init_kw, ia, ib, allowed_alias=allowed_a)
             if not gc_ok:
                 errors.append(gc_err)
@@ -1712,7 +1707,7 @@ def main(argv=None):
             c_errs = _check_one(prob, mod, case, case_seed, ref, op, args.ref_dir)
             if args.check_graph_capture and not c_errs:
                 _, init_kw, ia, ib = build_inputs(prob, case, case_seed)
-                allowed_a = ref.get("allowed_alias_a") or get_ref_allowed_aliases(prob, case, init_kw, ia)
+                allowed_a = allowed_aliases(prob, ref, "A", case, init_kw, ia)
                 gc_ok, gc_err, _ = _run_official_graph_capture_gate(prob, mod, case, init_kw, ia, ib, allowed_alias=allowed_a)
                 if not gc_ok:
                     c_errs.append(gc_err)
@@ -2002,6 +1997,15 @@ def main(argv=None):
                     pass
             return case_io, ref_cache[key]
 
+        def drop_other_cases(key):
+            """Free the GPU memory of every case but one. The dropped inputs are built again when they are needed."""
+            for other in [k for k in data_cache if k != key]:
+                data_bytes[0] -= data_cache.pop(other)[1]
+            for cache, size in ((warm_cache, warm_bytes), (replay_cache, replay_bytes)):
+                cache.clear()
+                size[0] = 0
+            torch.cuda.empty_cache()
+
         def profile_cases(req):
             src = req["source_path"]
             cases = req.get("cases") or [int(req.get("case") or 1)]
@@ -2117,51 +2121,14 @@ def main(argv=None):
                     oracle_path, saved_sa, saved_sb = cached_ver
                     meta = res_cache.get_meta(src_sha, case)
                 else:
-                    sa = {k: checksum(v) for k, v in ia.items() if torch.is_tensor(v)}
-                    sb = {k: checksum(v) for k, v in ib.items() if torch.is_tensor(v)}
-                    out_layouts = prob.get("meta", {}).get("output_layouts") or ()
-                    allowed_a = ref.get("allowed_alias_a")
-                    if allowed_a is None:
-                        allowed_a = get_ref_allowed_aliases(prob, case, init_kw, ia)
-                    allowed_b = ref.get("allowed_alias_b")
-                    if allowed_b is None:
-                        allowed_b = get_ref_allowed_aliases(prob, case, init_kw, ib)
-                    errors = []
-                    n_out = len(ref["A"])
-                    e_s, g_s, inf_bad_a = [], [], 0
-                    eb_s, gb_s, inf_bad_b = [], [], 0
+                    saved_sa, saved_sb = input_checksums(ia), input_checksums(ib)
                     try:
-                        fn = make_runner(mod, init_kw)
-                        with torch.no_grad():
-                            raw_a = as_tuple(fn(**ia))
-                            _SYNC()
-                            integ_a = check_raw_outputs_integrity(raw_a, ia, out_layouts, allowed_a)
-                            if integ_a:
-                                errors.append(f"case{case}[A]: {integ_a}")
-                            oa = list(raw_a)
-                            del raw_a
-                            if len(oa) != n_out:
-                                errors.append(f"returned {len(oa)} outputs on A, expected {n_out}")
-                            else:
-                                errors.extend(compare_output_list(f"case{case}[A]", oa, ref["A"], prob["atol"], prob["rtol"]))
-                                e_s, g_s, inf_bad_a = sample_oracle_outputs(ref["A"], oa)
-                            del oa
-
-                            raw_b = as_tuple(fn(**ib))
-                            _SYNC()
-                            integ_b = check_raw_outputs_integrity(raw_b, ib, out_layouts, allowed_b)
-                            if integ_b:
-                                errors.append(f"case{case}[B]: {integ_b}")
-                            ob = list(raw_b)
-                            del raw_b
-                            if len(ob) != n_out:
-                                errors.append(f"returned {len(ob)} outputs on B, expected {n_out}")
-                            else:
-                                errors.extend(compare_output_list(f"case{case}[B]", ob, ref["B"], prob["atol"], prob["rtol"]))
-                                eb_s, gb_s, inf_bad_b = sample_oracle_outputs(ref["B"], ob)
-                            del ob
-                            if (_estimate_tensor_bytes(ia) + _estimate_tensor_bytes(ib)) >= (256 << 20):
-                                torch.cuda.empty_cache()
+                        errors, mut, oracle = judge_case(
+                            prob, make_runner(mod, init_kw), case, seed, init_kw, ia, ib, saved_sa, saved_sb, ref, ref_disk_dir,
+                            make_room=lambda: drop_other_cases(case_key),
+                        )
+                        if (_estimate_tensor_bytes(ia) + _estimate_tensor_bytes(ib)) >= (256 << 20):
+                            torch.cuda.empty_cache()
                     except Exception as exc:
                         res_cache.evict_on_mutation(
                             src_sha, case, seed, data_cache, replay_cache, rep_off,
@@ -2189,30 +2156,16 @@ def main(argv=None):
                         }
 
                     meta = extract_triton_compile_metadata(mod, cache_dir)
-                    mut = [k for k in sa if checksum(ia[k]) != sa[k]] + [k for k in sb if checksum(ib[k]) != sb[k]]
                     if mut:
-                        errors.append(f"mutated read-only input(s): {sorted(set(mut))}")
                         res_cache.evict_on_mutation(
                             src_sha, case, seed, data_cache, replay_cache, rep_off,
                             data_key=case_key, data_bytes=data_bytes,
                         )
                     oracle_path = ""
-                    if e_s:
+                    if oracle:
                         oracle_path = os.path.join(oracle_dir, f"{prob_oracle_tag}_{src_sha[:16]}_c{case}_s{seed}{psuf}.json")
                         with open(oracle_path, "w") as f:
-                            json.dump(
-                                {
-                                    "expected": e_s,
-                                    "output": g_s,
-                                    "expected_b": eb_s,
-                                    "output_b": gb_s,
-                                    "mutated_input": bool(mut),
-                                    "inf_mismatch_count": int(inf_bad_a + inf_bad_b),
-                                    "config": oracle_config_for_outputs(ref["A"]),
-                                },
-                                f,
-                                allow_nan=False,
-                            )
+                            json.dump(oracle, f, allow_nan=False)
                     if errors:
                         return {
                             "source_sha256": src_sha,
@@ -2240,7 +2193,7 @@ def main(argv=None):
                         }
                     if bool(req.get("check_graph_capture") or args.check_graph_capture):
                         gc_ok, gc_err, gc_meta = _run_official_graph_capture_gate(
-                            prob, mod, case, init_kw, ia, ib, allowed_alias=allowed_a
+                            prob, mod, case, init_kw, ia, ib, allowed_alias=allowed_aliases(prob, ref, "A", case, init_kw, ia)
                         )
                         if not gc_ok:
                             return {
@@ -2256,7 +2209,6 @@ def main(argv=None):
                                 "oracle_out_path": oracle_path,
                                 **meta,
                             }
-                    saved_sa, saved_sb = sa, sb
                     if prof == "standard" and not want_gc:
                         res_cache.put_verified(src_sha, case, seed, oracle_path, saved_sa, saved_sb, meta)
 

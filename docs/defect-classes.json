@@ -511,6 +511,28 @@
       "findings": 2,
       "one_offs": [],
       "complete": true
+    },
+    {
+      "id": "2027-01-01-atrex-judge-paths",
+      "date": "2027-01-01",
+      "commit": "16012a7",
+      "findings": 6,
+      "one_offs": [
+        "4",
+        "5",
+        "6"
+      ],
+      "complete": true
+    },
+    {
+      "id": "2027-01-01-atrex-judge-review",
+      "date": "2027-01-01",
+      "commit": "16012a7",
+      "findings": 4,
+      "one_offs": [
+        "4"
+      ],
+      "complete": true
     }
   ],
   "classes": [
@@ -898,7 +920,8 @@
         "internal/search/parent_drift_test.go#TestLockedArchSpecIgnoresLaterHardwareFacts",
         "cmd/kernel-agent-rsi/cmd_hw_test.go#TestHWProbeSavesNoPublicEntries",
         "internal/search/parent_drift_test.go#TestOldArchiveGetsTheLatenciesOfTheLedger",
-        "internal/datarsi/failure_reason_test.go#TestASecondHarvestRefreshesTheStepsOfARun"
+        "internal/datarsi/failure_reason_test.go#TestASecondHarvestRefreshesTheStepsOfARun",
+        "examples/_shared/test_karsi_certified_check.py#test_a_key_covers_the_values_and_the_code"
       ],
       "occurrences": [
         {
@@ -1145,6 +1168,13 @@
           "what": "a run that was in the dataset kept its old steps when its ledger was read again, because a tie between the two copies went to the old one",
           "missed_by": "the test of a second harvest used the same program version for both",
           "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-atrex-judge-paths",
+          "finding": "2",
+          "what": "the key of a certified interval had the shapes of the inputs without their values, so the interval of the standard workload judged the skewed one",
+          "missed_by": "the tests of the cache used one set of values for each shape",
+          "status": "fixed"
         }
       ]
     },
@@ -1271,7 +1301,13 @@
         "internal/harness/t0_evidence_test.go#TestNewRuleMustNotRejectAKnownFasterKernel",
         "internal/datarsi/failure_reason_test.go#TestDatasetKeepsTheReasonOfAFailure",
         "internal/datarsi/corpus_harvest_test.go#TestWritersKeepTheRowsOfADatasetWithoutACatalog",
-        "internal/datarsi/corpus_harvest_test.go#TestWritersRefuseADamagedDataset"
+        "internal/datarsi/corpus_harvest_test.go#TestWritersRefuseADamagedDataset",
+        "examples/_shared/test_karsi_certified_check.py#test_a_certificate_does_not_depend_on_what_the_worker_holds",
+        "examples/_shared/test_karsi_certified_check.py#test_only_a_shortage_that_others_cause_is_tried_again",
+        "examples/_shared/test_karsi_certified_gate.py#test_the_worker_makes_room_for_the_references_too",
+        "examples/_shared/test_karsi_certified_gate.py#test_the_polymorphic_check_follows_a_certificate_to_host_memory",
+        "examples/atrex_triton_adapter/test_karsi_official_adapter.py#test_the_worker_keeps_the_case_it_makes_room_for",
+        "examples/flashinfer_trace_adapter/test_fi_harness_timing.py#test_the_worker_keeps_the_case_it_makes_room_for"
       ],
       "occurrences": [
         {
@@ -1735,6 +1771,34 @@
           "what": "a table that was missing next to the others was read as an empty one, and the next harvest wrote it back without the steps or measurements of the runs, also when their original records were there to read",
           "missed_by": "no test took one file away from a dataset",
           "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-atrex-judge-paths",
+          "finding": "3",
+          "what": "a worker that held the inputs of other cases had no memory for a certified interval, so the tolerance alone passed the kernel and nothing said so, while the re-test had the memory and the interval",
+          "missed_by": "no test ran out of GPU memory",
+          "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-atrex-judge-review",
+          "finding": "1",
+          "what": "the worker freed memory for the shadow only, so a shortage while it moved the reference outputs to the GPU skipped the certified interval",
+          "missed_by": "the test of a full GPU replaced the shadow and nothing before it",
+          "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-atrex-judge-review",
+          "finding": "2",
+          "what": "the polymorphic check compared GPU outputs with a certificate in host memory, and the error of that comparison counted as a pass",
+          "missed_by": "no test gave this caller a certificate that had moved",
+          "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-atrex-judge-review",
+          "finding": "3",
+          "what": "a shortage that another process caused was kept as the lasting answer that a workload has no certificate",
+          "missed_by": "no test asked for a certificate again after a failure",
+          "status": "fixed"
         }
       ]
     },
@@ -1770,7 +1834,8 @@
         "internal/adapter/bench_rounds_test.go#TestBenchRoundsKeepTheHotPathAllocations",
         "scripts/defect_twin_code_check.go#scanPassThrough",
         "internal/rsi/rsi_test.go#TestEvaluateCandidateCardFourTracksAndAntiFabrication",
-        "internal/harness/op_contract_test.go#TestShippedContractsRunEveryProbeWithTheSharedSuite"
+        "internal/harness/op_contract_test.go#TestShippedContractsRunEveryProbeWithTheSharedSuite",
+        "examples/atrex_triton_adapter/test_karsi_official_adapter.py#test_every_rule_binds_both"
       ],
       "occurrences": [
         {
@@ -2079,6 +2144,13 @@
           "finding": "7",
           "what": "six operator contracts carried copies of one probe suite that had drifted apart",
           "missed_by": "D13 reads Go code only, and the suites are Python text inside JSON",
+          "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-atrex-judge-paths",
+          "finding": "1",
+          "what": "the worker that judges kernels during a search had its own list of output checks without the certified interval and stride probes, so kernels won the search and the final re-test refused them",
+          "missed_by": "the check for copies compared whole functions, and the two lists had drifted apart",
           "status": "fixed"
         }
       ]

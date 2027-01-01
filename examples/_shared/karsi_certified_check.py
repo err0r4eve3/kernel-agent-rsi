@@ -3,7 +3,7 @@
 
 Upgrades over v1-v3:
 1. Campaign-level certificate caching (`CertifiedIntervalCache`, memory + optional `.karsi/` disk blob
-   keyed by operator SHA-256, input shape/stride/dtype signature, and seed): computes the `float64`
+   keyed by operator, seed, this code, and the layout and values of the inputs): computes the `float64`
    shadow reference and sensitivity bounds ONCE per workload and verifies candidates in native dtype
    in ~0.2-0.6 ms with zero `float64` allocations on `accepts()`.
 2. `_TreeBoundedOpNoise` (`TorchFunctionMode`) step-wise rounding propagation:
@@ -17,7 +17,8 @@ Upgrades over v1-v3:
      6.7e7 elements, recovering subtle 1-ULP `lowp`/`trunc`/`drop` defects on normalization layers
      while preserving 0 false positives on legal associative rewrites (`split`/`rev`/`c16`).
    - Sequential prefix scans (`cumsum`, `cumprod`, `prod`) retain full `sqrt(n)` depth.
-3. GPU OOM & budget fallback to CPU `float64` shadow (`on_cpu=True`) for 100% operator certification.
+3. One rule for which workloads get a certificate (see `FastCertificate.__init__`): the shadow may take half of the
+   GPU, and a small one that fails there runs on the CPU.
 4. Heterogeneous-stride NaN-gap views:
    - `build_adversarial_micro_views`: distinct outer pitches per tensor (`pad_pitch + idx * 3`) + NaN gaps.
    - `build_inner_strided_micro_views`: distinct non-unit inner strides (`2 + (idx % 2)`) + NaN gaps,
@@ -33,10 +34,11 @@ import contextlib
 import hashlib
 import math
 import os
+import re
 import struct
 
 from karsi_mismatch_diag import build_interval_violation_summary
-from karsi_py_eval import _try_import_torch
+from karsi_py_eval import _try_import_torch, bitwise_tensor_digest, sha256_file
 import pickle
 from collections import OrderedDict
 from typing import Any, Callable
@@ -47,8 +49,8 @@ DEFAULT_K_MIN_INPUT_ONLY = 8.0
 DEFAULT_K_MAX = 64.0
 DEFAULT_NOISE_F32 = 2.0 ** -23
 DEFAULT_U_F32 = 2.0 ** -24
-DEFAULT_MAX_SHADOW_BYTES = 256 * 1024 * 1024
-DEFAULT_CPU_FALLBACK_MAX_BYTES = 32 * 1024 * 1024 * 1024
+MAX_CPU_SHADOW_BYTES = 256 * 1024 * 1024
+MAX_CERT_BYTES_ON_GPU = 64 * 1024 * 1024
 DEFAULT_DIVERSITY_SAMPLE = 4096
 DEFAULT_JOINT_Z2_MAX = 0.25
 DEFAULT_JOINT_RADIAL_BIAS_MIN = -0.16
@@ -432,6 +434,10 @@ def _sampled_distinct_count(t: Any, max_samples: int = DEFAULT_DIVERSITY_SAMPLE)
     return int(torch_mod.unique(flat).numel())
 
 
+def is_out_of_memory(message: str) -> bool:
+    return re.search("out of memory|alloc failed", message, re.I) is not None
+
+
 class FastCertificate:
     """Precomputed native-dtype `[lo, hi]` interval certificate for one input tuple (v4).
 
@@ -447,9 +453,9 @@ class FastCertificate:
         "distinct_estimate",
         "accum_k",
         "used_k",
-        "on_cpu",
         "joint_z2",
         "error",
+        "crowded_out",
     )
 
     def __init__(
@@ -466,29 +472,96 @@ class FastCertificate:
         op_noise: bool = True,
         joint_z2: bool = True,
         accum_k: int | None = None,
-        max_shadow_bytes: int = DEFAULT_MAX_SHADOW_BYTES,
-        allow_cpu_fallback: bool = True,
+        max_cpu_bytes: int = MAX_CPU_SHADOW_BYTES,
+        make_room: Callable[[], None] | None = None,
         compute_metrics: bool = False,
     ) -> None:
+        """A search worker and a one-off re-test must agree on whether a workload has a certificate, so that depends on
+        the workload and the card alone: the shadow may take half of the GPU. `make_room` frees what the worker holds of
+        other workloads; it is called when the shadow does not fit beside them. The CPU takes small shadows only: it
+        needs minutes where the GPU needs a second, and every kernel would wait for that.
+        """
         torch_mod = _try_import_torch()
         if torch_mod is None:
             raise RuntimeError("PyTorch is required to construct FastCertificate")
 
-        effective_k_min = float(k_min) if k_min is not None else (DEFAULT_K_MIN if op_noise else DEFAULT_K_MIN_INPUT_ONLY)
         ref_list = list(ref_out) if isinstance(ref_out, (tuple, list)) else [ref_out]
         self.ref_shapes = [tuple(int(d) for d in r.shape) for r in ref_list]
         self.ref_dtypes = [r.dtype for r in ref_list]
-        self.items: list[tuple[Any, Any, Any, Any] | None] = []
-        self.used_k: list[float | None] = []
-        self.on_cpu = False
+        self.items: list[tuple[Any, Any, Any, Any] | None] = [None] * len(ref_list)
+        self.used_k: list[float | None] = [None] * len(ref_list)
         self.joint_z2 = bool(joint_z2)
-        self.error = ""
         self.accum_k = accum_k if accum_k is not None else infer_accumulation_depth(args, ref_list)
+        sampling = {
+            "seed": seed,
+            "draws": draws,
+            "k_min": float(k_min) if k_min is not None else (DEFAULT_K_MIN if op_noise else DEFAULT_K_MIN_INPUT_ONLY),
+            "k_max": k_max,
+            "noise": noise,
+            "op_noise": op_noise,
+        }
+
+        def built(sample_args: list[Any] | tuple[Any, ...]) -> bool:
+            self.error = ""
+            try:
+                self.items, self.used_k = self._build(torch_mod, sample_args, ref_list, shadow_fn, **sampling)
+            except Exception as exc:
+                self.error = f"{type(exc).__name__}: {str(exc)[:160]}"
+            return not self.error
 
         est_bytes = estimate_shadow_bytes(args)
-        orig_dev = next((a.device for a in args if torch_mod.is_tensor(a)), torch_mod.device("cpu"))
-        y_list: list[Any] | None = None
-        move: list[Any] = []
+        self.error = f"shadow_budget_exceeded: {est_bytes}B > {max_cpu_bytes}B"
+        on_gpu = any(torch_mod.is_tensor(a) and a.device.type != "cpu" for a in args)
+        done = on_gpu and built(args)
+        if on_gpu and not done and make_room is not None and is_out_of_memory(self.error):
+            make_room()
+            done = built(args)
+        # The shadow may take half of the card. If it had less than that, others held the rest: try again next time.
+        self.crowded_out = False
+        if on_gpu and not done and is_out_of_memory(self.error):
+            free, card = torch_mod.cuda.mem_get_info()
+            unused = torch_mod.cuda.memory_reserved() - torch_mod.cuda.memory_allocated()
+            self.crowded_out = free + unused < card // 2
+        if not done and est_bytes <= max_cpu_bytes:
+            built([a.cpu() if torch_mod.is_tensor(a) else a for a in args])
+
+        self.certified = bool(self.items) and all(it is not None for it in self.items)
+        self.exact_fraction = 0.0
+        self.distinct_estimate = 0
+        if compute_metrics and ref_list:
+            self.distinct_estimate = _sampled_distinct_count(ref_list[0])
+            if self.certified and self.items[0] is not None:
+                lo0, hi0, fin0, _ = self.items[0]
+                if lo0 is not None:
+                    if is_fp8_dtype(lo0.dtype):
+                        self.exact_fraction = float((lo0.float() == hi0.float()).float().mean().item())
+                    else:
+                        self.exact_fraction = float((lo0 == hi0).float().mean().item())
+                else:
+                    self.exact_fraction = float(fin0.float().mean().item())
+
+    def _build(
+        self,
+        torch_mod: Any,
+        args: list[Any] | tuple[Any, ...],
+        ref_list: list[Any],
+        shadow_fn: Callable[[list[Any]], list[Any] | tuple[Any, ...]],
+        *,
+        seed: int,
+        draws: int,
+        k_min: float,
+        k_max: float,
+        noise: float,
+        op_noise: bool,
+    ) -> tuple[list[tuple[Any, Any, Any, Any] | None], list[float | None]]:
+        """Sample the shadow on the device of `args` and bound every output. Returns the intervals and their widths."""
+        items: list[tuple[Any, Any, Any, Any] | None] = []
+        used_k: list[float | None] = []
+        dev = next((a.device for a in args if torch_mod.is_tensor(a)), torch_mod.device("cpu"))
+        gpu = torch_mod.cuda if dev.type == "cuda" else None
+        if gpu is not None:
+            gpu.reset_peak_memory_stats(dev)
+            held = gpu.memory_allocated(dev)
 
         def _update_move(mv_bufs: list[Any], y_base: list[Any], y_pert: Any) -> None:
             yp_l = list(y_pert) if isinstance(y_pert, (tuple, list)) else [y_pert]
@@ -506,26 +579,25 @@ class FastCertificate:
                         torch_mod.nan_to_num(d_abs, nan=0.0, posinf=float("inf")),
                     )
 
-        def _run_shadow_sampling(sample_args: list[Any] | tuple[Any, ...]) -> tuple[list[Any], list[Any]]:
-            dev = next((a.device for a in sample_args if torch_mod.is_tensor(a)), torch_mod.device("cpu"))
+        op_cache: dict[int, Any] = {}
+        try:
             with torch_mod.no_grad(), _default_fp64_ctx(torch_mod):
-                base_in = _lift_single_arm(sample_args, None, noise, 1.0, torch_mod)
+                base_in = _lift_single_arm(args, None, noise, 1.0, torch_mod)
                 y_raw = shadow_fn(base_in)
                 del base_in
-                yl = [
+                y_list = [
                     t.double() if (torch_mod.is_tensor(t) and t.is_floating_point()) else t
                     for t in (list(y_raw) if isinstance(y_raw, (tuple, list)) else [y_raw])
                 ]
                 del y_raw
-                if len(yl) != len(ref_list) or any(a.shape != b.shape for a, b in zip(yl, ref_list)):
+                if len(y_list) != len(ref_list) or any(a.shape != b.shape for a, b in zip(y_list, ref_list)):
                     raise ValueError("shadow output arity or shape mismatch")
                 gen = torch_mod.Generator(device=dev)
                 gen.manual_seed(int(seed))
-                mv = [torch_mod.zeros(t.shape, dtype=torch_mod.float32, device=t.device) for t in yl]
-                op_cache: dict[int, Any] = {}
+                move = [torch_mod.zeros(t.shape, dtype=torch_mod.float32, device=t.device) for t in y_list]
                 for _ in range(max(1, int(draws))):
                     in_rng_state = gen.get_state()
-                    pos_in = _lift_single_arm(sample_args, gen, noise, 1.0, torch_mod)
+                    pos_in = _lift_single_arm(args, gen, noise, 1.0, torch_mod)
                     after_in_state = gen.get_state()
                     if op_noise:
                         with _make_tree_bounded_op_noise_ctx(torch_mod, gen, op_cache, sign=1.0):
@@ -534,11 +606,11 @@ class FastCertificate:
                         y_pos = shadow_fn(pos_in)
                     after_pos_state = gen.get_state()
                     del pos_in
-                    _update_move(mv, yl, y_pos)
+                    _update_move(move, y_list, y_pos)
                     del y_pos
 
                     gen.set_state(in_rng_state)
-                    neg_in = _lift_single_arm(sample_args, gen, noise, -1.0, torch_mod)
+                    neg_in = _lift_single_arm(args, gen, noise, -1.0, torch_mod)
                     gen.set_state(after_pos_state if op_noise else after_in_state)
                     if op_noise:
                         with _make_tree_bounded_op_noise_ctx(torch_mod, gen, op_cache, sign=-1.0):
@@ -546,63 +618,19 @@ class FastCertificate:
                     else:
                         y_neg = shadow_fn(neg_in)
                     del neg_in
-                    _update_move(mv, yl, y_neg)
+                    _update_move(move, y_list, y_neg)
                     del y_neg
-                return yl, mv
-
-        need_cpu_first = max_shadow_bytes > 0 and est_bytes > max_shadow_bytes and orig_dev.type != "cpu"
-        if max_shadow_bytes > 0 and est_bytes > max_shadow_bytes:
-            if orig_dev.type == "cpu":
-                budget_hard_exceeded = True
-            else:
-                budget_hard_exceeded = (not allow_cpu_fallback) or (
-                    est_bytes > max(max_shadow_bytes, DEFAULT_CPU_FALLBACK_MAX_BYTES)
-                )
-        else:
-            budget_hard_exceeded = False
-
-        if budget_hard_exceeded:
-            self.error = f"shadow_budget_exceeded: {est_bytes}B > {max_shadow_bytes}B"
-        else:
-            retry_on_cpu = need_cpu_first
-            if not need_cpu_first:
-                try:
-                    y_list, move = _run_shadow_sampling(args)
-                except Exception as exc:
-                    oom_cls = getattr(getattr(torch_mod, "cuda", None), "OutOfMemoryError", None)
-                    msg_low = str(exc).lower()
-                    is_oom = (
-                        (oom_cls is not None and isinstance(exc, oom_cls))
-                        or "out of memory" in msg_low
-                        or "alloc failed" in msg_low
-                        or "two devices" in msg_low
-                    )
-                    if is_oom and allow_cpu_fallback and orig_dev.type != "cpu":
-                        retry_on_cpu = True
-                    else:
-                        self.error = f"{type(exc).__name__}: {str(exc)[:160]}"
-                        y_list = None
-            if retry_on_cpu:
-                if hasattr(torch_mod, "cuda") and torch_mod.cuda.is_available():
-                    torch_mod.cuda.empty_cache()
-                try:
-                    cpu_args = [a.cpu() if torch_mod.is_tensor(a) else a for a in args]
-                    y_list, move = _run_shadow_sampling(cpu_args)
-                    self.on_cpu = True
-                except Exception as exc:
-                    self.error = f"{type(exc).__name__}: {str(exc)[:160]}"
-                    y_list = None
+        finally:
+            # The mode above is a class of its own each time, so it and this cache live until Python collects cycles:
+            # gigabytes that no kernel can use.
+            op_cache.clear()
 
         for i, r in enumerate(ref_list):
-            if y_list is None:
-                self.items.append(None)
-                self.used_k.append(None)
-                continue
             s = y_list[i]
             m = move[i]
             if not r.is_floating_point():
-                self.items.append((None, None, (m == 0).to(r.device), r))
-                self.used_k.append(0.0)
+                items.append((None, None, (m == 0).to(r.device), r))
+                used_k.append(0.0)
                 continue
 
             # Chunk-safe interval construction so 6.7e7-element outputs never OOM GPU VRAM
@@ -631,7 +659,7 @@ class FastCertificate:
                 if self.accum_k >= 512 and u_out >= 2.0 ** -11:
                     accum_factor = max(accum_factor, 0.125 * math.log2(float(self.accum_k)) * (u_out / 16.0))
 
-            k = effective_k_min
+            k = k_min
             cert_tuple: tuple[Any, Any, Any, Any] | None = None
             chosen_k: float | None = None
 
@@ -664,23 +692,23 @@ class FastCertificate:
                     break
                 k *= 2.0
 
-            self.items.append(cert_tuple)
-            self.used_k.append(chosen_k)
+            items.append(cert_tuple)
+            used_k.append(chosen_k)
 
-        self.certified = bool(self.items) and all(it is not None for it in self.items)
-        self.exact_fraction = 0.0
-        self.distinct_estimate = 0
-        if compute_metrics and ref_list:
-            self.distinct_estimate = _sampled_distinct_count(ref_list[0])
-            if self.certified and self.items[0] is not None:
-                lo0, hi0, fin0, _ = self.items[0]
-                if lo0 is not None:
-                    if is_fp8_dtype(lo0.dtype):
-                        self.exact_fraction = float((lo0.float() == hi0.float()).float().mean().item())
-                    else:
-                        self.exact_fraction = float((lo0 == hi0).float().mean().item())
-                else:
-                    self.exact_fraction = float(fin0.float().mean().item())
+        if gpu is not None:
+            taken, card = gpu.max_memory_allocated(dev) - held, gpu.get_device_properties(dev).total_memory
+            if taken > card // 2:
+                raise MemoryError(f"the shadow takes {taken >> 20} of {card >> 20} MiB, more than half of the GPU")
+        return items, used_k
+
+    def release_gpu(self) -> None:
+        """Move a large certificate to host memory. A worker keeps one for every case beside the inputs, and each is
+        about 3.5 times the size of the outputs."""
+        torch_mod = _try_import_torch()
+        size = sum(t.numel() * t.element_size() for it in self.items if it for t in it if torch_mod.is_tensor(t))
+        if size > MAX_CERT_BYTES_ON_GPU:
+            self.items = [it and tuple(t.cpu() if torch_mod.is_tensor(t) else t for t in it) for it in self.items]
+        torch_mod.cuda.empty_cache()
 
     @staticmethod
     def _inside_native(cand_t: Any, item: tuple[Any, Any, Any, Any], torch_mod: Any, *, check_z2: bool = False) -> bool:
@@ -770,15 +798,20 @@ class FastCertificate:
         return {"reason": "ok", "bad_elements": 0}
 
 
+_CODE_ID = sha256_file(__file__)[:16]
+
+
 def build_input_signature(op_id: str, args: list[Any] | tuple[Any, ...], seed: int = 0) -> str:
-    """Deterministic SHA-256 cache key over `(op_id, seed, arg shapes/strides/dtypes)`."""
+    """SHA-256 key over everything that decides a certificate: the operator, the seed, this code and each argument with
+    its values. Workload profiles draw other values at one seed and shape, and a certificate fits one set of values.
+    """
     torch_mod = _try_import_torch()
-    parts: list[str] = [str(op_id), f"seed={int(seed)}:v4"]
+    parts: list[str] = [str(op_id), f"seed={int(seed)}", _CODE_ID]
     for a in args:
+        layout = ""
         if torch_mod is not None and torch_mod.is_tensor(a):
-            parts.append(f"T:{tuple(a.shape)}:{tuple(a.stride())}:{a.dtype}:{a.device.type}")
-        else:
-            parts.append(f"S:{type(a).__name__}:{repr(a)[:64]}")
+            layout = f"{tuple(a.shape)}:{tuple(a.stride())}:{a.dtype}:{a.device.type}"
+        parts.append(f"{type(a).__name__}:{layout}:{bitwise_tensor_digest(a)}")
     return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()
 
 
@@ -820,7 +853,9 @@ class CertifiedIntervalCache:
 
         self.misses += 1
         cert = FastCertificate(args, ref_out, shadow_fn, **cert_kwargs)
-        self._put_mem(key, cert)
+        cert.release_gpu()
+        if cert.certified or not cert.crowded_out:
+            self._put_mem(key, cert)
         if self.cache_dir and cert.certified:
             try:
                 os.makedirs(self.cache_dir, exist_ok=True)

@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import hashlib
 import os
+import sys
+import time
 from collections import OrderedDict
 from typing import Any, Callable
 
@@ -20,6 +22,7 @@ from karsi_certified_check import (
     build_input_signature,
     build_prime_tail_micro_views,
     estimate_shadow_bytes,
+    is_out_of_memory,
     promote_reference_source_to_fp64,
 )
 
@@ -77,6 +80,44 @@ def _cache_for_dir(cache_dir: str) -> CertifiedIntervalCache:
     while len(_DIR_CERT_CACHES) > 32:
         _DIR_CERT_CACHES.popitem(last=False)
     return inst
+
+
+def _certificate(
+    cache_dir: str,
+    op_id: str,
+    args: list[Any],
+    ref_outs: list[Any],
+    shadow_fn: Callable[..., Any],
+    seed: int,
+    label: str,
+    make_room: Callable[[], None] | None = None,
+) -> Any:
+    """The certificate of one workload, from the cache or new. Each attempt that gives none is named on stderr: without
+    it the tolerance decides alone, and nothing in the verdict shows that."""
+    cache = _cache_for_dir(cache_dir)
+    known, started = cache.misses, time.perf_counter()
+    torch_mod = _try_import_torch()
+    dev = next((a.device for a in args if torch_mod.is_tensor(a)), None)
+
+    def on_device() -> tuple[str, list[Any]]:
+        refs = [r.to(dev) if dev is not None and torch_mod.is_tensor(r) else r for r in ref_outs]
+        return build_input_signature(op_id, args, seed=seed), refs
+
+    placed = None
+    try:
+        placed = on_device()
+    except Exception as exc:
+        if make_room is None or not is_out_of_memory(str(exc)):
+            raise
+    if placed is None:  # outside the handler: the exception keeps the tensors of its frame alive
+        make_room()
+        placed = on_device()
+    key, refs = placed
+    cert = cache.get_or_create(key, args, refs, shadow_fn, seed=seed, make_room=make_room)
+    if cache.misses > known and not cert.certified:
+        why = cert.error or "the reference output is outside it"
+        sys.stderr.write(f"{label} certified interval missing ({why}) in {time.perf_counter() - started:.1f} s\n")
+    return cert
 
 
 def _align_cand_to_cert(torch_mod: Any, outs_a: list[Any], cert: Any, ref_outs: list[Any]) -> list[Any]:
@@ -171,6 +212,7 @@ def verify_flashinfer_certified_gate(
     allow_atomic: bool = False,
     probes_enabled: bool = True,
     prefix: str = "",
+    make_room: Callable[[], None] | None = None,
 ) -> list[str]:
     """Run cached float64-shadow certified output interval check + NaN-gap strided micro-view probe
     for FlashInfer-Trace workloads. Returns a list of error strings (empty when clean).
@@ -199,9 +241,8 @@ def verify_flashinfer_certified_gate(
     errs: list[str] = []
     ref_outs: list[Any] = []
     try:
-        dev = next((v.device for v in ordered_args if torch_mod.is_tensor(v)), torch_mod.device("cpu"))
         if ref_outs_a:
-            ref_outs = [r.to(dev) if torch_mod.is_tensor(r) else r for r in ref_outs_a]
+            ref_outs = list(ref_outs_a)
         else:
             with torch_mod.no_grad():
                 ref_kw0 = {k: (v.clone() if torch_mod.is_tensor(v) else v) for k, v in zip(ordered_keys, ordered_args)}
@@ -211,15 +252,14 @@ def verify_flashinfer_certified_gate(
             return list(as_tuple_fn(shadow_run(**dict(zip(ordered_keys, arg_list))), defn))
 
         op_id = f"fi:{defn.get('name', 'op')}:{hashlib.sha256(ref_src.encode()).hexdigest()[:12]}"
-        sig = build_input_signature(op_id, ordered_args, seed=seed)
-        cert = _cache_for_dir(cache_dir).get_or_create(sig, ordered_args, ref_outs, _shadow_eval, seed=seed)
+        cert = _certificate(cache_dir, op_id, ordered_args, ref_outs, _shadow_eval, seed, f"{prefix}[A]", make_room)
         if cert.certified:
             aligned_cand = _align_cand_to_cert(torch_mod, outs_a, cert, ref_outs)
             if not cert.accepts(aligned_cand):
                 diag = cert.violation_summary(aligned_cand)
                 errs.append(f"{prefix}certified_interval[A]: {diag}")
-    except Exception:
-        pass
+    except Exception as exc:
+        sys.stderr.write(f"{prefix}[A] certified interval did not run: {type(exc).__name__}: {str(exc)[:160]}\n")
 
     if not errs and probes_enabled and ref_outs:
         def _eval_fi_ref(views: list[Any]) -> list[Any]:
@@ -259,6 +299,7 @@ def verify_atrex_certified_gate(
     label: str = "case1[A]",
     seed: int = 0,
     cache_dir: str = "",
+    make_room: Callable[[], None] | None = None,
 ) -> list[str]:
     """Run cached float64-shadow certified interval check + NaN-gap strided view probe for Atrex/KernelBench."""
     torch_mod = _try_import_torch()
@@ -285,22 +326,19 @@ def verify_atrex_certified_gate(
     errs: list[str] = []
     dev = next((v.device for v in ordered_args if torch_mod.is_tensor(v)), torch_mod.device("cpu"))
     try:
-        ref_on_dev = [r.to(dev) if torch_mod.is_tensor(r) else r for r in ref_outs_a]
-
         def _shadow_eval(arg_list: list[Any]) -> list[Any]:
             m = shadow_cls(**init_kw).to(dev).eval()
             return list(as_tuple_fn(m(**dict(zip(ordered_keys, arg_list)))))
 
-        op_id = f"atrex:{os.path.basename(os.path.normpath(pdir))}:{label}:{hashlib.sha256(ref_src.encode()).hexdigest()[:12]}"
-        sig = build_input_signature(op_id, ordered_args, seed=seed)
-        cert = _cache_for_dir(cache_dir).get_or_create(sig, ordered_args, ref_on_dev, _shadow_eval, seed=seed)
+        op_id = f"atrex:{os.path.basename(os.path.normpath(pdir))}:{label}:{init_kw}:{hashlib.sha256(ref_src.encode()).hexdigest()[:12]}"
+        cert = _certificate(cache_dir, op_id, ordered_args, ref_outs_a, _shadow_eval, seed, label, make_room)
         if cert.certified:
-            cand_on_dev = _align_cand_to_cert(torch_mod, outs_a, cert, ref_on_dev)
+            cand_on_dev = _align_cand_to_cert(torch_mod, outs_a, cert, ref_outs_a)
             if not cert.accepts(cand_on_dev):
                 diag = cert.violation_summary(cand_on_dev)
                 errs.append(f"{label} certified_interval: {diag}")
-    except Exception:
-        pass
+    except Exception as exc:
+        sys.stderr.write(f"{label} certified interval did not run: {type(exc).__name__}: {str(exc)[:160]}\n")
 
     ref_cls = prob.get("ref_cls")
     if not errs and callable(ref_cls):
@@ -373,12 +411,13 @@ def verify_polymorphic_certified_pair(
             return list(out) if isinstance(out, (list, tuple)) else [out]
 
         fn_name = getattr(ref_fn, "__qualname__", getattr(ref_fn, "__name__", "poly_ref"))
-        sig = build_input_signature(f"poly:{fn_name}", ordered_args, seed=0)
         eff_dir = cache_dir or os.environ.get("KARSI_SHARED_CACHE_ROOT", "")
-        cert = _cache_for_dir(eff_dir).get_or_create(sig, ordered_args, want_list, _shadow_eval, seed=0)
-        if cert.certified and not cert.accepts(cand_list):
-            diag = cert.violation_summary(cand_list)
-            return False, float(diag.get("max_interval_excess") or max_err or 1.0)
-    except Exception:
-        pass
+        cert = _certificate(eff_dir, f"poly:{fn_name}", ordered_args, want_list, _shadow_eval, 0, fn_name)
+        if cert.certified:
+            aligned = _align_cand_to_cert(torch_mod, cand_list, cert, want_list)
+            if not cert.accepts(aligned):
+                diag = cert.violation_summary(aligned)
+                return False, float(diag.get("max_interval_excess") or max_err or 1.0)
+    except Exception as exc:
+        sys.stderr.write(f"{getattr(ref_fn, '__name__', 'poly_ref')} certified interval did not run: {type(exc).__name__}: {str(exc)[:160]}\n")
     return ok, max_err

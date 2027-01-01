@@ -1,9 +1,15 @@
 #!/usr/bin/env python3
 """Unit tests for karsi_official_adapter.py metadata extraction & parameter corner probes."""
+import contextlib
+import io
+import json
 import os
+import re
+import sys
 import tempfile
 import unittest
 from types import SimpleNamespace
+from unittest import mock
 
 import karsi_official_adapter as adapter
 
@@ -1029,6 +1035,207 @@ class TestOfficialAdapterM2(unittest.TestCase):
                     need_b = (slen + 15) // 16 if slen > 0 else 0
                     self.assertTrue(all(0 <= bt[r][c] < 16 for c in range(need_b)), f"row {r} invalid pages: {bt[r]} for len {slen}")
                     self.assertEqual(len(set(bt[r][:need_b])), need_b, f"row {r} duplicate pages: {bt[r][:need_b]}")
+
+
+class FakeTensor:
+    """The part of a tensor that the two judges touch, so that both run without PyTorch."""
+
+    dtype = "torch.float32"
+
+    def __init__(self, vals):
+        self.vals = list(vals)
+        self.shape = (len(self.vals),)
+
+    def numel(self):
+        return len(self.vals)
+
+    def element_size(self):
+        return 4
+
+    def flatten(self):
+        return self
+
+    float = detach = cpu = flatten
+
+    def sum(self):
+        return sum(self.vals)
+
+    def clone(self):
+        return FakeTensor(self.vals)
+
+    def __getitem__(self, item):
+        return FakeTensor(self.vals[item])
+
+
+def doubles(x):
+    return FakeTensor([v * 2.0 for v in x.vals])
+
+
+def writes_its_input(x):
+    x.vals[0] = 9.0
+    return FakeTensor([2.0, 4.0, 6.0, 8.0])
+
+
+def model_of(fn):
+    """A problem or candidate module whose Model runs fn."""
+    return SimpleNamespace(Model=lambda **_kw: SimpleNamespace(eval=lambda: fn))
+
+
+class TestBothJudgesAgree(unittest.TestCase):
+    """The resident worker judges a kernel during the search, check-multi judges the champion. A rule that one of
+    them lacks lets a kernel win the search and fail the re-test."""
+
+    # A failure as each rule reports it. A new rule of the adapter needs its line here.
+    FAILURES = {
+        "check_raw_outputs_integrity": "INJECTED",
+        "compare_tensors": "INJECTED",
+        "compare_output_list": ["INJECTED"],
+        "verify_atrex_certified_gate": ["INJECTED"],
+        "run_corner_checks": (False, "INJECTED"),
+        "check_graph_capture": (False, "INJECTED", {}),
+    }
+
+    def judge(self, entry, candidate, cases=(1,), kernels=1, built=None, **rules):
+        """Runs copies of one kernel through one entry, each on every case; `built` collects the case of every input
+        set. Returns (accepted, message) of the last kernel on the last case."""
+        torch = mock.MagicMock()
+        torch.cuda.is_available.return_value = True
+        torch.cuda.Event.elapsed_time.return_value = 0.001
+        torch.is_tensor.side_effect = lambda o: isinstance(o, FakeTensor)
+        torch.float32 = FakeTensor.dtype
+        torch.save.side_effect = lambda _obj, path: open(path, "w").close()
+        want = doubles(FakeTensor([1.0, 2.0, 3.0, 4.0]))
+        torch.load.return_value = {"A": [want], "B": [want], "allowed_alias_a": [], "allowed_alias_b": []}
+        problem = model_of(doubles)
+        built = [] if built is None else built
+        problem._make_inputs = lambda case: built.append(case) or {"x": FakeTensor([1.0, 2.0, 3.0, 4.0])}
+        passing = {
+            "check_raw_outputs_integrity": None,
+            "compare_tensors": None,
+            "verify_atrex_certified_gate": [],
+            "run_corner_checks": (True, ""),
+            "check_graph_capture": (True, "", {}),
+            "sample_oracle_outputs": ([1.0], [1.0], 0),
+            "detect_overlapping_output_indices": set(),
+            "extract_triton_compile_metadata": {},
+            "preload_gpu_steady": None,
+            "load_or_cache_replay_outputs": ([want], True),
+        }
+        with tempfile.TemporaryDirectory() as td, contextlib.ExitStack() as stack:
+            shapes = {str(c): {"input_kwargs": {"case": c}} for c in cases}
+            for name, doc in (("shapes.json", shapes), ("metadata.json", {"dtype": "float32"})):
+                with open(os.path.join(td, name), "w") as f:
+                    json.dump(doc, f)
+            sources = [os.path.join(td, f"kernel{i}.py") for i in range(kernels)]
+            for source in sources:
+                with open(source, "w") as f:
+                    f.write(f"# {source}")
+            requests = [
+                {"id": 1, "cases": list(cases), "seed": 99, "samples": 2, "source_path": source, "cache_dir": td} for source in sources
+            ]
+            argv = [entry, "--problem-dir", td, "--check-graph-capture"]
+            if entry == "check-multi":
+                argv += ["--source", source, "--cases", ",".join(map(str, cases)), "--seed", "99", "--cache-dir", td, "--ref-dir", td]
+            stack.enter_context(mock.patch.dict(sys.modules, {"torch": torch, "triton": None}))
+            stack.enter_context(mock.patch.dict(os.environ, {"KARSI_OFF_REF_CACHE_DIR": os.path.join(td, "refs")}))
+            stack.enter_context(mock.patch.object(sys, "stdin", io.StringIO("".join(json.dumps(r) + "\n" for r in requests))))
+            stack.enter_context(mock.patch.object(
+                adapter, "_load_py", side_effect=lambda path, _name: model_of(candidate) if path in sources else problem
+            ))
+            for name, result in {**passing, **rules}.items():
+                stack.enter_context(mock.patch.object(adapter, name, **(
+                    {"side_effect": result} if callable(result) else {"return_value": result}
+                )))
+            out = stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+            err = stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
+            try:
+                adapter.main(argv)
+            except SystemExit:
+                return False, err.getvalue()
+        if entry == "check-multi":
+            return True, ""
+        reply = json.loads(out.getvalue().splitlines()[-1])
+        self.assertTrue(reply["ok"], reply)
+        result = reply["results"][str(cases[-1])]
+        return result["correct"], f"{result.get('check_stderr', '')} {result.get('corner_error', '')}"
+
+    def test_every_rule_binds_both(self):
+        named = {n for n, f in vars(adapter).items() if callable(f) and re.match("(check|verify|compare)_", n)}
+        self.assertLessEqual(named, set(self.FAILURES), "a rule without a failure in this test")
+        for entry in ("resident", "check-multi"):
+            with self.subTest(entry=entry, rule="none"):
+                self.assertEqual(self.judge(entry, doubles)[0], True)
+            for rule, failure in self.FAILURES.items():
+                with self.subTest(entry=entry, rule=rule):
+                    accepted, message = self.judge(entry, doubles, **{rule: failure})
+                    self.assertFalse(accepted)
+                    self.assertIn("INJECTED", message)
+
+    def test_a_kernel_that_breaks_the_call_contract_fails_both(self):
+        for candidate, want in ((writes_its_input, "mutated read-only input"), (lambda x: (doubles(x), x), "returned 2 outputs")):
+            for entry in ("resident", "check-multi"):
+                with self.subTest(entry=entry, want=want):
+                    accepted, message = self.judge(entry, candidate)
+                    self.assertFalse(accepted)
+                    self.assertIn(want, message)
+
+    def test_both_give_the_gate_the_same_workload(self):
+        calls, rooms = [], []
+
+        def gate(_prob, _fn, _as_tuple, init_kw, inputs, outs, want, *, label, seed, cache_dir, make_room):
+            self.assertTrue(cache_dir)
+            rooms.append(make_room)
+            if make_room is not None:
+                make_room()
+            calls.append((init_kw, inputs["x"].vals, outs[0].vals, want[0].vals, label, seed))
+            return []
+
+        for entry in ("resident", "check-multi"):
+            self.assertEqual(self.judge(entry, doubles, verify_atrex_certified_gate=gate)[0], True)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0], calls[1])
+        # Only the worker holds other cases that it can drop.
+        self.assertEqual([callable(r) for r in rooms], [True, False])
+
+    def test_the_worker_keeps_the_case_it_makes_room_for(self):
+        built, judged = [], []
+
+        def gate(*_args, label, make_room, **_kw):
+            judged.append(label)
+            if len(judged) == 2:
+                make_room()
+            return []
+
+        self.judge("resident", doubles, cases=(1, 2), kernels=2, built=built, verify_atrex_certified_gate=gate)
+        self.assertEqual(judged, ["case1[A]", "case2[A]"] * 2)
+        self.assertGreater(built.count(2), 0)
+        self.assertEqual(built.count(1), 2 * built.count(2), "the second kernel needs new inputs of case 1 only")
+
+    def test_changed_inputs_get_no_certificate(self):
+        # The certificate of changed inputs would stay in the cache and judge every later kernel.
+        gate = mock.Mock(return_value=[])
+        for entry in ("resident", "check-multi"):
+            self.judge(entry, writes_its_input, verify_atrex_certified_gate=gate)
+        gate.assert_not_called()
+
+    def test_the_oracle_samples_what_was_judged(self):
+        buffer, sampled = FakeTensor([0.0] * 4), []
+
+        def reuses_its_buffer(x):
+            buffer.vals[:] = doubles(x).vals
+            return buffer
+
+        def gate(_prob, fn, *_args, **_kw):
+            fn(x=FakeTensor([7.0] * 4))
+            return []
+
+        def sample(_want, got):
+            sampled.append(list(got[0].vals))
+            return [1.0], [1.0], 0
+
+        for entry in ("resident", "check-multi"):
+            self.judge(entry, reuses_its_buffer, verify_atrex_certified_gate=gate, sample_oracle_outputs=sample)
+        self.assertEqual(sampled, [[2.0, 4.0, 6.0, 8.0]] * 4)
 
 
 if __name__ == "__main__":

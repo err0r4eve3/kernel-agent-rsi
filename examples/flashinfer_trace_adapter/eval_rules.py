@@ -16,6 +16,7 @@ if _SHARED_DIR not in sys.path:
 
 from karsi_py_eval import (  # noqa: E402
     _try_import_torch,
+    bitwise_tensor_digest,
     DEFAULT_CONFIRM_SEED_OFFSET,
     DEFAULT_QUERY_B_SEED_OFFSET,
     DEFAULT_REPLAY_SEED_OFFSET,
@@ -493,61 +494,6 @@ def _flatten_floats(x) -> list:
 
 
 DEFAULT_CONTINUOUS_STEPS = 4
-
-
-def bitwise_tensor_digest(t, exclude_first_dim_indices=None) -> str:
-    """Compute a full-buffer SHA-256 byte digest over tensor ``t`` (zero sub-sampling blindspots).
-
-    When ``exclude_first_dim_indices`` is provided (e.g. active write page IDs in a Paged KV cache),
-    those outer slices along dim 0 are masked out before hashing so only inactive/historical pages
-    are enforced as read-only.
-    """
-    torch = _try_import_torch()
-    if torch is None or not torch.is_tensor(t):
-        if isinstance(t, (bytes, bytearray, memoryview)):
-            h = hashlib.sha256(b"bytes:")
-            h.update(bytes(t))
-            return h.hexdigest()
-        if isinstance(t, (list, tuple)) and exclude_first_dim_indices:
-            excl = {int(i) for i in exclude_first_dim_indices if 0 <= int(i) < len(t)}
-            filtered = [row for idx, row in enumerate(t) if idx not in excl]
-            return hashlib.sha256(repr(filtered).encode("utf-8")).hexdigest()
-        return hashlib.sha256(repr(t).encode("utf-8")).hexdigest()
-    if t.numel() == 0:
-        return hashlib.sha256(f"empty:{tuple(t.shape)}:{t.dtype}".encode("utf-8")).hexdigest()
-    c = t.detach().contiguous()
-    if exclude_first_dim_indices and c.dim() >= 1:
-        excl = {int(i) for i in exclude_first_dim_indices if 0 <= int(i) < int(c.shape[0])}
-        if excl:
-            keep = [i for i in range(int(c.shape[0])) if i not in excl]
-            if not keep:
-                return hashlib.sha256(f"all_active:{tuple(c.shape)}:{c.dtype}".encode("utf-8")).hexdigest()
-            idx_t = torch.tensor(keep, dtype=torch.long, device=c.device)
-            c = c.index_select(0, idx_t).contiguous()
-    flat_u8 = c.reshape(-1).view(torch.uint8)
-    nbytes = int(flat_u8.numel())
-    if c.is_cuda and nbytes > (4 << 20):
-        n_i64 = nbytes // 8
-        lanes = 4096
-        n_rows = n_i64 // lanes
-        body_i64 = flat_u8[: n_rows * lanes * 8].view(torch.int64).reshape(n_rows, lanes)
-        row_idx = torch.arange(1, n_rows + 1, device=c.device, dtype=torch.int64).unsqueeze(1)
-        mixed = body_i64 * (row_idx * 2685821657736338717 + 1)
-        lane_sum = mixed.sum(dim=0)
-        lane_xor = (body_i64 ^ (row_idx * (-7046029254386353131))).sum(dim=0)
-        tail_bytes = flat_u8[n_rows * lanes * 8 :].cpu().numpy()
-        h = hashlib.sha256()
-        h.update(f"gpu64:{tuple(t.shape)}:{t.dtype}:{nbytes}:".encode("utf-8"))
-        h.update(lane_sum.view(torch.uint8).cpu().numpy())
-        h.update(lane_xor.view(torch.uint8).cpu().numpy())
-        if tail_bytes.size > 0:
-            h.update(tail_bytes)
-        return h.hexdigest()
-    raw_np = flat_u8.cpu().numpy()
-    h = hashlib.sha256()
-    h.update(f"{tuple(t.shape)}:{t.dtype}:".encode("utf-8"))
-    h.update(raw_np)
-    return h.hexdigest()
 
 
 def snapshot_readonly_history(inputs: dict, writable_keys=(), active_page_slots=None) -> dict:

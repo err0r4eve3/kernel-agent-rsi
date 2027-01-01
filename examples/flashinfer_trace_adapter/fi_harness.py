@@ -75,7 +75,12 @@ from karsi_py_eval import (  # noqa: E402  (eval_rules put _shared on sys.path)
     queue_stream_busy_guard,
     sha256_file as _sha256_file,
 )
-from karsi_certified_gate import verify_flashinfer_certified_gate
+from karsi_certified_gate import (
+    _compile_promoted_shadow_fn,
+    build_judge_contract,
+    probe_bf16_matmul_precision,
+    verify_flashinfer_certified_gate,
+)
 from karsi_mismatch_diag import format_float_mismatch_line
 
 TL_PROBES_ENABLED = os.environ.get("KARSI_DISABLE_TL_PROBES", "0") != "1"
@@ -2118,7 +2123,63 @@ def cmd_inspect(defn):
             t["synthetic_values"] = wl["inputs"][t["name"]]["type"] == "random"
         cases.append({"case": case, "axes": resolve_axes(defn, wl), "scalars": {n: v for n, v in inputs.items() if not torch.is_tensor(v)}, "tensors": tensors})
         del inputs
-    print(json.dumps({"cases": cases}))
+    payload = {"cases": cases}
+    if cases:
+        smallest_case = min(
+            cases,
+            key=lambda c: sum(int(t.get("numel") or 0) for t in c.get("tensors") or ()),
+        )["case"]
+        try:
+            wl = load_workload(smallest_case)
+            probe_inputs, _ = build_inputs(defn, wl, ARGS.seed + smallest_case)
+            ref_fn = reference_fn(defn)
+            ordered_keys = list(probe_inputs.keys())
+            ordered_args = [probe_inputs[k] for k in ordered_keys]
+            ref_call_inputs = {k: (v.clone() if torch.is_tensor(v) else v) for k, v in probe_inputs.items()}
+            with torch.no_grad():
+                ref_outs = list(as_tuple(ref_fn(**ref_call_inputs), defn))
+            del ref_call_inputs
+            _SYNC()
+            shadow_fn = None
+            ref_src = str(defn.get("reference") or "")
+            if ref_src:
+                sh_run = _compile_promoted_shadow_fn(ref_src, "run")
+                if sh_run is not None:
+                    shadow_fn = lambda arg_list: list(as_tuple(sh_run(**dict(zip(ordered_keys, arg_list))), defn))
+            prec_probe = probe_bf16_matmul_precision(
+                lambda arg_list: list(as_tuple(ref_fn(**dict(zip(ordered_keys, arg_list))), defn)),
+                ordered_args,
+                ref_outs,
+                shadow_fn,
+                atol=ATOL,
+                rtol=RTOL,
+                seed=ARGS.seed + smallest_case,
+                op_id=f"fi:{defn.get('name', 'op')}:inspect:case{smallest_case}",
+            )
+            adv_checks = [
+                "query_A_and_B",
+                "read_only_input_immutability",
+                "double_run_determinism",
+                "certified_interval_fp64",
+                "nan_gap_strided_view",
+                "nan_gap_inner_stride_view",
+                "prime_tail_micro_view",
+            ]
+            out_names = list((defn.get("outputs") or {}).keys()) or None
+            payload["judge_contract"] = build_judge_contract(
+                ref_outs,
+                atol=ATOL,
+                rtol=RTOL,
+                adversarial_checks=adv_checks,
+                output_names=out_names,
+                precision_probe=prec_probe,
+                case_id=smallest_case,
+            )
+            del probe_inputs, ref_outs
+            torch.cuda.empty_cache()
+        except Exception as exc:
+            sys.stderr.write(f"inspect judge_contract skipped: {type(exc).__name__}: {str(exc)[:140]}\n")
+    print(json.dumps(payload))
 
 
 def cmd_check_multi(defn):

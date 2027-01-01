@@ -28,7 +28,12 @@ _SHARED_DIR = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__fi
 if _SHARED_DIR not in sys.path:
     sys.path.insert(0, _SHARED_DIR)
 
-from karsi_certified_gate import verify_atrex_certified_gate
+from karsi_certified_gate import (
+    _compile_promoted_shadow_fn,
+    build_judge_contract,
+    probe_bf16_matmul_precision,
+    verify_atrex_certified_gate,
+)
 from karsi_mismatch_diag import scan_chunked_float_mismatch
 
 from karsi_py_eval import (  # noqa: E402
@@ -2383,7 +2388,80 @@ def main(argv=None):
                 "tags": sorted(case_tags),
             })
             del inputs_a
-        print(json.dumps({"available": True, "cases": out_cases, "tags": sorted(all_tags)}))
+
+        judge_contract = None
+        if cases:
+            # Pick the smallest inspected case by total tensor elements for a fast judge contract probe.
+            smallest_case = min(
+                out_cases,
+                key=lambda c: sum(int(t.get("numel") or 0) for t in c.get("tensors") or ()),
+            )["case"]
+            try:
+                _, init_kw, probe_inputs = build_single_input(prob, smallest_case, args.seed + smallest_case)
+                ref_m = prob["ref_cls"](**init_kw)
+                if hasattr(ref_m, "to"):
+                    ref_m = ref_m.to(DEVICE)
+                if hasattr(ref_m, "eval"):
+                    ref_m = ref_m.eval()
+                ordered_keys = list(probe_inputs.keys())
+                ordered_args = [probe_inputs[k] for k in ordered_keys]
+                ref_call_inputs = {k: (v.clone() if torch.is_tensor(v) else v) for k, v in probe_inputs.items()}
+                with torch.no_grad():
+                    ref_outs = list(as_tuple(ref_m(**ref_call_inputs)))
+                del ref_call_inputs
+                _SYNC()
+                op_name = os.path.basename(os.path.normpath(prob.get("problem_dir", "")))
+                adv_checks = [
+                    "query_A_and_B",
+                    "read_only_input_immutability",
+                    "certified_interval_fp64",
+                    "strided_nan_gap",
+                    "inner_stride_nan_gap",
+                    "prime_tail_micro_view",
+                    "corner_cases",
+                ]
+                if op_name in (
+                    "moe_align_block_size", "moe_count_and_sort", "fused_moe",
+                    "fp8_blockscale_fused_moe", "ds_fp8_block_scale_moe_h7168",
+                    "moe_topk_gating_softmax", "mla_decode_attention", "paged_attention_decode",
+                ):
+                    adv_checks.append("skew_profile")
+                shadow_fn = None
+                ref_py = os.path.join(prob["problem_dir"], "reference.py")
+                if os.path.isfile(ref_py):
+                    shadow_cls = _compile_promoted_shadow_fn(open(ref_py, encoding="utf-8").read(), "Model")
+                    if shadow_cls is not None:
+                        def _shadow_eval(arg_list):
+                            sm = shadow_cls(**init_kw).to(DEVICE).eval()
+                            return list(as_tuple(sm(**dict(zip(ordered_keys, arg_list)))))
+                        shadow_fn = _shadow_eval
+                prec_probe = probe_bf16_matmul_precision(
+                    lambda arg_list: list(as_tuple(ref_m(**dict(zip(ordered_keys, arg_list))))),
+                    ordered_args,
+                    ref_outs,
+                    shadow_fn,
+                    atol=prob["atol"],
+                    rtol=prob["rtol"],
+                    seed=args.seed + smallest_case,
+                    op_id=f"atrex:{op_name}:inspect:case{smallest_case}",
+                )
+                judge_contract = build_judge_contract(
+                    ref_outs,
+                    atol=prob["atol"],
+                    rtol=prob["rtol"],
+                    adversarial_checks=adv_checks,
+                    precision_probe=prec_probe,
+                    case_id=smallest_case,
+                )
+                del probe_inputs, ref_outs, ref_m
+                torch.cuda.empty_cache()
+            except Exception as exc:
+                sys.stderr.write(f"inspect judge_contract skipped: {type(exc).__name__}: {str(exc)[:140]}\n")
+
+        payload = {"available": True, "cases": out_cases, "tags": sorted(all_tags)}
+        if judge_contract is not None:
+            payload["judge_contract"] = judge_contract
+        print(json.dumps(payload))
 
     prob = load_problem()
     {

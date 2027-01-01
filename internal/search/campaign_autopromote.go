@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/campaign"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/patch"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/tools"
@@ -47,6 +48,7 @@ type replyDecorations struct {
 	created     *bool
 	fusedEdits  int
 	fusedFrom   string
+	autofix     []patch.AutofixAction
 	economyHint string
 	candPath    string
 }
@@ -141,14 +143,33 @@ func (s *CampaignService) tryConsumeAutoPromote(ctx context.Context, o *openCamp
 	return &prep, "", true
 }
 
+func formatAutofixHint(actions []patch.AutofixAction) string {
+	if len(actions) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(actions))
+	for _, a := range actions {
+		parts = append(parts, fmt.Sprintf("L%d: %s -> %s", a.Line, strings.TrimSpace(a.Before), strings.TrimSpace(a.After)))
+	}
+	return "T0 autofix applied and written back to your file: " + strings.Join(parts, "; ")
+}
+
 func (s *CampaignService) replyWithAutoPromote(ctx context.Context, o *openCampaign, sub store.Submission, waitSeconds *int, dec replyDecorations) (SubmissionReply, error) {
 	if prep, autoPromoteErr, promoted := s.tryConsumeAutoPromote(ctx, o, sub, waitSeconds); promoted {
+		if len(dec.autofix) > 0 && len(prep.Autofix) == 0 {
+			prep.Autofix = dec.autofix
+			prep.hints = tools.ClampHints(append([]string{formatAutofixHint(dec.autofix)}, prep.hints...))
+		}
 		return *prep, nil
 	} else {
 		out, err := o.reply(ctx, sub)
 		out.Created = dec.created
 		out.FusedEdits = dec.fusedEdits
 		out.FusedAppliedFrom = dec.fusedFrom
+		if len(dec.autofix) > 0 {
+			out.Autofix = dec.autofix
+			out.hints = tools.ClampHints(append([]string{formatAutofixHint(dec.autofix)}, out.hints...))
+		}
 		if autoPromoteErr != "" {
 			out.AutoPromoteError = autoPromoteErr
 			msg := "auto_promote skipped/failed: " + autoPromoteErr

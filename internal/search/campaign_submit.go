@@ -18,7 +18,10 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/datarsi"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/funnel"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/gateway"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/harness"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/kb"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/patch"
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/rsi"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/store"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/tools"
@@ -52,22 +55,23 @@ type SubmissionNextState struct {
 // SubmissionReply is the reply of Submit and Result.
 type SubmissionReply struct {
 	SubmissionView
-	Created          *bool                `json:"created,omitempty"`            // false: this source was submitted before
-	FusedEdits       int                  `json:"fused_edits,omitempty"`        // number of surgical inline edits fused into submit
-	FusedAppliedFrom string               `json:"fused_applied_from,omitempty"` // "workspace" or "parent" when inline edits applied
-	PatchEconomy     string               `json:"patch_economy,omitempty"`      // compact warning when inline edits echoed excessive unchanged lines
-	AutoPromotedFrom string               `json:"auto_promoted_from,omitempty"` // quick submission ID that auto-promoted to free score
-	AutoPromoteError string               `json:"auto_promote_error,omitempty"` // explicit reason when auto_promote=true failed instead of silently dropping
-	HotspotProfile   string               `json:"hotspot_profile,omitempty"`    // captured profiler hotspot & lowered-IR diagnosis
-	IRPath           string               `json:"ir_path,omitempty"`            // lowered IR/asm artifact for this candidate (for on-demand diag_ir)
-	ParentIRPath     string               `json:"parent_ir_path,omitempty"`     // parent lowered IR/asm artifact (for contrastive diag_ir)
-	StuckBroken      bool                 `json:"stuck_broken,omitempty"`       // true: duplicate/ABAB loop intercepted at zero quota
-	EscapeParentID   string               `json:"escape_parent_id,omitempty"`   // recommended parent when StuckBreaker triggers
-	NextState        *SubmissionNextState `json:"next_state,omitempty"`
-	ParentDelta      string               `json:"parent_delta,omitempty"` // registers, spills and speed next to the parent's
-	RelatedEpisodes  []RelatedEpisode     `json:"related_episodes,omitempty"`
-	Budget           CampaignBudget       `json:"budget"`
-	NextStep         string               `json:"next_step"`
+	Created          *bool                 `json:"created,omitempty"`            // false: this source was submitted before
+	FusedEdits       int                   `json:"fused_edits,omitempty"`        // number of surgical inline edits fused into submit
+	FusedAppliedFrom string                `json:"fused_applied_from,omitempty"` // "workspace" or "parent" when inline edits applied
+	Autofix          []patch.AutofixAction `json:"autofix,omitempty"`            // mechanical T0 fixes applied before evaluation and written back to path
+	PatchEconomy     string                `json:"patch_economy,omitempty"`      // compact warning when inline edits echoed excessive unchanged lines
+	AutoPromotedFrom string                `json:"auto_promoted_from,omitempty"` // quick submission ID that auto-promoted to free score
+	AutoPromoteError string                `json:"auto_promote_error,omitempty"` // explicit reason when auto_promote=true failed instead of silently dropping
+	HotspotProfile   string                `json:"hotspot_profile,omitempty"`    // captured profiler hotspot & lowered-IR diagnosis
+	IRPath           string                `json:"ir_path,omitempty"`            // lowered IR/asm artifact for this candidate (for on-demand diag_ir)
+	ParentIRPath     string                `json:"parent_ir_path,omitempty"`     // parent lowered IR/asm artifact (for contrastive diag_ir)
+	StuckBroken      bool                  `json:"stuck_broken,omitempty"`       // true: duplicate/ABAB loop intercepted at zero quota
+	EscapeParentID   string                `json:"escape_parent_id,omitempty"`   // recommended parent when StuckBreaker triggers
+	NextState        *SubmissionNextState  `json:"next_state,omitempty"`
+	ParentDelta      string                `json:"parent_delta,omitempty"` // registers, spills and speed next to the parent's
+	RelatedEpisodes  []RelatedEpisode      `json:"related_episodes,omitempty"`
+	Budget           CampaignBudget        `json:"budget"`
+	NextStep         string                `json:"next_step"`
 	hints            []string
 	due              []dueHint // those of hints that finalizeSubmissionReply marks as shown
 }
@@ -652,6 +656,13 @@ func (s *CampaignService) submitWithOpts(ctx context.Context, a tools.CampaignSu
 	if rerr != nil {
 		return nil, fmt.Errorf("read candidate source %s: %w", submitPath, rerr)
 	}
+	var submitAutofix []patch.AutofixAction
+	if !internalQuotaExempt && iopts.expectedSourceSHA == "" {
+		if fixed, actions := s.tryAutofixSubmitModuleConstexpr(ctx, o, submitPath, string(candBytes)); len(actions) > 0 {
+			candBytes = []byte(fixed)
+			submitAutofix = actions
+		}
+	}
 	candSHA := hashContent(string(candBytes))
 	wantsProfile := a.Profile || len(a.ProfileCases) > 0 || strings.TrimSpace(a.ProfilerBackend) != ""
 	if wantsProfile && !a.AutoPromote && !internalQuotaExempt && len(candBytes) > 0 {
@@ -826,9 +837,75 @@ func (s *CampaignService) submitWithOpts(ctx context.Context, a tools.CampaignSu
 		created:     &created,
 		fusedEdits:  fusedCount,
 		fusedFrom:   fusedFrom,
+		autofix:     submitAutofix,
 		economyHint: economyHint,
 		candPath:    wsPath,
 	})
+}
+
+// tryAutofixSubmitModuleConstexpr repairs submissions whose sole T0 lint failures are unwrapped
+// Triton module-scope constants (missing `tl.constexpr(...)`), writing the repaired source back
+// to submitPath so the working file, receipt, and ledger all record the exact evaluated source.
+func (s *CampaignService) tryAutofixSubmitModuleConstexpr(ctx context.Context, o *openCampaign, submitPath, candSrc string) (string, []patch.AutofixAction) {
+	if s.Connect == nil || o.spec.Optimize.SkipT0 || !strings.EqualFold(filepath.Ext(submitPath), ".py") || !patch.HasDeviceKernel(candSrc) {
+		return candSrc, nil
+	}
+	cfg, closeAll, err := s.Connect(o.spec)
+	if err != nil {
+		return candSrc, nil
+	}
+	defer closeAll()
+	if cfg.Verifier == nil {
+		return candSrc, nil
+	}
+	ctrlRaw, err := os.ReadFile(o.baseline)
+	if err != nil {
+		return candSrc, nil
+	}
+	var evolvedRules []harness.VerifierRule
+	if cfg.VerifierRulesDir != "" {
+		if rules, rerr := harness.LoadVerifierRules(cfg.VerifierRulesDir); rerr == nil {
+			evolvedRules = rules
+		}
+	}
+	checkSrc := func(src string) tools.LintPatchResult {
+		return tools.LintAndCheckPatch(cfg.Verifier, tools.LintPatchRequest{
+			ParentSource:         string(ctrlRaw),
+			FilePath:             filepath.Base(submitPath),
+			CandidateSource:      src,
+			AllowWholeFile:       true,
+			SkipT0:               cfg.SkipT0,
+			LockKernelSignatures: cfg.LockKernelSignatures,
+			ProtectedPatterns:    cfg.ProtectedPatterns,
+			Policy:               cfg.LintPolicy,
+			ArchSpec:             cfg.ArchSpec,
+			EvolvedRules:         evolvedRules,
+		})
+	}
+	lres := checkSrc(candSrc)
+	if lres.OK || !lres.WSOK || !lres.ProtectedOK || !lres.DelimiterOK || len(lres.Errors) == 0 {
+		return candSrc, nil
+	}
+	for _, d := range lres.Errors {
+		if !patch.IsTritonModuleConstexprDiag(d) {
+			return candSrc, nil
+		}
+	}
+	fx := patch.FixTritonModuleConstexpr(candSrc, lres.Errors)
+	if !fx.Changed || len(fx.Actions) == 0 {
+		return candSrc, nil
+	}
+	if recheck := checkSrc(fx.Source); !recheck.OK {
+		return candSrc, nil
+	}
+	if s.refuseSealedWrite(ctx, o, submitPath) != nil {
+		return candSrc, nil
+	}
+	if werr := proc.WriteFileAtomic(submitPath, []byte(fx.Source), 0o644); werr != nil {
+		recordEngineRSIFailure(ctx, o.DB, o.ID, "submit:autofix_write_failed", werr)
+		return candSrc, nil
+	}
+	return fx.Source, fx.Actions
 }
 
 // waitOrNote waits for a submission that is already stored. The caller must still answer when the wait fails, so the

@@ -30,7 +30,7 @@ func (r *optimizeRun) recordCandidate(ctx context.Context, c *candidateEval) {
 	}
 
 	r.mu.Lock()
-	if hasRealDeviceKernel(c.src) {
+	if patch.HasDeviceKernel(c.src) {
 		r.sum.Telemetry.RealKernelCandidates++
 	}
 	if c.rep.T0Lint != nil && !c.rep.T0Lint.Passed {

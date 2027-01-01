@@ -186,6 +186,54 @@ class TestKarsiCertifiedGate(unittest.TestCase):
             )
         self.assertEqual((seen, got), (["cpu"], (False, 0.5)))
 
+    def test_build_judge_contract_and_precision_probe(self):
+        class FakeTensor:
+            def __init__(self, dtype, shape):
+                self.dtype, self.shape = dtype, shape
+
+        fake_torch = SimpleNamespace(
+            is_tensor=lambda t: isinstance(t, FakeTensor),
+            float32="torch.float32",
+            float64="torch.float64",
+        )
+        with mock.patch.object(kcg, "_try_import_torch", return_value=fake_torch):
+            doc = kcg.build_judge_contract(
+                [FakeTensor("torch.bfloat16", (4, 128)), FakeTensor("torch.int64", (4, 8))],
+                atol=1e-2,
+                rtol=1e-2,
+                adversarial_checks=["query_A_and_B", "strided_nan_gap"],
+                precision_probe={"has_matmul": True, "single_bf16": "fail", "dual_bf16": "pass"},
+                case_id=1,
+            )
+        self.assertEqual(doc["outputs"][0], {"name": "out0", "dtype": "bfloat16", "shape": [4, 128], "case": 1})
+        self.assertEqual(doc["outputs"][1]["dtype"], "int64")
+        self.assertIn("exact (zero tolerance)", doc["tolerances"][1])
+        self.assertEqual(doc["adversarial_checks"], ["query_A_and_B", "strided_nan_gap"])
+        self.assertEqual(doc["precision_probe"]["single_bf16"], "fail")
+        self.assertEqual(doc["precision_probe"]["dual_bf16"], "pass")
+
+        torch = kcg._try_import_torch()
+        if torch is None:
+            return
+        # 1. Elementwise op reports has_matmul=False
+        x = torch.randn(4, 16, dtype=torch.bfloat16)
+        no_mm = kcg.probe_bf16_matmul_precision(lambda xs: [xs[0] + 1.0], [x], [x + 1.0], None)
+        self.assertFalse(no_mm["has_matmul"])
+
+        # 2. FP32 intermediate matmul (like attention Q/P): single-BF16 fails certified interval, dual-BF16 passes
+        torch.manual_seed(7)
+        a = torch.randn(8, 128, dtype=torch.float32)
+        b = torch.randn(128, 64, dtype=torch.float32)
+        ref_fn = lambda xs: [(xs[0].float() @ xs[1].float()).to(torch.bfloat16)]
+        sh_fn = lambda xs: [xs[0] @ xs[1]]
+        probe = kcg.probe_bf16_matmul_precision(
+            ref_fn, [a, b], ref_fn([a, b]), sh_fn, atol=1e-2, rtol=1e-2, seed=7, op_id="test_mm_bf16"
+        )
+        self.assertTrue(probe["has_matmul"])
+        self.assertEqual(probe["single_bf16"], "fail", probe)
+        self.assertNotIn("0.0% ", probe["single_bf16_detail"], probe)
+        self.assertEqual(probe["dual_bf16"], "pass", probe)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -15,13 +15,42 @@ import (
 // NoWorkloadData is what an agent reads when the adapter cannot describe its inputs.
 const NoWorkloadData = "无数据"
 
+// JudgeContractOutput describes one reference output tensor observed by the evaluator.
+type JudgeContractOutput struct {
+	Name  string  `json:"name"`
+	DType string  `json:"dtype"`
+	Shape []int64 `json:"shape"`
+	Case  int     `json:"case,omitempty"`
+}
+
+// JudgePrecisionProbe records single-BF16 vs dual-BF16 matmul checks measured by the evaluator.
+type JudgePrecisionProbe struct {
+	HasMatmul           bool   `json:"has_matmul"`
+	MatmulOps           int    `json:"matmul_ops,omitempty"`
+	CertifiedGateActive bool   `json:"certified_gate_active,omitempty"`
+	SingleBF16          string `json:"single_bf16,omitempty"`
+	SingleBF16Detail    string `json:"single_bf16_detail,omitempty"`
+	DualBF16            string `json:"dual_bf16,omitempty"`
+	DualBF16Detail      string `json:"dual_bf16_detail,omitempty"`
+	Note                string `json:"note,omitempty"`
+}
+
+// JudgeContract holds the evaluator-measured output contract, tolerances, adversarial checks, and precision probe.
+type JudgeContract struct {
+	Outputs           []JudgeContractOutput `json:"outputs,omitempty"`
+	Tolerances        []string              `json:"tolerances,omitempty"`
+	AdversarialChecks []string              `json:"adversarial_checks,omitempty"`
+	PrecisionProbe    *JudgePrecisionProbe  `json:"precision_probe,omitempty"`
+}
+
 // WorkloadReport describes the real inputs of the cases under test.
 type WorkloadReport struct {
-	Available  bool           `json:"available"`
-	Note       string         `json:"note,omitempty"`
-	SmokeCases []int          `json:"smoke_cases,omitempty"`
-	Tags       []string       `json:"tags,omitempty"`
-	Cases      []WorkloadCase `json:"cases,omitempty"`
+	Available     bool           `json:"available"`
+	Note          string         `json:"note,omitempty"`
+	SmokeCases    []int          `json:"smoke_cases,omitempty"`
+	Tags          []string       `json:"tags,omitempty"`
+	Cases         []WorkloadCase `json:"cases,omitempty"`
+	JudgeContract *JudgeContract `json:"judge_contract,omitempty"`
 }
 
 // WorkloadCase holds the inputs of one case.

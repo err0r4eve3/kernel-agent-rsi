@@ -3,6 +3,8 @@ package patch
 import (
 	"strings"
 	"testing"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/verify"
 )
 
 func TestAutoFixWarp64MaskAndOffset32AndIdempotency(t *testing.T) {
@@ -177,5 +179,58 @@ func TestAutoFixTreatsMacaSourceAsCuda(t *testing.T) {
 	}
 	if got, want := fix("k.maca"), fix("k.cu"); got != want || got == src {
 		t.Fatalf("k.maca: %q, k.cu: %q; want the same fix", got, want)
+	}
+}
+
+func TestFixTritonModuleConstexprFromLintDiags(t *testing.T) {
+	t.Parallel()
+	src := strings.Join([]string{
+		"import triton.language as tl",
+		"BLOCK_M: tl.constexpr = 64  # rows",
+		"SCALE = 0.5",
+		"# KARSI-PROTECTED-BEGIN",
+		"LOCKED = 128",
+		"# KARSI-PROTECTED-END",
+		"",
+	}, "\n")
+	diags := []verify.LintDiagnostic{
+		{
+			RuleID:  "KP21",
+			Line:    2,
+			Message: "triton-module-constexpr-annotation: module-scope 'BLOCK_M: tl.constexpr = ...' crashes Triton JIT; write 'BLOCK_M = tl.constexpr(...)'",
+		},
+		{
+			RuleID:  "KP21",
+			Line:    10,
+			Message: "triton-non-constexpr-global: @triton.jit kernel '_k' accesses module global 'SCALE' (line 3) without tl.constexpr; wrap as 'SCALE = tl.constexpr(...)'",
+		},
+		{
+			RuleID:  "KP21",
+			Line:    11,
+			Message: "triton-non-constexpr-global: @triton.jit kernel '_k' accesses module global 'LOCKED' (line 5) without tl.constexpr; wrap as 'LOCKED = tl.constexpr(...)'",
+		},
+	}
+	for _, d := range diags {
+		if !IsTritonModuleConstexprDiag(d) {
+			t.Fatalf("expected IsTritonModuleConstexprDiag=true for %+v", d)
+		}
+	}
+	res := FixTritonModuleConstexpr(src, diags)
+	if !res.Changed || len(res.Actions) != 2 {
+		t.Fatalf("expected 2 actions (protected line skipped), got changed=%v actions=%+v", res.Changed, res.Actions)
+	}
+	if !strings.Contains(res.Source, "BLOCK_M = tl.constexpr(64)  # rows") {
+		t.Fatalf("missing BLOCK_M fix:\n%s", res.Source)
+	}
+	if !strings.Contains(res.Source, "SCALE = tl.constexpr(0.5)") {
+		t.Fatalf("missing SCALE fix:\n%s", res.Source)
+	}
+	if !strings.Contains(res.Source, "LOCKED = 128") {
+		t.Fatalf("protected line must not change:\n%s", res.Source)
+	}
+	// Idempotent on second call.
+	res2 := FixTritonModuleConstexpr(res.Source, diags)
+	if res2.Changed {
+		t.Fatalf("expected idempotency, got actions=%+v", res2.Actions)
 	}
 }

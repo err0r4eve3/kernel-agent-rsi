@@ -157,14 +157,6 @@ func (r *optimizeRun) recordFailureDigest(msg string) {
 	}
 }
 
-func hasRealDeviceKernel(src string) bool {
-	code := patch.StripSourceComments(src)
-	return strings.Contains(code, "@triton.jit") ||
-		strings.Contains(code, "@triton.autotune") ||
-		strings.Contains(code, "__global__") ||
-		strings.Contains(code, "@T.prim_func")
-}
-
 func trimMax(s string, maxChars int) string {
 	s = strings.Join(strings.Fields(s), " ")
 	if maxChars <= 0 || len(s) <= maxChars {

@@ -8,6 +8,7 @@ with process-local + disk caching, graceful non-PyTorch fallback, and `KARSI_CER
 from __future__ import annotations
 
 import hashlib
+import math
 import os
 import sys
 import time
@@ -25,6 +26,7 @@ from karsi_certified_check import (
     is_out_of_memory,
     promote_reference_source_to_fp64,
 )
+from karsi_py_eval import resolve_reference_tolerance
 
 _GLOBAL_CERT_CACHE = CertifiedIntervalCache(max_entries=64)
 _DIR_CERT_CACHES: OrderedDict[str, CertifiedIntervalCache] = OrderedDict()
@@ -421,3 +423,239 @@ def verify_polymorphic_certified_pair(
     except Exception as exc:
         sys.stderr.write(f"{getattr(ref_fn, '__name__', 'poly_ref')} certified interval did not run: {type(exc).__name__}: {str(exc)[:160]}\n")
     return ok, max_err
+
+
+def _quantize_bf16_limbs(torch_mod: Any, t: Any, limbs: int) -> Any:
+    if not torch_mod.is_tensor(t) or not t.is_floating_point():
+        return t
+    if limbs == 1:
+        return t.to(torch_mod.bfloat16).to(t.dtype)
+    hi = t.to(torch_mod.bfloat16).to(torch_mod.float32)
+    lo = (t.float() - hi).to(torch_mod.bfloat16).to(torch_mod.float32)
+    return (hi + lo).to(t.dtype)
+
+
+def probe_bf16_matmul_precision(
+    ref_run: Callable[[list[Any]], list[Any]],
+    ordered_args: list[Any],
+    ref_outs: list[Any],
+    shadow_fn: Callable[[list[Any]], list[Any]] | None,
+    *,
+    atol: float = 1e-2,
+    rtol: float = 1e-2,
+    seed: int = 0,
+    op_id: str = "precision_probe",
+    cache_dir: str = "",
+) -> dict[str, Any]:
+    """Measure single-BF16 vs dual-BF16 (hi+lo) matmul operand rounding against the same judge gate.
+
+    Intercepts runtime matrix-multiply operands inside `ref_run`, rounds floating operands to 1-limb
+    or 2-limb BF16, and checks outputs with reference-locked tolerances plus `FastCertificate`.
+    Returns `{"has_matmul": False}` when the reference executes no matrix multiplications.
+    """
+    torch_mod = _try_import_torch()
+    if not _is_real_torch(torch_mod) or not ref_outs:
+        return {"has_matmul": False}
+    if not any(torch_mod.is_tensor(t) and t.is_floating_point() for t in ref_outs):
+        return {"has_matmul": False}
+
+    from torch.overrides import TorchFunctionMode
+    import torch.nn.functional as F
+
+    T = torch_mod.Tensor
+    pair_ops = {torch_mod.matmul, torch_mod.mm, torch_mod.bmm, T.__matmul__, T.matmul, T.mm, T.bmm, F.linear}
+    addmm_ops = {torch_mod.addmm, torch_mod.baddbmm}
+    sdpa_op = getattr(F, "scaled_dot_product_attention", None)
+
+    def _run_rounded(limbs: int) -> tuple[int, list[Any]]:
+        count = 0
+        bypass = False
+
+        def _sdpa_rounded(a_list: list[Any], kw: dict[str, Any]) -> Any:
+            nonlocal count
+            q, k, v = a_list[0], a_list[1], a_list[2]
+            orig_dtype = q.dtype
+            attn_mask = a_list[3] if len(a_list) > 3 else kw.get("attn_mask")
+            dropout_p = float(a_list[4] if len(a_list) > 4 else kw.get("dropout_p", 0.0))
+            is_causal = bool(a_list[5] if len(a_list) > 5 else kw.get("is_causal", False))
+            scale = a_list[6] if len(a_list) > 6 else kw.get("scale")
+            enable_gqa = bool(a_list[7] if len(a_list) > 7 else kw.get("enable_gqa", False))
+            if dropout_p > 0.0:
+                return sdpa_op(*a_list, **kw)
+            qf = _quantize_bf16_limbs(torch_mod, q.float(), limbs)
+            kf = _quantize_bf16_limbs(torch_mod, k.float(), limbs)
+            vf = _quantize_bf16_limbs(torch_mod, v.float(), limbs)
+            if enable_gqa and kf.ndim >= 3 and qf.ndim >= 3 and kf.shape[-3] != qf.shape[-3]:
+                rep = qf.shape[-3] // kf.shape[-3]
+                kf = kf.repeat_interleave(rep, dim=-3)
+                vf = vf.repeat_interleave(rep, dim=-3)
+            sc = (1.0 / math.sqrt(float(qf.shape[-1]))) if scale is None else float(scale)
+            scores = torch_mod.matmul(qf, kf.transpose(-2, -1)) * sc
+            if is_causal:
+                l_dim, s_dim = scores.shape[-2], scores.shape[-1]
+                cmask = torch_mod.ones((l_dim, s_dim), dtype=torch_mod.bool, device=scores.device).tril(diagonal=0)
+                scores = scores.masked_fill(~cmask, float("-inf"))
+            if attn_mask is not None:
+                if attn_mask.dtype == torch_mod.bool:
+                    scores = scores.masked_fill(~attn_mask, float("-inf"))
+                else:
+                    scores = scores + attn_mask.float()
+            probs = torch_mod.softmax(scores, dim=-1)
+            probs_r = _quantize_bf16_limbs(torch_mod, probs, limbs)
+            out = torch_mod.matmul(probs_r, vf)
+            count += 2
+            return out.to(orig_dtype)
+
+        class _MatmulBf16Mode(TorchFunctionMode):
+            def __torch_function__(self, f: Any, types: Any, args: tuple[Any, ...] = (), kwargs: dict[str, Any] | None = None):
+                nonlocal count, bypass
+                kw = dict(kwargs or {})
+                if bypass:
+                    return f(*args, **kw)
+                a_list = list(args)
+                if sdpa_op is not None and f is sdpa_op and len(a_list) >= 3:
+                    bypass = True
+                    try:
+                        return _sdpa_rounded(a_list, kw)
+                    finally:
+                        bypass = False
+                hit = False
+                if f in pair_ops and len(a_list) >= 2:
+                    hit = True
+                    a_list[0] = _quantize_bf16_limbs(torch_mod, a_list[0], limbs)
+                    a_list[1] = _quantize_bf16_limbs(torch_mod, a_list[1], limbs)
+                elif f in addmm_ops and len(a_list) >= 3:
+                    hit = True
+                    a_list[1] = _quantize_bf16_limbs(torch_mod, a_list[1], limbs)
+                    a_list[2] = _quantize_bf16_limbs(torch_mod, a_list[2], limbs)
+                elif f is torch_mod.einsum and len(a_list) >= 2:
+                    hit = True
+                    for idx in range(1, len(a_list)):
+                        a_list[idx] = _quantize_bf16_limbs(torch_mod, a_list[idx], limbs)
+                if hit:
+                    count += 1
+                    bypass = True
+                    try:
+                        return f(*a_list, **kw)
+                    finally:
+                        bypass = False
+                return f(*a_list, **kw)
+
+        cloned_args = [t.clone() if torch_mod.is_tensor(t) else t for t in ordered_args]
+        with torch_mod.no_grad(), _MatmulBf16Mode():
+            outs = list(ref_run(cloned_args))
+        return count, outs
+
+    try:
+        matmuls, outs_1 = _run_rounded(1)
+    except Exception as exc:
+        return {"has_matmul": False, "note": f"probe skipped: {type(exc).__name__}: {str(exc)[:100]}"}
+    if matmuls == 0:
+        return {"has_matmul": False}
+
+    cert = None
+    if _certified_enabled() and callable(shadow_fn):
+        try:
+            cert = _certificate(cache_dir, op_id, ordered_args, ref_outs, shadow_fn, seed, f"{op_id}[probe]")
+        except Exception:
+            cert = None
+
+    def _judge_outs(cand_outs: list[Any]) -> tuple[bool, str]:
+        if len(cand_outs) != len(ref_outs):
+            return False, f"output count {len(cand_outs)} != {len(ref_outs)}"
+        for idx, (got, want) in enumerate(zip(cand_outs, ref_outs)):
+            if not (torch_mod.is_tensor(got) and torch_mod.is_tensor(want) and want.is_floating_point()):
+                continue
+            _, ref_atol, ref_rtol = resolve_reference_tolerance(want.dtype, atol, rtol)
+            eff_atol = min(float(atol), float(ref_atol)) if want.dtype in (torch_mod.float32, torch_mod.float64) else float(atol)
+            eff_rtol = min(float(rtol), float(ref_rtol)) if want.dtype in (torch_mod.float32, torch_mod.float64) else float(rtol)
+            g = got.to(want.device, dtype=torch_mod.float32)
+            w = want.float()
+            bad = (g - w).abs() > (eff_atol + eff_rtol * w.abs())
+            n_bad = int(bad.sum().item())
+            if n_bad > 0:
+                pct = 100.0 * n_bad / max(1, int(w.numel()))
+                return False, f"out{idx}: {pct:.1f}% elements outside tolerance (atol={eff_atol:g}, rtol={eff_rtol:g})"
+        if cert is not None and cert.certified:
+            aligned = _align_cand_to_cert(torch_mod, cand_outs, cert, ref_outs)
+            if not cert.accepts(aligned):
+                diag = cert.violation_summary(aligned)
+                reason = str(diag.get("reason") or "outside_certified_interval")
+                bad_cnt = int(diag.get("bad_elements") or 0)
+                total = int(diag.get("total") or 0)
+                if diag.get("bad_fraction") is not None:
+                    frac = float(diag["bad_fraction"])
+                elif diag.get("outside_fraction") is not None:
+                    frac = float(diag["outside_fraction"])
+                else:
+                    frac = (bad_cnt / max(1, total)) if total > 0 else 0.0
+                if reason == "outside_certified_interval" and total > 0:
+                    return False, f"{frac * 100.0:.1f}% ({bad_cnt}/{total}) elements outside certified interval"
+                if total > 0:
+                    return False, f"{reason} ({bad_cnt}/{total} elements)"
+                return False, reason
+        return True, "pass"
+
+    ok1, detail1 = _judge_outs(outs_1)
+    del outs_1
+    try:
+        _, outs_2 = _run_rounded(2)
+        ok2, detail2 = _judge_outs(outs_2)
+        del outs_2
+    except Exception as exc:
+        ok2, detail2 = False, f"dual_bf16 probe error: {type(exc).__name__}: {str(exc)[:80]}"
+
+    return {
+        "has_matmul": True,
+        "matmul_ops": int(matmuls),
+        "certified_gate_active": bool(cert is not None and cert.certified),
+        "single_bf16": "pass" if ok1 else "fail",
+        "single_bf16_detail": detail1,
+        "dual_bf16": "pass" if ok2 else "fail",
+        "dual_bf16_detail": detail2,
+    }
+
+
+def build_judge_contract(
+    ref_outs: list[Any],
+    *,
+    atol: float,
+    rtol: float,
+    adversarial_checks: list[str],
+    output_names: list[str] | None = None,
+    precision_probe: dict[str, Any] | None = None,
+    case_id: int | None = None,
+) -> dict[str, Any]:
+    """Assemble the evaluator-measured judge contract emitted by adapter `inspect`."""
+    torch_mod = _try_import_torch()
+    outputs: list[dict[str, Any]] = []
+    tolerances: list[str] = []
+    seen_tol: set[str] = set()
+    cert_note = " + fp64 certified interval" if _certified_enabled() else ""
+    for idx, t in enumerate(ref_outs):
+        name = output_names[idx] if (output_names and idx < len(output_names)) else f"out{idx}"
+        if torch_mod is not None and torch_mod.is_tensor(t):
+            dt = str(t.dtype).replace("torch.", "")
+            shp = [int(d) for d in t.shape]
+            kind, ref_atol, ref_rtol = resolve_reference_tolerance(t.dtype, atol, rtol)
+            if kind in ("integer", "boolean"):
+                tol_s = f"{dt}: exact (zero tolerance)"
+            else:
+                eff_atol = min(float(atol), float(ref_atol)) if t.dtype in (torch_mod.float32, torch_mod.float64) else float(atol)
+                eff_rtol = min(float(rtol), float(ref_rtol)) if t.dtype in (torch_mod.float32, torch_mod.float64) else float(rtol)
+                tol_s = f"{dt}: atol={eff_atol:g}, rtol={eff_rtol:g}{cert_note}"
+            entry: dict[str, Any] = {"name": name, "dtype": dt, "shape": shp}
+            if case_id is not None:
+                entry["case"] = int(case_id)
+            outputs.append(entry)
+            if tol_s not in seen_tol:
+                seen_tol.add(tol_s)
+                tolerances.append(tol_s)
+    contract: dict[str, Any] = {
+        "outputs": outputs,
+        "tolerances": tolerances,
+        "adversarial_checks": list(adversarial_checks),
+    }
+    if precision_probe is not None:
+        contract["precision_probe"] = precision_probe
+    return contract

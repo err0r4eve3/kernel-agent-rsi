@@ -950,3 +950,128 @@ func joinSourceLines(lines []string, hasTrailingNL bool) string {
 	}
 	return out
 }
+
+// HasDeviceKernel reports whether source code already contains a real GPU device kernel
+// (outside comments), distinguishing PyTorch reference baselines from existing GPU kernels.
+func HasDeviceKernel(src string) bool {
+	code := StripSourceComments(src)
+	return strings.Contains(code, "@triton.jit") ||
+		strings.Contains(code, "@triton.autotune") ||
+		strings.Contains(code, "__global__") ||
+		strings.Contains(code, "@T.prim_func")
+}
+
+var (
+	reDiagModConstexprAnn = regexp.MustCompile(`triton-module-constexpr-annotation:\s+module-scope\s+'([A-Za-z_][A-Za-z0-9_]*):\s*tl\.constexpr\s*=`)
+	reDiagNonConstGlobal  = regexp.MustCompile(`triton-non-constexpr-global:\s+@triton\.jit\s+kernel\s+'[^']+'\s+accesses\s+module\s+global\s+'([A-Za-z_][A-Za-z0-9_]*)'\s+\(line\s+(\d+)\)\s+without\s+tl\.constexpr`)
+	reTritonLangAlias     = regexp.MustCompile(`(?m)^\s*import\s+triton\.language\s+as\s+([A-Za-z_][A-Za-z0-9_]*)\b`)
+	reModAssignLine       = regexp.MustCompile(`^(\s*)([A-Za-z_][A-Za-z0-9_]*)(\s*(?::\s*[^=]+)?)=\s*(.+?)\s*$`)
+)
+
+// IsTritonModuleConstexprDiag reports whether a T0 lint error is exclusively a mechanical
+// Triton module-scope constexpr error (annotation or unwrapped module scalar).
+func IsTritonModuleConstexprDiag(d verify.LintDiagnostic) bool {
+	if d.RuleID != "KP21" {
+		return false
+	}
+	return reDiagModConstexprAnn.MatchString(d.Message) || reDiagNonConstGlobal.MatchString(d.Message)
+}
+
+// FixTritonModuleConstexpr rewrites module-scope constants named in T0 lint diagnostics
+// (`triton-module-constexpr-annotation` and `triton-non-constexpr-global`) into
+// `<ident> = <tl>.constexpr(<rhs>)`, using only the identifier and line number reported
+// by the verifier so detection has a single source of truth.
+func FixTritonModuleConstexpr(src string, diags []verify.LintDiagnostic) AutofixResult {
+	res := AutofixResult{Source: src}
+	if src == "" || len(diags) == 0 {
+		return res
+	}
+	type target struct {
+		line int
+		name string
+	}
+	seen := make(map[target]bool)
+	var targets []target
+	for _, d := range diags {
+		if m := reDiagModConstexprAnn.FindStringSubmatch(d.Message); len(m) == 2 && d.Line > 0 {
+			t := target{line: d.Line, name: m[1]}
+			if !seen[t] {
+				seen[t] = true
+				targets = append(targets, t)
+			}
+			continue
+		}
+		if m := reDiagNonConstGlobal.FindStringSubmatch(d.Message); len(m) == 3 {
+			if ln, err := strconv.Atoi(m[2]); err == nil && ln > 0 {
+				t := target{line: ln, name: m[1]}
+				if !seen[t] {
+					seen[t] = true
+					targets = append(targets, t)
+				}
+			}
+		}
+	}
+	if len(targets) == 0 {
+		return res
+	}
+	sort.Slice(targets, func(i, j int) bool { return targets[i].line < targets[j].line })
+
+	tlAlias := "tl"
+	if m := reTritonLangAlias.FindStringSubmatch(src); len(m) == 2 {
+		tlAlias = m[1]
+	} else if !strings.Contains(src, "import triton.language") && strings.Contains(src, "triton.language.") {
+		tlAlias = "triton.language"
+	}
+
+	lines, hasNL := splitSourceLines(src)
+	var actions []AutofixAction
+	for _, tgt := range targets {
+		idx := tgt.line - 1
+		if idx < 0 || idx >= len(lines) || lineIsProtected(lines, idx) {
+			continue
+		}
+		raw := lines[idx]
+		codePart := cutPyComment(raw)
+		commentPart := raw[len(codePart):]
+		trimmedCode := strings.TrimRight(codePart, " \t")
+		trailingWS := codePart[len(trimmedCode):]
+		m := reModAssignLine.FindStringSubmatch(trimmedCode)
+		if len(m) != 5 || m[2] != tgt.name {
+			continue
+		}
+		indent, ident, rhs := m[1], m[2], strings.TrimSpace(m[4])
+		if rhs == "" || strings.HasPrefix(rhs, tlAlias+".constexpr(") || strings.HasPrefix(rhs, "triton.language.constexpr(") {
+			continue
+		}
+		// Refuse multiline/unbalanced expressions so mechanical wrapping stays syntactically safe.
+		if strings.Count(rhs, "(") != strings.Count(rhs, ")") ||
+			strings.Count(rhs, "[") != strings.Count(rhs, "]") ||
+			strings.Count(rhs, "{") != strings.Count(rhs, "}") ||
+			strings.HasSuffix(rhs, `\`) {
+			continue
+		}
+		rewritten := fmt.Sprintf("%s%s = %s.constexpr(%s)%s%s", indent, ident, tlAlias, rhs, trailingWS, commentPart)
+		if rewritten == raw {
+			continue
+		}
+		lines[idx] = rewritten
+		actions = append(actions, AutofixAction{
+			Rule:   "triton_module_constexpr",
+			Line:   tgt.line,
+			Before: raw,
+			After:  rewritten,
+			Reason: fmt.Sprintf("wrap module constant %s with %s.constexpr(...) per T0 lint", ident, tlAlias),
+		})
+	}
+	if len(actions) == 0 {
+		return res
+	}
+	next := joinSourceLines(lines, hasNL)
+	if !protectedBlocksEqual(src, next) {
+		return res
+	}
+	res.Source = next
+	res.Changed = true
+	res.Actions = actions
+	return res
+}

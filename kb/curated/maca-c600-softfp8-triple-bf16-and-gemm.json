@@ -14,7 +14,7 @@
     "ALU_ISSUE_BOUND",
     "ONCHIP_L2_WSM_BOUND"
   ],
-  "cost_veto": "Three-segment BF16 residual MMA multiplies MMA instructions by up to 3x and increases MTregister pressure; enable ONLY when single-BF16 fails tolerance under heavy cancellation (K>=512 or outlier scales), never proactively in drafts.",
+  "cost_veto": "Three-segment BF16 residual MMA multiplies MMA instructions by up to 3x and increases MTregister pressure; follow the snapshot's Judge Contract precision probe to choose single-BF16 vs dual/triple-BF16 instead of guessing.",
   "status": "reference",
   "applies_to": {
     "vendor": "maca",
@@ -51,7 +51,7 @@
     "when_narrow": "MACA C600 Soft-FP8 block-scale GEMM or MoE failing BF16 relative_l2/cosine tolerance under heavy cancellation or hitting unverified direct FP8 MMA warnings",
     "when_broad": "High-accuracy Soft-FP8 dequantization to BF16/triple-BF16 residual 16x16x16 MMA on Wave64 XCORE accelerators"
   },
-  "index_summary": "C600 Soft-FP8 + three-segment BF16 residual MMA: decode E4M3 cooperatively before WSM write using __builtin_mxc_byte_perm + 0x7b807b80 __builtin_mxc_pk_fma_bf16 (with snop 0 hazard barriers), feed compile-time double-buffered 16x16x16bf16 MMA, and add hi+lo residual MMA pass only when precision_fail/high_cancellation triggers.",
+  "index_summary": "C600 Soft-FP8 + three-segment BF16 residual MMA: decode E4M3 cooperatively before WSM write using __builtin_mxc_byte_perm + 0x7b807b80 __builtin_mxc_pk_fma_bf16 (with snop 0 hazard barriers), feed compile-time double-buffered 16x16x16bf16 MMA, and add hi+lo residual MMA passes when the Judge Contract precision probe or precision_fail/high_cancellation calls for them.",
   "payload": {
     "failure_category": "fp8_precision_drift_and_consumer_dequant_spill",
     "symptom_or_when_to_use": "Direct FP8 MMA fails to compile or drifts accuracy (KP34), single-BF16 GEMM fails row-wise relative_l2 <= 0.003 under large K cancellation, or consumer-loop FP8 unpacking inflates MTregisters and spills.",

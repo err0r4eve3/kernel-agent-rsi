@@ -4,7 +4,7 @@
   "source": "kernel_wiki",
   "schema_version": "karsi-kb-card/v1",
   "type": "technique-card",
-  "cost_veto": "On MACA C600 Wave64 (64 KiB WSM ceiling), a [64, 576] BF16 tile overflows WSM and num_stages>=3 fails; halve BLOCK_Q/BLOCK_N and cap num_stages<=2. Dual-BF16 residual MMA doubles tl.dot cost—enable only after single-BF16 fails tolerance.",
+  "cost_veto": "On MACA C600 Wave64 (64 KiB WSM ceiling), a [64, 576] BF16 tile overflows WSM and num_stages>=3 fails; halve BLOCK_Q/BLOCK_N and cap num_stages<=2. Dual-BF16 residual MMA doubles tl.dot cost—follow the snapshot's Judge Contract precision probe to enable it whenever single-BF16 fails the certified interval gate.",
   "status": "measured",
   "applies_to": {
     "vendor": "generic",

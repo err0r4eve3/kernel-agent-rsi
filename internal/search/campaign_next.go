@@ -132,6 +132,7 @@ type CampaignNextView struct {
 	RegressedCases     []RegressedCase           `json:"regressed_cases,omitempty"`
 	Workloads          []string                  `json:"workloads"`
 	WorkloadsPath      string                    `json:"workloads_path,omitempty"`
+	JudgeContract      []string                  `json:"judge_contract,omitempty"`
 	BaselineProfile    string                    `json:"baseline_profile,omitempty"`
 	BaselineIRPath     string                    `json:"baseline_ir_path,omitempty"` // lowered code of the baseline
 	ParentIRPath       string                    `json:"parent_ir_path,omitempty"`   // lowered code of the parent, when that is not the baseline
@@ -278,6 +279,7 @@ func (s *CampaignService) next(ctx context.Context, a tools.CampaignNextArgs, fi
 		out.Recent = append(out.Recent, summarizeSubmission(sub))
 	}
 	if firstScreen {
+		out.JudgeContract = o.judgeContractLines()
 		out.T0Redlines = buildT0Redlines(o.spec.Optimize)
 		var kerr error
 		out.RecommendedKBCards, kerr = firstScreenKBIndex(r.cfg.KBStore, out.Arch, firstScreenTaskPath(o.spec.Optimize), snap.parentSource, store.RSIDir(s.Root), holdoutTask(o.spec.Optimize))
@@ -787,6 +789,55 @@ func (o *openCampaign) workloads() (lines []string, path string) {
 		return lines, ""
 	}
 	return lines, path
+}
+
+// judgeContractLines formats the optional evaluator-measured judge contract from workloads.json.
+// Returns nil when the adapter did not emit a judge_contract section (legacy adapters remain unchanged).
+func (o *openCampaign) judgeContractLines() []string {
+	path := filepath.Join(o.Dir, "workloads.json")
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
+	var rep adapter.WorkloadReport
+	if json.Unmarshal(b, &rep) != nil || rep.JudgeContract == nil {
+		return nil
+	}
+	jc := rep.JudgeContract
+	var lines []string
+	if len(jc.Outputs) > 0 {
+		parts := make([]string, 0, len(jc.Outputs))
+		for _, out := range jc.Outputs {
+			s := fmt.Sprintf("%s %s%v", out.Name, out.DType, out.Shape)
+			if out.Case > 0 {
+				s += fmt.Sprintf(" (case %d)", out.Case)
+			}
+			parts = append(parts, s)
+		}
+		lines = append(lines, "outputs: "+strings.Join(parts, "; "))
+	}
+	if len(jc.Tolerances) > 0 {
+		lines = append(lines, "tolerances: "+strings.Join(jc.Tolerances, "; "))
+	}
+	if len(jc.AdversarialChecks) > 0 {
+		lines = append(lines, "adversarial checks: "+strings.Join(jc.AdversarialChecks, ", "))
+	}
+	if p := jc.PrecisionProbe; p != nil {
+		if p.HasMatmul {
+			s1 := p.SingleBF16
+			if p.SingleBF16Detail != "" && p.SingleBF16Detail != p.SingleBF16 {
+				s1 += " (" + p.SingleBF16Detail + ")"
+			}
+			s2 := p.DualBF16
+			if p.DualBF16Detail != "" && p.DualBF16Detail != p.DualBF16 {
+				s2 += " (" + p.DualBF16Detail + ")"
+			}
+			lines = append(lines, fmt.Sprintf("precision probe (runtime matmul operands): single_bf16=%s; dual_bf16=%s", s1, s2))
+		} else if p.Note != "" {
+			lines = append(lines, "precision probe: "+p.Note)
+		}
+	}
+	return lines
 }
 
 func describeTensor(t adapter.WorkloadTensor) string {

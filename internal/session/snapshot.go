@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/patch"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/search"
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/tools"
 )
@@ -96,6 +97,19 @@ func BuildWorkerSessionSnapshot(workspace string, st search.CampaignNextView, st
 		sb.WriteString("- Grounded Edit Targets (line-anchored):\n")
 		for _, sp := range st.GroundedSpans {
 			fmt.Fprintf(&sb, "  [%s:%d-%d] %s (%s) -> %s\n", sp.File, sp.StartLine, sp.EndLine, sp.Symbol, sp.Target, sp.Action)
+		}
+	}
+	if rawSrc != "" {
+		if !patch.HasDeviceKernel(rawSrc) {
+			sb.WriteString("- First-turn instruction (parent has no device kernel): write and submit a complete GPU device kernel (e.g. @triton.jit / __global__) replacing the reference compute body in one design pass rather than a minimal tweak.\n")
+		} else {
+			sb.WriteString("- First-turn instruction (parent already has a device kernel): pick ONE bottleneck and submit the smallest edit that tests it.\n")
+		}
+	}
+	if len(st.JudgeContract) > 0 {
+		sb.WriteString("- Judge Contract (measured by evaluator):\n")
+		for _, jc := range st.JudgeContract {
+			fmt.Fprintf(&sb, "  %s\n", jc)
 		}
 	}
 	if len(st.Workloads) > 0 {

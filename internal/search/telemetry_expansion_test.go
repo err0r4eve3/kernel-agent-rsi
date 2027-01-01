@@ -3,21 +3,23 @@ package search
 import (
 	"reflect"
 	"testing"
+
+	"github.com/err0r4eve3/kernel-agent-rsi/internal/patch"
 )
 
 func TestHasRealDeviceKernelIgnoresComments(t *testing.T) {
 	commentOnly := "# Optimize Model.forward with @triton.jit on AMD RX 7900 XTX\nimport torch\nimport torch.nn as nn\nclass Model(nn.Module):\n    def forward(self, x):\n        return x\n"
-	if hasRealDeviceKernel(commentOnly) {
+	if patch.HasDeviceKernel(commentOnly) {
 		t.Fatal("comment-only @triton.jit must not count as a real device kernel")
 	}
 
 	realTriton := "import torch\nimport triton\n@triton.jit\ndef k(x): pass\n"
-	if !hasRealDeviceKernel(realTriton) {
+	if !patch.HasDeviceKernel(realTriton) {
 		t.Fatal("real @triton.jit must be detected as a device kernel")
 	}
 
 	realCUDA := "__global__ void k(float* x) {}\n"
-	if !hasRealDeviceKernel(realCUDA) {
+	if !patch.HasDeviceKernel(realCUDA) {
 		t.Fatal("__global__ must be detected as a device kernel")
 	}
 }

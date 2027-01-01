@@ -132,6 +132,7 @@ if git -C "$STAGE" cat-file -e HEAD:public/runs.jsonl 2>/dev/null; then
     echo "ABORT: the local dataset lacks $(echo "$LOST" | wc -l | tr -d ' ') public run(s), so this sync would delete them:" >&2
     echo "$LOST" | head -n 10 >&2
     echo "Copy public/ and benchmarks/ of the public repo into .karsi/dataset first, then run this script again." >&2
+    echo "The copy replaces the local tables. Runs that are not public yet come back only from ledgers that still lie in .karsi, scratch or docs." >&2
     exit 1
   fi
 fi

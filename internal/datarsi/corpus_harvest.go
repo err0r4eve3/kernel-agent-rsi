@@ -229,16 +229,15 @@ func HarvestCorpus(ctx context.Context, opts HarvestOptions) (CorpusCatalog, err
 	return col.finalizeAndWrite(cleanRoots)
 }
 
+// preloadExistingDataset reads what the dataset already holds. The tables decide that. The catalog is an index of them,
+// which a copy of the public repository lacks, and adds only facts about earlier scans, such as their file counts.
 func (c *corpusCollector) preloadExistingDataset(replaceCampaignID string) ([]string, error) {
-	if _, serr := os.Stat(filepath.Join(c.datasetAbs, CorpusCatalogFile)); serr != nil {
-		if os.IsNotExist(serr) {
-			return nil, nil
-		}
-		return nil, serr
-	}
 	prevCat, lerr := LoadCorpusCatalog(c.datasetAbs)
-	if lerr != nil {
+	if lerr != nil && !errors.Is(lerr, fs.ErrNotExist) {
 		return nil, fmt.Errorf("load existing dataset catalog: %w", lerr)
+	}
+	if err := checkPartitions(c.datasetAbs); err != nil {
+		return nil, err
 	}
 	c.filesSeen = prevCat.TotalFilesInspected
 	c.tarsSeen = prevCat.TarArchivesInspected

@@ -4,8 +4,12 @@ import (
 	"archive/tar"
 	"compress/gzip"
 	"context"
+	"errors"
+	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -318,6 +322,144 @@ func TestHarvestCorpusMultiSourceBackfillAndPrivacySplit(t *testing.T) {
 	if err := VerifyCorpusIntegrity(datasetDir); err != nil {
 		t.Fatalf("VerifyCorpusIntegrity after scratch prune: %v", err)
 	}
+}
+
+// publishedDataset harvests a campaign and a record and then deletes them, so the dataset is the only place that still
+// holds them. Each writer adds another campaign to the dataset that it gets.
+func publishedDataset(t *testing.T) (published string, writers map[string]func(dataset string) error) {
+	t.Helper()
+	ctx, ws := context.Background(), t.TempDir()
+	ledger := func(id string) (*store.DB, string) {
+		dir := filepath.Join(ws, id)
+		db, err := store.Open(filepath.Join(dir, "campaigns.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		src := "def kernel(x):\n    return x  # " + id + "\n"
+		if err := errors.Join(
+			os.WriteFile(filepath.Join(dir, "kernel.py"), []byte(src), 0o644),
+			os.WriteFile(filepath.Join(dir, "lessons-"+id+".jsonl"), []byte(`{"lesson":"stall","arch":["gfx1100"],"operators":"`+id+`","evidence":"x"}`+"\n"), 0o644),
+			db.CreateCampaign(ctx, store.Campaign{ID: id}),
+			db.CreateCampaignContract(ctx, store.CampaignContract{CampaignID: id, ConfigJSON: "{}", BaselineSHA256: "b"}),
+		); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := db.ReserveSubmission(ctx, store.Submission{
+			CampaignID: id, DedupKey: id, Attempt: 1, Purpose: "score", SourceSHA256: sha256HexBytes([]byte(src)), SourceExt: ".py",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return db, dir
+	}
+	harvest := func(dataset, scan string) error {
+		_, err := HarvestCorpus(ctx, HarvestOptions{WorkspaceRoot: ws, DatasetDir: dataset, ScanRoots: []string{scan}})
+		return err
+	}
+
+	published = filepath.Join(ws, "published")
+	oldDB, oldDir := ledger("old-run")
+	if err := errors.Join(oldDB.Close(), harvest(published, oldDir), os.RemoveAll(oldDir)); err != nil {
+		t.Fatal(err)
+	}
+	newDB, newDir := ledger("new-run")
+	t.Cleanup(func() { _ = newDB.Close() })
+	return published, map[string]func(dataset string) error{
+		"harvest": func(dataset string) error { return harvest(dataset, newDir) },
+		"archive": func(dataset string) error {
+			return ArchiveCampaignToDataset(ctx, newDB, "new-run", newDir, dataset, "")
+		},
+	}
+}
+
+// A copy of the public repository has the tables and the sources, and no catalog. The catalog is only an index of the
+// tables, so whoever adds a campaign to such a copy must keep each of its rows.
+func TestWritersKeepTheRowsOfADatasetWithoutACatalog(t *testing.T) {
+	t.Parallel()
+	published, writers := publishedDataset(t)
+	rows := func(dataset, table string) []string {
+		t.Helper()
+		raw, err := os.ReadFile(filepath.Join(dataset, VisibilityPublic, table))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.Split(strings.TrimSpace(string(raw)), "\n")
+	}
+	for writer, add := range writers {
+		dataset := t.TempDir()
+		if err := os.CopyFS(filepath.Join(dataset, VisibilityPublic), os.DirFS(filepath.Join(published, VisibilityPublic))); err != nil {
+			t.Fatal(err)
+		}
+		if err := errors.Join(add(dataset), VerifyCorpusIntegrity(dataset)); err != nil {
+			t.Fatalf("%s: %v", writer, err)
+		}
+		for _, table := range []string{CorpusRunsFile, CorpusStepsFile, CorpusMeasurementsFile} {
+			now := rows(dataset, table)
+			for _, old := range rows(published, table) {
+				if old == "" || !slices.Contains(now, old) {
+					t.Errorf("%s: %s lost the row %q", writer, table, old)
+				}
+			}
+		}
+		if cat, err := LoadCorpusCatalog(dataset); err != nil || cat.FullSourceCampaigns != 2 {
+			t.Errorf("%s: the catalog counts %d campaigns with sources, want the old and the new one (%v)", writer, cat.FullSourceCampaigns, err)
+		}
+	}
+}
+
+// A table that is missing next to the others is not an empty table, and a catalog that cannot be read is not a missing
+// one. A writer that went on would drop rows for good, so it must stop before it changes a file.
+func TestWritersRefuseADamagedDataset(t *testing.T) {
+	t.Parallel()
+	published, writers := publishedDataset(t)
+	cut := func(path string) error { return os.Truncate(path, 9) }
+	for writer, add := range writers {
+		for _, tc := range []struct {
+			file      string // the error names it
+			damage    func(path string) error
+			noCatalog bool
+		}{
+			{"public/runs.jsonl", os.Remove, false},
+			{"public/steps.jsonl", os.Remove, false},
+			{"public/steps.jsonl", os.Remove, true},
+			{"public/measurements.jsonl", os.Remove, false},
+			{"private/runs.jsonl", os.Remove, false},
+			{CorpusCatalogFile, cut, false},
+		} {
+			dataset := t.TempDir()
+			if err := errors.Join(os.CopyFS(dataset, os.DirFS(published)), tc.damage(filepath.Join(dataset, tc.file))); err != nil {
+				t.Fatal(err)
+			}
+			if tc.noCatalog {
+				if err := os.Remove(filepath.Join(dataset, CorpusCatalogFile)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			before := readTree(t, dataset)
+			if err := add(dataset); err == nil || !strings.Contains(err.Error(), tc.file) {
+				t.Errorf("%s: damaged %s, no catalog %v: want an error that names the file, got %v", writer, tc.file, tc.noCatalog, err)
+			}
+			if !maps.Equal(before, readTree(t, dataset)) {
+				t.Errorf("%s: damaged %s, no catalog %v: the refused write changed the dataset", writer, tc.file, tc.noCatalog)
+			}
+		}
+	}
+}
+
+// readTree returns the content of each file under dir.
+func readTree(t *testing.T, dir string) map[string]string {
+	t.Helper()
+	files := make(map[string]string)
+	if err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		raw, err := os.ReadFile(path)
+		files[path] = string(raw)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return files
 }
 
 // rsi harvest --root <dir> must read the ledgers under <dir>, not the .karsi of the working directory.

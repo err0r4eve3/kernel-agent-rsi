@@ -48,6 +48,28 @@ func readCorpusPartitions[T any](datasetDir, visibility, file string) ([]T, erro
 	return all, nil
 }
 
+// checkPartitions refuses a dataset in which a partition has some of its tables and lacks others. A complete write
+// leaves all of them, even empty ones, so the folder is a partial copy or what a stopped first write left. Whoever
+// reads the missing table as an empty one and writes the dataset again drops the rows for good.
+func checkPartitions(datasetDir string) error {
+	tables := []string{CorpusRunsFile, CorpusStepsFile, CorpusMeasurementsFile}
+	for _, vis := range resolveVisibilities("all") {
+		var missing []string
+		for _, table := range tables {
+			if _, err := os.Stat(filepath.Join(datasetDir, vis, table)); errors.Is(err, os.ErrNotExist) {
+				missing = append(missing, vis+"/"+table)
+			} else if err != nil {
+				return err
+			}
+		}
+		if len(missing) > 0 && len(missing) < len(tables) {
+			return fmt.Errorf("the dataset %s lacks %s: restore what is missing, or remove its %s folder if a first harvest was stopped there",
+				datasetDir, strings.Join(missing, " and "), vis)
+		}
+	}
+	return nil
+}
+
 // ReadCorpusRuns reads runs.jsonl from datasetDir for visibility ("public", "private", or "all"/"").
 func ReadCorpusRuns(datasetDir, visibility string) ([]CorpusRun, error) {
 	all, err := readCorpusPartitions[CorpusRun](datasetDir, visibility, CorpusRunsFile)

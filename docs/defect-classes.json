@@ -493,6 +493,16 @@
         "3"
       ],
       "complete": true
+    },
+    {
+      "id": "2027-01-01-dataset-without-catalog",
+      "date": "2027-01-01",
+      "commit": "e442978",
+      "findings": 3,
+      "one_offs": [
+        "3"
+      ],
+      "complete": true
     }
   ],
   "classes": [
@@ -1251,7 +1261,9 @@
         "internal/harness/pr_corpus_gate_test.go#TestCorpusGateNamesTheGateThatCouldNotRun",
         "internal/verify/guard_test.go#TestOperatorNameDecidesItsClass",
         "internal/harness/t0_evidence_test.go#TestNewRuleMustNotRejectAKnownFasterKernel",
-        "internal/datarsi/failure_reason_test.go#TestDatasetKeepsTheReasonOfAFailure"
+        "internal/datarsi/failure_reason_test.go#TestDatasetKeepsTheReasonOfAFailure",
+        "internal/datarsi/corpus_harvest_test.go#TestWritersKeepTheRowsOfADatasetWithoutACatalog",
+        "internal/datarsi/corpus_harvest_test.go#TestWritersRefuseADamagedDataset"
       ],
       "occurrences": [
         {
@@ -1700,6 +1712,20 @@
           "finding": "10",
           "what": "the dataset recorded a submission that T0 refused as DONE, because its result has no verdict of its own",
           "missed_by": "the harvest tests had no submission that T0 refused",
+          "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-dataset-without-catalog",
+          "finding": "1",
+          "what": "a dataset with tables and no catalog, which is what a copy of the public repository is, counted as an empty one, so a harvest or a finished campaign replaced its 1,668 runs with the new ones and reported success",
+          "missed_by": "each test that adds to a dataset let an earlier harvest write it, so a catalog was always there",
+          "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-dataset-without-catalog",
+          "finding": "2",
+          "what": "a table that was missing next to the others was read as an empty one, and the next harvest wrote it back without the steps or measurements of the runs, also when their original records were there to read",
+          "missed_by": "no test took one file away from a dataset",
           "status": "fixed"
         }
       ]

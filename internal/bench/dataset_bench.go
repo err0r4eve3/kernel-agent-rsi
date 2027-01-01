@@ -4,7 +4,9 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -25,6 +27,8 @@ const (
 	CalibCasesRelPath = "calib-bench/calib_cases.jsonl"
 	CampaignTasksRel  = "campaign-bench/tasks.jsonl"
 	EvolSamplesRel    = "evol-corpus/evol_trajectories.jsonl"
+
+	publishedCatalogFile = "dataset-catalog.json" // in the root of the public repository
 )
 
 // BenchmarkSuiteConfig controls materialization of the three-track benchmark from a harvested dataset.
@@ -169,7 +173,7 @@ var canonicalTaskCatalog = []canonicalTaskMeta{
 // BuildBenchmarkSuite reads the verified public partition of DatasetDir and materializes
 // Track 1 (Calib-Bench), Track 2 (Campaign-Bench), and Track 3 (Evol-Corpus) into OutDir.
 func BuildBenchmarkSuite(cfg BenchmarkSuiteConfig) (BenchmarkSuiteManifest, error) {
-	if err := datarsi.VerifyCorpusIntegrity(cfg.DatasetDir); err != nil {
+	if err := verifyDataset(cfg.DatasetDir); err != nil {
 		return BenchmarkSuiteManifest{}, fmt.Errorf("verify corpus before building suite: %w", err)
 	}
 	outDir := strings.TrimSpace(cfg.OutDir)
@@ -714,6 +718,34 @@ func VerifyBenchmarkSuite(suiteDir string) (BenchmarkSuiteManifest, error) {
 		}
 	}
 	return m, nil
+}
+
+// verifyDataset checks a dataset against its catalog. A clone of the public repository has no CATALOG.json and no
+// private partition. It has the document of ExportPublicCatalogDoc, which counts the public rows and has no table
+// digests.
+func verifyDataset(dir string) error {
+	if _, err := os.Stat(filepath.Join(dir, datarsi.CorpusCatalogFile)); !errors.Is(err, fs.ErrNotExist) {
+		return datarsi.VerifyCorpusIntegrity(dir)
+	}
+	b, err := os.ReadFile(filepath.Join(dir, publishedCatalogFile))
+	if err != nil {
+		return fmt.Errorf("no %s, which rsi harvest writes, and no catalog of the public repository: %w", datarsi.CorpusCatalogFile, err)
+	}
+	var doc PublicDatasetCatalogDoc
+	if err := json.Unmarshal(b, &doc); err != nil {
+		return fmt.Errorf("decode %s: %w", publishedCatalogFile, err)
+	}
+	if doc.CorpusSchema != datarsi.CorpusSchemaV1 {
+		return fmt.Errorf("unexpected corpus schema %q in %s (want %q)", doc.CorpusSchema, publishedCatalogFile, datarsi.CorpusSchemaV1)
+	}
+	if err := datarsi.VerifyCorpusRows(dir, datarsi.CorpusCatalog{
+		DedupedRuns: doc.PublicRuns, PublicRuns: doc.PublicRuns,
+		TotalSteps: doc.PublicSteps, PublicSteps: doc.PublicSteps,
+		TotalMeasurements: doc.PublicMeasurements, PublicMeasurements: doc.PublicMeasurements,
+	}); err != nil {
+		return fmt.Errorf("checked against %s: %w", publishedCatalogFile, err)
+	}
+	return nil
 }
 
 // ExportPublicCatalogDoc writes a git-safe, zero-leak summary document (docs/dataset-catalog.json)

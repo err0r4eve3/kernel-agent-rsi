@@ -12,6 +12,9 @@ import (
 	"github.com/err0r4eve3/kernel-agent-rsi/internal/proc"
 )
 
+// corpusTables are the tables of each partition.
+var corpusTables = []string{CorpusRunsFile, CorpusStepsFile, CorpusMeasurementsFile}
+
 func blobRelPathForSHA(sha, ext string) string {
 	sha = strings.ToLower(strings.TrimSpace(sha))
 	if len(sha) < 4 {
@@ -52,17 +55,16 @@ func readCorpusPartitions[T any](datasetDir, visibility, file string) ([]T, erro
 // leaves all of them, even empty ones, so the folder is a partial copy or what a stopped first write left. Whoever
 // reads the missing table as an empty one and writes the dataset again drops the rows for good.
 func checkPartitions(datasetDir string) error {
-	tables := []string{CorpusRunsFile, CorpusStepsFile, CorpusMeasurementsFile}
 	for _, vis := range resolveVisibilities("all") {
 		var missing []string
-		for _, table := range tables {
+		for _, table := range corpusTables {
 			if _, err := os.Stat(filepath.Join(datasetDir, vis, table)); errors.Is(err, os.ErrNotExist) {
 				missing = append(missing, vis+"/"+table)
 			} else if err != nil {
 				return err
 			}
 		}
-		if len(missing) > 0 && len(missing) < len(tables) {
+		if len(missing) > 0 && len(missing) < len(corpusTables) {
 			return fmt.Errorf("the dataset %s lacks %s: restore what is missing, or remove its %s folder if a first harvest was stopped there",
 				datasetDir, strings.Join(missing, " and "), vis)
 		}
@@ -141,8 +143,8 @@ func resolveVisibilities(visibility string) []string {
 	}
 }
 
-// VerifyCorpusIntegrity checks CATALOG.json counts, table SHA-256 digests, zero unparsed errors,
-// and byte-exact SHA-256 integrity for every referenced CAS source blob across public and private partitions.
+// VerifyCorpusIntegrity checks a dataset against its CATALOG.json: zero unparsed errors, the SHA-256 digest of each
+// table in both partitions, and what VerifyCorpusRows checks.
 func VerifyCorpusIntegrity(datasetDir string) error {
 	cat, err := LoadCorpusCatalog(datasetDir)
 	if err != nil {
@@ -181,17 +183,28 @@ func VerifyCorpusIntegrity(datasetDir string) error {
 		if got := sha256HexBytes(b); got != wantSHA {
 			return fmt.Errorf("table %s checksum=%s, catalog=%s", rel, got, wantSHA)
 		}
-		if strings.HasPrefix(rel, VisibilityPublic+"/") {
-			s := string(b)
-			if m := reAbsHomePath.FindString(s); m != "" {
-				return fmt.Errorf("public table %s leaked host path %q", rel, m)
-			}
-			if m := reSecretToken.FindString(s); m != "" {
-				return fmt.Errorf("public table %s leaked secret token %q", rel, m)
-			}
-			if m := reRestrictedTerm.FindString(s); m != "" {
-				return fmt.Errorf("public table %s leaked restricted hardware term %q", rel, m)
-			}
+	}
+	return VerifyCorpusRows(datasetDir, cat)
+}
+
+// VerifyCorpusRows checks the row counts of a catalog and what the rows show without one: each ID is unique, each
+// source is there with the SHA-256 that its step gives, and no public row has a host path, a token or a restricted run.
+func VerifyCorpusRows(datasetDir string, cat CorpusCatalog) error {
+	for _, table := range corpusTables {
+		rel := VisibilityPublic + "/" + table
+		b, err := os.ReadFile(filepath.Join(datasetDir, filepath.FromSlash(rel)))
+		if err != nil {
+			return fmt.Errorf("missing table %s: %w", rel, err)
+		}
+		s := string(b)
+		if m := reAbsHomePath.FindString(s); m != "" {
+			return fmt.Errorf("public table %s leaked host path %q", rel, m)
+		}
+		if m := reSecretToken.FindString(s); m != "" {
+			return fmt.Errorf("public table %s leaked secret token %q", rel, m)
+		}
+		if m := reRestrictedTerm.FindString(s); m != "" {
+			return fmt.Errorf("public table %s leaked restricted hardware term %q", rel, m)
 		}
 	}
 	pubRuns, err := ReadCorpusRuns(datasetDir, VisibilityPublic)

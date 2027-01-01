@@ -106,16 +106,20 @@ Public experiment dataset and three-track benchmark suite from [kernel-agent-rsi
 
 ## Verification & Incremental Sync
 
-From the `kernel-agent-rsi` repository:
+From a checkout of `kernel-agent-rsi`, after `make build`:
 
 ```sh
+# Check a clone of this repository, then build the three tracks again from its tables
 ./bin/kernel-agent-rsi bench suite --file /path/to/karsi-dataset --out-dir /path/to/karsi-dataset/benchmarks
+# Maintainers only: publish the new runs of the local ledgers
 ./scripts/sync_github_dataset.sh
 ```
 EOF
 
-# 3. Final gate: native Rust leak-check + personal host/alias grep across the entire staged repository.
+# 3. Final gate: native Rust leak-check + personal host/alias grep across the entire staged repository, which must also
+# pass the check that its README gives to readers.
 "$BIN" leak-check "$STAGE" > /dev/null
+"$BIN" bench suite --file "$STAGE" --out-dir "$TMP_DIR/suite" > /dev/null
 if grep -r -i -E '\b(nda-private|restricted-private|px-ts|px-wan|px-mxfae|artex|winhome|winschool|meowbox|fiberstate|ovhkelee|ocichuncheon|homeserver|error4ever|daniel)\b' "$STAGE/public" "$STAGE/benchmarks" "$STAGE/dataset-catalog.json" "$STAGE/README.md" >/dev/null 2>&1; then
   echo "ABORT: personal host alias or explicit nda-private marker detected in staged public repo" >&2
   exit 1

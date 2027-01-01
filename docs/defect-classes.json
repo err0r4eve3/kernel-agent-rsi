@@ -503,6 +503,14 @@
         "3"
       ],
       "complete": true
+    },
+    {
+      "id": "2027-01-01-public-readme-command",
+      "date": "2027-01-01",
+      "commit": "7c7b764",
+      "findings": 2,
+      "one_offs": [],
+      "complete": true
     }
   ],
   "classes": [
@@ -2333,7 +2341,7 @@
     },
     {
       "id": "dead-advice",
-      "property": "Every call, path and option that a hint names works for the agent that reads it.",
+      "property": "Every call, path and option that a hint or a document names works for the one who reads it.",
       "layer": "property-test",
       "since": "2027-01-01",
       "enforcers": [
@@ -2344,7 +2352,8 @@
         "cmd/kernel-agent-rsi/toolchain_reachability_e2e_test.go#TestOversizedParentSnapshotEmitsSymbolOutlineAndReconcilesPrompts",
         "internal/search/toolchain_hints_and_redaction_test.go#TestAgentResultStripsSealedFullReportPathAndEmitsToolchainHints",
         "internal/search/parent_drift_test.go#TestSweepDoesNotSendTheAgentToWaitForAVoidPromotion",
-        "internal/search/parent_drift_test.go#TestOtherVoidReasonsGetNoAdviceAboutComments"
+        "internal/search/parent_drift_test.go#TestOtherVoidReasonsGetNoAdviceAboutComments",
+        "cmd/kernel-agent-rsi/cmd_dataset_test.go#TestReadmeCommandChecksACloneOfThePublicDataset"
       ],
       "occurrences": [
         {
@@ -2408,6 +2417,20 @@
           "finding": "9",
           "what": "a sweep promotion that was void for a spent time budget told the agent to change more than comments",
           "missed_by": "the test had the duplicate source only",
+          "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-public-readme-command",
+          "finding": "1",
+          "what": "the README of the public dataset told its readers to check a clone with a command that asked for CATALOG.json and the private tables, which no clone has",
+          "missed_by": "the test of the documented commands asks each one for its flags and runs none of them",
+          "status": "fixed"
+        },
+        {
+          "review": "2027-01-01-public-readme-command",
+          "finding": "2",
+          "what": "the same README told every reader to run the sync script, which ends in a push that only a maintainer can make",
+          "missed_by": "the reviews of that script read the README as a maintainer",
           "status": "fixed"
         }
       ]

@@ -2,7 +2,11 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
+	"maps"
+	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -124,5 +128,107 @@ func TestCampaignFinishAutoArchivesToDatasetAndCLIHarvestSuite(t *testing.T) {
 	}
 	if _, err := bench.VerifyBenchmarkSuite(suiteOut); err != nil {
 		t.Fatalf("VerifyBenchmarkSuite on CLI output: %v", err)
+	}
+}
+
+// The README of the public dataset gives its readers a command that checks a clone. A clone has the public partition,
+// the tracks and the published catalog. It has no CATALOG.json and no private partition.
+func TestReadmeCommandChecksACloneOfThePublicDataset(t *testing.T) {
+	t.Parallel()
+	script, err := os.ReadFile("../../scripts/sync_github_dataset.sh") // writes that README
+	if err != nil {
+		t.Fatal(err)
+	}
+	command := regexp.MustCompile(`(?m)^\./bin/kernel-agent-rsi (bench .*)$`).FindSubmatch(script)
+	if command == nil {
+		t.Fatal("the README of the public dataset has no command that checks a clone")
+	}
+
+	f := newCampaignFixture(t)
+	dataset, catalog := filepath.Join(f.dir, "dataset"), filepath.Join(f.dir, "dataset-catalog.json")
+	if err := os.Mkdir(filepath.Join(f.dir, "runs"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f.write("runs/kernel.py", "def kernel(x):\n    return x\n")
+	f.write("runs/op_report.json", `{"campaign_id": "published-1", "operator": "rms_norm", "confirmation": "CONFIRMED", "vs_ref": 2,
+		"submissions": [{"id": "published-1-s0001", "file": "kernel.py", "parent": "root"}]}`)
+	// The public tables differ in length, and one row is private, so no count can stand in for another.
+	f.write("runs/lessons.jsonl", `{"lesson":"stall","arch":["gfx1100"],"operators":"rms_norm","evidence":"x"}
+{"lesson":"spill","arch":["gfx1100"],"operators":"rms_norm","evidence":"y"}
+{"lesson":"kept back","arch":["nda-private"],"operators":"proto_op","evidence":"x"}
+`)
+	if out, err := f.command("rsi", "harvest", "--db", filepath.Join(f.dir, "runs"), "--out-dir", dataset, "--out", catalog, "--strict").CombinedOutput(); err != nil {
+		t.Fatalf("rsi harvest: %v\n%s", err, out)
+	}
+	sources, err := filepath.Glob(filepath.Join(dataset, "public/blobs/sha256/*/*"))
+	if err != nil || len(sources) != 1 {
+		t.Fatalf("want one published source, got %v (%v)", sources, err)
+	}
+	source, err := filepath.Rel(dataset, sources[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	dropRow := func(path string) error {
+		raw, err := os.ReadFile(path)
+		_, rest, _ := strings.Cut(string(raw), "\n")
+		return errors.Join(err, os.WriteFile(path, []byte(rest), 0o644))
+	}
+	leak := func(text string) func(string) error {
+		return func(path string) error {
+			raw, err := os.ReadFile(path)
+			return errors.Join(err, os.WriteFile(path, []byte(strings.ReplaceAll(string(raw), "rms_norm", text)), 0o644))
+		}
+	}
+	for _, tc := range []struct {
+		name, file string
+		damage     func(path string) error
+		want       string // in the error, and "" when the clone is whole
+	}{
+		{"whole", "", nil, ""},
+		{"a run is gone", "public/runs.jsonl", dropRow, "run count"},
+		{"a step is gone", "public/steps.jsonl", dropRow, "step count"},
+		{"a measurement is gone", "public/measurements.jsonl", dropRow, "measurement count"},
+		{"a table is gone", "public/measurements.jsonl", os.Remove, "public/measurements.jsonl"},
+		{"a source is gone", source, os.Remove, source},
+		{"a source differs", source, func(path string) error { return os.WriteFile(path, []byte("x"), 0o644) }, source},
+		{"a row has a host path", "public/steps.jsonl", leak("/" + "root/x"), "leaked host path"},
+		{"a row has a token", "public/steps.jsonl", leak("gh" + "p_" + strings.Repeat("a", 20)), "leaked secret token"},
+		{"a row is private", "public/runs.jsonl", leak("nda-private"), "leaked restricted"},
+		{"the catalog is gone", "dataset-catalog.json", os.Remove, "dataset-catalog.json"},
+	} {
+		clone := t.TempDir()
+		if err := errors.Join(
+			os.CopyFS(filepath.Join(clone, "public"), os.DirFS(filepath.Join(dataset, "public"))),
+			os.CopyFS(filepath.Join(clone, "benchmarks"), os.DirFS(filepath.Join(dataset, "benchmarks"))),
+			os.Link(catalog, filepath.Join(clone, "dataset-catalog.json")),
+		); err != nil {
+			t.Fatal(err)
+		}
+		if tc.damage != nil {
+			if err := tc.damage(filepath.Join(clone, tc.file)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		before := snapshotFiles(t, clone)
+		args := strings.Fields(string(command[1]))
+		for i, a := range args {
+			args[i] = strings.Replace(a, "/path/to/karsi-dataset", clone, 1)
+		}
+		out, err := f.command(args...).CombinedOutput()
+		if tc.want != "" {
+			if err == nil || !strings.Contains(string(out), tc.want) {
+				t.Errorf("%s: want a failure that names %q, got %v:\n%s", tc.name, tc.want, err, out)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("%s: %v\n%s", tc.name, err, out)
+		}
+		after, manifest := snapshotFiles(t, clone), filepath.Join(clone, "benchmarks", bench.BenchManifestFile)
+		before[manifest] = after[manifest] // holds the time of the build
+		if !maps.Equal(before, after) {
+			t.Errorf("%s: the command changed the clone: %d files before, %d after", tc.name, len(before), len(after))
+		}
 	}
 }
